@@ -6975,7 +6975,7 @@ def _vod_play_info(guid: str, client, request: Request = None) -> JSONResponse |
             # 未登记）→resolve_episode 空→此前直接落快照→未播集无快照→None→透传
             # 官方 501/invalid sign→Web 首点「播放出错」、自动下一集拿不到 play/info。
             # 用 brief 线路集列表重建 target（与 episode_list 同源同序）继续本分支。
-            _ln = (brief.get("lines") or {}).get(line) or []
+            _ln = _brief_line_episodes(brief, line)
             if 0 <= index < len(_ln):
                 _e = _ln[index] or {}
                 _u = str(_e.get("url") or "")
@@ -7010,7 +7010,7 @@ def _vod_play_info(guid: str, client, request: Request = None) -> JSONResponse |
             # →返回 None→透传官方 invalid sign→Web 首点「播放出错」、自动下一集
             # 拿不到下一集 play/info。用 brief 线路集列表合成 Episode（与
             # episode_list 同源同序），集号/季号以 brief 为准。
-            _lines = (brief.get("lines") or {}).get(line) or []
+            _lines = _brief_line_episodes(brief, line)
             if 0 <= index < len(_lines):
                 _e = _lines[index] or {}
                 _sn = int(_e.get("season") or 1)
@@ -7029,6 +7029,11 @@ def _vod_play_info(guid: str, client, request: Request = None) -> JSONResponse |
         # App/TV 仍走下方 TV 模型，保持其原生选集/右下角集数契约不变。
         if client.kind == clientmod.WEB and not is_pansou:
             info = inj.episode_play_info(ep)
+            # Web 自动连播需要真实集数（>1 才渲染选集/连播）；此前 outer 缺
+            # number_of_episodes（None）→ Web 当单集→播完不自动下一集。
+            _ln_count = len(_brief_line_episodes(brief, line))
+            if _ln_count > 1:
+                info["number_of_episodes"] = _ln_count
             info["media_guid"] = ep_media_guid(eg, line)
             info["video_guid"] = ep_video_guid(eg, line)
             # Episode item 默认用基础 ep guid（不带线路），Web 点选集时会透传官方后端
@@ -12645,15 +12650,30 @@ def _is_slow_line(p: dict) -> bool:
         return True
     if p.get("xsrc"):
         return True
-    # 红果容器 resolver：上游红果 web 接口偶发持续数十秒的 5xx（分集数据异常），
-    # 普通 CMS 的「抓流失败即 502」会把自动下一集/中途恢复直接锁死；归入慢源
-    # 占位自愈通道，播放器 2s 轮询 main，上游恢复即转正（实测 10:48 两集 index=1
-    # 均 502 后约 20s 自愈）。
-    if "hongguo_web" in str(p.get("url") or "") \
-            or "hongguo_web" in str(p.get("api") or ""):
-        return True
     ln = str(p.get("line") or "")
-    return ln.startswith(("guard-", "spider-", "drpy-")) or ln.startswith("红果")
+    return ln.startswith(("guard-", "spider-", "drpy-"))
+
+
+def _brief_line_episodes(brief: dict, line: str) -> list:
+    """brief.lines 的键可能带源前缀（custom_xxx::<展示名>），按别名匹配。"""
+    lines = (brief or {}).get("lines") or {}
+    if line in lines:
+        return lines[line] or []
+    for k, v in lines.items():
+        if str(k).split("::")[-1] == line:
+            return v or []
+    return []
+
+
+def _is_hongguo_line(p: dict) -> bool:
+    """红果容器 resolver 线。它本质是普通 CMS（同步真清单秒播），不能归入慢源
+    占位通道：App/TV 原生播放器不解占位自愈 HLS，会拿占位转圈不出画。
+    上游偶发数十秒 5xx 时用 503+Retry-After 让客户端重试（而非 502 锁死）。"""
+    if not isinstance(p, dict):
+        return False
+    # 只用 resolver 技术路径识别，不硬编码展示名（展示名归源配置所有）。
+    return "hongguo_web" in str(p.get("url") or "") \
+        or "hongguo_web" in str(p.get("api") or "")
 
 # 紧凑分片注册表：夸克/UC 转码 HLS 的签名分片 URL 极长（~600 字符，base64 后近千），
 # 一部 90 分钟的片子上千分片会撑出 1MB+ 的清单，且每个分片 URL 超长，经外网网关
@@ -14021,6 +14041,11 @@ async def _hls_main_impl(mg: str, request: Request):
             # 加固/爬虫等慢源仍保留占位自愈通道。
             if _is_slow_line(_p):
                 return _placeholder_playlist_response(mg, request=request)
+            if _is_hongguo_line(_p):
+                # 上游瞬时 5xx：可重试而非锁死（App/Web 均按 Retry-After 重拉）。
+                return Response("红果上游暂不可用，重试中", status_code=503,
+                                headers={"Retry-After": "2",
+                                         "Access-Control-Allow-Origin": "*"})
             return Response("fetch fail upstream", status_code=502)
         if body is _NOT_HLS:
             # 预判为 HLS、解析后实为 mp4：302 到直链代理（direct 复用已解析结果）
@@ -14038,6 +14063,10 @@ async def _hls_main_impl(mg: str, request: Request):
                             and _playlist_has_segment(body2):
                         return _m3u8_resp(body2, request, {"Cache-Control": "no-cache"})
             if status == "fail":
+                if _is_hongguo_line(_p):
+                    return Response("红果上游暂不可用，重试中", status_code=503,
+                                    headers={"Retry-After": "2",
+                                             "Access-Control-Allow-Origin": "*"})
                 return Response("暂无可播线路（该源分片已失效，且未找到其他可用源）",
                                 status_code=502)
             if _is_slow_line(_p):

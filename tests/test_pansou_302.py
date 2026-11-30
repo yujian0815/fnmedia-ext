@@ -175,19 +175,20 @@ class PansouMediaMapPersistenceTests(unittest.TestCase):
 
 
 class HongguoMainSelfHealTests(unittest.IsolatedAsyncioTestCase):
-    """红果 resolver 上游偶发持续数十秒 5xx：main 抓流失败必须走占位自愈（200），
-    否则自动下一集/中途恢复被硬 502 锁死（真机 10:48 两集 index=1 均 502）。"""
+    """红果是普通 CMS（同步真清单秒播）：App/TV 原生播放器不解占位自愈 HLS，
+    归入慢源占位会转圈不出画。上游瞬时 5xx 用 503+Retry-After 让客户端重试。"""
 
-    def test_hongguo_line_is_slow_self_heal_class(self):
-        self.assertTrue(appmod._is_slow_line(
-            {"line": "红果短剧(Web容器)",
-             "url": "http://127.0.0.1:18821/s/hongguo_web/play/x.m3u8"}))
-        self.assertTrue(appmod._is_slow_line(
+    def test_hongguo_line_is_normal_cms_not_slow(self):
+        hg = {"line": "红果短剧(Web容器)",
+              "url": "http://127.0.0.1:18821/s/hongguo_web/play/x.m3u8"}
+        self.assertTrue(appmod._is_hongguo_line(hg))
+        self.assertFalse(appmod._is_slow_line(hg))
+        self.assertTrue(appmod._is_hongguo_line(
             {"line": "其它名字", "url": "http://127.0.0.1:18821/s/hongguo_web/p.m3u8"}))
         self.assertFalse(appmod._is_slow_line(
             {"line": "baofeng::m3u8", "url": "https://bfzyapi.com/x.m3u8"}))
 
-    async def test_main_fetch_fail_returns_placeholder_not_502(self):
+    async def test_main_fetch_fail_returns_retryable_503_not_502(self):
         from urllib.parse import urlencode
         from starlette.requests import Request
         mg = "hg-main-selfheal-0001"
@@ -204,8 +205,8 @@ class HongguoMainSelfHealTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(appmod, "_get_playlist_cached",
                              new=AsyncMock(return_value=None)):
             resp = await appmod.hls_main(mg, req)
-        self.assertEqual(resp.status_code, 200)
-        self.assertEqual(resp.headers.get("x-fnmedia-placeholder"), "1")
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(resp.headers.get("retry-after"), "2")
 
 
 class PlaylistPartialCacheTests(unittest.IsolatedAsyncioTestCase):
