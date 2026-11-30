@@ -6949,7 +6949,9 @@ def _vod_play_info(guid: str, client, request: Request = None) -> JSONResponse |
     og, line, index, fixed_season = parts
     fixed_season = fixed_season or 1
     _FIXED_LINE_CTX[og] = line
-    brief = store.get_title_by_guid(og)
+    # store.titles 可能滞后/被裁剪（红果 resolver 的 brief 只在 catalog 内存）：
+    # 与 episode_list 同源兜底，否则固定线路 play/info 落快照→未播集 None→透传官方。
+    brief = store.get_title_by_guid(og) or _play_brief(og) or None
     if not brief:
         return _vod_play_info_from_snapshot(
             og, line, index, client, request, fixed_season)
@@ -6969,6 +6971,21 @@ def _vod_play_info(guid: str, client, request: Request = None) -> JSONResponse |
     else:
         target = store.resolve_episode(og, line, index)
         if not target:
+            # 红果 resolver 等固定 CMS 线路：集只存在于 brief.lines（store.episodes
+            # 未登记）→resolve_episode 空→此前直接落快照→未播集无快照→None→透传
+            # 官方 501/invalid sign→Web 首点「播放出错」、自动下一集拿不到 play/info。
+            # 用 brief 线路集列表重建 target（与 episode_list 同源同序）继续本分支。
+            _ln = (brief.get("lines") or {}).get(line) or []
+            if 0 <= index < len(_ln):
+                _e = _ln[index] or {}
+                _u = str(_e.get("url") or "")
+                target = {"url": _u, "headers": _e.get("headers") or {},
+                          "line": line, "index": index, "total": len(_ln),
+                          "ep_title": _e.get("title") or _e.get("ep_title")
+                          or f"第{index + 1}集",
+                          "m3u8": bool(_e.get("m3u8")) or _u.endswith(".m3u8"),
+                          "direct": bool(_e.get("direct"))}
+        if not target:
             return _vod_play_info_from_snapshot(
                 og, line, index, client, request, fixed_season)
     is_tv = inj.is_tv(brief)
@@ -6987,6 +7004,21 @@ def _vod_play_info(guid: str, client, request: Request = None) -> JSONResponse |
                       "season": fixed_season, "episode_number": index + 1,
                       "ep_title": _pk.get("ep_title") or f"第{index + 1}集",
                       "season_guid": _line_season_guid(og, line, fixed_season)}
+        if not ep and not is_xiaoya and not is_pansou:
+            # 固定 CMS 线路（红果 resolver 等）的集可能只存在于 brief.lines 而
+            # 未登记 store.episodes：store.get_episode 空→历史快照又无未播集记录
+            # →返回 None→透传官方 invalid sign→Web 首点「播放出错」、自动下一集
+            # 拿不到下一集 play/info。用 brief 线路集列表合成 Episode（与
+            # episode_list 同源同序），集号/季号以 brief 为准。
+            _lines = (brief.get("lines") or {}).get(line) or []
+            if 0 <= index < len(_lines):
+                _e = _lines[index] or {}
+                _sn = int(_e.get("season") or 1)
+                ep = {"ep_guid": eg, "online_guid": og, "index": index,
+                      "season": _sn,
+                      "episode_number": int(_e.get("episode_number") or index + 1),
+                      "ep_title": _e.get("ep_title") or f"第{index + 1}集",
+                      "season_guid": season_guid(og, _sn)}
         if not ep:
             return _vod_play_info_from_snapshot(
                 og, line, index, client, request, fixed_season)
@@ -12570,6 +12602,21 @@ _PLAYLIST_TTL = 120.0
 # 仍由首片验活+自动换线兜底。普通清单不受影响。
 _CHAMPION_KEYS: set[str] = set()
 _PLAYLIST_STALE = 15 * 60.0
+# 上游（红果 resolver 等）会先回只含首片的渐进清单、随后才补全 VOD 全片。
+# 若把无 ENDLIST 的残清单按 120s 缓存，播放器会拿着 1 片窗口停摆到过期——
+# 表现为「点播放直接出错 / 加载很久才继续」。残清单只给 2s 保鲜，逼播放器重拉转正。
+_PLAYLIST_PARTIAL_TTL = 2.0
+
+
+def _playlist_cache_put(key: str, body: str, champion: bool = False) -> None:
+    if "#EXT-X-ENDLIST" in body:
+        _PLAYLIST_CACHE[key] = (time.time(), body)
+        if champion:
+            _CHAMPION_KEYS.add(key)
+    else:
+        _PLAYLIST_CACHE[key] = (time.time() - _PLAYLIST_TTL
+                                + _PLAYLIST_PARTIAL_TTL, body)
+        _CHAMPION_KEYS.discard(key)
 
 # 单飞：同一「集+线路」只允许一次在途抓取，预热与真正取 main 共用同一个 Future
 _PLAYLIST_FUT: dict[str, asyncio.Future] = {}
@@ -12871,7 +12918,9 @@ async def _get_playlist_cached(mg: str, picked: dict, request: Request,
         if age < _PLAYLIST_TTL:
             return hit[1]
         # 冠军清单过期但仍在宽限期：回旧清单秒播，后台静默重建（单飞、非阻塞）
-        if key in _CHAMPION_KEYS and age < _PLAYLIST_STALE and key not in _PLAYLIST_REBUILD:
+        if key in _CHAMPION_KEYS and age < _PLAYLIST_STALE \
+                and key not in _PLAYLIST_REBUILD \
+                and "#EXT-X-ENDLIST" in (hit[1] or ""):
             _refresh_playlist(key, mg, picked, request)
             if hit[1] and _playlist_has_segment(hit[1]):
                 return hit[1]
@@ -12884,9 +12933,7 @@ async def _get_playlist_cached(mg: str, picked: dict, request: Request,
             try:
                 body, _base = await _build_playlist_body(mg, picked, request)
                 if body is not None and body is not _NOT_HLS:
-                    _PLAYLIST_CACHE[key] = (time.time(), body)
-                    if champion:
-                        _CHAMPION_KEYS.add(key)
+                    _playlist_cache_put(key, body, champion)
                     if len(_PLAYLIST_CACHE) > 600:
                         # 淘汰最旧条目，但保护冠军清单（它们支撑首屏秒播）
                         for k in list(_PLAYLIST_CACHE):
@@ -12920,7 +12967,7 @@ def _refresh_playlist(key: str, mg: str, picked: dict, request: Request) -> None
             body, _base = await _build_playlist_body(mg, picked, request)
             if body is not None and body is not _NOT_HLS \
                     and _playlist_has_segment(body):
-                _PLAYLIST_CACHE[key] = (time.time(), body)
+                _playlist_cache_put(key, body)
         except Exception:
             pass
         finally:

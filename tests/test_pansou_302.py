@@ -206,3 +206,27 @@ class HongguoMainSelfHealTests(unittest.IsolatedAsyncioTestCase):
             resp = await appmod.hls_main(mg, req)
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.headers.get("x-fnmedia-placeholder"), "1")
+
+
+class PlaylistPartialCacheTests(unittest.IsolatedAsyncioTestCase):
+    """上游渐进残清单（无 ENDLIST）不得按 120s 缓存：否则播放器拿 1 片窗口停摆
+    到过期（首点「播放出错」/加载很久才继续）。残清单只保鲜 2s。"""
+
+    async def test_partial_body_expires_in_2s_and_full_body_keeps_ttl(self):
+        key = "partial-cache-test"
+        appmod._PLAYLIST_CACHE.pop(key, None)
+        appmod._CHAMPION_KEYS.discard(key)
+        partial = "#EXTM3U\n#EXTINF:4.0,\nseg0.ts\n"
+        full = partial + "#EXT-X-ENDLIST\n"
+        appmod._playlist_cache_put(key, partial, champion=True)
+        self.assertNotIn(key, appmod._CHAMPION_KEYS)
+        hit = appmod._PLAYLIST_CACHE[key]
+        self.assertLessEqual(appmod._PLAYLIST_TTL - (
+            __import__("time").time() - hit[0]), 2.5)
+        appmod._playlist_cache_put(key, full, champion=True)
+        self.assertIn(key, appmod._CHAMPION_KEYS)
+        hit = appmod._PLAYLIST_CACHE[key]
+        self.assertGreater(appmod._PLAYLIST_TTL - (
+            __import__("time").time() - hit[0]), 100)
+        appmod._PLAYLIST_CACHE.pop(key, None)
+        appmod._CHAMPION_KEYS.discard(key)

@@ -679,6 +679,27 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["line"], "baofeng::bfzym3u8")
         self.assertTrue(result["_fixed_line"])
 
+    async def test_fixed_cms_play_info_synthesizes_episode_from_brief_lines(self):
+        # 红果 resolver 等固定 CMS 线路：集只在 brief.lines、store.episodes 未登记。
+        # store.get_episode 空时不得透传官方 invalid sign（Web 首点出错/不自动下一集），
+        # 须用 brief 线路集列表合成 Episode（与 episode_list 同源同序）。
+        b = brief(tv=True)
+        eg = episode_guid("og", "", 0)
+        with patch.object(appmod.store, "get_title_by_guid", return_value=b), \
+                patch.object(appmod.store, "resolve_episode", return_value=target()), \
+                patch.object(appmod.store, "tv_episode_guids", return_value=[eg]), \
+                patch.object(appmod.store, "list_episodes", return_value=[target()]), \
+                patch.object(appmod.store, "get_episode", return_value=None):
+            resp = appmod._vod_play_info(
+                appmod._line_item_guid("og", "lzi::lzm3u8", 0),
+                clientmod.Client(kind="web"))
+            data = json.loads(resp.body)["data"]
+        self.assertEqual(data["type"], "Episode")
+        self.assertEqual(data["item"]["type"], "Episode")
+        self.assertEqual(data["item"]["media_guid"],
+                         ep_media_guid(eg, "lzi::lzm3u8"))
+        self.assertEqual(data["item"]["episode_number"], 1)
+
     async def test_vod_play_info_keeps_original_history_identity(self):
         b = brief(tv=True)
         eg = episode_guid("og", "", 0)
