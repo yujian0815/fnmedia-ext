@@ -4047,7 +4047,20 @@ def _fine_category_cards(coarse: str, client, ancestor_guid: str = "",
     必需字段齐全（缺字段会让客户端解析失败报「网络异常」）。"""
     ag = ancestor_guid or CATALOG_LIB_GUIDS.get(coarse, "")
     an = ancestor_name or catalogmod.catalog_title(coarse)
-    cards = []
+    _aps = [inj._poster(p) for p in catalog.cached_page_posters(coarse, 4)]
+    _allrow = inj._base_item(
+        guid=fine_lib_guid("__all__:" + coarse), type="Directory",
+        title="全部资源", parent_guid=ag, parent_title=an, tv_title=an,
+        can_play=0, play_error="")
+    _allrow["poster"] = _aps[0] if _aps else ""
+    _allrow["posters"] = _aps
+    _allrow["ancestor_guid"] = ag
+    _allrow["ancestor_name"] = an
+    _allrow["ancestor_category"] = catalogmod.catalog_mdb(coarse)
+    _allrow["play_item_guid"] = ""
+    _allrow["video_guid"] = ""
+    _allrow["path"] = ""
+    cards = [clientmod.normalize_cards([_allrow], client)[0]]
     for fc in catalogmod.catalog.fine_categories():
         if fc["cat"] != coarse:
             continue
@@ -5634,9 +5647,17 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
             "dir": "", "total": total, "list": rows, "jump_list": None}})
 
     # —— 海量分类片库：按资源站分类深翻，前端无限滚动逐页请求 ——
-    ccat = CATALOG_GUID_CAT.get(aguid)
-    _fine = fine_lib_key(aguid) if ccat is None else None
-    if _fine:
+    # App/TV 目录导航可能只带 parent_guid：两者任一命中库 guid 即进入本分支。
+    _fguid = aguid or parent
+    ccat = CATALOG_GUID_CAT.get(_fguid)
+    _fine = fine_lib_key(_fguid) if ccat is None else None
+    _all = False
+    if _fine and _fine.startswith("__all__:"):
+        # 「全部资源」入口：回到该大类的平铺资源列表（不再套分类卡）。
+        ccat = _fine[len("__all__:"):]
+        _fine = None
+        _all = True
+    elif _fine:
         ccat = _fine
     if ccat is not None:
         mdb_name = (catalogmod.catalog.fine_title(ccat) if _fine
@@ -5647,6 +5668,14 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
             return JSONResponse({"code": 0, "msg": "", "data": {
                 "mdb_name": mdb_name, "mdb_category": mdb_cat, "top_dir": "",
                 "dir": "", "total": 0, "list": [], "jump_list": None}})
+        if not _fine and not _all:
+            # 库根只陈列视频分类目录（含「全部资源」入口），不平铺未分类资源；
+            # 点分类/全部才进入资源列表→线路墙。
+            _cards = _fine_category_cards(ccat, client, _fguid, mdb_name)
+            return JSONResponse({"code": 0, "msg": "", "data": {
+                "mdb_name": mdb_name, "mdb_category": mdb_cat, "top_dir": "",
+                "dir": "", "total": len(_cards), "list": _cards,
+                "jump_list": None}})
         # 路由表过期则后台重建（不阻塞）
         if catalog.routes_stale() and not catalog._refreshing:
             asyncio.create_task(catalog.refresh_routes(config.enabled_sources()))
@@ -5662,12 +5691,6 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
         briefs = await catalog.get_window(ccat, offset, page_size)
         rows = _catalog_filter([_catalog_card(b, ccat) for b in briefs], body)
         rows = clientmod.normalize_cards(rows, client)
-        if offset == 0 and not _fine:
-            # 海量四库内部嵌套视频分类目录（第一页顶部），点入分类才是资源。
-            _fc_cards = _fine_category_cards(ccat, client, aguid, mdb_name)
-            if _fc_cards:
-                rows = _fc_cards + rows
-                total += len(_fc_cards)
         if offset == 0:
             warm_catalog_briefs(briefs[:18])
         return JSONResponse({"code": 0, "msg": "", "data": {
@@ -5675,11 +5698,15 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
             "dir": "", "total": total, "list": rows,
             "jump_list": None}})
 
-    cat = CHART_GUID_CAT.get(aguid)
+    _hg = aguid or parent
+    _hot_all = fine_lib_key(_hg) or ""
+    cat = CHART_GUID_CAT.get(_hg)
+    if cat is None and _hot_all.startswith("__all__:"):
+        cat = _hot_all[len("__all__:"):]
     if cat is None:
         # 兼容旧的“最近更新”热门库 guid（单库/剧集库）→ 榜单剧集库
-        cat = "tv" if aguid in (HOT_LEGACY_GUID, HOT_LIB_GUIDS.get("tv")) else \
-            HOT_GUID_CAT.get(aguid)
+        cat = "tv" if _hg in (HOT_LEGACY_GUID, HOT_LIB_GUIDS.get("tv")) else \
+            HOT_GUID_CAT.get(_hg)
     if cat is None:
         return await forward_upstream(request)
     mdb_name = chartmod.chart_cat_title(cat)
@@ -5689,6 +5716,13 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
             "mdb_name": mdb_name, "mdb_category": mdb_cat, "top_dir": "",
             "dir": "", "total": 0, "list": [], "jump_list": None,
         }})
+    if not _hot_all.startswith("__all__:"):
+        # 热门库根只陈列视频分类目录（含「全部资源」=榜单），不平铺未分类条目。
+        _cards = _fine_category_cards(cat, client, _hg, mdb_name)
+        return JSONResponse({"code": 0, "msg": "", "data": {
+            "mdb_name": mdb_name, "mdb_category": mdb_cat, "top_dir": "",
+            "dir": "", "total": len(_cards), "list": _cards,
+            "jump_list": None}})
     # 榜单只读、秒开；缓存过期时后台补刷（stale-while-revalidate），不阻塞本次响应。
     interval = max(1800, int(config.get().get("hot_refresh_interval", 6 * 3600)))
     try:
@@ -5700,11 +5734,7 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
     page_size, start, end = _page_args(body, len(all_rows))
     out_rows = all_rows[start:end]
     out_rows = clientmod.normalize_cards(out_rows, client)
-    _hot_fc = _fine_category_cards(cat, client, aguid, mdb_name) \
-        if start == 0 else []
-    if _hot_fc:
-        # 热门四库内部同样嵌套视频分类目录（第一页顶部），榜单内容保留其后。
-        out_rows = _hot_fc + out_rows
+    _hot_fc = []
     # 浏览海报墙不启动搜源/播放预热；仅显式详情或播放请求按需 join 本片任务。
     _payload = {"code": 0, "msg": "", "data": {
         "mdb_name": mdb_name,
@@ -5941,6 +5971,21 @@ async def item_detail(guid: str, request: Request):
         return JSONResponse({"code": 0, "msg": "", "data": data})
     # TVBox 加固源专区库根节点
     # 小雅分类库：库根节点 + 影片详情
+    # 库内分类目录 / 「全部资源」入口的根节点（App 进入目录会请求 item/<guid>）。
+    _fk = fine_lib_key(guid)
+    if _fk:
+        _is_all = _fk.startswith("__all__:")
+        _cc = _fk[len("__all__:"):] if _is_all else _fk
+        _n = catalog.total(_cc)
+        data = inj._base_item(
+            guid=guid, type="MediaDB",
+            title="全部资源" if _is_all else catalogmod.catalog.fine_title(_fk),
+            can_play=1, number_of_episodes=_n, local_number_of_episodes=_n,
+            ancestor_guid="", ancestor_name="", ancestor_category="",
+            poster="", logic_type=0)
+        data["play_item_guid"] = ""
+        data["play_error"] = ""
+        return JSONResponse({"code": 0, "msg": "", "data": data})
     # 海量库根节点
     if guid in CATALOG_GUID_CAT:
         ccat = CATALOG_GUID_CAT[guid]
