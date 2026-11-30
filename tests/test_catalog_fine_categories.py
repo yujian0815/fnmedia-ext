@@ -274,3 +274,78 @@ class WebFineLibsAndPureRootTests(unittest.TestCase):
         self.assertEqual([r["guid"] for r in app_rows], ["cat-a", "cat-b"])
         # 用户要求：分类在库内二级目录，Web 与 App 同形状；一级不再平铺资源。
         self.assertEqual([r["guid"] for r in web_rows], ["cat-a", "cat-b"])
+
+
+class CatalogDenseSpeedTests(unittest.TestCase):
+    """分类首屏提速：dense 快照冷开秒回 + 并行批翻页去重一致。"""
+
+    def setUp(self):
+        self.cat = catalogmod.catalog
+        self._saved = (dict(self.cat._dense), dict(self.cat._dense_count),
+                       {k: set(v) for k, v in self.cat._seen_guids.items()},
+                       dict(self.cat._scanned_page))
+
+    def tearDown(self):
+        d, dc, sg, sp = self._saved
+        self.cat._dense.clear(); self.cat._dense.update(d)
+        self.cat._dense_count.clear(); self.cat._dense_count.update(dc)
+        self.cat._seen_guids.clear(); self.cat._seen_guids.update(sg)
+        self.cat._scanned_page.clear(); self.cat._scanned_page.update(sp)
+
+    def test_dense_snapshot_roundtrip(self):
+        import tempfile
+        sk = self.cat._scope_key(catalogmod.AGG_SCOPE, "动作片")
+        briefs = [{"guid": f"g{i}", "title": f"t{i}"} for i in range(30)]
+        self.cat._dense[sk] = briefs
+        self.cat._dense_count[sk] = 30
+        self.cat._seen_guids[sk] = {b["guid"] for b in briefs}
+        self.cat._scanned_page[sk] = 2
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {"FNM_STATE_DIR": td}):
+                self.cat._save_dense()
+                self.cat._dense.clear()
+                self.cat._dense_count.clear()
+                self.cat._seen_guids.clear()
+                self.cat._scanned_page.clear()
+                self.cat._load_dense()
+                self.assertEqual(self.cat._dense[sk], briefs)
+                self.assertEqual(self.cat._scanned_page[sk], 2)
+                self.assertEqual(len(self.cat._seen_guids[sk]), 30)
+
+    def test_parallel_extend_dedup_like_serial(self):
+        import asyncio
+        sk = self.cat._scope_key(catalogmod.AGG_SCOPE, "动作片")
+        self.cat._dense.pop(sk, None)
+        self.cat._seen_guids.pop(sk, None)
+        self.cat._scanned_page.pop(sk, None)
+        self.cat._routes[sk] = [{"source_id": "s1", "type_id": 1,
+                                 "type_name": "动作片", "pagecount": 5}]
+        pages = {1: [{"guid": "a"}, {"guid": "b"}],
+                 2: [{"guid": "b"}, {"guid": "c"}],
+                 3: [{"guid": "d"}], 4: [], 5: []}
+
+        async def fake_get_page(cat, page, scope=catalogmod.AGG_SCOPE):
+            return pages.get(page, [])
+        with mock.patch.object(self.cat, "get_page", fake_get_page):
+            n = asyncio.run(self.cat._extend_dense(
+                catalogmod.AGG_SCOPE, "动作片", 4))
+        self.assertEqual(n, 4)
+        self.assertEqual([b["guid"] for b in self.cat._dense[sk]],
+                         ["a", "b", "c", "d"])
+
+    def test_fresh_instance_loads_snapshots(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {"FNM_STATE_DIR": td}):
+                self.cat._dense[self.cat._scope_key(
+                    catalogmod.AGG_SCOPE, "动作片")] = [{"guid": "x"}]
+                self.cat._fine_meta = {"动作片": {"title": "动作片",
+                                                "cat": "movie", "sources": 1}}
+                self.cat._routes[self.cat._scope_key(
+                    catalogmod.AGG_SCOPE, "动作片")] = [
+                    {"source_id": "s1", "type_id": 1, "type_name": "动作片"}]
+                self.cat._save_dense()
+                self.cat._save_fine_meta()
+                fresh = catalogmod.Catalog()
+                self.assertEqual(len(fresh._dense), 1)
+                self.assertEqual(len(fresh.fine_categories()), 1)

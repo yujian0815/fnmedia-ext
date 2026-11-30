@@ -245,7 +245,6 @@ class Catalog:
         self._classes_sa: dict[str, list[dict]] = {}
         # 细分类键 -> {title, cat, sources}（一级分类目录元数据，refresh 时重建）
         self._fine_meta: dict[str, dict] = {}
-        self._load_fine_meta()
         # "scope:cat" -> [ {source_id, type_id, type_name, pagecount?} ]（首选在最前）
         # scope 为 AGG_SCOPE（跨源聚合）或某个 source_id（单源独立媒体库）。
         self._routes: dict[str, list[dict]] = {}
@@ -268,6 +267,10 @@ class Catalog:
         self._identity: dict[str, dict] = {}
         self._identity_dirty = False
         self._identity_saved = 0.0
+        # 快照加载必须在全部缓冲字典初始化之后：此前放在 __init__ 前段，
+        # setdefault 触发 AttributeError 被静默吞掉，快照从未生效。
+        self._load_fine_meta()
+        self._load_dense()
         self._load_identity()
 
     def _load_identity(self) -> None:
@@ -520,6 +523,13 @@ class Catalog:
                 new_routes[self._scope_key(AGG_SCOPE, fk)] = rs
             for m in fine_meta.values():
                 m["sources"] = len(m["sources"])
+            if not fine and self._fine_meta:
+                # 源全失败的一轮刷新不得抹掉既有分类/路由：保留上一份快照，
+                # 否则冷启动或网络抖动时分类目录整段消失（beta.17 式空壳）。
+                fine_meta = {k: dict(v) for k, v in self._fine_meta.items()}
+                for k, v in self._routes.items():
+                    if k.startswith(AGG_SCOPE + ":") and k not in new_routes:
+                        new_routes[k] = v
             with self._lock:
                 self._fine_meta = fine_meta
                 # 清理已不再需要的作用域缓冲
@@ -528,6 +538,10 @@ class Catalog:
                 # 快照必须在路由提交之后落盘，否则冷启动加载到的 routes 为空，
                 # 分类目录/库在重建完成前整段消失（beta.17 式空壳）。
                 self._save_fine_meta()
+                try:
+                    asyncio.get_event_loop().create_task(self._prewarm_fine())
+                except Exception:
+                    pass
                 for d in (self._seen_guids, self._dense, self._scanned_page):
                     for k in list(d.keys()):
                         if k not in valid_keys:
@@ -688,27 +702,37 @@ class Catalog:
         dense = self._dense.setdefault(sk, [])
         pg = self._scanned_page.get(sk, 0) + 1
         empty_streak = 0
+        # 批宽3并发翻页（get_page 单飞/缓存复用）：22条首窗常需2页，
+        # 串行两次跨源竞速=1.5~2s，并发后≈单页耗时。
         while len(dense) < need_count and pg <= pc:
-            rows = await self.get_page(cat, pg, scope)
+            batch = list(range(pg, min(pg + 3, pc + 1)))
+            pages = await asyncio.gather(
+                *[self.get_page(cat, p, scope) for p in batch],
+                return_exceptions=True)
             added = 0
-            for b in rows:
-                gid = b.get("guid")
-                if gid in seen:
-                    continue
-                seen.add(gid); dense.append(b); added += 1
+            for p, rows in zip(batch, pages):
+                if isinstance(rows, Exception):
+                    rows = []
+                for b in rows:
+                    gid = b.get("guid")
+                    if gid in seen:
+                        continue
+                    seen.add(gid); dense.append(b); added += 1
+                if rows:
+                    self._scanned_page[sk] = p
             if added:
-                # 只有真正取到新增才把游标前移，慢源抖动的空页下次可重试
-                self._scanned_page[sk] = pg
-                pg += 1
                 empty_streak = 0
             else:
-                # 连续多页空（超时/末页）才停止，容忍慢源的偶发抖动
+                # 连续多批空（超时/末页）才停止，容忍慢源的偶发抖动
                 empty_streak += 1
                 if empty_streak >= 3:
-                    self._scanned_page[sk] = pg
                     break
-                pg += 1
+            pg = batch[-1] + 1
         self._dense_count[sk] = len(dense)
+        try:
+            asyncio.get_event_loop().call_later(2.0, self._save_dense)
+        except Exception:
+            pass
         return len(dense)
 
     async def get_window(self, cat: str, offset: int, limit: int,
@@ -720,7 +744,11 @@ class Catalog:
         dense = self._dense.setdefault(sk, [])
         if len(dense) < offset + limit:
             await self._extend_dense(scope, cat, offset + limit)
-        await asyncio.to_thread(self._save_identity)
+        try:
+            asyncio.get_event_loop().create_task(
+                asyncio.to_thread(self._save_identity))
+        except Exception:
+            pass
         return dense[offset:offset + limit]
 
     async def get_page(self, cat: str, page: int, scope: str = AGG_SCOPE) -> list[dict]:
@@ -803,6 +831,62 @@ class Catalog:
                     self._fine_meta = dict(data)  # 旧格式兼容
         except Exception:
             pass
+
+    def _dense_path(self) -> str:
+        import os as _os
+        d = _os.environ.get("FNM_STATE_DIR") or _os.path.join(
+            _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))),
+            "state")
+        return _os.path.join(d, "catalog_dense.json")
+
+    def _save_dense(self) -> None:
+        """密集缓冲快照（每类前44条）：冷重启首窗秒回，不必等跨源翻页。"""
+        import json as _json
+        import os as _os
+        import tempfile as _tf
+        try:
+            with self._lock:
+                snap = {k: v[:44] for k, v in list(self._dense.items())[:80] if v}
+                cur = dict(self._scanned_page)
+            path = self._dense_path()
+            _os.makedirs(_os.path.dirname(path), exist_ok=True)
+            fd, tmp = _tf.mkstemp(dir=_os.path.dirname(path), suffix=".tmp")
+            with _os.fdopen(fd, "w", encoding="utf-8") as f:
+                _json.dump({"dense": snap, "scanned": cur}, f, ensure_ascii=False)
+            _os.replace(tmp, path)
+        except Exception:
+            pass
+
+    def _load_dense(self) -> None:
+        import json as _json
+        try:
+            with open(self._dense_path(), encoding="utf-8") as f:
+                data = _json.load(f)
+            dense = data.get("dense") or {}
+            scanned = data.get("scanned") or {}
+            for k, v in dense.items():
+                if not isinstance(v, list) or not v:
+                    continue
+                self._dense[k] = v
+                self._dense_count[k] = len(v)
+                self._seen_guids[k] = {b.get("guid") for b in v
+                                       if b.get("guid")}
+                self._scanned_page[k] = int(scanned.get(k) or 1)
+        except Exception:
+            pass
+
+    async def _prewarm_fine(self) -> None:
+        """路由提交后后台预热各分类首窗：用户点分类时密集缓冲已就绪。"""
+        sem = asyncio.Semaphore(4)
+
+        async def one(cat):
+            async with sem:
+                try:
+                    await self.get_window(cat, 0, 22)
+                except Exception:
+                    pass
+        cats = [f["key"] for f in self.fine_categories()] + list(CATS)
+        await asyncio.gather(*[one(c) for c in cats], return_exceptions=True)
 
     def cached_page_posters(self, cat: str, n: int = 8,
                             scope: str = AGG_SCOPE) -> list[str]:
