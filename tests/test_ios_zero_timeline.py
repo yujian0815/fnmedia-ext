@@ -465,5 +465,47 @@ class IosZeroTimelineTests(unittest.IsolatedAsyncioTestCase):
         record.assert_not_called()
 
 
+class PansouGlobalTimelineRecordTests(unittest.IsolatedAsyncioTestCase):
+    """盘搜 native HLS/mp4 透传时间轴是全局的：无 relay ctx 也不得保守跳过进度回写。"""
+
+    def setUp(self):
+        appmod._RELAY_PLAY_CONTEXT.clear()
+        appmod._RELAY_PLAY_SESSION.clear()
+        self.addCleanup(appmod._RELAY_PLAY_CONTEXT.clear)
+        self.addCleanup(appmod._RELAY_PLAY_SESSION.clear)
+        self.addCleanup(appmod._PANSOU_MAN_SNAP.pop, "mgps", None)
+
+    def test_pansou_ready_snap_keeps_record_without_relay_context(self):
+        appmod._PANSOU_MAN_SNAP["mgps"] = {"m3u8": True, "url": "/v/api/ext/pan/play?fid=f"}
+        body = {"media_guid": "mgps", "play_link": "S-evicted", "ts": 80}
+        with patch.object(appmod.histmod, "current_user", return_value="u1"), \
+                patch.object(appmod, "_pick_episode",
+                             return_value={"line": appmod.PANSOU_LINE}), \
+                patch.object(appmod, "_ios_relay_session_generation",
+                             return_value="g" * 16):
+            mapped, allowed = appmod._ios_relay_history_body(body, _request())
+        self.assertTrue(allowed)
+        self.assertEqual(mapped["ts"], 80)
+
+    def test_pansou_without_snap_still_skips_zero_based(self):
+        body = {"media_guid": "mgps", "ts": 80}
+        with patch.object(appmod.histmod, "current_user", return_value="u1"), \
+                patch.object(appmod, "_pick_episode",
+                             return_value={"line": appmod.PANSOU_LINE}), \
+                patch.object(appmod, "_guess_wrapper", return_value=("HLS", True)):
+            _mapped, allowed = appmod._ios_relay_history_body(body, _request())
+        self.assertFalse(allowed)
+
+    def test_pansou_relay_zero_based_session_still_maps(self):
+        appmod._PANSOU_MAN_SNAP["mgps"] = {"m3u8": False, "url": "/v/api/ext/pan/play?fid=f"}
+        body = {"media_guid": "mgps", "play_link": "S", "ts": 80}
+        with patch.object(appmod.histmod, "current_user", return_value="u1"):
+            appmod._bind_ios_relay_play_context("mgps", _job(1420), _request())
+            appmod._bind_ios_relay_session("mgps", "g" * 16, _request(play_link="S"))
+            mapped, allowed = appmod._ios_relay_history_body(body, _request())
+        self.assertTrue(allowed)
+        self.assertEqual(mapped["ts"], 1500)
+
+
 if __name__ == "__main__":
     unittest.main()

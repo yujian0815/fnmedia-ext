@@ -41,7 +41,7 @@ class AdminUiFeatureTests(unittest.TestCase):
 
         for element, page in (("prioRows", "sources"), ("healthRows", "sources"),
                               ("drpyMgmt", "importsub"), ("nodePill", "importsub"),
-                              ("panFrame", "pan"), ("jvmPill", "pan"),
+                              ("panCard-quark", "pan"), ("jvmPill", "pan"),
                               ("lineFastest", "playback"), ("adfEnable", "playback"),
                               ("onlineFirst", "search"), ("subProxyUrl", "network"),
                               ("srcProxyUrl", "network"), ("updProxy", "network"),
@@ -119,6 +119,14 @@ class AdminUiFeatureTests(unittest.TestCase):
                       'el.disabled=true'):
             self.assertIn(token, html)
 
+    def test_xiaoya_section_shows_native_wall_state(self):
+        html = admin_ui.ADMIN_HTML
+        self.assertIn("小雅网盘对接（原生 AList）", html)
+        self.assertIn('id="xyWallPill"', html)
+        self.assertIn('id="xyWallMsg"', html)
+        self.assertIn("function xyWallState(", html)
+        self.assertIn("免登录镜像密码可留空", html)
+
     def test_donation_card_is_first_in_about_page(self):
         html = admin_ui.ADMIN_HTML
         about = html[html.index('id="page-about"'):html.index('id="moreNav"')]
@@ -146,12 +154,57 @@ class AdminUiFeatureTests(unittest.TestCase):
         for token in ('🎬', '📊', '🧩', 'linear-gradient', 'transition-all'):
             self.assertNotIn(token, html)
 
+    def test_ali_dual_login_entries_present(self):
+        """阿里两套登录各一张卡（2026-11-29 架构定稿：两卡，不搞一卡三入口）。
+
+        网页态（转存他人分享 + 原画直链）与开放平台（读取/管理自己盘）是两套
+        凭据，界面上必须各能看到登录状态、各自能重扫/重授权。
+        """
+        html = admin_ui.ADMIN_HTML
+        # 两卡各一：网页态、开放平台
+        self.assertEqual(html.count('id="panCard-aliWeb"'), 1,
+                         "缺「阿里·网页态」卡")
+        self.assertEqual(html.count('id="panCard-aliOpen"'), 1,
+                         "缺「阿里·开放平台」卡")
+        # 旧的一卡三入口形态必须消失
+        self.assertNotIn('id="panCard-ali"', html, "旧的一卡三入口还在")
+        # 4 张卡 + 1 处模板串 = 5
+        self.assertEqual(len(re.findall(r'panCard-', html)), 5,
+                         "卡片数量不对：应为 4 张卡 + 1 处模板串")
+        # 显式路由表：两卡都映射到服务端 ali/ 前缀
+        for pat in (r'aliWeb\s*:\s*"ali/"', r'aliOpen\s*:\s*"ali/"'):
+            self.assertRegex(html, pat, "PAN_ROUTE 未把两卡都映射到 ali/")
+        # 两套入口的取码/轮询/凭据接线都要在
+        for token in ('webqr/start', 'webqr/poll', 'webtoken',
+                      'qr/start', 'qr/poll', 'cred'):
+            self.assertTrue(token in html, "两套登录缺入口：%s" % token)
+        # 回归：内嵌网页与旧写死高度不得回来
+        self.assertNotIn('<iframe', html)
+        self.assertNotIn('height:780px', html)
+
     def test_272_button_system_covers_real_button_elements(self):
         html = admin_ui.ADMIN_HTML
         self.assertIn('.btn,main button,.main button', html)
         for kind in ('primary', 'success', 'danger', 'warn', 'ghost'):
             self.assertIn(f'button.{kind}', html)
         self.assertIn('main button:focus-visible', html)
+
+
+    def test_pan_qr_deadline_allows_open_platform_confirm(self):
+        html = admin_ui.ADMIN_HTML
+        self.assertIn("PAN_DEADLINE=Date.now()+120000", html)
+        self.assertIn("二维码已超过 120 秒未确认", html)
+
+    def test_admin_login_bridge_for_ext_write_403(self):
+        html = admin_ui.ADMIN_HTML
+        self.assertIn('id="adminLoginBanner"', html)
+        self.assertIn('function openMediaLogin()', html)
+        self.assertIn('window.open("/v/","fnmedia_login")', html)
+        self.assertIn('function adminNeedLogin(', html)
+        self.assertIn('/v/api/ext/whoami', html)
+        # jpost 收到 403 管理员拒绝时走登录桥而非直接失败
+        self.assertIn('j.code===403', html)
+        self.assertIn('adminNeedLogin(', html)
 
 
 if __name__ == "__main__":

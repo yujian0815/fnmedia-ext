@@ -18,9 +18,12 @@ import urllib.parse
 
 import httpx
 
+# b7：状态目录可注入（与 store.py 同口径）。原先硬编码 state/，跑测试会写真实
+# 搜索缓存，gate 的 test_wrote_install_state 因此必然红。
 _STATE_PATH = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "state", "douban_cache.json")
+    os.environ.get("FNM_STATE_DIR")
+    or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "state"),
+    "douban_cache.json")
 _SUGGEST = "https://movie.douban.com/j/subject_suggest"
 _REXXAR = "https://m.douban.com/rexxar/api/v2"
 _UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "

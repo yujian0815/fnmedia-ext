@@ -109,3 +109,66 @@ class PansouDeadMsgTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PansouTitleArmTests(unittest.IsolatedAsyncioTestCase):
+    """虚拟网盘 mg 不在 store 绑定时，片名须经 _PANSOU_MEDIA_MAP→_play_brief 还原，
+    否则 main 手切分支空标题只回占位、不 arm → 占位分片永不 kick → 永远不出画。"""
+
+    def setUp(self):
+        self.mg = "pansou-virtual-mg-0001"
+        appmod._PANSOU_MEDIA_MAP[self.mg] = ("og-pansou", 0)
+
+    def tearDown(self):
+        appmod._PANSOU_MEDIA_MAP.pop(self.mg, None)
+
+    def test_title_resolves_via_map_and_play_brief(self):
+        with patch.object(appmod.store, "resolve_media_guid", return_value=None), \
+                patch.object(appmod, "chart_guid_by_media", return_value=None), \
+                patch.object(appmod, "_play_brief",
+                             return_value={"guid": "og-pansou", "title": "给阿嬷的情书"}):
+            self.assertEqual(appmod._title_for_media(self.mg), "给阿嬷的情书")
+
+    async def test_main_manual_pansou_arms_with_resolved_title(self):
+        from urllib.parse import urlencode
+        from starlette.requests import Request
+        req = Request({"type": "http", "method": "GET",
+                       "path": f"/v/media/online/{self.mg}/main.m3u8",
+                       "query_string": urlencode(
+                           {"line": appmod.PANSOU_LINE, "index": 0}).encode(),
+                       "headers": [(b"user-agent", b"Mozilla/5.0")]})
+        armed = []
+        with patch.object(appmod.store, "resolve_media_guid", return_value=None), \
+                patch.object(appmod, "chart_guid_by_media", return_value=None), \
+                patch.object(appmod, "_play_brief",
+                             return_value={"guid": "og-pansou", "title": "给阿嬷的情书"}), \
+                patch.object(appmod, "_pansou_is_user_pick", return_value=True), \
+                patch.object(appmod, "_pansou_manual_state", return_value=""), \
+                patch.object(appmod, "_pansou_manual_arm",
+                             side_effect=lambda mg, t, i: armed.append((mg, t, i))):
+            resp = await appmod.hls_main(self.mg, req)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(armed, [(self.mg, "给阿嬷的情书", 0)])
+
+
+class PansouMediaMapPersistenceTests(unittest.TestCase):
+    """重启后缓存网盘卡 mg 必须能反查身份：映射持久化+启动加载。"""
+
+    def test_register_flush_and_reload(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as td:
+            st = Path(td) / "pansou_media.json"
+            with patch.object(appmod, "_PANSOU_MEDIA_STATE", st), \
+                    patch.object(appmod, "_pansou_available", return_value=True):
+                appmod._PANSOU_MEDIA_MAP.clear()
+                appmod._pansou_register_media("og-persist", 0)
+                appmod._pansou_flush_media_map()
+                self.assertTrue(st.exists())
+                appmod._PANSOU_MEDIA_MAP.clear()
+                appmod._pansou_load_media_map()
+                mg = appmod.ep_media_guid(
+                    appmod.episode_guid("og-persist", "", 0), appmod.PANSOU_LINE)
+                self.assertEqual(appmod._PANSOU_MEDIA_MAP.get(mg),
+                                 ("og-persist", 0))
+        appmod._PANSOU_MEDIA_MAP.clear()

@@ -13,6 +13,25 @@ import subscriptions as subs
 import tvbox
 
 
+def _time_stub(attr, **kw):
+    """把模块的 `time` 换成"未覆盖属性透传、`attr` 换成 Mock"的桩。
+
+    为什么：`patch.object(<mod>.time, "monotonic", …)` 改的是 **stdlib time 模块本身**
+    （`<mod>.time is time`），会把 asyncio 的事件循环定时器一起冻住 —— 那是本批挂死的
+    根因。换成"只替换模块属性"后，产品代码仍看到假时钟，但事件循环用真时钟。
+    """
+    import time as _real_time
+    from types import SimpleNamespace as _NS
+    from unittest.mock import Mock as _Mock
+    stub = _NS(**{n: getattr(_real_time, n) for n in dir(_real_time)
+                  if not n.startswith("_")})
+    if "new" in kw:
+        setattr(stub, attr, kw["new"])
+    else:
+        setattr(stub, attr, _Mock(**kw))
+    return stub
+
+
 class SubscriptionTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -24,7 +43,7 @@ class SubscriptionTests(unittest.IsolatedAsyncioTestCase):
         self.tmp.cleanup()
 
     def test_due_respects_manual_and_failure_pause(self):
-        with patch.object(subs.time, "time", return_value=1_000_000):
+        with patch.object(subs, "time", _time_stub("time", return_value=1_000_000)):
             subs.register("https://a", refresh_days=1)
             subs.register("https://manual", refresh_days=0)
         self.assertEqual(len(subs.due(1_000_000 + 90000)), 1)
@@ -36,7 +55,7 @@ class SubscriptionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(subs.due(1_000_000 + 90000), [])
 
     async def test_refresh_bounded_and_failure_preserves_old_data(self):
-        with patch.object(subs.time, "time", return_value=1_000_000):
+        with patch.object(subs, "time", _time_stub("time", return_value=1_000_000)):
             for i in range(7):
                 subs.register(f"https://s{i}", refresh_days=1)
         active = 0

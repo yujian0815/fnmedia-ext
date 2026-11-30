@@ -6,8 +6,10 @@
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
+import logging
 import os
 import re
 import threading
@@ -22,7 +24,46 @@ import t4
 _GUID_PREFIX = "on"
 _TTL = 24 * 3600
 _MAX_TITLES = 4000
-_STATE = Path(__file__).resolve().parent.parent / "state" / "titles.json"
+# 状态目录可注入：`FNM_STATE_DIR` 给测试/隔离部署指到 tmp，生产默认仍是
+# repo/state。跑测试写真实 titles.json 会污染线上状态（qa-* 卡串味）。
+# b7 口径：默认状态根必须由 `Path(__file__)` 推导（安装位相对），
+# `FNM_STATE_DIR` 只作覆盖——别把默认值改成纯环境变量派生。
+_STATE = Path(
+    os.environ.get("FNM_STATE_DIR")
+    or (Path(__file__).resolve().parent.parent / "state")
+) / "titles.json"
+_STATE_DIR = _STATE.parent
+_FOLDER_PHASES = {"provisional", "refreshing", "complete"}
+# degraded_empty：上游"报成功但给零行"（限流/空结果/抖动）或同代假空的归一化状态。
+# 它必须与真实 success_empty 区分开：只有后者在 complete 轮才允许清掉本源线路，
+# 前者一律保留 last-known-good，否则"线路数 4→3"会从另一个入口复发。
+STATUS_SUCCESS_ROWS = "success_rows"
+STATUS_SUCCESS_EMPTY = "success_empty"
+STATUS_DEGRADED_EMPTY = "degraded_empty"
+STATUS_DISABLED = "disabled"
+STATUS_TIMEOUT = "timeout"
+STATUS_ERROR = "error"
+# 单源：常量是定义，集合由常量派生（elts 全为 ast.Name，不存在第二份定义）。
+FOLDER_STATUS_VALUES = frozenset({
+    STATUS_SUCCESS_ROWS, STATUS_SUCCESS_EMPTY, STATUS_DEGRADED_EMPTY,
+    STATUS_TIMEOUT, STATUS_ERROR, STATUS_DISABLED,
+})
+STATUS_CONTRADICTION_REASON = "folder_status_contradiction"
+# 线路被清除的来源枚举：只有这三种合法，出现第四种即视为契约破坏。
+STATUS_REASON_DISABLED = "disabled"
+STATUS_REASON_EXPLICIT_DELETE = "explicit_delete"
+STATUS_REASON_COMPLETE_SUCCESS_EMPTY = "complete_success_empty"
+# 单源：常量是定义，集合由常量派生。
+STORE_REMOVE_REASONS = frozenset({
+    STATUS_REASON_DISABLED,
+    STATUS_REASON_EXPLICIT_DELETE,
+    STATUS_REASON_COMPLETE_SUCCESS_EMPTY,
+})
+_REMOVE_DETAIL_MAX = 200
+_SOURCE_STATUSES = FOLDER_STATUS_VALUES
+_FOLDER_EMPTY_TTL = 120.0
+_FOLDER_EMPTY_MAX = 2048
+_log = logging.getLogger(__name__)
 
 
 def _cache_cfg() -> tuple[int, int, float]:
@@ -80,18 +121,25 @@ def is_online_guid(guid: str) -> bool:
 
 
 class Store:
-    def __init__(self):
+    def __init__(self, state_path: str | Path | None = None):
         self._lock = threading.RLock()
         self._titles: dict[str, dict] = {}
         self._orig: dict[str, str] = {}
         self._play: dict[str, dict] = {}
         self._detail_cache: dict[str, providers.OnlineTitle] = {}
+        # 聚合代际是进程内并发护栏，不随 titles 持久化：重启后 revision 可重新从 0 分配。
+        self._folder_states: dict[str, dict] = {}
+        # 只有源明确 success_empty 才写负缓存；timeout/error 永远复用 last-known-good。
+        self._folder_empty: dict[tuple[str, str, str], float] = {}
         self._dirty = False
         # —— 后台防抖落盘（issue #42：机械盘同步全量写 20+MB 会让搜索卡 10s）——
         self._dirty_at = 0.0
         self._writer_started = False
+        self._writer: threading.Thread | None = None
+        self._flush_lock = threading.Lock()
         self._closing = False
-        self._state: Path = _STATE    # 缓存文件路径（实例级，便于测试/端点引用）
+        self._state: Path = (Path(state_path) if state_path is not None
+                             else _STATE)  # 缓存文件路径（实例级，可注入）
         self._ep_index: dict[str, dict] = {}   # episode guid -> 定位信息（含多线路）
         self._media_index: dict[str, str] = {} # media/video guid -> ("t:"|"e:") + JSON
         # 索引脏标记：写入 titles 后只标记、不立即全量重建（单次重建 100ms+，安卓并发
@@ -107,6 +155,7 @@ class Store:
         self._writer_started = True
         t = threading.Thread(target=self._flush_loop, name="titles-flush",
                              daemon=True)
+        self._writer = t
         t.start()
 
     def _flush_loop(self):
@@ -280,6 +329,13 @@ class Store:
                     "online_guid": g, "season": ep["season"], "episode_guids": [],
                 })["episode_guids"].append(eg)
 
+    def media_guid_known(self, mg: str) -> bool:
+        """只判归属不打散解析：该 guid 是否由本插件生成（用于区分官方 guid）。"""
+        if not mg:
+            return False
+        self._ensure_index()
+        return mg in self._media_index
+
     def resolve_media_guid(self, mg: str) -> Optional[dict]:
         """media/video guid -> 可播放目标（含 url/line/index）。"""
         self._ensure_index()
@@ -297,6 +353,51 @@ class Store:
         if not r:
             return None
         return dict(r, online_guid=meta["og"], ep_guid="", kind="title")
+
+    def recover_fixed_line_target(self, mg: str, line: str | None = None,
+                                  index: int | None = None) -> Optional[dict]:
+        """从真实 media/video URL 哈希恢复经门禁确认的固定线目标。
+
+        episode 哈希里经索引验证的线路本身就是固定线证据，因此 play/play 等没有
+        query 的链路也不会落回竞速；title 哈希不含线路，必须另传显式有效 line。
+        无效/已删除线路返回 None，由调用方走原有普通解析，绝不借 fallback 冒充固定线。
+        """
+        with self._lock:
+            self._ensure_index()
+            ref = self._media_index.get(mg)
+            if not ref:
+                return None
+            kind, payload = ref[:1], ref[2:]
+            try:
+                meta = json.loads(payload)
+                wanted_index = None if index is None else int(index)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                return None
+            explicit_line = bool(line)
+            if kind == "e":
+                ep_g = meta.get("ep") or ""
+                ep = self._ep_index.get(ep_g)
+                if ep is None:
+                    return None
+                if wanted_index is not None:
+                    ep_g = self.episode_guid_at(ep["online_guid"], wanted_index)
+                    if not ep_g or ep_g not in self._ep_index:
+                        return None
+                wanted_line = line if explicit_line else (meta.get("line") or None)
+                if not wanted_line:
+                    return None
+                target = self._ep_resolve(ep_g, wanted_line)
+                if not target or target.get("line") != wanted_line:
+                    return None
+                return dict(target, _fixed_line=True)
+            if kind == "t" and explicit_line:
+                target = self.resolve_episode(
+                    meta["og"], line, 0 if wanted_index is None else wanted_index)
+                if not target or target.get("line") != line:
+                    return None
+                return dict(target, online_guid=meta["og"], ep_guid="",
+                            kind="title", _fixed_line=True)
+            return None
 
     def get_episode_target(self, ep_g: str, line: str | None = None) -> Optional[dict]:
         """供播放层按指定线路解析某一集（line 非法时回退默认线路）。"""
@@ -468,24 +569,30 @@ class Store:
 
     def _flush_now(self) -> bool:
         """实际落盘：锁内取裁剪快照，锁外序列化+原子替换（写盘不阻塞搜索/读）。"""
-        if not self._dirty:
-            return False
-        with self._lock:
+        # 串行化“快照→临时文件→replace”，避免后台flush与close竞争同一.tmp。
+        # 与标题读写锁分离，序列化和磁盘IO仍不阻塞搜索/读。
+        with self._flush_lock:
             if not self._dirty:
                 return False
-            titles, orig = self._snapshot_capped()
-        try:
-            self._state.parent.mkdir(parents=True, exist_ok=True)
-            data = json.dumps({"titles": titles, "orig": orig},
-                              ensure_ascii=False)
-            tmp = self._state.with_suffix(".tmp")
-            tmp.write_text(data, encoding="utf-8")
-            os.replace(tmp, self._state)
-            with self._lock:
-                self._dirty = False
-            return True
-        except Exception:
-            return False
+            try:
+                with self._lock:
+                    if not self._dirty:
+                        return False
+                    # 先关闭本批次：快照之后的新写入必须重新标脏，不能被写完后盲清掉。
+                    self._dirty = False
+                    titles, orig = self._snapshot_capped()
+                self._state.parent.mkdir(parents=True, exist_ok=True)
+                data = json.dumps({"titles": titles, "orig": orig},
+                                  ensure_ascii=False)
+                tmp = self._state.with_suffix(".tmp")
+                tmp.write_text(data, encoding="utf-8")
+                os.replace(tmp, self._state)
+                return True
+            except Exception:
+                # 快照/序列化/写盘任一阶段失败都必须保留重试标记。
+                with self._lock:
+                    self._dirty = True
+                return False
 
     def flush(self, wait: bool = True) -> bool:
         """对外的立即落盘（关闭进程时调用）。wait=True 时同步写完。"""
@@ -500,6 +607,10 @@ class Store:
     def close(self):
         """进程关闭：停掉防抖线程并尽力把最后一批脏数据写盘。"""
         self._closing = True
+        writer = self._writer
+        if writer and writer.is_alive() and writer is not threading.current_thread():
+            # 先等在途后台批次退出，再以同一flush互斥锁做最后一次同步落盘。
+            writer.join()
         try:
             self._flush_now()
         except Exception:
@@ -552,6 +663,406 @@ class Store:
                 self._index_dirty = True
         return briefs
 
+    @staticmethod
+    def _line_source_id(line: str) -> str:
+        return str(line).split("::", 1)[0]
+
+    def _folder_result(self, guid: str, state: dict, accepted: bool,
+                       reason: str, before: int = 0, after: int = 0,
+                       added: list[str] | None = None,
+                       removed: list[str] | None = None,
+                       *, removed_detail: list[dict] | None = None,
+                       removed_truncated: bool = False,
+                       contradictions: list[str] | None = None,
+                       alias_of: dict[str, str] | None = None) -> dict:
+        sources = copy.deepcopy(state.get("sources") or {})
+        # degraded 必须包含 degraded_empty：上游"报成功但零行"同样是降级态，
+        # 否则调用方会把它当健康 complete 处理，DONE-with-degraded 永远不成立。
+        degraded = any(s.get("status") in {STATUS_TIMEOUT, STATUS_ERROR,
+                                           STATUS_DEGRADED_EMPTY}
+                       for s in sources.values())
+        return {
+            "accepted": accepted,
+            # 提交结果自带代际账本，调用方/日志/验收无需再解析日志行。
+            "before": int(before),
+            "after": int(after),
+            "added": sorted(added or []),
+            "removed": sorted(removed or []),
+            # 内部账本：每条被清线路的来源（disabled / explicit_delete /
+            # complete_success_empty），调用方与门禁用它代替"从行名反推"。
+            "removed_detail": list(removed_detail or []),
+            "removed_truncated": bool(removed_truncated),
+            # 内部字段：哪些源出现"报成功但零行"的自相矛盾，供调用方/门禁
+            # 结构化断言，不必从日志文本里抠。
+            "contradiction_sources": sorted(contradictions or []),
+            "brief": self._titles.get(guid),
+            "source_hash": state["source_hash"],
+            "phase": state["phase"],
+            "revision": state["revision"],
+            "reason": reason,
+            "degraded": degraded,
+            "retry": degraded,
+            "sources": sources,
+            **({"alias_of": dict(alias_of)} if alias_of else {}),
+        }
+
+    @staticmethod
+    def _folder_log(guid: str, source_hash: str, phase: str, revision: int,
+                    before: int, after: int, added: list[str],
+                    removed: list[str], reason: str,
+                    removed_detail: list[dict] | None = None,
+                    ctx: str = "") -> None:
+        """打一条 `folder merge` 日志（只记键与数量，绝不打印播放 URL）。
+
+        `removed_detail` 截前 4 条，带 owner 状态与 phase；`ctx` 标出提交路径。
+        """
+        # 只留前 4 条明细：事故复盘要 owner/status，不需要把上百行全打进 journal。
+        limit = 4
+        rows = list(removed_detail or [])[:limit]
+        _log.info(
+            "folder merge guid=%s source_hash=%s phase=%s revision=%d "
+            "before=%d after=%d added=%s removed=%s reason=%s "
+            "removed_detail=%s ctx=%s",
+            guid, source_hash, phase, revision, before, after,
+            added, removed, reason, rows, ctx)
+
+    def _prune_folder_empty_locked(self, now: float) -> None:
+        expired = [key for key, ts in self._folder_empty.items()
+                   if now - ts >= _FOLDER_EMPTY_TTL]
+        for key in expired:
+            self._folder_empty.pop(key, None)
+        overflow = len(self._folder_empty) - _FOLDER_EMPTY_MAX
+        if overflow > 0:
+            oldest = sorted(self._folder_empty, key=self._folder_empty.get)
+            for key in oldest[:overflow]:
+                self._folder_empty.pop(key, None)
+
+    def folder_negative_hit(self, source_hash: str, source_id: str, title: str,
+                            *, manual_refresh: bool = False) -> bool:
+        """查询 success_empty 短 TTL 负缓存；手动刷新只绕过、不清空证据。"""
+        if manual_refresh:
+            return False
+        key = (source_hash, source_id, title)
+        with self._lock:
+            now = time.monotonic()
+            self._prune_folder_empty_locked(now)
+            ts = self._folder_empty.get(key)
+            return ts is not None and now - ts < _FOLDER_EMPTY_TTL
+
+    def merge_source_results(self, guid: str, source_hash: str, phase: str,
+                             revision: int, brief: dict | None = None,
+                             source_results: dict[str, dict] | None = None,
+                             reason: str = "",
+                             line_owner_of: dict[str, str] | None = None) -> dict:
+        """在 store 锁内按聚合代际合并各源结果，绝不整包覆盖并发结果。
+
+        ``source_results[source_id]`` 必须携带独立 status；success_rows 的 lines
+        也只能属于该 source_id。revision 由调用方在任务启动时单调分配，因而旧
+        source_hash 的迟到任务即使后完成，也无法覆盖新一代 complete 结果。
+
+        ``line_owner_of`` 把历史显示名前缀（如内置红果卡的
+        ``红果短剧(Web容器)::``）映射到真正的源 id；归属判定统一走它，绝不靠
+        "前缀是不是配置里的 id"猜，否则这些线会被误判成源已消失而清掉。
+        """
+        if not guid or not source_hash:
+            raise ValueError("guid and source_hash are required")
+        if phase not in _FOLDER_PHASES:
+            raise ValueError(f"unknown folder phase: {phase}")
+        if isinstance(revision, bool) or not isinstance(revision, int):
+            raise TypeError("revision must be an int")
+        alias = dict(line_owner_of or {})
+
+        def _owner(line: str) -> str:
+            prefix = self._line_source_id(line)
+            return alias.get(prefix, prefix)
+
+        results = copy.deepcopy(source_results or {})
+        if not isinstance(results, dict):
+            raise TypeError("source_results must be a dict")
+        # 归一化只在这里做一次：上游"报成功但零行"不是"查到 0 条"，直接降级为
+        # degraded_empty，绝不允许它进 success_empty 的"complete 清线"分支。
+        for _sid, _result in results.items():
+            if (isinstance(_result, dict)
+                    and _result.get("status") == STATUS_SUCCESS_ROWS
+                    and not (_result.get("lines") or {})):
+                _result["status"] = STATUS_DEGRADED_EMPTY
+                _result.pop("lines", None)
+        metadata = copy.deepcopy(brief) if brief is not None else None
+        if metadata is not None and not isinstance(metadata, dict):
+            raise TypeError("brief must be a dict")
+        for source_id, result in results.items():
+            if not source_id or not isinstance(result, dict):
+                raise ValueError("each source result needs a source_id and dict body")
+            status = result.get("status")
+            if status not in _SOURCE_STATUSES:
+                raise ValueError(f"unknown source status: {status}")
+            lines = result.get("lines") or {}
+            if not isinstance(lines, dict):
+                raise TypeError("source lines must be a dict")
+            if status == STATUS_SUCCESS_ROWS:
+                for line, episodes in lines.items():
+                    if _owner(line) != source_id:
+                        raise ValueError("source result line owner mismatch")
+                    if not isinstance(episodes, list):
+                        raise TypeError("source line episodes must be a list")
+
+        with self._lock:
+            current = self._folder_states.get(guid)
+            old = self._titles.get(guid)
+            before_lines = dict((old or {}).get("lines") or {})
+            before = len(before_lines)
+            reject = ""
+            duplicate = False
+            if current is not None:
+                same_hash = current["source_hash"] == source_hash
+                if same_hash and revision < current["revision"]:
+                    reject = "stale_revision"
+                elif not same_hash and revision <= current["revision"]:
+                    reject = "stale_source_hash"
+                elif (same_hash and revision == current["revision"]
+                      and current["phase"] == "complete"):
+                    if phase == "complete":
+                        duplicate = True
+                    else:
+                        reject = "generation_complete"
+            if reject:
+                self._folder_log(guid, source_hash, phase, revision, before,
+                                 before, [], [], reject)
+                return self._folder_result(guid, current, False, reject)
+            if duplicate:
+                self._folder_log(guid, source_hash, phase, revision, before,
+                                 before, [], [], "duplicate_complete")
+                return self._folder_result(guid, current, True,
+                                           "duplicate_complete")
+
+            new_generation = (current is None or revision > current["revision"]
+                              or current["source_hash"] != source_hash)
+            sources = ({} if new_generation else
+                       copy.deepcopy(current.get("sources") or {}))
+            base = dict(old or {})
+            if metadata is not None:
+                for key, value in metadata.items():
+                    if key not in {"guid", "lines"}:
+                        base[key] = value
+            base["guid"] = guid
+            lines = dict(before_lines)
+            removed_detail: list[dict] = []
+            contradictions: list[str] = []
+            now = time.monotonic()
+            self._prune_folder_empty_locked(now)
+            title = str(base.get("title") or "")
+            negative_key = (source_hash, "", title)
+
+            for source_id, result in results.items():
+                status = result["status"]
+                negative_key = (source_hash, source_id, title)
+                previous = sources.get(source_id) or {}
+                previous_rows = (int(previous.get("line_count") or 0) > 0
+                                 or previous.get("status") == STATUS_SUCCESS_ROWS
+                                 or any(_owner(line) == source_id
+                                        for line in lines))
+                if (phase == "provisional" and status == STATUS_SUCCESS_EMPTY
+                        and previous_rows):
+                    # 同代 provisional 只增不减：上一轮该源有过线路，本轮
+                    # success_empty 不得删线（多半是查询名带平台噪声导致的假空），
+                    # 降级记为 degraded_empty 等 complete 的权威结论或退避重试。
+                    owned_count = sum(_owner(line) == source_id
+                                      for line in lines)
+                    sources[source_id] = {
+                        "status": STATUS_DEGRADED_EMPTY,
+                        "degraded": True,
+                        "retry": True,
+                        "last_known_good": True,
+                        "line_count": owned_count,
+                    }
+                    continue
+                if (phase == "provisional" and status == STATUS_DISABLED
+                        and previous_rows):
+                    # provisional 只增不减：本代无权威结论时的 disabled 是瞬时视图，
+                    # 据此删线即 beta.3 洗线事故重演；降级 degraded_empty 保留 LKG。
+                    owned_count = sum(_owner(line) == source_id
+                                      for line in lines)
+                    sources[source_id] = {
+                        "status": STATUS_DEGRADED_EMPTY,
+                        "degraded": True,
+                        "retry": True,
+                        "last_known_good": owned_count > 0,
+                        "line_count": owned_count,
+                    }
+                    continue
+                if status == STATUS_DEGRADED_EMPTY:
+                    # 上游"报成功但零行"：保留 last-known-good，任何 phase 都不删线。
+                    owned_count = sum(_owner(line) == source_id
+                                      for line in lines)
+                    sources[source_id] = {
+                        "status": STATUS_DEGRADED_EMPTY,
+                        "degraded": True,
+                        "retry": True,
+                        "last_known_good": owned_count > 0,
+                        "line_count": owned_count,
+                    }
+                    contradictions.append(source_id)
+                    continue
+                if status in {STATUS_SUCCESS_EMPTY, STATUS_DISABLED}:
+                    # 只允许本源的真实空结果/禁用替换本源，整次无匹配不清其它源。
+                    # success_rows 只增量并入：旧线即使本次没回传也保留（线路数不得减少），
+                    # 因此它永远不可能出现在 removed / removed_detail 里。
+                    remove_reason = (STATUS_DISABLED if status == STATUS_DISABLED
+                                     else STATUS_REASON_COMPLETE_SUCCESS_EMPTY)
+                    for line in list(lines):
+                        if _owner(line) == source_id:
+                            lines.pop(line, None)
+                            removed_detail.append({
+                                "line": line,
+                                "source_id": source_id,
+                                "phase": phase,
+                                "status": status,
+                                "reason": remove_reason,
+                            })
+                # P0（beta.8）：上游对"终态但手里有行"（timeout/degraded_empty/
+                # error）补了 result["lines"]；若这里仍只吃 SUCCESS_ROWS，那些行
+                # 到消费端会被整批忽略、落库仍是 0（上游补丁单独落地等于空转）。
+                # 行只来自本代快照 owned，不是 LKG，不会把上一代死线复活。
+                if status == STATUS_SUCCESS_ROWS or (
+                        result.get("lines")
+                        and status in {STATUS_TIMEOUT, STATUS_DEGRADED_EMPTY,
+                                       STATUS_ERROR}):
+                    for line, episodes in (result.get("lines") or {}).items():
+                        lines[line] = copy.deepcopy(episodes)
+                    if status == STATUS_SUCCESS_ROWS:
+                        self._folder_empty.pop(negative_key, None)
+                elif status == STATUS_SUCCESS_EMPTY:
+                    self._folder_empty[negative_key] = now
+                    self._prune_folder_empty_locked(now)
+                elif status == STATUS_DISABLED:
+                    for key in list(self._folder_empty):
+                        if key[1] == source_id:
+                            self._folder_empty.pop(key, None)
+                failed = status in {STATUS_TIMEOUT, STATUS_ERROR}
+                owned_count = sum(_owner(line) == source_id
+                                  for line in lines)
+                sources[source_id] = {
+                    "status": status,
+                    "degraded": failed,
+                    "retry": failed,
+                    "last_known_good": failed and owned_count > 0,
+                    "line_count": owned_count,
+                }
+
+            # 视图去重的别名账本：legacy 显示名前缀的线路不销毁身份（老 guid 仍
+            # 可播放），只记它指向 canonical 源 id。投影层按 owner 聚合即可折叠成
+            # 一张卡；本账本是权威旁证，供 _wall_provider 优先取用与诊断使用。
+            # 结转：旧账本里"本轮 brief 不再携带的 legacy 线"必须保住；同一 line
+            # 若本轮 owner 变了，用新值覆盖。账本只来自入参 line_owner_of 与旧记录，
+            # store 不解析显示名到 canonical（那需要 config/别名表，属 app 层）。
+            alias_of = dict((old or {}).get("alias_of") or {})
+            ledger_lines = set(lines) | set(alias) \
+                | set((metadata or {}).get("lines") or {})
+            for line in ledger_lines:
+                owner = _owner(line)
+                if owner and self._line_source_id(line) != owner:
+                    alias_of[line] = owner
+            # 入参 owner 表里"旧记录中已存在的 line"的变更必须覆盖旧值：
+            # 本轮 lines 可能只带 canonical 线，legacy 线的归属变化只能从这里看到。
+            for _line, _owner_id in alias.items():
+                if not _owner_id:
+                    continue
+                if _line in (base.get("lines") or {}) or _line in alias_of:
+                    if self._line_source_id(_line) != _owner_id:
+                        alias_of[_line] = _owner_id
+            if alias_of:
+                base["alias_of"] = alias_of
+            else:
+                base.pop("alias_of", None)
+            state = {"source_hash": source_hash, "phase": phase,
+                     "revision": revision, "sources": sources}
+            # 空结果且没有卡片元数据时只记录代际，不制造会阻塞后续绑定的空标题。
+            if old is not None or metadata is not None or lines:
+                base["lines"] = lines
+                self._titles[guid] = base
+                self._orig.setdefault(guid, base.get("online_id", ""))
+                self._prune_memory_locked({guid})
+                self._dirty = True
+                self._schedule_flush()
+                if base.get("locator", {}).get("kind") == "t4":
+                    self._rebuild_index()
+                    self._index_dirty = False
+                else:
+                    self._index_dirty = True
+            self._folder_states[guid] = state
+            after = len(lines)
+            added = sorted(set(lines) - set(before_lines))
+            removed = sorted(set(before_lines) - set(lines))
+            removed_detail.sort(key=lambda row: str(row.get("line") or ""))
+            removed_truncated = len(removed_detail) > _REMOVE_DETAIL_MAX
+            if removed_truncated:
+                removed_detail = removed_detail[:_REMOVE_DETAIL_MAX]
+            self._folder_log(guid, source_hash, phase, revision, before, after,
+                             added, removed, reason,
+                             removed_detail=removed_detail,
+                             ctx=str(getattr(self, "_folder_log_ctx", "") or ""))
+            if contradictions:
+                # 状态被抹平是这两次事故的共同原因：矛盾输入必须留下可区分的
+                # 固定枚举原因，而不是只写一个 "degraded" 让人分不清死源与撒谎。
+                self._folder_log(
+                    guid, source_hash, phase, revision, before, after, added,
+                    removed,
+                    f"{STATUS_CONTRADICTION_REASON}:{','.join(sorted(contradictions))}",
+                    removed_detail=removed_detail,
+                    ctx=str(getattr(self, "_folder_log_ctx", "") or ""))
+            return self._folder_result(guid, state, True, reason,
+                                       before, after, added, removed,
+                                       removed_detail=removed_detail,
+                                       removed_truncated=removed_truncated,
+                                       contradictions=contradictions,
+                                       alias_of=alias_of)
+
+    def remove_title(self, guid: str) -> bool:
+        """显式移除影片卡及其目录代际、负缓存和全部固定线媒体索引。"""
+        with self._lock:
+            old = self._titles.pop(guid, None)
+            existed = old is not None or guid in self._orig or guid in self._folder_states
+            self._orig.pop(guid, None)
+            self._folder_states.pop(guid, None)
+            title = str((old or {}).get("title") or "")
+            if title:
+                for key in list(self._folder_empty):
+                    if key[2] == title:
+                        self._folder_empty.pop(key, None)
+            if existed:
+                self._dirty = True
+                self._schedule_flush()
+                self._rebuild_index()
+                self._index_dirty = False
+            return existed
+
+    def remove_source(self, source_id: str) -> int:
+        """源被禁用/删除时清理其所有线路与固定线哈希，不动其它源 LKG。"""
+        if not source_id:
+            return 0
+        changed = 0
+        with self._lock:
+            for guid, brief in self._titles.items():
+                lines = dict(brief.get("lines") or {})
+                kept = {line: episodes for line, episodes in lines.items()
+                        if self._line_source_id(line) != source_id}
+                if len(kept) == len(lines):
+                    continue
+                brief["lines"] = kept
+                changed += 1
+            # timeout/error 源可能没有自有线路，仍须清掉 degraded/retry 状态。
+            for state in self._folder_states.values():
+                state.get("sources", {}).pop(source_id, None)
+            for key in list(self._folder_empty):
+                if key[1] == source_id:
+                    self._folder_empty.pop(key, None)
+            if changed:
+                self._dirty = True
+                self._schedule_flush()
+                self._rebuild_index()
+                self._index_dirty = False
+            return changed
+
     def replace_t4_detail(self, guid: str, title: providers.OnlineTitle) -> dict:
         import inject
         with self._lock:
@@ -564,6 +1075,17 @@ class Store:
             self._rebuild_index()
             self._index_dirty = False
             return brief
+
+    def folder_phase_revision(self, guid: str) -> tuple[str, int]:
+        """(phase, revision)；没有记录时 ("", 0)。
+
+        供提交方判断"这次 complete 是否与已提交的 completely 相同"：相同就复用
+        当前号，让 duplicate_complete 分支接受，而不是把 revision 顶高制造假代际。
+        """
+        with self._lock:
+            state = self._folder_states.get(guid) or {}
+            return (str(state.get("phase") or ""),
+                    int(state.get("revision") or 0))
 
     def get_title_by_guid(self, guid: str) -> Optional[dict]:
         with self._lock:

@@ -11,8 +11,25 @@ venv/
 
 # Local tooling/build intermediates
 .tools/
+/.work/
 packaging/fpk/.build/
 dist/
+
+# agent 维护者审计/部署快照目录：内含私有源码完整副本（1200+ .py），
+# 严禁入库——一次 `git add -A` 就会把私有快照写进仓库。
+/.botharness/
+/.agents/
+
+# 脚本引擎 jar（本地运行时导入物，二进制、体积大；打包脚本另行排除）
+/jar/
+
+# 私有源码副本 / 编辑器临时文件（与 tools/junk-patterns.txt 同口径）：
+# 这类文件不被跟踪，git 类检查发现不了，却会被 rsync 带进生产目录与公开包。
+*.bak
+*.bak-*
+*~
+*.orig
+*.rej
 
 # Editor/OS
 .DS_Store

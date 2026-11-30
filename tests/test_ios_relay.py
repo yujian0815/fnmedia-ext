@@ -313,7 +313,8 @@ class IosRelayTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(appmod, "_relay_wait_size", new=AsyncMock(return_value=3)):
             response = await self._serve(job, "bytes=10-20")
         self.assertEqual(response.status_code, 503)
-        self.assertEqual(response.headers["Retry-After"], "1")
+        # 2b 契约：Retry-After 由 1s 改为 2s，避免播放器每秒重打一遍 relay。
+        self.assertEqual(response.headers["Retry-After"], "2")
         self.assertNotIn("Content-Range", response.headers)
 
     async def test_failed_empty_job_does_not_fake_ebml_success(self):
@@ -521,8 +522,11 @@ class IosRelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(commands[0][commands[0].index("-ss") + 1], "1326")
         self.assertLess(commands[0].index("-ss"), commands[0].index("-i"))
         self.assertNotIn("-output_ts_offset", commands[0])
-        self.assertIn("-avoid_negative_ts", commands[0])
-        self.assertTrue(job["zero_based"])
+        # 绝对时间轴：保留源时间戳（-copyts），不再归零，进度条显示全片位置。
+        self.assertIn("-copyts", commands[0])
+        self.assertNotIn("-avoid_negative_ts", commands[0])
+        self.assertFalse(job["zero_based"])
+        self.assertEqual(job["timeline_start"], 0.0)
         self.assertNotIn("-ss", commands[1])
         self.assertNotIn("-output_ts_offset", commands[1])
         self.assertEqual(job["size_est"], int((2700 - 1326) * 4_000_000 / 8))
@@ -1044,7 +1048,9 @@ class IosRelayTests(unittest.IsolatedAsyncioTestCase):
         cmd = spawn.await_args.args
         self.assertEqual(cmd[cmd.index("-ss") + 1], "3")
         self.assertNotIn("-output_ts_offset", cmd)
-        self.assertTrue(rebuilt["zero_based"])
+        # 绝对时间轴：重建的续播 job 同样保留源时间戳。
+        self.assertIn("-copyts", cmd)
+        self.assertFalse(rebuilt["zero_based"])
 
     async def test_resume_beyond_indexed_coverage_starts_its_own_job(self):
         base = _target()

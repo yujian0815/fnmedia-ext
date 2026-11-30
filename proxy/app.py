@@ -15,18 +15,29 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 import math
 import os
+import random
 import signal
+import subprocess
 import re
+import stat as stat_module
 import struct
+import tempfile
 import threading
 import time
 import urllib.parse
 import zlib
 from pathlib import Path
+from types import SimpleNamespace
+
+# 产品自己的时钟引用：测试用 `patch.object(appmod, "_clock", 桩)` 冻结它，
+# 不许再 patch `appmod.time`（那就是 stdlib time 模块本身，会把 asyncio 的
+# 定时器一起冻住 → sleep/wait_for 永不返回，实测全量可达 900s 被杀）。
+_clock = SimpleNamespace(monotonic=time.monotonic, time=time.time)
 
 import httpx
 from fastapi import FastAPI, Request, Response
@@ -34,6 +45,7 @@ from fastapi.responses import (HTMLResponse, JSONResponse, RedirectResponse,
                                StreamingResponse, FileResponse)
 
 import features
+import store as storemod  # 模块级：状态/移除原因枚举的单一来源在 store.py
 import netutil
 import providers
 import sourcehealth
@@ -146,15 +158,20 @@ def _self_or(client, req: Request, url: str):
     if _SELF_UDS and _is_self_url(url):
         return self_client(req)
     return client
-_search_cache: dict[str, tuple[float, list]] = {}
+_search_cache: dict[tuple[str, int, bool], tuple[float, SearchResult]] = {}
+# Kept for extension compatibility; producer ownership lives in _AGG_INFLIGHT.
 _search_inflight: dict[str, asyncio.Future] = {}
 CACHE_TTL = 120
-# 绑定聚合缓存池：同一(片名·是否快源·是否含T4)在 TTL 内复用聚合后的 briefs，
-# 榜单绑定 / 播放回源 / 搜索等多次调用同一片名时不重复扇出所有源。
-# 注意：缓存的是 remember_merged 之后的 brief（含线路），命中即等价一次完整聚合。
-_AGG_CACHE: dict[str, tuple[float, list]] = {}
-_AGG_INFLIGHT: dict[str, asyncio.Future] = {}
-AGG_CACHE_TTL = 180
+# One independent producer per (normalized query incl. trailing year, source
+# epoch).  fast_only only bounds how long a caller waits; it never filters
+# sources, so heavy/guard/T4 lines stay in the same fan-out and late joiners
+# share it.  Only complete generations enter the authoritative 120s cache;
+# partial generations are no-store and keep every successful source's cards.
+_AGG_CACHE: dict[tuple[str, int, str], tuple[float, dict]] = {}
+_AGG_INFLIGHT: dict[tuple[str, int, str], asyncio.Task] = {}
+_AGG_PROGRESS: dict[tuple[str, int, str], dict] = {}
+_AGG_SOURCE_EPOCH = 0
+AGG_CACHE_TTL = 120
 _AGG_CACHE_MAX = 800
 T4_STREAM_READY_BUDGET = 8.0
 # 在线热门按内容拆成 4 个虚拟媒体库。guid 由固定串 md5 派生，保持稳定。
@@ -442,14 +459,135 @@ _FOLDER_VARIANT_SUFFIX_RE = re.compile(
     r"中文字幕|hd|高清|超清|蓝光|完整版|未删减|正片|版)+$", re.I)
 
 
+# 目录卡名字里的平台噪声：只在白名单内剥离，避免把《【斗罗大陆】》这类真名剥掉。
+_FOLDER_NOISE_TAGS = frozenset({
+    "在线", "完结", "全集", "hd", "高清", "超清", "蓝光", "国语", "粤语",
+    "中字", "独播", "热播", "新片", "推荐",
+})
+_FOLDER_NOISE_TAG_RE = re.compile(r"^\s*[【\[（(]\s*([^】\]）)]{1,8})\s*[】\]）)]\s*")
+# 必须带分隔符 + 固定词；纯后缀（无分隔符）不剥，防止把片名本身当噪声。
+_FOLDER_NOISE_SUFFIX_RE = re.compile(
+    r"\s*[·・\-—_|/]\s*(?:全\s*\d+\s*集|全\s*\d+\s*季|\d+\s*集全|已完结|连载中|"
+    r"更新至\s*\d*\s*[集期]?|完结)\s*$")
+_FOLDER_NOISE_MATCHES = 0
+
+
+def _folder_noise_hits() -> int:
+    return _FOLDER_NOISE_MATCHES
+
+
+def _folder_strip_noise_prefix(title: str) -> str | None:
+    """剥掉白名单内的前置【在线】类标签；不匹配返回 None。"""
+    match = _FOLDER_NOISE_TAG_RE.match(title or "")
+    if not match:
+        return None
+    tag = match.group(1).strip().lower()
+    if tag not in _FOLDER_NOISE_TAGS:
+        return None
+    rest = title[match.end():].strip()
+    return rest or None
+
+
+def _folder_strip_noise_suffix(title: str) -> str | None:
+    """剥掉「·全51集 / ·已完结 / 更新至12集」类尾部噪声；剩余少于 2 个汉字则放弃。"""
+    text = (title or "").strip()
+    match = _FOLDER_NOISE_SUFFIX_RE.search(text)
+    if not match:
+        return None
+    rest = text[:match.start()].strip()
+    if len(re.findall(r"[\u4e00-\u9fff]", rest)) < 2:
+        return None
+    return rest
+
+
+def _folder_title_variants(title: str) -> list[str]:
+    """{原串, 去前缀标签, 去后缀噪声, 两者都去}；用于变体比较，绝不替换展示名。"""
+    base = str(title or "").strip()
+    variants: list[str] = []
+
+    def _add(value: str | None) -> None:
+        value = (value or "").strip()
+        if value and value not in variants:
+            variants.append(value)
+
+    _add(base)
+    prefixless = _folder_strip_noise_prefix(base)
+    _add(prefixless)
+    for candidate in (base, prefixless):
+        if candidate:
+            _add(_folder_strip_noise_suffix(candidate))
+    return variants
+
+
+def _folder_rank_variant(want_raw: str, want_year: str, name_raw: str,
+                         brief_year: str) -> int:
+    """单个变体组合的相关度；语义与原 `_folder_title_rank` 保持一致。"""
+    want = _norm_title(want_raw)
+    name = _norm_title(name_raw)
+    if not want or not name:
+        return 99
+    if want_year and brief_year and want_year != brief_year:
+        return 99
+    suffix_year = re.search(r"(?:19|20)\d{2}\s*$", name_raw)
+    if (name == want and want_year and suffix_year
+            and suffix_year.group().strip() != want_year
+            and _norm_title(name_raw[:suffix_year.start()]) == want):
+        return 99
+    if name == want:
+        return 0
+    if name.startswith(want):
+        suffix = name[len(want):]
+        if suffix and _FOLDER_VARIANT_SUFFIX_RE.fullmatch(suffix):
+            return 1
+    return 99
+
+
 def _folder_title_rank(title: str, want_year: str, brief: dict) -> int:
-    """二级目录绑定的片名相关度：完全同名优先，其次语言/年份后缀，拒绝包含误绑。"""
+    """二级目录绑定的片名相关度：对目标 × brief 的变体组合取最小 rank。
+
+    目录卡名常带「【在线】」「·全51集」类平台噪声，而聚合 brief 是干净片名；
+    变体比较只会让匹配变好，不会把原本能匹配的组合变坏。`_norm_title` 不动。
+    """
+    global _FOLDER_NOISE_MATCHES
+    raw_want = str(title or "").strip()
+    raw_name = str(brief.get("title") or "").strip()
+    if not raw_want or not raw_name:
+        return 99
+    if not want_year:
+        target_suffix_year = re.search(r"(?:19|20)\d{2}\s*$", raw_want)
+        want_year = target_suffix_year.group().strip() if target_suffix_year else ""
+    brief_year = str(brief.get("year") or "")
+    want_variants = _folder_title_variants(raw_want)
+    name_variants = _folder_title_variants(raw_name)
+    best = 99
+    for want_variant in want_variants:
+        for name_variant in name_variants:
+            best = min(best, _folder_rank_variant(want_variant, want_year,
+                                                  name_variant, brief_year))
+            if best == 0:
+                if want_variant != raw_want or name_variant != raw_name:
+                    _FOLDER_NOISE_MATCHES += 1
+                return 0
+    return best
+
+
+def _folder_title_rank_legacy(title: str, want_year: str, brief: dict) -> int:
+    """原实现保留为基线对照（测试用），生产只走变体版本。"""
     want = _norm_title(title)
     name = _norm_title(brief.get("title", ""))
     if not want or not name:
         return 99
+    if not want_year:
+        target_suffix_year = re.search(r"(?:19|20)\d{2}\s*$", str(title).strip())
+        want_year = target_suffix_year.group().strip() if target_suffix_year else ""
     brief_year = str(brief.get("year") or "")
     if want_year and brief_year and want_year != brief_year:
+        return 99
+    raw_name = str(brief.get("title") or "").strip()
+    suffix_year = re.search(r"(?:19|20)\d{2}\s*$", raw_name)
+    if (name == want and want_year and suffix_year
+            and suffix_year.group().strip() != want_year
+            and _norm_title(raw_name[:suffix_year.start()]) == want):
         return 99
     if name == want:
         return 0
@@ -464,6 +602,148 @@ def _pick_folder_brief(title: str, want_year: str, briefs: list[dict]) -> dict |
     ranked = sorted(((_folder_title_rank(title, want_year, b), i, b)
                      for i, b in enumerate(briefs)), key=lambda x: (x[0], x[1]))
     return ranked[0][2] if ranked and ranked[0][0] < 99 else None
+
+
+def _folder_year_conflict(title: str, want_year: str,
+                          briefs: list[dict]) -> bool:
+    """无年份目标遇到多个已知年份时必须拒绝绑定，不能猜测版本。"""
+    target_year = _title_known_year(title, want_year)
+    if target_year:
+        return False
+    years = {
+        _title_known_year(str(b.get("title") or ""), str(b.get("year") or ""))
+        for b in briefs
+        if _folder_title_rank(title, want_year, b) < 99
+        and _title_known_year(str(b.get("title") or ""), str(b.get("year") or ""))
+    }
+    return len(years) >= 2
+
+
+def _folder_source_alias() -> dict[str, str]:
+    """显示名 → 源 id 的唯一派生表（历史内置线路的归属解析用）。
+
+    新线路的 key 前缀就是 ``source["id"]``（``_map_vod`` 用 ``provider=source["id"]``），
+    不需要别名；早期内置卡（红果 Web 容器等）把显示名写进了前缀，删除/禁用源时
+    若按字符串猜归属就会把它们误判成「源已消失」并清线。别名表从配置与
+    ``hongguo_deploy`` 常量派生，绝不在本文件重复显示名字面量。
+    """
+    alias: dict[str, str] = {}
+    try:
+        for source in config.all_sources():
+            sid = str(source.get("id") or "")
+            name = str(source.get("name") or "").strip()
+            if sid and name:
+                alias.setdefault(name, sid)
+    except Exception:  # noqa: BLE001 - 归属解析失败时退回原始前缀
+        return alias
+    try:
+        import hongguo_deploy as _hg
+        alias.setdefault(_hg.HONGGUO_SOURCE_NAME,
+                         config.make_custom_id(_hg.RESOLVER_API))
+    except Exception:  # noqa: BLE001 - 红果模块缺席时不影响其它归属
+        pass
+    return alias
+
+
+def _folder_line_owner(line: str, alias: dict[str, str] | None = None,
+                       known: set[str] | None = None) -> str | None:
+    """把线路 key 解析成归属源 id；无法判定归属的内置线返回 None（永不清除）。
+
+    ``known`` 是本代已知源 id（配置 + 本批 producer 源）：第三方/测试源的 id 未必
+    带 ``custom_`` 前缀，只按形状判断会把合法线路判成“无法归属”而丢墙。
+    """
+    prefix = str(line).split("::", 1)[0]
+    if not prefix:
+        return None
+    table = _folder_source_alias() if alias is None else alias
+    if prefix in table:
+        return table[prefix]
+    if known and prefix in known:
+        return prefix
+    try:
+        configured = {str(s.get("id") or "") for s in config.all_sources()}
+    except Exception:  # noqa: BLE001
+        configured = set()
+    if configured:
+        known = (known or set()) | configured
+    if prefix in (known or set()) or _looks_like_source_id(prefix):
+        return prefix
+    # 无 id 形态、也不在配置里的历史内置线（如加密/dx150 线路）不归任何源管理。
+    return None
+
+
+def _looks_like_source_id(prefix: str) -> bool:
+    """源 id 形态：ASCII 无空白（custom_*/builtin-*/t4:* 与测试桩 id 都在此列）。
+
+    CJK/带括号的历史显示名不算 id，必须靠别名表映射，否则会被误当“源已删除”。
+    """
+    if not prefix or not prefix.isascii():
+        return False
+    return not any(ch.isspace() for ch in prefix) and "::" not in prefix
+
+
+def _merge_folder_briefs(title: str, want_year: str,
+                         briefs: list[dict], *,
+                         reason_out: dict | None = None) -> dict | None:
+    """合并同名且版本无歧义的线路；缺年份目标绝不跨多个已知年份猜测。
+
+    ``reason_out`` 是取证出口：三个 ``return None`` 的成因事后无法反推，
+    必须在函数内部当场记下（``merge_reason`` / ``rank_hist`` / 计数），
+    否则 drop 行里的 ``merge_reason`` 会变成永远填 none 的死令牌。
+    """
+    target_year = _title_known_year(title, want_year)
+    ranked = sorted(((_folder_title_rank(title, target_year, b), i, b)
+                     for i, b in enumerate(briefs)), key=lambda x: (x[0], x[1]))
+    _hist: dict[str, int] = {}
+    _n_rank99 = 0
+    _n_year_conflict = 0
+    for rank, _index, _brief in ranked:
+        key = "99" if rank >= 99 else str(rank)
+        _hist[key] = _hist.get(key, 0) + 1
+    matched = []
+    for rank, _index, brief in ranked:
+        if rank >= 99:
+            _n_rank99 += 1
+            continue
+        year = _title_known_year(str(brief.get("title") or ""),
+                                str(brief.get("year") or ""))
+        if target_year and year and year != target_year:
+            _n_year_conflict += 1
+            continue
+        matched.append((year, brief))
+    if reason_out is not None:
+        reason_out["rank_hist"] = dict(sorted(_hist.items(), key=lambda kv: kv[0]))
+        reason_out["rank_ge99"] = _n_rank99
+    if not matched:
+        if reason_out is not None:
+            reason_out["merge_reason"] = (
+                "year_conflict" if _n_year_conflict else "rank99")
+        return None
+    known_years = {year for year, _brief in matched if year}
+    if not target_year and len(known_years) >= 2:
+        if reason_out is not None:
+            reason_out["merge_reason"] = "year_ambiguous"
+        return None
+    selected_year = target_year or (next(iter(known_years)) if known_years else "")
+    if selected_year:
+        matched = [(year, brief) for year, brief in matched
+                   if not year or year == selected_year]
+    if not matched:
+        if reason_out is not None:
+            reason_out["merge_reason"] = "year_ambiguous"
+        return None
+    base = dict(matched[0][1])
+    if selected_year and not base.get("year"):
+        base["year"] = selected_year
+    lines = dict(base.get("lines") or {})
+    for _year, brief in matched[1:]:
+        for key, value in (brief.get("lines") or {}).items():
+            if key not in lines or len(value) > len(lines.get(key) or []):
+                lines[key] = value
+    base["lines"] = lines
+    if reason_out is not None:
+        reason_out["merge_reason"] = "none" if lines else "no_lines"
+    return base
 
 
 def _chart_title_rank(item: dict, brief: dict) -> int:
@@ -664,11 +944,508 @@ def _folder_title_hint(guid: str) -> str:
     if cb and cb.get("title"):
         return cb["title"]
     b = store.get_title_by_guid(guid)
-    return (b or {}).get("title", "")
+    hit = (b or {}).get("title", "")
+    if hit:
+        return hit
+    # 第四级兜底：state/folders.json（重启后 chart/catalog/titles 都可能为空）
+    rec = _folders_state_load().get(str(guid)) or {}
+    return str(rec.get("title") or "")
+
+
+# ---- 冷启片名兜底：state/folders.json（第四级，独立于 titles.json 的 4MB 裁剪） ----
+# 动机：重启后 chart_cache / catalog / titles.json 都可能为空（_snapshot_capped 淘汰最旧卡），
+# 于是 _start_folder_bind._work 首行 `if not title: return` 直接返回，refresh=true 也救不回。
+_FOLDERS_STATE_PATH = Path(
+    os.environ.get("FNM_STATE_DIR")
+    or (Path(__file__).resolve().parent.parent / "state")) / "folders.json"
+_FOLDERS_STATE_MAX = 2000
+_FOLDERS_STATE: dict[str, dict] = {}
+_FOLDERS_STATE_LOADED = False
+_FOLDERS_STATE_LOCK = threading.Lock()
+
+
+def _folders_state_load() -> dict:
+    """只读一次磁盘；损坏/缺失都退回空表，绝不影响主流程。"""
+    global _FOLDERS_STATE_LOADED
+    with _FOLDERS_STATE_LOCK:
+        if _FOLDERS_STATE_LOADED:
+            return _FOLDERS_STATE
+        _FOLDERS_STATE_LOADED = True
+        try:
+            raw = json.loads(_FOLDERS_STATE_PATH.read_text("utf-8"))
+        except Exception:
+            raw = None
+        if isinstance(raw, dict):
+            items = list(raw.items())[-_FOLDERS_STATE_MAX:]
+            for guid, rec in items:
+                if not isinstance(rec, dict):
+                    continue
+                title = str(rec.get("title") or "")
+                if not guid or not title:
+                    continue
+                _FOLDERS_STATE[str(guid)] = {"title": title,
+                                             "year": str(rec.get("year") or ""),
+                                             "at": float(rec.get("at") or 0.0)}
+        return _FOLDERS_STATE
+
+
+def _folders_state_save() -> None:
+    try:
+        _FOLDERS_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp = _FOLDERS_STATE_PATH.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(_FOLDERS_STATE, ensure_ascii=False), "utf-8")
+        os.replace(tmp, _FOLDERS_STATE_PATH)
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("folders state save failed path=%s err=%r", _FOLDERS_STATE_PATH, exc)
+
+
+def _folder_remember_title(guid: str, title: str, year: str = "",
+                           src: str = "commit", lines: int = -1) -> None:
+    """记一片名（LRU 上限 2000，按 at 淘汰最旧）。
+
+    ``src`` 只用于区分写入来源，不改变落盘形状：
+    - ``commit``：本次提交真的把线路写进库（片名快照与提交同批落盘）；
+    - ``bind_hint``：榜单兜底名（bind 起跑时先给第四级兜底一个名字，与线无关）。
+    每个调用点都必须显式表态，禁止"又一个地方悄悄写"（beta.8 契约）。
+    """
+    if not guid or not title:
+        return
+    _at = time.time()          # 算一次、落盘与日志共用（at 交叉校验靠它）
+    st = _folders_state_load()
+    with _FOLDERS_STATE_LOCK:
+        st[str(guid)] = {"title": str(title), "year": str(year or ""),
+                         "at": _at}
+        if len(st) > _FOLDERS_STATE_MAX:
+            for old in sorted(st, key=lambda g: st[g].get("at") or 0.0)[:len(st) - _FOLDERS_STATE_MAX]:
+                st.pop(old, None)
+    _folders_state_save()
+    if src == "commit":
+        _log.info("folder title remember src=commit guid=%s lines=%d at=%r",
+                  guid, int(lines), _at)
+    elif src == "bind_hint":
+        # bind_hint 路径本来就没有行数：不塞 lines=0（0 与"没有"不能共用一个字面量）
+        _log.info("folder title remember src=bind_hint guid=%s at=%r", guid, _at)
+    else:
+        _log.info("folder title remember src=%s guid=%s at=%r", src, guid, _at)
+
+
+def _folder_title_hint_cached(guid: str) -> str:
+    """兼容入口：_folder_title_hint 已自带持久化兜底。"""
+    return _folder_title_hint(guid)
+
+
+def _play_brief(og: str) -> dict:
+    """指定线路卡播放/绑定用的 brief：titles.json 优先，缺失时按目录墙兜底重建。
+
+    海量库冷片的 brief 可能被 titles.json 的 4MB 裁剪淘汰，但二级目录墙仍渲染了
+    它的小雅/网盘线路卡（片名快照落在 folders.json）。若此处只读 titles.json 拿到
+    空 brief，小雅绑定会因 title="" 失败、流容器会因 inj.stream_list 缺 guid 抛
+    KeyError 500，App 随即静默回退 CMS 竞速线——违背「指定线路播放」。故依次用
+    catalog 内存反查 / chart 缓存 / folders.json 片名快照兜底，绝不返回缺 guid 的
+    空壳让上层崩溃。兜底 brief 只用于本地解析与按需搜索绑定，不写回 titles.json。
+    """
+    b = store.get_title_by_guid(og)
+    if b and b.get("guid"):
+        return b
+    fb = catalog.find_brief_by_guid(og) or chart_cache.get_guid(og) or {}
+    rec = _folders_state_load().get(str(og)) or {}
+    title = str(fb.get("title") or rec.get("title") or "")
+    if not title:
+        return b or {}
+    out = dict(fb) if isinstance(fb, dict) else {}
+    out["guid"] = og
+    out["title"] = title
+    out["year"] = str(fb.get("year") or rec.get("year") or "")
+    return out
+
+
+# 公开/lite 占位：完整版由私有块的真实现覆盖。指定线路上下文与盘搜错误表
+# 在公开路由（episode/list、play/info、relay）里被引用，定义必须留在公开区，
+# 否则剥离后运行期 NameError。lite 无小雅/盘搜源，二者恒空、stub 恒 None。
+_FIXED_LINE_CTX: dict[str, str] = {}
+_PANSOU_MAN_ERR: dict[str, str] = {}
+
+
+def _xiaoya_pick_episode(rows: list[dict], og: str, index: int,
+                         season: int | None = None):
+    return None
+
+
+def _xiaoya_cached_duration(target: dict) -> float:
+    """lite 占位：完整版私有块覆盖为读源探测缓存的真实片长。"""
+    return 0.0
 
 
 # 二级目录快源未命中后的全源兜底在途去重（guid）
 _FOLDER_FULL_FB: set[str] = set()
+# 在途任务句柄与去重集合分开：目录刷新可等待同一个Task，不能对set按下标。
+_FOLDER_FULL_TASKS: dict[str, asyncio.Task] = {}
+# 早返回后的后台续跑任务：同一 (guid, source_hash, bind_gen) 只允许一条，
+# 退出时 cancel + 有界等待（不许无声消失在 event loop 默认 handler 里）。
+_FOLDER_CONT_TASKS: set[asyncio.Task] = set()
+# 任务启动时的源版本；新增CMS后旧搜索不得冒充新版本的完成结果。
+_FOLDER_FULL_TASK_SOURCES: dict[str, str] = {}
+# 已完成全源线路补全的 guid：避免每次进入二级目录都重复扇出全源搜索。
+_FOLDER_FULL_DONE: set[str] = set()
+# DONE 但存在失败源（DONE-with-degraded）：墙停止 refreshing、展示已绑定线路，
+# 失败源按 _FOLDER_DEGRADED_RETRY 的指数退避增量重试，成功即并线。
+_FOLDER_DONE_DEGRADED: set[str] = set()
+# 只在 CMS 配置变化时失效旧目录；保存哈希，不保存密钥或完整配置。
+_FOLDER_SOURCE_HASH = ""
+# 每部影片最后完成补全时对应的源版本；重启后也需在首次打开时补一次。
+_FOLDER_SOURCE_SEEN: dict[str, str] = {}
+# 本代"搜回来但一条都匹配不上"（merge_reason 非 none 或 merge 后 0 行）：
+# 只用于响应头 no_match + partial=true，让客户端知道"空是搜不到，不是还在跑"。
+# 键 (guid, source_hash)；成功落行或换代即清。
+_FOLDER_NO_MATCH: dict[tuple[str, str], float] = {}
+# store 代际只在锁内提交；revision 全局单调，旧 source_hash 的迟到任务无法覆盖新代。
+_FOLDER_REVISION = 0
+_FOLDER_REVISION_LOCK = threading.Lock()
+# Degraded final generations have a bounded per-(guid, source_hash) retry delay.
+# The store keeps LKG; a 0.25s partial-cache TTL must not become a full-source loop.
+_FOLDER_DEGRADED_RETRY: dict[tuple[str, str], tuple[float, float]] = {}
+_FOLDER_RETRY_MAX_SECONDS = 60.0
+_FOLDER_RETRY_MAX_KEYS = 2048
+
+
+def _next_folder_revision() -> int:
+    global _FOLDER_REVISION
+    with _FOLDER_REVISION_LOCK:
+        _FOLDER_REVISION += 1
+        return _FOLDER_REVISION
+
+
+def _folder_commit_signature(guid: str, source_results: dict) -> tuple:
+    """本次提交的内容指纹：源 → (状态, 该源线路集合)。"""
+    rows = []
+    for source_id in sorted(source_results or {}):
+        entry = source_results[source_id] or {}
+        lines = entry.get("lines")
+        rows.append((str(source_id), tuple(sorted(lines or {}))))
+    return tuple(rows)
+
+
+def _folder_stored_signature(guid: str, source_results: dict) -> tuple:
+    """已落库的对应指纹；只对比本次出现的源，避免被墓碑/diabled 干扰。"""
+    title = store.get_title_by_guid(guid) or {}
+    lines = title.get("lines") or {}
+    rows = []
+    for source_id in sorted(source_results or {}):
+        owned = tuple(sorted(line for line in lines
+                             if _line_owner_for_signature(line) == source_id))
+        rows.append((str(source_id), owned))
+    return tuple(rows)
+
+
+def _line_owner_for_signature(line: str) -> str:
+    alias = _folder_source_alias()
+    return _folder_line_owner(line, alias) or str(line).split("::", 1)[0]
+
+
+def _folder_prepare_generation(guid: str, title: str, want_year: str,
+                               briefs: list[dict], *,
+                               sources: dict[str, dict],
+                               source_status: dict[str, str]) -> dict | None:
+    """把搜索快照规整成可提交的逐源结果；不取号、不写 store（纯函数）。
+
+    拆出来的目的：D5 要在**提交前**判断"这一代内容与已落库的一致吗"，而内容
+    指纹只能从这里拿；也因此"取号次数"能成为可断言契约。
+    """
+    if _folder_year_conflict(title, want_year, briefs):
+        _log.warning("folder binding ambiguous years guid=%s title=%s",
+                     guid, title)
+        return None
+    _merge_info: dict = {}
+    merged = _merge_folder_briefs(title, want_year, briefs, reason_out=_merge_info)
+    bound = dict(merged or {"title": title, "year": want_year, "lines": {}})
+    bound["guid"] = guid
+    if merged is not None:
+        _inherit_lib_identity(guid, bound)
+    if merged is None and _folder_line_count(briefs) > 0:
+        # P0（beta.8，B 形态：上游返回的全是无关片）：本次有候选线、但合并后 0 条。
+        # 不许提交空代（会把 accepted=True 写进库并让 revision 白涨），更不许置
+        # FULL_DONE/SOURCE_SEEN（用户下次进来就不再重试，看着像插件坏了）。
+        # 返回 None = 保留既有快照、本次不写库，由上层按"未匹配"标记 + 退避重试。
+        _log.info(
+            "folder drop guid=%s briefs_lines=%s merged_lines=0 owned_lines=0 "
+            "committed_lines=0 merge_reason=%s rank_hist=%s unowned_prefix=[] "
+            "known_ids=na alias_keys=na",
+            guid, _folder_line_count(briefs),
+            _merge_info.get("merge_reason"), _merge_info.get("rank_hist"))
+        return None
+    alias = _folder_source_alias()
+    enabled_ids = {str(s.get("id") or "") for s in config.enabled_sources()}
+    # known_ids 必须含**配置里的全部源 id**（含已禁用）：墓碑只在"正向解析出
+    # 一个真实源 id、且该源当前不在启用集合"时才允许注入。少了这一半，"真禁用
+    # 源"就永远清不掉（死线留墙）；把裸行名（m3u8/mgtv）也当 id 收进来则会走回
+    # 洗线（11-27 17:25 事故），所以配置集与"长得像 id"必须分开判。
+    try:
+        _all_ids = {str(s.get("id") or "") for s in config.all_sources()}
+    except Exception:  # noqa: BLE001 - 配置读取失败时退回启用集
+        _all_ids = set()
+    known_ids = enabled_ids | _all_ids | {str(k) for k in (sources or {})}
+    owned: dict[str, dict[str, list]] = {}
+    line_owner_of: dict[str, str] = {}
+    for line, episodes in (bound.get("lines") or {}).items():
+        owner = _folder_line_owner(line, alias, known_ids)
+        if not owner:
+            continue
+        prefix = str(line).split("::", 1)[0]
+        if prefix != owner:
+            line_owner_of[prefix] = owner
+        owned.setdefault(owner, {})[line] = episodes
+    # 归属映射的遍历源必须是"已有 ∪ 本次"：legacy 显示名前缀的老线路不在本次
+    # bound.lines 里。但"本轮行数"仍只看 bound —— 否则历史上存在的线会把
+    # 上游"报成功但零行"伪装成 success_rows，degraded_empty 永远归一化不出来。
+    for line in (store.get_title_by_guid(guid) or {}).get("lines") or {}:
+        owner = _folder_line_owner(line, alias, known_ids)
+        if not owner:
+            continue
+        prefix = str(line).split("::", 1)[0]
+        if prefix != owner:
+            line_owner_of[prefix] = owner
+    # 取证：归属解析失败的线名前缀（前 3）。没有这批样本，"归属丢线"只是一句话；
+    # 有了它才分得清是别名表缺项还是 known_ids 少了本批源。
+    _unowned: dict[str, int] = {}
+    for line in (bound.get("lines") or {}):
+        if _folder_line_owner(line, alias, known_ids):
+            continue
+        _prefix = str(line).split("::", 1)[0][:40]
+        _unowned[_prefix] = _unowned.get(_prefix, 0) + 1
+    _unowned_top = sorted(_unowned.items(), key=lambda kv: (-kv[1], kv[0]))[:3]
+    _drop_info = {
+        "briefs_lines": _folder_line_count(briefs),
+        "merged_lines": len(((merged or {}).get("lines")) or {}),
+        "merge_reason": _merge_info.get("merge_reason", "none"),
+        "rank_hist": _merge_info.get("rank_hist") or {},
+        "rank_ge99": _merge_info.get("rank_ge99", 0),
+        "unowned_prefix": _unowned_top,
+        "known_ids": len(known_ids),
+        "alias_keys": len(alias),
+    }
+    source_results: dict[str, dict] = {}
+    status_map = source_status or {}
+    for source_id, source in (sources or {}).items():
+        # folder 不绑定 T4 搜索卡，也不能把手动加载的 T4 详情误判为空并删除。
+        if source.get("kind") == "t4":
+            continue
+        status = status_map.get(source_id)
+        if status not in storemod.FOLDER_STATUS_VALUES:
+            continue  # provisional 阶段 pending 源既不成功也不失败。
+        lines = owned.get(source_id) or {}
+        if status == storemod.STATUS_SUCCESS_ROWS and not lines:
+            # 契约（提交层唯一归一化点之一，另一处在 store.merge_source_results）：
+            # 上游"报成功但零行"不是"查到 0 条"，必须落成 degraded_empty —— 保
+            # last-known-good、任何 phase 都不清线；若落成 success_empty，complete
+            # 轮的"可清"规则会把已有线路再删一遍，等于同一 bug 换入口复发。
+            status = storemod.STATUS_DEGRADED_EMPTY
+        result: dict = {"status": status}
+        # P0（beta.8）：软超时把慢源改写成 timeout 后，若这里只信 status，快照里
+        # 已经抓到的行会在本步被整批丢掉 —— 落库 0 行却 accepted=True 并置
+        # FULL_DONE，用户首次进入是空墙且不再自动重试。终态且手里有行的源一律
+        # 带行、状态原样保留；行只来自本代快照 `owned[sid]`，绝不回落 store 的
+        # LKG（否则 302 场景下会拿上一代已失效的 k 去播，403 比空墙更差）。
+        if lines and (status == storemod.STATUS_SUCCESS_ROWS
+                      or status in (storemod.STATUS_TIMEOUT,
+                                    storemod.STATUS_DEGRADED_EMPTY,
+                                    storemod.STATUS_ERROR)):
+            result["lines"] = lines
+        source_results[source_id] = result
+    # A new store generation starts from the previous LKG lines.  Sources which
+    # disappeared from the enabled set therefore need an explicit tombstone;
+    # merely omitting them from search progress would leave deleted/disabled CMS
+    # cards alive forever.  Ownership comes from the line key (provider id by
+    # construction) plus the display-name alias table for legacy builtin cards.
+    # P0（2026-11-27 17:25 洗线事故根因）：墓碑只在"本次快照真的产出过线路"时注入。
+    # 空壳快照（producer 只塞了卡、每条 lines 都为空、源还没 settled）无法区分
+    # "源确实消失"与"源还没报"，此时注入 disabled 会让 store 的 disabled 分支
+    # 直接删掉用户已缓存的线路（before=2 after=0 removed=['m3u8','mgtv']）。
+    # 同一代际后续的 complete 快照还会重新求值，故跳过不丢墓碑。
+    snapshot_lines = sum(len(v or {}) for v in owned.values())
+    _drop_info["owned_lines"] = snapshot_lines
+    _terminal = {storemod.STATUS_SUCCESS_ROWS, storemod.STATUS_SUCCESS_EMPTY,
+                 storemod.STATUS_DEGRADED_EMPTY, storemod.STATUS_ERROR,
+                 storemod.STATUS_TIMEOUT, storemod.STATUS_DISABLED}
+    _settled = bool(status_map) and all(
+        status_map.get(sid) in _terminal for sid in (sources or {}))
+    previous = store.get_title_by_guid(guid) or {}
+    # 允许注入的三种情形：快照有线（正常）；全源 settled（收口）；**配置里已经
+    # 一个启用源都没有**（全删/全禁用）—— 否则最后一句源被删时死线永远清不掉。
+    # 反例（DP 2026-11-27 20:33 实测）：`sources={}` 但配置里仍有启用源时，
+    # 空快照**没有**任何源报过 disabled，此时若允许注入，complete 轮会把别人的
+    # 线路当死线删掉（`before=2 after=0`）——这是比"清不掉死线"更坏的错。
+    # 终版条件（架构九格真值表，四人签字）：只有"配置里一个启用源都没有、且确实
+    # 配过源"时才把空快照当权威空；`_all_ids` 也为空（配置全清）时无法区分
+    # "源被删"与"还没配过"，不注入。C1a/C3 设计格（sources 非空但全禁用）同属
+    # 当代清线，故不在此处再要求 `not sources`。
+    if snapshot_lines > 0 or _settled or (not enabled_ids and bool(_all_ids)):
+        for line in previous.get("lines") or {}:
+            prefix = str(line).split("::", 1)[0]
+            owner = _folder_line_owner(line, alias, known_ids)
+            alias_hit = prefix in alias
+            # 「解析不出 owner」不等于「owner 被禁用」：裸行名（如 m3u8/mgtv）虽然
+            # 长得像 id，但它只是历史线路键，不是任何配置源。只有**正向解析**
+            # （命中别名表，或 owner 确实是本代已知源 id）才允许注入墓碑删线；
+            # 解析不到的一律保留——宁可墙上多留一条旧线，不可删用户已有的线。
+            known_hit = bool(owner) and owner in known_ids
+            enabled_hit = bool(owner) and owner in enabled_ids
+            # 正向解析 = 行名自带 `source::` 前缀（归属由构造保证）、或 owner 命中
+            # 别名表/本代已知源 id。裸行名（`m3u8`/`mgtv`，生产事故形状）没有前缀，
+            # 形状判据也认它，所以这里必须**不认形状**：认了就等于没修。
+            prefixed = "::" in str(line)
+            positively_resolved = bool(prefixed or alias_hit or known_hit)
+            # 无头源（小雅/盘搜）的手动线永远不当墓碑处理：它们由用户手挂，
+            # 没有"配置里被禁用"这个状态可言。
+            manual_owner = owner in {"builtin-xiaoya", "builtin-pansou",
+                                     "xiaoya", "pansou"}
+            # 日志的 inject 必须是**最终动作**，不能是中间判据：早先这一列打了
+            # `positively_resolved`，于是"已启用、保留"的红果线也显示 inject=True，
+            # 让人误判成"注入了却没删"。
+            inject = bool(positively_resolved and not enabled_hit
+                          and owner not in source_results and not manual_owner)
+            _log.info(
+                "folder tombstone check line=%s owner=%r prefixed=%s alias_hit=%s "
+                "known_ids_hit=%s enabled_ids_hit=%s inject=%s",
+                line, owner, prefixed, alias_hit, known_hit, enabled_hit, inject)
+            if not inject:
+                continue
+            source_results[owner] = {"status": storemod.STATUS_DISABLED}
+            _log.info("folder tombstone source=%s line=%s owner=%s enabled=%s",
+                      owner, line, owner, enabled_hit)
+        _tombstone_skipped = False
+    else:
+        _tombstone_skipped = True
+        # P0-44：skip 的两种成因必须可分辨——`no_configured_sources` 表示配置里
+        # 一个启用源都没有、且确实配过源（权威空，只是当前无可清目标）；
+        # `empty_snapshot` 表示生产者还没报（不能当权威空，故不注入）。
+        _skip_reason = ("no_configured_sources"
+                        if not enabled_ids else "empty_snapshot")
+        _log.info("folder tombstone skip reason=%s guid=%s rows=%s",
+                  _skip_reason, guid, len(list(briefs or [])))
+    if not source_results and merged is None:
+        # skip 分支仍要交一个"空载荷"给提交层：墓碑扫描被跳过 ≠ 本次刷新无效。
+        # 交 None 会让 `_commit_folder_generation` 直接返回 None（上一代线路虽保住，
+        # 但"刷新被吞"与"提交成功但无变更"在日志/状态上不可分辨，且既有成对用例
+        # 依赖本次调用返回已提交快照）。空载荷不含任何注入，store 侧不删线。
+        if not _tombstone_skipped or _skip_reason != "no_configured_sources":
+            return None
+    metadata = bound if merged is not None or store.get_title_by_guid(guid) else None
+    return {"merged": merged, "bound": bound, "metadata": metadata,
+            "source_results": source_results, "line_owner_of": line_owner_of,
+            "known_ids": known_ids, "drop_info": _drop_info}
+
+
+def _folder_next_revision(guid: str, phase: str, prepared: dict) -> int:
+    """D5：complete 且内容与已提交的 complete 完全一致时复用当前号，不取号。
+
+    provisional 一律取新号 —— 复用会撞 store 的 generation_complete 拒绝，那
+    是把"修刷新"换成"丢首屏"，属新回归。
+    """
+    if phase == "complete":
+        try:
+            prev_phase, prev_rev = store.folder_phase_revision(guid)
+        except (TypeError, ValueError) as exc:  # 形状异常的回退：绝不因此丢首屏
+            _log.warning("folder phase revision unavailable guid=%s err=%r", guid, exc)
+            return _next_folder_revision()
+        if (prev_phase == "complete"
+                and _folder_commit_signature(guid, prepared["source_results"])
+                == _folder_stored_signature(guid, prepared["source_results"])):
+            return int(prev_rev)
+    return _next_folder_revision()
+
+
+def _commit_folder_generation(guid: str, title: str, want_year: str,
+                              briefs: list[dict], *,
+                              sources: dict[str, dict],
+                              source_status: dict[str, str],
+                              source_hash: str, phase: str, revision: int,
+                              reason: str,
+                              prepared: dict | None = None,
+                              ctx: str = "") -> dict | None:
+    """把搜索快照转换为逐源结果，唯一写入口是 store 的锁内原子合并。
+
+    ``sources``/``source_status`` 由 producer 直接交给提交层，不再从展示层快照
+    （``SearchResult``）里找 ``sources`` 键：展示对象没有这个键时，所有源都会被
+    当成"没有 rows"，提交层只剩墓碑，``accepted``/``FULL_DONE`` 永远不成立。
+    """
+    status_map = source_status or {}
+    if prepared is None:
+        prepared = _folder_prepare_generation(
+            guid, title, want_year, briefs,
+            sources=sources, source_status=status_map)
+    if prepared is None:
+        return None
+    merged = prepared["merged"]
+    bound = prepared["bound"]
+    metadata = prepared["metadata"]
+    source_results = prepared["source_results"]
+    line_owner_of = prepared["line_owner_of"]
+    alias = _folder_source_alias()
+    known_ids = prepared.get("known_ids") or set()
+    # ctx 走 store 实例属性（不改 merge 的公开签名，避免打红既有 spy 用例）：
+    # 日志里能看出这条 merge 是哪条路径、哪一代提交的。
+    try:
+        store._folder_log_ctx = ctx or ""  # noqa: SLF001 - 同包调试钩子
+    except Exception:  # noqa: BLE001 - 日志上下文绝不能影响提交
+        pass
+    committed = store.merge_source_results(
+        guid, source_hash, phase, revision, metadata, source_results,
+        reason=reason, line_owner_of=line_owner_of)
+    if committed is not None and not committed.get("accepted"):
+        # 结构化拒绝证据：一次就能区分"brief 没进来"/"brief 的 lines 为空"/
+        # "线数下降保护"/"代际过期"。只读 store 快照，不改任何状态。
+        try:
+            rows = []
+            for brief in list(briefs)[:12]:
+                keys = [str(k) for k in (brief.get("lines") or {})][:4]
+                rows.append({
+                    "owner": (_folder_line_owner(keys[0], alias, known_ids)
+                              if keys else ""),
+                    "title": str(brief.get("title") or "")[:40],
+                    "rank": _folder_title_rank(title, want_year, brief),
+                    "lines": len(brief.get("lines") or {}),
+                    "keys": keys,
+                })
+            store_lines = []
+            for line in list((store.get_title_by_guid(guid) or {}).get("lines") or {})[:8]:
+                store_lines.append({"line": line,
+                                    "owner": _folder_line_owner(line, alias, known_ids)})
+            _log.info(
+                "folder commit rejected guid=%s title=%s phase=%s revision=%s "
+                "reason=%s before=%s after=%s briefs=%d brief_rows=%s store_lines=%s",
+                guid, title[:40], phase, revision, committed.get("reason"),
+                committed.get("before"), committed.get("after"), len(briefs),
+                json.dumps(rows, ensure_ascii=False),
+                json.dumps(store_lines, ensure_ascii=False))
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("folder reject dump failed guid=%s err=%r", guid, exc)
+    return committed
+
+
+def _folder_sources_changed() -> bool:
+    """源新增/启用/更新后，旧的部分缓存与完成标记不得阻止目录补全。"""
+    global _FOLDER_SOURCE_HASH, _AGG_SOURCE_EPOCH
+    try:
+        rows = [tuple(str(s.get(k) or "") for k in
+                      ("id", "api", "type", "kind", "catvod", "detail"))
+                for s in config.enabled_sources()]
+        signature = hashlib.sha256(json.dumps(
+            sorted(rows), ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+    except Exception:  # noqa: BLE001
+        return False
+    if signature == _FOLDER_SOURCE_HASH:
+        return False
+    _FOLDER_SOURCE_HASH = signature
+    _FOLDER_FULL_DONE.clear()
+    _FOLDER_DONE_DEGRADED.clear()
+    _FOLDER_SOURCE_SEEN.clear()
+    _FOLDER_DEGRADED_RETRY.clear()
+    _FOLDER_EARLY_SRC.clear()   # 代际变了，上一代的"已提交来源"不得挡住新代抢跑
+    _AGG_SOURCE_EPOCH += 1
+    _AGG_CACHE.clear()
+    # 旧在途Future留给原等待者，但新搜索不得复用；旧任务也不得pop新Future。
+    _AGG_INFLIGHT.clear()
+    return True
 
 
 def _inherit_lib_identity(guid: str, bound: dict) -> None:
@@ -698,91 +1475,684 @@ def _inherit_lib_identity(guid: str, bound: dict) -> None:
         pass
 
 
-def _schedule_folder_full_fallback(guid: str, title: str, want_year: str) -> None:
-    """快源未命中时后台跑一次全源搜索并挂到该 guid，不阻塞当前请求。"""
-    if guid in _FOLDER_FULL_FB or store.get_title_by_guid(guid):
-        return
+async def _aggregate_folder_briefs(title: str, maxn: int | None, **kwargs):
+    """目录卡名带平台噪声时先用剥离名搜索，无命中再回退原名一次。
+
+    库里的卡名常是「一道划痕，满城风雨 ·全51集」，而资源站里是干净片名；直接拿
+    卡名当 query 会全源 miss。剥离只在帮上忙时生效：剥离名 0 条时仍按原名再搜一次。
+    """
+    raw = str(title or "").strip()
+    cleaned = (_folder_strip_noise_suffix(_folder_strip_noise_prefix(raw) or raw)
+               or raw).strip()
+    soft = kwargs.get("soft_timeout")
+    if soft and cleaned and cleaned != raw:
+        # 两次尝试共享同一预算：各花一份 soft_timeout 会把 1.5s 抬成 3s+，
+        # 冷启首帧就必然越过 2.0s 前台窗（实测 4019ms 的成因之一）。
+        deadline = _clock.monotonic() + max(0.05, float(soft))
+        first = dict(kwargs)
+        first["soft_timeout"] = max(0.05, float(soft) * 0.6)
+        result = await _aggregate_briefs(cleaned, maxn, **first)
+        if len(result):
+            return result
+        left = deadline - _clock.monotonic()
+        if left <= 0.05:
+            return result
+        kwargs = dict(kwargs)
+        kwargs["soft_timeout"] = left
+    elif cleaned and cleaned != raw:
+        result = await _aggregate_briefs(cleaned, maxn, **kwargs)
+        if len(result):
+            return result
+    return await _aggregate_briefs(raw, maxn, **kwargs)
+
+
+def _schedule_folder_full_fallback(guid: str, title: str,
+                                   want_year: str, *, force: bool = False) -> asyncio.Task | None:
+    """Join the sole search producer and atomically commit its final generation.
+
+    A foreground timeout never cancels this task.  It may commit a provisional
+    snapshot, but only a complete, non-degraded final generation marks the guid done.
+    """
+    _folder_sources_changed()
+    source_hash = _FOLDER_SOURCE_HASH
+    if force:
+        _FOLDER_FULL_DONE.discard(guid)
+        _FOLDER_DONE_DEGRADED.discard(guid)
+    # 普通 DONE 不再扇出；DONE-with-degraded 仍允许在退避窗口之后重试失败源。
+    if guid in _FOLDER_FULL_DONE and guid not in _FOLDER_DONE_DEGRADED:
+        return None
+    if guid in _FOLDER_FULL_FB:
+        task = _FOLDER_FULL_TASKS.get(guid)
+        if task is not None and _FOLDER_FULL_TASK_SOURCES.get(guid) == source_hash:
+            return task
+    retry_key = (guid, source_hash)
+    retry_at, retry_delay = _FOLDER_DEGRADED_RETRY.get(retry_key, (0.0, 0.0))
+    if retry_at > _clock.monotonic():
+        return None  # 退避窗口内绝不重新全源扇出。
+    _FOLDER_DEGRADED_RETRY.pop(retry_key, None)
+    if force:
+        for _k in [k for k in _FOLDER_EARLY_SRC if k[0] == guid]:
+            _FOLDER_EARLY_SRC.pop(_k, None)
+    # 退避重试沿用 refresh：只重建这一代 producer，让失败源真正再取一次，
+    # 而 store 的逐源合并会把成功源的新线路增量并入（revision 单调）。
+    retry_refresh = force or guid in _FOLDER_DONE_DEGRADED
     _FOLDER_FULL_FB.add(guid)
 
     async def _job():
         try:
-            briefs = await asyncio.wait_for(
-                _aggregate_briefs(title, _CHART_BIND_MAXN), timeout=25)
-            pick = _pick_folder_brief(title, want_year, briefs)
-            if pick is not None:
-                bound = dict(pick)
-                bound["guid"] = guid
-                _inherit_lib_identity(guid, bound)
-                store.remember_merged([bound])
-        except Exception:
-            pass
+            bind_gen = int(_FOLDER_BIND_GEN.get(guid, 0)) + 1
+            _FOLDER_BIND_GEN[guid] = bind_gen
+            early_key = (guid, source_hash, bind_gen)
+            _log.info("folder bind path=full guid=%s force=%s title_src=given", guid, bool(force))
+            progress: dict = {}
+            _wall_t0 = _clock.monotonic()
+            # W2e：墙给聚合一个 3.5s（不超过墙硬顶）的软窗口，到点先提交已到源，
+            # 未返回的源标 timeout 走 degraded 退避、晚到按增量并线。
+            _wall_soft = min(3.5, max(0.5, float(_FOLDER_WALL_HARD_WAIT)
+                                     - (_clock.monotonic() - _wall_t0)))
+            agg = asyncio.create_task(_aggregate_folder_briefs(
+                title, _CHART_BIND_MAXN, include_t4=False,
+                wait_complete=True, refresh=retry_refresh,
+                progress_out=progress, soft_timeout=_wall_soft))
+            early = False
+            early_lines = 0
+            early_ms = 0
+            _early_rows_n = 0
+            _early_lines_n = 0
+            # 冷启时片名在库里、线路还没落库，前台只 join 这条全源任务；不在这里
+            # 抢跑就必然等到预算到点（实测 bind_ms=1601~1603 的成因）。抢跑只发
+            # provisional；同代际完整落库后清账，避免第二次冷开被旧账挡住。
+            # 抢跑计时走产品自己的 `_clock`，不读 `_clock.monotonic()`：后者就是 stdlib
+            # 模块属性，测试一冻全局时钟，asyncio 的 sleep/wait_for 也一起冻死。
+            # 轮数是兜底：万一有人把 `_clock` 也冻住，最多退化到点兜底，不死循环。
+            early_deadline = _clock.monotonic() + min(float(_FOLDER_EARLY_WAIT),
+                                                      float(_FOLDER_BIND_WAIT))
+            rounds = 0
+            while not agg.done():
+                if rounds >= int(_FOLDER_EARLY_MAX_ROUNDS):
+                    break
+                rounds += 1
+                if _clock.monotonic() >= early_deadline:
+                    break
+                if early_key in _FOLDER_EARLY_SRC:
+                    # 用 `in` 不用真值判断：值可能是 0/空结构，真值判断会让
+                    # 双提交守卫失效（架构 2026-11-27 点名的同构隐患）。
+                    break  # 快屏路径已提交过这一代，绝不双提交
+                _snap = _folder_early_rows(title, progress)
+                # 抢跑谓词只看 lines：墙上一行 = 一条线（_vod_line_folder 按线路投影）。
+                if _folder_line_count(_snap) >= int(_FOLDER_EARLY_RESULTS):
+                    snap_lines = _folder_line_count(_snap)
+                    prepared_e = _folder_prepare_generation(
+                        guid, title, want_year, list(_snap),
+                        sources=progress.get("sources") or {},
+                        source_status=progress.get("source_status") or {})
+                    if prepared_e is not None:
+                        committed_e = _commit_folder_generation(
+                            guid, title, want_year, list(_snap),
+                            sources=progress.get("sources") or {},
+                            source_status=progress.get("source_status") or {},
+                            source_hash=source_hash, phase="provisional",
+                            revision=_folder_next_revision(
+                                guid, "provisional", prepared_e),
+                            reason="folder-progress", prepared=prepared_e)
+                        if committed_e is not None and committed_e.get("accepted"):
+                            _FOLDER_EARLY_SRC[early_key] = {
+                                "early_ms": max(
+                                    0, int((_clock.monotonic() - _wall_t0) * 1000)),
+                                "gen": int(_FOLDER_BIND_GEN.get(guid, 0)),
+                            }
+                            early = True
+                            early_lines = snap_lines
+                            # 让等墙的路由用"已提交快照"立刻组响应：不提前把
+                            # bind future 兑现，用户仍会等到预算到点，日志再好看
+                            # 也没意义（架构 15:50 的 dt 判据）。
+                            _fast = _FOLDER_BIND_FUT.get(guid)
+                            _fsnap = (committed_e or {}).get("brief") or {}
+                            _early_rows_n = len(_snap)
+                            _early_lines_n = len((_fsnap or {}).get("lines") or {})
+                            # 片名落盘必须在起后台续跑之前：否则续跑先 complete、
+                            # 前台再写 provisional 的条目就倒序了（架构 15:50）。
+                            # 但只在"真落了行"时写：merge 可能把抢跑快照全刷掉而
+                            # ``accepted`` 仍为真，无条件写会把 0 行卡写回 folders.json。
+                            if _early_lines_n > 0:
+                                _folder_remember_title(
+                                    guid, title, want_year,
+                                    src="commit", lines=_early_lines_n)
+                            if _fast is not None and not _fast.done() and _fsnap:
+                                _fast.set_result(_fsnap)
+                            # 早提交口径：bind_ms 必须在"提交那一刻"取，不能等整段
+                            # try 末尾才取点——否则 early=1 的行永远 ≈预算，判据
+                            # 「early=1 且 bind_ms≤1400」在生产上不可达。
+                            early_ms = int((_clock.monotonic() - _wall_t0) * 1000)
+                        break
+                if rounds <= _FOLDER_EARLY_SPIN:
+                    await asyncio.sleep(0)
+                else:
+                    await asyncio.sleep(0.05)
+            # 抢跑结束后只能再花"剩余预算"，绝不能无条件 await 全源任务：
+            # 聚合永不返回时前台墙会一直 refreshing（预算外没有第二次提交点）。
+            async def _finish(wait_budget: bool, log_wall: bool) -> None:
+                """收口一次冷开：等聚合到它该到的点，然后提交。
+
+                早返回时本函数跑在后台续跑任务里（wait_budget=False、log_wall=False）：
+                用户已经拿到墙，这里只补 complete，绝不再发第二条 provisional。
+                """
+                # 闭包里给 early_lines 赋值会把它变成 _finish 的局部名，
+                # 只有 accepted 分支赋值时日志行会 UnboundLocalError；这里先取一份。
+                # 这里取的是**提交结果**行数（= len(committed.brief.lines)），
+                # 不是抢跑快照 early_lines；beta.7 上曾是快照口径，beta.8 起统一。
+                _lines_at_commit = _early_lines_n
+                got = None
+                try:
+                    if wait_budget:
+                        # 预算按"墙的分档窗口"算，不按 `_clock` 差值算：抢跑循环
+                        # 每读一次时钟就前进（夹具 FakeClock 步长 0.5s），用差值
+                        # 扣预算会把它扣成 ≤0 ⇒ 聚合恰好在跑也拿不到结果 ⇒
+                        # 每轮 0 行 skip、墙永远 refreshing（收敛用例 A/B 打红）。
+                        # `_wall_tiered_wait` 内部只按实际等掉的切片计时。
+                        def _read_lines() -> int:
+                            return _folder_line_count(
+                                _folder_early_rows(title, progress))
+                        remaining = (float(_FOLDER_BIND_WAIT)
+                                     - (_clock.monotonic() - _wall_t0))
+                        if remaining > _FOLDER_REMAINING_EPS:
+                            # 计数只在 route 侧记（DP/QA 11:59）：一次用户请求
+                            # 若 route 与 job 各 bump 一次，2 条卡的 used 会走
+                            # 2,4（"连续 3 次"变成 1.5 次）。job 只负责等和打
+                            # 日志（caller=job），不消耗额度。
+                            await _wall_tiered_wait(
+                                agg, _wall_t0, _read_lines,
+                                entered=_read_lines(), parent=guid,
+                                gen=int(_FOLDER_BIND_GEN.get(guid, 0)),
+                                caller="job", count=False)
+                        else:
+                            # 预算已被抢跑窗口耗光：绝不再 wait_for（预算只花一次），
+                            # 但必须让"已经就绪"的聚合把结果落地——夹具里 producer
+                            # 立刻返回，少这一次 yield 就会 0 行 skip、六轮全
+                            # refreshing（收敛 A/B 实测红）。
+                            await asyncio.sleep(0)
+                        try:
+                            got = agg.result() if agg.done() else None
+                        except Exception:  # noqa: BLE001
+                            got = None
+                    else:
+                        got = await asyncio.shield(agg)
+                except asyncio.TimeoutError:
+                    got = None
+                if got is None:
+                    briefs = _folder_early_rows(title, progress) or []
+                    briefs_final = False
+                    briefs_complete = False
+                    failed_sources = {}
+                else:
+                    briefs = got
+                    briefs_final = bool(got.get("final"))
+                    briefs_complete = bool(got.get("complete"))
+                    failed_sources = dict(got.get("failed_sources") or {})
+                # 门槛（言/架构 17:48-17:50 裁定）：complete 只在**全源 settled**
+                # 时允许出现。还有 pending/未知/未 settled 的 timeout 时，0 行提交
+                # 就是 P0 同形伤害（用户已缓存线路被洗掉），一律降成 provisional，
+                # 再由 A 的 skip_no_lines 挡掉 0 行提交。
+                # 以返回快照为唯一事实源：软超时那条路径把 pending 写成了
+                # STATUS_TIMEOUT，共享 dict 里它们仍是非终态；读共享那份会让
+                # _settled_all=False ⇒ phase 永远 provisional（响应头继续
+                # refreshing）。共享 dict 本体一字节不动。
+                # 并集，不是替换：快照把"视图内的软超时源"写成终态（这是要的），
+                # 但视图外的源（include_t4=False 时未到的 T4）只在共享 dict 里且
+                # 仍 pending —— 必须保留，否则 _settled_all 被视图收窄成 True，
+                # skip_no_lines 那道 P0 闸会放行 0 行 complete 提交（洗线）。
+                _st = dict(progress.get("source_status") or {})
+                if got is not None:
+                    _st.update(got.get("source_status") or {})
+                # 两值：并集是唯一路径（got 为 None 时才只能读共享）。
+                _status_src = "merge" if got is not None else "shared"
+                _terminal = {storemod.STATUS_SUCCESS_ROWS,
+                             storemod.STATUS_SUCCESS_EMPTY,
+                             storemod.STATUS_DEGRADED_EMPTY,
+                             storemod.STATUS_ERROR, storemod.STATUS_TIMEOUT,
+                             storemod.STATUS_DISABLED}
+                _settled_all = bool(_st) and all(
+                    str(v) in _terminal for v in _st.values())
+                # 把"两种 provisional"分开报：视图外还有源在跑（T4/main.m3u8）
+                # 与视图内仍有非终态是两件事，报告里不许靠猜。`soft_timeout`
+                # 不能放进 blocked_by：timeout 在 _st 里是终态，_settled_all 恰
+                # 恰为真，那个枚举值永远不可达（死令牌），且会抢在
+                # view_out_pending 前面误标。软超时改为独立令牌 soft_marked。
+                _snap_st = (dict(got.get("source_status") or {})
+                            if got is not None else {})
+                _view_out_pending = any(
+                    str(v) not in _terminal
+                    for k, v in _st.items() if k not in _snap_st)
+                # 来源必须是"我们走了软超时截断"，不是"有源 timeout"：
+                # 源自己超时（producer finally）也会是 timeout，扫 _snap_st 会误报。
+                # 全文件只有 _soft_timeout_snapshot 写这个字面量。
+                _soft_marked = int(any(
+                    str(v) == "soft_timeout"
+                    for v in failed_sources.values()))
+                if _soft_marked:
+                    # 只观测、不计数：计数唯一落点是 route 的 `_wall_tiered_wait`
+                    # 出口（job 侧 count=False）。这里再 bump 会让同一请求 +2。
+                    _log.info("wall_soft_timeout used=%s max=%s guid=%s",
+                              _wall_soft_used(guid),
+                              int(_FOLDER_WALL_SOFT_MAX), guid)
+                elif (briefs_final and _settled_all
+                      and _folder_line_count(briefs)
+                      >= int(_FOLDER_WALL_FULL_LINES)):
+                    # 清零只认"真拿到 4 条"（言 10:59 定稿）：聚合跑完但只有 2 条
+                    # 不算达标——否则 2 条卡的循环是"等3.5→等3.5→恰好accepted清零→
+                    # 第4次又等"，乙对用户抱怨的那张卡一步都不前进。
+                    _wall_soft_reset(guid, "final_ok4")
+                _blocked_by = ("none" if _settled_all
+                               else ("view_out_pending" if _view_out_pending
+                                     else "view_in_pending"))
+                _real_lines = _folder_line_count(briefs)
+                _log.info("folder full refresh status_src=%s guid=%s "
+                          "phase=%s settled=%s blocked_by=%s soft_marked=%s "
+                          "real=%s",
+                          _status_src, guid,
+                          "complete" if _settled_all else "provisional",
+                          _settled_all, _blocked_by, _soft_marked, _real_lines)
+                if briefs_final and not _settled_all:
+                    _log.info("folder full refresh downgrade reason=unsettled "
+                              "guid=%s status=%s", guid, _st)
+                phase = "complete" if (briefs_final and _settled_all) else "provisional"
+                reason = "folder-full" if not force else "folder-manual-refresh"
+
+                # P0（2026-11-27 17:25 洗线事故）：到点拿到的快照可能只有"卡壳"、
+                # 一条线都没有（producer 已塞 brief 但每卡 lines 为空）。这种快照
+                # 一旦已 accepted 的 provisional 落库，folder merge 会把用户已缓存
+                # 的线路合并成 0 条（before=2 after=0 removed=['m3u8','mgtv']）。
+                # 契约：lines=0 一律不提交，保持 pending、保留旧快照。
+                # 只对"到点/超时拿到的部分快照"生效（got is None ⇒ 还没到终态）：
+                # 真正 final 的 0 行是合法终态（全源都空），要照旧落库让墙收口，
+                # 否则墙会永远 refreshing（convergence 五格契约）。
+                briefs_lines = _real_lines
+                # 零行提交只允许**全源 settled 的终态**（上游确实都空了，收口用）。
+                # 超时空壳（got is None）与"没 settled 就 0 行"都是 P0 同形伤害：
+                # 保留旧快照永远比清空用户缓存安全。
+                skip_no_lines = bool(briefs_lines <= 0 and (got is None or not _settled_all))
+                if skip_no_lines:
+                    _log.info("folder full refresh skip reason=no_lines guid=%s "
+                              "reason_tag=%s rows=%s", guid, reason, len(briefs))
+                    prepared = None
+                else:
+                    prepared = _folder_prepare_generation(
+                        guid, title, want_year, list(briefs),
+                        sources=progress.get("sources") or {},
+                        source_status=_st)
+
+                def _commit(rev: int) -> dict | None:
+                    return _commit_folder_generation(
+                        guid, title, want_year, list(briefs),
+                        sources=progress.get("sources") or {},
+                        source_status=_st,
+                        source_hash=source_hash, phase=phase, revision=rev,
+                        reason=reason, prepared=prepared,
+                        ctx="path=full commit=_job bind_gen=%s"
+                            % _FOLDER_BIND_GEN.get(guid, 0))
+
+                # revision 必须在提交前一刻分配：全源聚合要等 2–30s，若在 await 前
+                # 取号，search-persist 的逐次合并会先把 _FOLDER_REVISION 推高，提交时
+                # 必然被判 stale_revision 拒绝，accepted 恒 False → FULL_DONE 永不置位
+                # （墙永久 refreshing）。D5：内容没变的 complete 复用现号（不取号），
+                # 只有内容变化或 provisional 才取新号；stale 时用新号重提一次。
+                if early and not briefs_final:
+                    # 早返回之后只许 complete：全源还没到终态就什么都不提交，
+                    # 已有 provisional 已落库，墙照样可播。
+                    committed = None
+                elif skip_no_lines:
+                    # 同上：到点拿到的空壳绝不提交（连 provisional 都不发）。
+                    committed = None
+                elif prepared is None:
+                    committed = None
+                else:
+                    committed = _commit(_folder_next_revision(guid, phase, prepared))
+                    if (committed is not None and not committed.get("accepted")
+                            and committed.get("reason") == "stale_revision"):
+                        committed = _commit(_next_folder_revision())
+                revision = int((committed or {}).get("revision")
+                               or _FOLDER_REVISION)
+                failures = failed_sources
+                # 本代真正落库的行数：全源路径与早提交路径的唯一分母。
+                _lines_committed = len(
+                    ((committed or {}).get("brief") or {}).get("lines") or {})
+                same_generation = source_hash == _FOLDER_SOURCE_HASH
+                accepted = bool(committed is not None and committed.get("accepted"))
+                if same_generation:
+                    # W2 冷却：下一次进入若仍不足 4 条，按这次结果决定是否再聚合。
+                    _FOLDER_FORCE_TS[guid] = (
+                        source_hash, _clock.monotonic(),
+                        float(_FOLDER_WALL_FORCE_TTL_OK)
+                        if (accepted
+                            and _lines_committed >= int(_FOLDER_WALL_FULL_LINES))
+                        else float(_FOLDER_WALL_FORCE_TTL_ZERO))
+                if accepted and not early:
+                    # `lines_at_commit` 的语义是"提交进库的行数"（受钉测试
+                    # `test_folder_wall_latency_qa.py` 按此断），不能再拿快照行数
+                    # 顶替 —— 那正是 65 vs 0 两个数互相打脸的根源（beta.8 P0）。
+                    _lines_at_commit = _lines_committed
+                _drop = dict((prepared or {}).get("drop_info") or {})
+                _drop["committed_lines"] = _lines_committed
+                if int(_drop.get("briefs_lines") or 0) > 0 \
+                        and int(_drop.get("committed_lines") or 0) == 0:
+                    # 抓到候选线却没有一条落库：把四道门（合并/归属/状态/提交）
+                    # 的计数与成因一次打全，禁止再用两个不同分母互相充当证据。
+                    _log.info(
+                        "folder drop guid=%s briefs_lines=%s merged_lines=%s "
+                        "owned_lines=%s committed_lines=%s merge_reason=%s "
+                        "rank_hist=%s unowned_prefix=%s known_ids=%s alias_keys=%s",
+                        guid, _drop.get("briefs_lines"), _drop.get("merged_lines"),
+                        _drop.get("owned_lines"), _drop.get("committed_lines"),
+                        _drop.get("merge_reason"), _drop.get("rank_hist"),
+                        _drop.get("unowned_prefix"), _drop.get("known_ids"),
+                        _drop.get("alias_keys"))
+                    _FOLDER_NO_MATCH[(str(guid), str(source_hash))] = _clock.monotonic()
+                if accepted and _lines_committed > 0:
+                    # 片名快照只跟"真的把线路写进库"的那次提交同批落盘（beta.8 修正）：
+                    # 判据用 `_lines_committed`（本代落库行数），不是 `_folder_line_count(briefs)`
+                    # —— 后者是 raw 快照，`merged=0` 的卡会因此写出"有卡无 lines"的
+                    # folders.json，与 `test_folder_wall_latency_qa.py:1008` 双向一致冲突。
+                    # 与下方 `_can_lock` 用同一分母，不允许同一事实两个分母。
+                    # 反方向一律不写：未 accepted 或 0 线落库零副作用。
+                    _folder_remember_title(guid, title, want_year,
+                                           src="commit", lines=_lines_committed)
+                    _FOLDER_NO_MATCH.pop((str(guid), str(source_hash)), None)
+                # 本代这一次收口结束就作废：不论 accepted / 0 行 skip / 超时中止 /
+                # 非终态，都要清。残留会让下一次同代请求读到别人的 early_ms 当自证
+                # （架构 2026-11-27：header 只在"本代本周期真发生早提交"时出现）。
+                if same_generation:
+                    _FOLDER_EARLY_SRC.pop(early_key, None)
+                _can_lock = bool(_lines_committed > 0
+                                 or int(_drop.get("briefs_lines") or 0) <= 0)
+                if accepted and briefs_final and same_generation and _can_lock:
+                    # FULL_DONE 语义 = 本代全部源到达终态（成功/失败/超时都算终态）。
+                    # P0（beta.8）：`briefs>0 而落库=0` 是"抓到又丢"，必须留待重试，
+                    # 不许用 FULL_DONE/SOURCE_SEEN 把这张卡锁死到退避或手动刷新。
+                    # 墙停止 refreshing、已有线路立即可播；失败源转入 DONE-with-degraded
+                    # 退避重试，重试成功按 source_epoch/revision 增量并线。
+                    _FOLDER_FULL_DONE.add(guid)
+                    _FOLDER_SOURCE_SEEN[guid] = source_hash
+                    if failures or not briefs_complete \
+                            or bool((committed or {}).get("degraded")):
+                        _FOLDER_DONE_DEGRADED.add(guid)
+                        delay = min(_FOLDER_RETRY_MAX_SECONDS,
+                                    max(1.0, (retry_delay or 0.0) * 2))
+                        _FOLDER_DEGRADED_RETRY[retry_key] = (
+                            _clock.monotonic() + delay, delay)
+                        if len(_FOLDER_DEGRADED_RETRY) > _FOLDER_RETRY_MAX_KEYS:
+                            for old_key in list(_FOLDER_DEGRADED_RETRY)[
+                                    :_FOLDER_RETRY_MAX_KEYS // 4]:
+                                _FOLDER_DEGRADED_RETRY.pop(old_key, None)
+                    else:
+                        _FOLDER_DONE_DEGRADED.discard(guid)
+                        _FOLDER_DEGRADED_RETRY.pop(retry_key, None)
+                elif briefs_final and same_generation and committed is not None:
+                    delay = min(_FOLDER_RETRY_MAX_SECONDS,
+                                max(1.0, (retry_delay or 0.0) * 2))
+                    _FOLDER_DEGRADED_RETRY[retry_key] = (_clock.monotonic() + delay, delay)
+                    if len(_FOLDER_DEGRADED_RETRY) > _FOLDER_RETRY_MAX_KEYS:
+                        for old_key in list(_FOLDER_DEGRADED_RETRY)[
+                                :_FOLDER_RETRY_MAX_KEYS // 4]:
+                            _FOLDER_DEGRADED_RETRY.pop(old_key, None)
+                current = (committed or {}).get("brief") or store.get_title_by_guid(guid)
+                _log.info(
+                    "folder generation guid=%s source_hash=%s phase=%s revision=%d "
+                    "items=%d lines=%d accepted=%s degraded=%s",
+                    guid, source_hash, phase, revision, len(briefs),
+                    len((current or {}).get("lines") or {}),
+                    bool((committed or {}).get("accepted")),
+                    bool((committed or {}).get("degraded")))
+                if not log_wall:
+                    return
+                # bind_ms 口径（架构/QA 15:19 钉死，不许改）：打点时刻 − bind 起点，
+                # **含提交落库**（_commit_folder_generation 返回之后才取点）；本行同时
+                # 是 total_ms，判据 bind_ms≤1400（早返回）/≈预算（未早返回）。
+                _wall_ms = int((_clock.monotonic() - _wall_t0) * 1000)
+                _log.info(
+                    "wall_budget fast=%s slow=%s total_ms=%s guid=%s bind_ms=%s "
+                    "rows=%s lines=%s early=%s lines_at_commit=%s "
+                    "lines_snapshot=%s lines_committed=%s path=full "
+                    "early_src=%s rounds=%s bind_gen=%s",
+                    int(_FOLDER_FAST_SOFT * 1000), int(_FOLDER_BIND_WAIT * 1000),
+                    _wall_ms, guid, (early_ms if early else _wall_ms), len(briefs),
+                    len((current or {}).get("lines") or {}),
+                    int(bool(early)), _lines_at_commit,
+                    _folder_line_count(briefs), _lines_committed,
+                    "fallback" if early else "none", rounds,
+                    int(_FOLDER_BIND_GEN.get(guid, 0)))
+
+            if early:
+                # 早提交已兑现 bind future：本次冷开只打这一条 wall_budget 行
+                # （bind_ms=提交时刻、total_ms≈bind_ms），全源聚合转后台续跑。
+                _log.info(
+                    "wall_budget fast=%s slow=%s total_ms=%s guid=%s bind_ms=%s "
+                    "rows=%s lines=%s early=1 lines_at_commit=%s "
+                    "lines_snapshot=%s lines_committed=%s path=full "
+                    "early_ms=%s early_src=fallback rounds=%s bind_gen=%s",
+                    int(_FOLDER_FAST_SOFT * 1000), int(_FOLDER_BIND_WAIT * 1000),
+                    early_ms, guid, early_ms, _early_rows_n,
+                    _early_lines_n, _early_lines_n, early_lines, _early_lines_n,
+                    early_ms, rounds,
+                    int(_FOLDER_BIND_GEN.get(guid, 0)))
+                _cont = asyncio.create_task(_finish(False, False))
+                _FOLDER_CONT_TASKS.add(_cont)
+                _cont.add_done_callback(_FOLDER_CONT_TASKS.discard)
+                if _FOLDER_FULL_TASKS.get(guid) is task:
+                    _FOLDER_FULL_TASKS[guid] = _cont
+                    _FOLDER_FULL_TASK_SOURCES[guid] = source_hash
+                return store.get_title_by_guid(guid)
+            await _finish(True, True)
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("folder full fallback failed guid=%s title=%s err=%r",
+                         guid, title, exc)
         finally:
-            _FOLDER_FULL_FB.discard(guid)
+            # 迟到的旧任务不得清除新一代任务的在途句柄。
+            if _FOLDER_FULL_TASKS.get(guid) is task:
+                _FOLDER_FULL_FB.discard(guid)
+                _FOLDER_FULL_TASKS.pop(guid, None)
+                _FOLDER_FULL_TASK_SOURCES.pop(guid, None)
+        return store.get_title_by_guid(guid)
 
-    asyncio.create_task(_job())
+    task = asyncio.create_task(_job())
+    _FOLDER_FULL_TASKS[guid] = task
+    _FOLDER_FULL_TASK_SOURCES[guid] = source_hash
+    return task
 
 
-def _start_folder_bind(guid: str) -> asyncio.Future:
-    """启动（或复用）某 guid 的二级目录绑定单飞任务，返回其 Future。"""
+def _folder_title_src(guid: str) -> str:
+    """这次片名是从哪一级拿到的（只读，用于 wall 日志判读）。"""
+    try:
+        if (chart_cache.get_guid(guid) or {}).get("title"):
+            return "chart"
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        if (catalog.find_brief_by_guid(guid) or {}).get("title"):
+            return "catalog"
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        if store.get_title_by_guid(guid):
+            return "store"
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        if (guid or "") in _FOLDERS_STATE:
+            return "remember"
+    except Exception:  # noqa: BLE001
+        pass
+    return "none"
+
+
+def _folder_early_rows(title: str, progress: dict) -> list:
+    """抢跑取已到线路：优先 producer 增量投放，其次按快源快照投影。只读，不落库。"""
+    rows = progress.get("briefs")
+    if isinstance(rows, (list, tuple)) and rows:
+        return list(rows)
+    if progress.get("sources"):
+        try:
+            return list(_aggregate_snapshot(
+                title, _aggregate_key(title, "fast"), progress,
+                maxn=_CHART_BIND_MAXN, fast_only=True, include_t4=False))
+        except Exception:  # noqa: BLE001
+            return []
+    return []
+
+
+def _folder_line_count(rows) -> int:
+    n = 0
+    for b in rows or ():
+        try:
+            n += len((b or {}).get("lines") or {})
+        except Exception:  # noqa: BLE001
+            continue
+    return n
+
+
+def _start_folder_bind(guid: str, *, force: bool = False) -> asyncio.Future:
+    """Start or join one title's folder binding; callers never own the producer."""
+    _folder_sources_changed()
+    if force:
+        _FOLDER_FULL_DONE.discard(guid)
+        _FOLDER_DONE_DEGRADED.discard(guid)
     existing = store.get_title_by_guid(guid)
     if existing:
+        stale_source = _FOLDER_SOURCE_SEEN.get(guid) != _FOLDER_SOURCE_HASH
+        degraded_retry = guid in _FOLDER_DONE_DEGRADED
+        try:
+            if force or stale_source or degraded_retry or (
+                    guid not in _FOLDER_FULL_DONE
+                    and len(existing.get("lines") or {}) < 6):
+                task = _schedule_folder_full_fallback(
+                    guid, _folder_title_hint(guid) or existing.get("title", ""),
+                    str(existing.get("year") or ""), force=force)
+                if (stale_source or force) and task is not None:
+                    return task
+        except Exception:  # noqa: BLE001
+            pass
         f = asyncio.get_event_loop().create_future()
         f.set_result(existing)
         return f
+    # A current-generation all-empty DONE is a legitimate final result.  There
+    # may be no title row to persist without metadata, so DONE itself must stop
+    # the same source epoch from being searched again.
+    if guid in _FOLDER_FULL_DONE \
+            and _FOLDER_SOURCE_SEEN.get(guid) == _FOLDER_SOURCE_HASH:
+        f = asyncio.get_event_loop().create_future()
+        f.set_result(None)
+        return f
     fut = _FOLDER_BIND_FUT.get(guid)
     if fut is not None:
-        return fut
+        return fut  # 手动刷新也先 join 本片现有任务，绝不重复扇出。
     fut = asyncio.get_event_loop().create_future()
     _FOLDER_BIND_FUT[guid] = fut
 
     async def _work():
-        _deadline = time.monotonic() + _FOLDER_BIND_WAIT
         try:
-            title = _folder_title_hint(guid)
+            title = _folder_title_hint_cached(guid)
             if not title:
                 return
-            briefs = await asyncio.wait_for(
-                _aggregate_briefs(title, _CHART_BIND_MAXN, fast_only=True,
-                                  soft_timeout=_FOLDER_FAST_SOFT, include_t4=False,
-                                  # 二级目录交互入口：最快源(lzi ~0.46s)给够首屏量即提前
-                                  # 返回；同时给足硬超时（覆盖并发争用下的慢返回），
-                                  # 避免本来能命中的快源搜索被短超时截断而返回空。
-                                  early_min_wait=_FOLDER_EARLY_WAIT,
-                                  early_min_results=_FOLDER_EARLY_RESULTS),
-                timeout=_FOLDER_FAST_HARD)
+            _title_src = _folder_title_src(guid)
+            _folder_remember_title(
+                guid, title,
+                str((chart_cache.get_guid(guid) or {}).get("year") or ""),
+                src="bind_hint")
             want_year = str((chart_cache.get_guid(guid) or {}).get("year") or
                             (catalog.find_brief_by_guid(guid) or {}).get("year") or "")
-            # 复用榜单匹配规则：允许国语/粤语等语言后缀，拒绝任意包含误绑。
-            pick = _pick_folder_brief(title, want_year, briefs)
-            # 快源未命中：在总预算的剩余窗口内立即补一次全源（含慢源），充分等待其返回，
-            # 避免短窗口提前放弃导致客户端先渲染“无数据”再自动重拉。超时才交给后台兜底。
-            if pick is None:
-                _left = _deadline - time.monotonic()
-                if _left > 0.3:
-                    try:
-                        full = await asyncio.wait_for(
-                            _aggregate_briefs(title, _CHART_BIND_MAXN,
-                                              soft_timeout=_left),
-                            timeout=_left)
-                        pick = _pick_folder_brief(title, want_year, full)
-                    except Exception:
-                        pick = None
-            if pick is not None:
-                bound = dict(pick)
-                bound["guid"] = guid
-                _inherit_lib_identity(guid, bound)
-                store.remember_merged([bound])
-                schedule_prewarm_title(guid, 0)
+            source_hash = _FOLDER_SOURCE_HASH
+            progress: dict = {}
+            # 首帧预算 = 面向前台窗的硬上限：到点必须有一次可播提交，
+            # 否则用户看到的是空墙（冷启实测 4019ms 的直接症状）。
+            budget = max(0.05, float(_FOLDER_BIND_WAIT))
+            agg = asyncio.create_task(_aggregate_folder_briefs(
+                title, _CHART_BIND_MAXN, fast_only=True,
+                soft_timeout=min(float(_FOLDER_FAST_SOFT), budget),
+                include_t4=False, refresh=force, progress_out=progress))
+            briefs = None
+            timed_out = False
+            # 早提交只有一处：`_schedule_folder_full_fallback._job`（真冷开走的那条路）。
+            # 快屏路径只做到点兜底，避免同一代际两处提交。
+            early = False
+            _wall_t0_local = _clock.monotonic()
+            try:
+                briefs = await asyncio.wait_for(
+                    asyncio.shield(agg), timeout=budget)
+            except asyncio.TimeoutError:
+                timed_out = True
+            if briefs is None:
+                # 到点：只用"已经到的"线路提交，绝不空提交（空墙比不提交更糟）。
+                try:
+                    briefs = _folder_early_rows(title, progress) or None
+                except Exception:  # noqa: BLE001
+                    briefs = None
+            if briefs is None:
+                briefs = []
+            rows = list(briefs)
+            _T = (storemod.STATUS_SUCCESS_ROWS, storemod.STATUS_SUCCESS_EMPTY,
+                  "error", "timeout", "skipped")
+            _status = dict(progress.get("source_status") or {})
+            _all_settled = bool(_status) and all(
+                str(v) in _T for v in _status.values())
+            # 抢跑提交只发 provisional：聚合尚未返回就宣称 complete 会把"只知道部分源"的
+            # 快照当成终态，后续全源结果只能靠 full 兜底再补，语义上也不算完成。
+            final = (not timed_out and not early and _all_settled)
+            # 全源在预算内全部终态 → 一次 complete；否则只发 content-bearing 的
+            # provisional（reason 可识别为进度提交），收齐后由后台全源任务补 complete。
+            phase = "complete" if final else "provisional"
+            reason = "folder-fast-complete" if final else "folder-progress"
+            _early_snap = fut.result() if fut.done() else None
+            if isinstance(_early_snap, dict) and (_early_snap.get("lines") or {}):
+                # 全源抢跑已提交并兑现了 bind future：快屏这里绝不再提交
+                # （同代际双 provisional 禁令），只补一行 fast 观测日志就收工。
+                _log.info("folder bind path=fast guid=%s rows=%s phase=skip "
+                          "reason=early_committed title_src=%s",
+                          guid, len(rows), _title_src)
+                _log.info(
+                    "wall_budget fast=%s slow=%s total_ms=%s guid=%s bind_ms=%s "
+                    "rows=%s lines=%s early=0 lines_at_commit=%s path=fast",
+                    int(_FOLDER_FAST_SOFT * 1000), int(_FOLDER_BIND_WAIT * 1000),
+                    int((_clock.monotonic() - _wall_t0_local) * 1000), guid,
+                    int((_clock.monotonic() - _wall_t0_local) * 1000),
+                    len(rows), len(_early_snap.get("lines") or {}),
+                    len(rows))
+                return
+            prepared = (None if not rows else _folder_prepare_generation(
+                guid, title, want_year, rows,
+                sources=progress.get("sources") or {},
+                source_status=progress.get("source_status") or {}))
+            committed = (None if prepared is None else
+                         _commit_folder_generation(
+                             guid, title, want_year, rows,
+                             sources=progress.get("sources") or {},
+                             source_status=progress.get("source_status") or {},
+                             source_hash=source_hash, phase=phase,
+                             revision=_folder_next_revision(guid, phase, prepared),
+                             reason=reason, prepared=prepared,
+                             ctx="path=fast commit=_work bind_gen=%s"
+                                 % _FOLDER_BIND_GEN.get(guid, 0)))
+            _schedule_folder_full_fallback(guid, title, want_year)
+            _log.info("folder bind path=fast guid=%s rows=%s phase=%s title_src=%s",
+                      guid, len(rows), phase, _title_src)
+            # bind_ms 口径：从本次绑定开始到提交完成（含 store 落库）的墙钟毫秒；
+            # 与判据 bind_ms≤1700（非早）/≤1400（早）同一口径，不含响应序列化。
+            _log.info(
+                "wall_budget fast=%s slow=%s total_ms=%s guid=%s bind_ms=%s rows=%s "
+                "lines=%s early=%s lines_at_commit=%s path=fast",
+                int(_FOLDER_FAST_SOFT * 1000), int(_FOLDER_BIND_WAIT * 1000),
+                int((_clock.monotonic() - _wall_t0_local) * 1000), guid,
+                int((_clock.monotonic() - _wall_t0_local) * 1000), len(rows),
+                len(((committed or {}).get("brief") or {}).get("lines") or {}),
+                int(bool(early)), _folder_line_count(rows))
+            bound = (committed or {}).get("brief")
+            if bound is not None and (committed or {}).get("accepted") \
+                    and (bound.get("lines") or {}):
                 if not fut.done():
                     fut.set_result(bound)
-            else:
-                # 实时预算耗尽仍无：后台静默跑全源（含慢源），命中后落库，
-                # 用户重进/客户端自动重拉即有，去重避免压源站。
-                _schedule_folder_full_fallback(guid, title, want_year)
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("folder first-screen bind failed guid=%s err=%r", guid, exc, exc_info=True)
         finally:
-            _FOLDER_BIND_FUT.pop(guid, None)
+            if _FOLDER_BIND_FUT.get(guid) is fut:
+                _FOLDER_BIND_FUT.pop(guid, None)
             if not fut.done():
                 fut.set_result(None)
 
@@ -802,18 +2172,16 @@ def prefetch_folder_binding(guid: str) -> None:
         pass
 
 
-async def ensure_folder_bound(guid: str) -> dict | None:
-    """二级线路墙按需绑定：保证该 guid 在 store 有可播放线路。
-
-    已绑定直接返回；否则按片名快速全网搜索（快源软超时，与二级目录等待窗口匹配），
-    命中后把结果身份换成该 guid 落库。单飞去重，第二次进入复用在途/已落库结果。
-    仅用同名同年匹配，绝不放宽到错片。"""
-    existing = store.get_title_by_guid(guid)
-    if existing:
-        return existing
-    fut = _start_folder_bind(guid)
+async def ensure_folder_bound(guid: str, *, force: bool = False) -> dict | None:
+    """Bind this title on demand within the foreground budget; background work continues."""
+    fut = _start_folder_bind(guid, force=force)
     try:
-        await asyncio.wait_for(asyncio.shield(fut), timeout=_FOLDER_BIND_WAIT)
+        # W2（beta.5）：无快照的冷片也必须能吃满墙预算（否则 1.6s 后空墙，
+        # 分档等待根本没机会跑）。S1：BIND_WAIT → WALL_HARD_WAIT。
+        bound = await asyncio.wait_for(asyncio.shield(fut),
+                                       timeout=_FOLDER_WALL_HARD_WAIT)
+        if bound:
+            return bound
     except Exception:
         pass
     return store.get_title_by_guid(guid)
@@ -852,6 +2220,16 @@ def _title_for_media(mg: str) -> str:
         t = (b or {}).get("title") or (b or {}).get("ep_title") or ""
         if t:
             return t
+        # 网盘/小雅虚拟 mg 是哈希、不在 store 绑定里：卡片渲染时已登记
+        # _PANSOU_MEDIA_MAP[mg]=(og,…)，据此还原影片身份并通过 _play_brief
+        # （titles→catalog→chart→folders 快照）取片名。否则 main 手切网盘分支
+        # 拿空标题只回占位、不 arm，占位分片永不 kick → 永远不出画。
+        _ref = _PANSOU_MEDIA_MAP.get(mg)
+        if _ref:
+            _pb = _play_brief(_ref[0])
+            _pt = _pb.get("title") or ""
+            if _pt:
+                return _pt
         og = chart_guid_by_media(mg)
         if og:
             for cat, _t, _c in chartmod.CHART_CATEGORIES:
@@ -870,7 +2248,10 @@ _LINE_FILL_TTL = 10 * 60
 _LINE_FILL_MIN = 6   # 记录内线路数达到该值即视为已较全，不再补
 # 补线并发闸门：高负载/批量浏览时避免几十个聚合任务同时抢占事件循环，
 # 把海报/播放请求拖到十几秒。限制同时在途的补线任务数。
-_LINE_FILL_SEM = asyncio.Semaphore(2)
+_LINE_FILL_CONCURRENCY = 8   # 补线并发（2→8：更早出线，首批即可播）
+_LINE_FILL_SEM = asyncio.Semaphore(_LINE_FILL_CONCURRENCY)
+_LINE_FILL_INFLIGHT_MAX = 24  # 全局在途上限：并发抬高不等于并发失控
+_LINE_FILL_MAX_INFLIGHT = _LINE_FILL_INFLIGHT_MAX
 _LINE_FILL_INFLIGHT = 0
 
 
@@ -890,6 +2271,9 @@ def start_fill_lines(og: str) -> None:
 
     async def work():
         global _LINE_FILL_INFLIGHT
+        if _LINE_FILL_INFLIGHT >= _LINE_FILL_MAX_INFLIGHT:
+            _log.info("line fill skipped inflight=%s og=%s", _LINE_FILL_INFLIGHT, og)
+            return
         async with _LINE_FILL_SEM:
             _LINE_FILL_INFLIGHT += 1
             try:
@@ -1082,6 +2466,8 @@ async def _pan_cache_cleanup_once() -> dict:
     return out
 
 
+
+
 async def lifespan(app: FastAPI):
     # 先从磁盘恢复榜单/热门缓存：重启后内存为空，若不 load，热门媒体库的
     # media_guid 无法反查到 chart_guid（chart_guid_by_media/_chart_guid_scan 都依赖
@@ -1091,6 +2477,11 @@ async def lifespan(app: FastAPI):
         chart_cache.load()
     except Exception as exc:  # noqa: BLE001
         _log.warning("chart cache load on startup failed: %s", exc)
+    # 启动孤儿清扫：重启后内存表为空，宽限外的 .mkv 必然是孤儿。
+    try:
+        _relay_sweep_all(set())
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("iOS relay orphan sweep on startup failed: %r", exc)
     # 方案B：从磁盘恢复榜单绑定（线路），重启后热门片无需重新全网搜源
     try:
         _n = _restore_chart_bindings()
@@ -1125,6 +2516,54 @@ async def lifespan(app: FastAPI):
         except asyncio.CancelledError:
             pass
     app.state.pan_cache_task = asyncio.create_task(_pan_cache_loop())
+
+    # 红果容器版本自动检查（只读 registry + docker inspect，不升级、不改容器）：
+    # 升级仍由显式一键接口触发，这里只负责把"有新版本"刷新进
+    # state/update-status.json，插件管理页打开即可看到提醒。
+    # HONGGUO_UPDATE_CHECK_S<=0 关闭；默认 6 小时，抖动 ±10%（可 patch 的 random.uniform）。
+    try:
+        _hg_check_interval = float(os.environ.get("HONGGUO_UPDATE_CHECK_S", "21600") or 21600)
+    except (TypeError, ValueError):
+        _hg_check_interval = 21600.0
+
+    async def _hongguo_update_loop(interval: float):
+        try:
+            import hongguo_deploy as _hg
+        except ImportError:
+            # 公开构建会 strip 私有块，模块可能整体不存在：跳过而不是让启动失败。
+            _log.info("hongguo update auto-check skipped: hongguo_deploy unavailable")
+            return
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("hongguo update auto-check unavailable err=%r", exc)
+            return
+        await asyncio.sleep(min(120.0, interval))
+        while True:
+            try:
+                data = await asyncio.to_thread(_hg.check_update, None, False)
+                if data.get("update_available"):
+                    _log.info("hongguo update available current=%s latest=%s",
+                              (data.get("current") or {}).get("version", ""),
+                              (data.get("latest") or {}).get("version", ""))
+                else:
+                    _log.info("hongguo update check status=%s message=%s",
+                              data.get("status", ""), data.get("message", ""))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                # 每轮只一条 warning，不刷屏；失败明细由 check_update 自身写进
+                # update-status.json（status/error/checked_at），管理页能看到"上次检查失败"。
+                _log.warning("hongguo update auto-check failed err=%r", exc)
+            try:
+                await asyncio.sleep(random.uniform(interval * 0.9, interval * 1.1))
+            except asyncio.CancelledError:
+                raise
+
+    if _hg_check_interval > 0:
+        app.state.hongguo_update_task = asyncio.create_task(
+            _hongguo_update_loop(_hg_check_interval))
+    else:
+        app.state.hongguo_update_task = None
+        _log.info("hongguo update auto-check disabled by HONGGUO_UPDATE_CHECK_S")
 
     app.state.up = httpx.AsyncClient(
         transport=httpx.AsyncHTTPTransport(uds=UPSTREAM_SOCK),
@@ -1181,6 +2620,16 @@ async def lifespan(app: FastAPI):
             app.state.pan_cache_task.cancel()
         except Exception:
             pass
+        for _cont in list(_FOLDER_CONT_TASKS):
+            _cont.cancel()
+        if _FOLDER_CONT_TASKS:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.wait(list(_FOLDER_CONT_TASKS), timeout=2.0)
+        _hg_update_task = getattr(app.state, "hongguo_update_task", None)
+        if _hg_update_task is not None:
+            _hg_update_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await _hg_update_task
         try:
             await app.state.hot_task
         except (asyncio.CancelledError, Exception):
@@ -1264,7 +2713,7 @@ def _diagnostic_query(request: Request) -> str:
 
 @app.middleware("http")
 async def _access(request: Request, call_next):
-    started = time.monotonic()
+    started = _clock.monotonic()
     # 在线播放历史按飞牛账号分区（issue #5）：为本次请求设置当前用户上下文。
     # fnusers 带 30s 缓存，识别失败/无 token 落到全局分区，行为同旧版。
     # /v/api/v1/media/range 也必须识别账号：它在这里计算 iOS 续播 start，
@@ -1291,7 +2740,7 @@ async def _access(request: Request, call_next):
         _log.info("%s %s -> %s client=%s elapsed_ms=%d", request.method,
                   (p + ("?" + query if query else ""))[:120],
                   resp.status_code, _client_of(request).label,
-                  int((time.monotonic() - started) * 1000))
+                  int((_clock.monotonic() - started) * 1000))
     _live_record(request, resp.status_code, p)
     return resp
 
@@ -1449,7 +2898,8 @@ _RETRIABLE_EXC = (httpx.TimeoutException, httpx.TransportError)
 
 
 async def ext_get_retry(req: Request, url: str, headers: dict | None = None,
-                        *, tries: int = 3, timeout: float | None = 20.0):
+                        *, tries: int = 3, timeout: float | None = 20.0,
+                        follow_redirects: bool | None = None):
     """带重试的外站 GET。成功（2xx/3xx 或不可重试状态码）即返回；网络异常或
     可重试状态码指数退避后重试，最后一次把原始响应/异常交给调用方。"""
     client = _self_or(ext_client(req), req, url)
@@ -1457,7 +2907,10 @@ async def ext_get_retry(req: Request, url: str, headers: dict | None = None,
     r = None
     for attempt in range(tries):
         try:
-            r = await client.get(url, headers=headers or {}, timeout=timeout)
+            _kw = ({} if follow_redirects is None
+                   else {"follow_redirects": follow_redirects})
+            r = await client.get(url, headers=headers or {}, timeout=timeout,
+                                 **_kw)
             if r.status_code not in _RETRY_STATUS or attempt == tries - 1:
                 return r
             await r.aclose()
@@ -1510,7 +2963,8 @@ def _safe_response_headers(src, drop: "set[str] | None" = None) -> "dict[str, st
 
 
 async def ext_get_stream_retry(req: Request, url: str, headers: dict | None = None,
-                               *, tries: int = 3, timeout: float | None = 20.0):
+                               *, tries: int = 3, timeout: float | None = 20.0,
+                               follow_redirects: bool | None = None):
     """与 ext_get_retry 相同的退避/状态语义，但不预读响应体。
 
     仅供普通 HLS 分片做真实边下边传；调用方必须负责关闭响应。需要 AES 解密、
@@ -1523,7 +2977,9 @@ async def ext_get_stream_retry(req: Request, url: str, headers: dict | None = No
         try:
             request = client.build_request("GET", url, headers=headers or {},
                                            timeout=timeout)
-            r = await client.send(request, stream=True)
+            _kw = ({} if follow_redirects is None
+                   else {"follow_redirects": follow_redirects})
+            r = await client.send(request, stream=True, **_kw)
             if r.status_code not in _RETRY_STATUS or attempt == tries - 1:
                 return r
             await r.aclose()
@@ -1661,82 +3117,499 @@ async def forward_upstream_streaming(request: Request) -> Response:
 
 # ------------------------------------------------------------- 在线搜索
 
+class SearchResult(dict):
+    """Structured search result with a temporary legacy list-view adapter.
+
+    New callers use ``result["items"]`` and the explicit partial/final metadata.
+    Older internal/extension callers which iterate the private helper still see the
+    item list instead of mapping keys during the transition.
+    """
+
+    def __iter__(self):
+        return iter(dict.__getitem__(self, "items"))
+
+    def __len__(self):
+        return len(dict.__getitem__(self, "items"))
+
+    def __getitem__(self, key):
+        if isinstance(key, (int, slice)):
+            return dict.__getitem__(self, "items")[key]
+        return dict.__getitem__(self, key)
+
+
+_AGG_PARTIAL: dict[tuple[str, int, str], tuple[float, dict]] = {}
+_AGG_PARTIAL_TTL = 0.25
+_SEARCH_FINAL_WAIT = 10.0
+_SEARCH_FIRST_SCREEN_WAIT = 2.0
+# 目录全源补全在后台跑，必须等 producer 真正 final 才能把该片标记 DONE；
+# 与首屏共用 10s 预算会正好卡在 producer 收尾之前，导致墙永远 refreshing。
+_SEARCH_FULL_COMMIT_WAIT = 30.0
+
+
+def _aggregate_query_key(keyword: str) -> str:
+    # Keep a trailing year in the producer identity: it changes the upstream query.
+    return re.sub(r"\s+", " ", (keyword or "").strip()).casefold()
+
+
+def _aggregate_sources(fast_only: bool = False) -> list[dict]:
+    out = [s for s in config.enabled_sources()
+           if not (features.ADULT and s.get("adult"))
+           # 小雅只经 builtin-xiaoya 虚拟手动线调用；目录占位绝不入 store。
+           and s.get("id") != "xiaoya"]
+    if fast_only:
+        # A permanently dead native guard source (this host's redroid runtime is
+        # gone, so it never answers) must not hold every first screen hostage.
+        # Every other source - ordinary CMS, remote T4 online libraries and the
+        # heavy/private kinds - stays exactly as before; only guard lines are
+        # deferred to the full generation, which is what binds their wall line.
+        # A slow member still makes this view partial (never authoritative),
+        # but the first screen returns on its own budget instead of waiting.
+        out = [s for s in out
+               if not s.get("guard") and not s.get("guard_native")]
+    return out
+
+
+def _fast_source(source: dict) -> bool:
+    return not providers._is_heavy_search_source(source) and bool(source.get("api")) \
+        and source.get("id") not in ("dduo", "xiaoya")
+
+
+def _aggregate_key(keyword: str, scope: str = "full") -> tuple[str, int, str]:
+    """One key per (normalized query incl. trailing year, source epoch, scope).
+
+    ``scope`` is part of the producer identity, not just a wait budget: a first
+    screen must be able to finish while a permanently dead native guard source
+    (redroid removed) never returns, so the fast view fans out over the fast
+    source set only.  The directory full generation keeps every source —
+    heavy/guard lines still have to appear for "new sources must show up".
+    Two scopes may fan out over the fast sources twice; that is cheaper than
+    letting one dead source poison every search.
+    """
+    _folder_sources_changed()
+    scope = "fast" if str(scope).lower().startswith("fast") else "full"
+    return (_aggregate_query_key(keyword), _AGG_SOURCE_EPOCH, scope)
+
+
+def _ensure_aggregate_task(keyword: str, *, refresh: bool = False,
+                           fast_only: bool = False):
+    """Return the sole producer for (normalized query, source epoch).
+
+    The task is never owned by a request coroutine.  Late/old tasks use identity
+    checks during cleanup, and source_hash remains attached to their progress so a
+    stale generation cannot commit into a new folder generation.
+
+    Every enabled source (including heavy/guard/guard_native and T4) belongs to
+    this one fan-out; providers runs heavy sources in their own pool, so a slow
+    guard source can neither delay the fast first screen nor starve fast vendors.
+    """
+    key = _aggregate_key(keyword, "fast" if fast_only else "full")
+    current = _AGG_INFLIGHT.get(key)
+    if current is not None and not current.done():
+        return key, current, _AGG_PROGRESS[key]
+    if refresh:
+        _AGG_CACHE.pop(key, None)
+        _AGG_PARTIAL.pop(key, None)
+    sources = _aggregate_sources(fast_only)
+    progress = {
+        "sources": {str(s.get("id") or ""): s for s in sources},
+        "source_hash": _FOLDER_SOURCE_HASH,
+        "search_id": hashlib.sha256(
+            f"{key[0]}\0{key[1]}\0{time.time_ns()}".encode()).hexdigest()[:16],
+        "final": False,
+        "wall_t0": _clock.monotonic(),
+    }
+
+    async def produce():
+        try:
+            returned = await providers.search_all(
+                keyword, sources, budget=_SEARCH_FINAL_WAIT,
+                # A result count is a reason to publish a first screen, never a
+                # reason to cancel the independent producer.
+                early_min_wait=_SEARCH_FINAL_WAIT,
+                early_min_results=10 ** 9, progress=progress)
+            # Async extension providers written against the legacy list API do
+            # not populate progress.  Adapt their return value to real per-source
+            # rows instead of silently converting a successful search to empty.
+            if "completed_sources" not in progress:
+                grouped = {str(s.get("id") or ""): [] for s in sources}
+                for title in returned or []:
+                    grouped.setdefault(str(title.provider), []).append(title)
+                progress["results"] = grouped
+                progress["completed_sources"] = list(grouped)
+                progress["pending_sources"] = []
+                progress["failed_sources"] = {}
+                progress["source_status"] = {
+                    sid: (storemod.STATUS_SUCCESS_ROWS if rows
+                          else storemod.STATUS_SUCCESS_EMPTY)
+                    for sid, rows in grouped.items()
+                }
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            progress["producer_error"] = type(exc).__name__
+        finally:
+            # Every source left by an exceptional producer exit is explicitly
+            # failed, never presented as an authoritative complete/empty result.
+            pending = list(progress.get("pending_sources") or [])
+            failed = progress.setdefault("failed_sources", {})
+            status = progress.setdefault("source_status", {})
+            if not pending:
+                settled = set(progress.get("completed_sources") or []) | set(failed)
+                pending = [sid for sid in progress.get("sources", {}) if sid not in settled]
+            for sid in pending:
+                failed[sid] = str(progress.get("producer_error") or "timeout")
+                status[sid] = "error" if progress.get("producer_error") else "timeout"
+            progress["pending_sources"] = []
+            progress["final"] = True
+            complete = not failed and not progress.get("producer_error")
+            # Only an all-source successful final generation becomes the 120s
+            # authoritative cache and replaces native merged cards in the store.
+            # Recheck the source epoch immediately before the synchronous store
+            # write.  A producer from an old source generation may finish for its
+            # original waiters, but must never persist or become the new cache.
+            current_generation = _aggregate_key(keyword, key[2]) == key
+            final = _aggregate_snapshot(keyword, key, progress, maxn=None,
+                                        fast_only=False, include_t4=True,
+                                        persist=False)
+            # Persist successful-source briefs per source_epoch even when the final
+            # generation is partial (a permanently dead source must not stop search
+            # cards from being opened).  Only a complete generation enters the 120s
+            # authoritative cache below; partial commits never mark a folder done.
+            if current_generation:
+                _persist_search_briefs(final["items"], progress, complete=complete)
+            if complete and current_generation:
+                _AGG_CACHE[key] = (time.time(), progress)
+                if len(_AGG_CACHE) > _AGG_CACHE_MAX:
+                    for old in list(_AGG_CACHE)[:_AGG_CACHE_MAX // 2]:
+                        _AGG_CACHE.pop(old, None)
+            elif current_generation:
+                _AGG_PARTIAL[key] = (time.time(), progress)
+            task = asyncio.current_task()
+            if _AGG_INFLIGHT.get(key) is task:
+                _AGG_INFLIGHT.pop(key, None)
+            # Keep progress available to folder committers joining at the finish.
+            _AGG_PROGRESS[key] = progress
+            final["final"] = True
+
+    task = asyncio.create_task(produce(), name=f"fnmedia-search-{key[1]}")
+    _AGG_INFLIGHT[key] = task
+    _AGG_PROGRESS[key] = progress
+    return key, task, progress
+
+
+def _persist_search_briefs(merged: list[dict], progress: dict, *,
+                           complete: bool) -> None:
+    """Commit search briefs per source_epoch through the store's atomic merge.
+
+    Decoupled from ``complete``: a partial final still persists every successful
+    source so its cards can be opened.  Only the producer's own source set is
+    touched — heavy/guard lines bound by a folder full generation are never
+    mentioned here and therefore preserved (LKG).  timeout/error keep LKG;
+    success_empty clears only that source.  T4 search cards keep their dedicated
+    remember_merged path (index rebuild + loaded-detail protection).
+    """
+    source_hash = progress.get("source_hash") or _FOLDER_SOURCE_HASH
+    if not source_hash:
+        return
+    status_map = progress.get("source_status") or {}
+    sources = progress.get("sources") or {}
+    phase = "complete" if complete else "provisional"
+    t4_cards: list[dict] = []
+    # 每个 folder guid 每轮只取一个号：提交是"每代一次"，不是"每 brief 一次"。
+    # 逐 brief 取号会把全局计数器按 brief 数放大（items=41 → 每轮 +42），
+    # 使后台补全提交永远追不上 search-persist 推高的 revision（stale_revision）。
+    revs: dict[str, int] = {}
+    for brief in merged:
+        if brief.get("locator", {}).get("kind") == "t4":
+            t4_cards.append(brief)
+            continue
+        guid = brief.get("guid")
+        if not guid:
+            continue
+        owned: dict[str, dict[str, list]] = {}
+        for line, episodes in (brief.get("lines") or {}).items():
+            source_id = str(line).split("::", 1)[0]
+            owned.setdefault(source_id, {})[line] = episodes
+        source_results: dict[str, dict] = {}
+        for source_id, source in sources.items():
+            if source.get("kind") == "t4":
+                continue
+            status = status_map.get(source_id)
+            if status not in storemod.FOLDER_STATUS_VALUES:
+                continue  # pending sources neither succeed nor fail yet.
+            lines = owned.get(source_id) or {}
+            if status in {storemod.STATUS_SUCCESS_ROWS,
+                          storemod.STATUS_SUCCESS_EMPTY}:
+                status = (storemod.STATUS_SUCCESS_ROWS if lines
+                          else storemod.STATUS_SUCCESS_EMPTY)
+            entry: dict = {"status": status}
+            if status == storemod.STATUS_SUCCESS_ROWS:
+                entry["lines"] = lines
+            source_results[source_id] = entry
+        if not source_results:
+            continue
+        metadata = {k: v for k, v in brief.items() if k not in {"guid", "lines"}}
+        # A first screen commits before the producer finishes, and the producer
+        # commits again in its finally block.  Re-committing an unchanged
+        # (source, status, line-set) is pure write amplification and also makes
+        # "how many commits did this generation make" unanswerable, so skip it.
+        marks: dict = progress.setdefault("persisted_marks", {})
+        fresh: dict[str, dict] = {}
+        for sid, entry in source_results.items():
+            mark = (entry.get("status"), tuple(sorted(entry.get("lines") or {})))
+            if marks.get(f"{guid}|{sid}") == mark:
+                continue
+            fresh[sid] = entry
+        if not fresh:
+            continue
+        try:
+            store.merge_source_results(
+                guid, source_hash, phase,
+                revs.setdefault(guid, _next_folder_revision()),
+                metadata, fresh, reason="search-persist",
+                line_owner_of=_folder_source_alias())
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("search persist failed guid=%s err=%r", guid, exc)
+            continue
+        for sid, entry in fresh.items():
+            marks[f"{guid}|{sid}"] = (entry.get("status"),
+                                     tuple(sorted(entry.get("lines") or {})))
+    if t4_cards:
+        try:
+            store.remember_merged(t4_cards)
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("search t4 persist failed err=%r", exc)
+
+
+def _aggregate_snapshot(keyword: str, key: tuple[str, int, str], progress: dict,
+                        *, maxn: int | None, fast_only: bool,
+                        include_t4: bool, persist: bool = False) -> SearchResult:
+    sources = progress.get("sources") or {}
+    allowed = {
+        sid for sid, source in sources.items()
+        if (include_t4 or source.get("kind") != "t4")
+        # A fast view must not advertise a line it never waited for: dead
+        # native guards and heavy/private sources belong to the full
+        # generation.  Remote T4 libraries stay, like in the fan-out above.
+        and (not fast_only
+             or (not source.get("guard") and not source.get("guard_native")))
+    }
+    titles = [title for sid, rows in (progress.get("results") or {}).items()
+              if sid in allowed for title in rows]
+    items = _briefs_from_titles(titles, keyword, maxn, list(sources.values()),
+                                persist=persist)
+    all_failed = progress.get("failed_sources") or {}
+    completed = [sid for sid in (progress.get("completed_sources") or [])
+                 if sid in allowed]
+    failed = {sid: err for sid, err in all_failed.items() if sid in allowed}
+    pending = [sid for sid in allowed if sid not in completed and sid not in failed]
+    # Completion is scoped to this view.  A folder which does not bind T4 cards
+    # must not wait forever on an unrelated T4 failure/pending source.
+    final = all(sid in completed or sid in failed for sid in allowed)
+    complete = final and not pending and not failed \
+        and not progress.get("producer_error")
+    try:
+        wt0 = float(progress.get("wall_t0") or 0.0)
+        logged = progress.get("wall_logged")
+        if logged is None:
+            logged = progress["wall_logged"] = set()
+        if wt0:
+            ms = int((_clock.monotonic() - wt0) * 1000)
+            for sid in list(completed) + list(failed):
+                if sid in logged:
+                    continue
+                logged.add(sid)
+                _log.info("wall_src source=%s ms=%s status=%s", sid, ms,
+                          "ok" if sid in completed else "error")
+    except Exception:  # noqa: BLE001 - 埋点绝不打断搜索
+        pass
+    return SearchResult({
+        "items": items,
+        "complete": complete,
+        "partial": not complete,
+        "final": final,
+        "completed_sources": completed,
+        "pending_sources": pending,
+        "pending_count": len(pending),
+        "failed_sources": failed,
+        "producer_error": progress.get("producer_error", ""),
+        "source_status": {sid: status for sid, status in
+                          (progress.get("source_status") or {}).items() if sid in allowed},
+        "source_epoch": key[1],
+        "search_id": progress.get("search_id", ""),
+        "cache_control": "public, max-age=120" if complete else "no-store",
+        # Polling/refetch or opening detail is required: background completion
+        # does not mutate a response which was already returned to a client.
+        "refetch": not complete,
+    })
+
+
+def _soft_timeout_snapshot(keyword: str, key: tuple[str, int, str],
+                           progress: dict, snapshot: dict, *, maxn: int | None,
+                           fast_only: bool, include_t4: bool):
+    """W2e：软超时到点，把仍未返回的源标成 timeout 后按终态重算一次快照。
+
+    只在本地 copy 上标：`progress` 是 joiner 共享的同一个 dict（见
+    `_AGG_PROGRESS[key] = progress`），就地改会让还在等的 joiner 看到假终态。
+    标 timeout 是刻意的：提交层据此判 `degraded` 并走退避重试，晚到的源随后
+    按增量并线；不标则 `final=False`，`FULL_DONE/SEEN` 永不置位、墙永久 refreshing。
+    """
+    pending = list(snapshot.get("pending_sources") or [])
+    if not pending:
+        return None
+    # 只有"已经有源返回"的卡才许截断。一条线都没有时截断出来的空快照会走
+    # 0 行提交路径（要么被 skip_no_lines 拦掉、要么把用户的旧线路洗掉），
+    # 对冷片没有任何收益：零行卡按原契约等满硬顶、空墙 + partial=true。
+    if not (progress.get("completed_sources") or []):
+        return None
+    # 浅拷贝不够：failed_sources/source_status/wall_logged 都是嵌套对象，
+    # 共享会让 3.5s 这次重算把还没到的源提前写成 error 埋点（wall_src 证据
+    # 会全变成"3.5s error"），也会污染还在等的 joiner。
+    shadow = dict(progress)
+    shadow["failed_sources"] = dict(progress.get("failed_sources") or {})
+    shadow["completed_sources"] = list(progress.get("completed_sources") or [])
+    shadow["source_status"] = dict(progress.get("source_status") or {})
+    shadow["wall_logged"] = set(progress.get("wall_logged") or ())
+    for sid in pending:
+        shadow["failed_sources"][sid] = "soft_timeout"
+        shadow["source_status"][sid] = storemod.STATUS_TIMEOUT
+    # 埋点循环只对 completed+failed 打 wall_src。影子快照里这些源已经算
+    # "failed"，若不先把它们记为已 log，3.5s 这次重算就会给还没到的源提前
+    # 打一条 status=error，13:00 的证据表会出现"3.5s error + 8.5s ok"两行
+    # 同一源。共享 set 不动，真收口仍由共享那份打真实 ok/error。
+    shadow["wall_logged"].update(pending)
+    try:
+        res = _aggregate_snapshot(keyword, key, shadow, maxn=maxn,
+                                  fast_only=fast_only, include_t4=include_t4)
+    except Exception:  # noqa: BLE001 - 软超时绝不把搜索变成 500
+        return None
+    # 兜底：影子快照里一条线都没有就放弃截断（见上面的零行说明）。
+    _lines = 0
+    for _it in (res.get("items") or []):
+        _lines += len(((_it or {}).get("lines") or {}))
+    if _lines <= 0:
+        return None
+    return res
+
+
+def _exact_query_hit(keyword: str, items: list[dict]) -> bool:
+    want = _norm_title(keyword)
+    match = re.search(r"(?:19|20)\d{2}", keyword or "")
+    year = match.group(0) if match else ""
+    for item in items:
+        if _norm_title(str(item.get("title") or "")) != want:
+            continue
+        item_year = _title_known_year(str(item.get("title") or ""),
+                                     str(item.get("year") or ""))
+        if year and item_year != year:
+            continue
+        return True
+    return False
+
+
 async def _aggregate_briefs(keyword: str, maxn: int | None = None,
                             fast_only: bool = False,
                             soft_timeout: float | None = None,
                             *, include_t4: bool = True,
                             refresh: bool = False,
                             early_min_wait: float | None = None,
-                            early_min_results: int | None = None) -> list[dict]:
-    """聚合搜索所有启用源 → 跨源合并 → 去噪/去无直链 → brief 列表（已入库）。
-    fast_only=True 时只查秒回的标准 CMS 直链源（跳过加固/drpy 等慢源），供播放
-    失败时快速回源，避免被 redroid 慢源拖到网关超时。
+                            early_min_results: int | None = None,
+                            wait_complete: bool = False,
+                            progress_out: dict | None = None) -> SearchResult:
+    """Return a partial first screen or join the one final source generation."""
+    del early_min_wait, early_min_results  # result counts never cancel producers
+    # fast_only selects the *fast producer* (scope is part of its identity): the
+    # first screen may finish while a dead native guard source never returns.
+    # Directory full completion keeps calling this with fast_only=False, so
+    # heavy/guard lines are still bound for the wall.
+    key = _aggregate_key(keyword, "fast" if fast_only else "full")
+    wait_full = wait_complete or (not fast_only and soft_timeout is None)
+    now = time.time()
 
-    结果进绑定聚合缓存池（按 片名·fast·t4 区分），TTL 内同片名的多次绑定/回源/
-    搜索复用同一份聚合结果，并以单飞去重并发扇出，不重复拉取所有源。"""
-    cache_key = f"{keyword}\x00{int(bool(fast_only))}\x00{int(bool(include_t4))}"
-    loop = asyncio.get_event_loop()
-    _hit = None if refresh else _AGG_CACHE.get(cache_key)
-    if _hit and (time.time() - _hit[0]) < AGG_CACHE_TTL:
-        return [dict(b) for b in _hit[1]]
-    # refresh=True 用于绑定搜索的网络重试：必须绕过负缓存与旧在途任务，
-    # 否则一次偶发空结果会被当成“无源”持续复用。
-    _fut = None if refresh else _AGG_INFLIGHT.get(cache_key)
-    if _fut is not None and not _fut.done():
+    def _commit_first_screen(snapshot: SearchResult, progress: dict) -> SearchResult:
+        """Persist successful briefs of the returned screen before it leaves.
+
+        A client opens a card as soon as it is drawn; waiting for the producer's
+        final event (~10s for a dead source) made the item a 5000/``invalid sign``
+        passthrough in between.  Only the current source generation may commit,
+        and a partial screen never marks the folder complete.
+        """
+        if progress_out is not None:
+            # 提交层需要 producer 的逐源事实（哪些源出了 rows/终态），而展示层
+            # SearchResult 不携带 sources；这里显式交出内部契约，绝不进响应 JSON。
+            try:
+                progress_out["sources"] = dict(progress.get("sources") or {})
+                progress_out["source_status"] = dict(
+                    progress.get("source_status") or {})
+            except Exception:  # noqa: BLE001
+                pass
         try:
-            return [dict(b) for b in await _fut]
-        except Exception:
-            pass  # 前次扇出失败则自己重试
-    fut = loop.create_future()
-    _AGG_INFLIGHT[cache_key] = fut
-    try:
-        result = await __aggregate_briefs_inner(
-            keyword, maxn, fast_only, soft_timeout, include_t4,
-            early_min_wait=early_min_wait,
-            early_min_results=early_min_results)
-        # remember_merged 幂等：命中缓存路径也已入库，这里再确保 store 有这些 brief
+            if _aggregate_key(keyword, key[2]) != key:
+                return snapshot
+            items = snapshot.get("items") or []
+            if items:
+                _persist_search_briefs(items, progress,
+                                       complete=bool(snapshot.get("complete")))
+        except Exception as exc:  # noqa: BLE001 - never fail a search on persistence
+            _log.warning("search first-screen persist failed: %r", exc)
+        return snapshot
+    hit = None if refresh else _AGG_CACHE.get(key)
+    if hit and now - hit[0] < AGG_CACHE_TTL:
+        return _commit_first_screen(
+            _aggregate_snapshot(keyword, key, hit[1], maxn=maxn,
+                                fast_only=fast_only, include_t4=include_t4), hit[1])
+    current = _AGG_INFLIGHT.get(key)
+    if current is None or current.done():
+        partial = None if refresh else _AGG_PARTIAL.get(key)
+        if partial and now - partial[0] < _AGG_PARTIAL_TTL and not wait_full:
+            return _commit_first_screen(
+                _aggregate_snapshot(keyword, key, partial[1], maxn=maxn,
+                                    fast_only=fast_only, include_t4=include_t4),
+                partial[1])
+    key, task, progress = _ensure_aggregate_task(
+        keyword, refresh=refresh, fast_only=fast_only)
+    # W2e：墙路径同时传 wait_complete=True 与 soft_timeout。原来 wait_full 恒真
+    # ⇒ budget 恒 30s，soft_timeout 永远读不到（V1 假绿的根）；这里显式长出第三支。
+    # 其余调用方 soft_timeout=None，行为一字节不变。
+    if wait_complete and soft_timeout is not None:
+        budget = min(_SEARCH_FULL_COMMIT_WAIT, float(soft_timeout))
+    elif wait_full:
+        budget = _SEARCH_FULL_COMMIT_WAIT if wait_complete else _SEARCH_FINAL_WAIT
+    else:
+        budget = min(_SEARCH_FIRST_SCREEN_WAIT,
+                     max(0.05, soft_timeout or _SEARCH_FIRST_SCREEN_WAIT))
+    deadline = _clock.monotonic() + budget
+    while True:
+        snapshot = _aggregate_snapshot(keyword, key, progress, maxn=maxn,
+                                       fast_only=fast_only, include_t4=include_t4)
+        if snapshot["final"]:
+            return _commit_first_screen(snapshot, progress)
+        # Exact title+year is useful immediately, even before the 2s boundary.
+        if not wait_full and _exact_query_hit(keyword, snapshot["items"]):
+            return _commit_first_screen(snapshot, progress)
+        left = deadline - _clock.monotonic()
+        if left <= 0:
+            if wait_complete and soft_timeout is not None:
+                _shadow = _soft_timeout_snapshot(
+                    keyword, key, progress, snapshot, maxn=maxn,
+                    fast_only=fast_only, include_t4=include_t4)
+                if _shadow is not None:
+                    _log.info("aggregate soft_timeout commit keyword=%s budget_ms=%s "
+                              "pending=%s", keyword,
+                              int(float(budget) * 1000),
+                              len(snapshot.get("pending_sources") or []))
+                    return _commit_first_screen(_shadow, progress)
+            return _commit_first_screen(snapshot, progress)
         try:
-            store.remember_merged(result)
-        except Exception:
+            # wait_for cancels only the shield wrapper on a caller timeout or
+            # disconnect; the producer and its handle survive for later joiners.
+            await asyncio.wait_for(asyncio.shield(task), timeout=min(0.1, left))
+        except asyncio.TimeoutError:
             pass
-        _AGG_CACHE[cache_key] = (time.time(), result)
-        if len(_AGG_CACHE) > _AGG_CACHE_MAX:
-            for _old in list(_AGG_CACHE)[:_AGG_CACHE_MAX // 2]:
-                _AGG_CACHE.pop(_old, None)
-        if not fut.done():
-            fut.set_result(result)
-        return [dict(b) for b in result]
-    except Exception as exc:
-        if not fut.done():
-            fut.set_exception(exc)
-        raise
-    finally:
-        _AGG_INFLIGHT.pop(cache_key, None)
 
 
-async def __aggregate_briefs_inner(keyword, maxn, fast_only, soft_timeout,
-                                   include_t4, *, early_min_wait=None,
-                                   early_min_results=None) -> list[dict]:
-    # 可选特性源不进入全局搜索（公开构建下该开关恒关，等价于不过滤）。
-    sources = [s for s in config.enabled_sources()
-               if not (features.ADULT and s.get("adult"))
-               and (include_t4 or s.get("kind") != "t4")
-               # 小雅只经 builtin-xiaoya 虚拟手动线调用；旧 provider 的目录占位
-               # 不得进入 store 被 best_line/竞速当成真实直链。
-               and s.get("id") != "xiaoya"]
-    if fast_only:
-        sources = [s for s in sources
-                   if not s.get("guard") and not s.get("guard_native")
-                   and not s.get("spider_src")
-                   and not str(s.get("id", "")).startswith(("spider-", "drpy-"))
-                   and s.get("api")
-                   and s.get("id") not in ("dduo", "xiaoya")]
-    titles = await providers.search_all(keyword, sources,
-                                        soft_timeout=soft_timeout,
-                                        budget=5.0 if any(
-                                            s.get("kind") == "t4" for s in sources) else None,
-                                        early_min_wait=early_min_wait,
-                                        early_min_results=early_min_results)
+def _briefs_from_titles(titles: list, keyword: str, maxn: int | None,
+                        sources: list[dict], *, persist: bool = False) -> list[dict]:
     if maxn is None:
         maxn = int(config.get().get("max_per_keyword", 12))
     # 跨源同名合并：同 规范化片名+年份 聚成一个条目，每个来源各成一条
@@ -1782,7 +3655,7 @@ async def __aggregate_briefs_inner(keyword, maxn, fast_only, soft_timeout,
         return (ntitle, year or "")
 
     for t, nt, playable in cand:
-        key = _group_key_for(nt, t.year)
+        key = _group_key_for(nt, _title_known_year(t.title, t.year))
         g = groups.get(key)
         if g is None:
             g = {"rep": t, "lines": {}}
@@ -1822,9 +3695,23 @@ async def __aggregate_briefs_inner(keyword, maxn, fast_only, soft_timeout,
             return (base[0], -grade, lines_n, -fail, -avg_lat)
         return base
 
-    ordered = sorted(groups.values(), key=_group_key, reverse=True)[:maxn]
-    briefs = []
-    for g in ordered:
+    # Relevance is the primary contract.  Source quality/health/line count may
+    # only break ties inside exact-title+query-year, exact-title and fuzzy tiers;
+    # applying maxn before this sort used to hide the requested remake/version.
+    query_title = _norm_title(keyword)
+    query_year_match = re.search(r"(?:19|20)\d{2}", keyword or "")
+    query_year = query_year_match.group(0) if query_year_match else ""
+
+    def _relevance(title: str, year: str) -> int:
+        exact = _norm_title(title) == query_title
+        if exact and query_year and str(year or "") == query_year:
+            return 3
+        if exact:
+            return 2
+        return 1
+
+    ranked: list[tuple[int, tuple, dict]] = []
+    for g in groups.values():
         brief = inj.brief_of(g["rep"])
         brief["lines"] = g["lines"]
         # 预算海报角标：网盘资源名 + 最优线路健康等级（搜索/媒体库海报通用）
@@ -1834,52 +3721,77 @@ async def __aggregate_briefs_inner(keyword, maxn, fast_only, soft_timeout,
             brief["_health"] = _hg
         except Exception:  # noqa: BLE001
             pass
-        briefs.append(brief)
-    return store.remember_merged((remote + briefs)[:maxn])
+        ranked.append((_relevance(brief.get("title", ""),
+                                  _title_known_year(brief.get("title", ""),
+                                                    brief.get("year", ""))),
+                       _group_key(g), brief))
+    for brief in remote:
+        locator = brief.get("locator") or {}
+        sid = str(locator.get("source_id") or locator.get("provider") or "")
+        priority = providers.source_priority({"id": sid}, overrides) if sid else 0
+        quality = (priority, sum(len(v) for v in (brief.get("lines") or {}).values()))
+        ranked.append((_relevance(brief.get("title", ""),
+                                  _title_known_year(brief.get("title", ""),
+                                                    brief.get("year", ""))),
+                       quality, brief))
+    merged = [entry[2] for entry in sorted(
+        ranked, key=lambda entry: (entry[0], entry[1]), reverse=True)[:maxn]]
+    # Partial snapshots are deliberately read-only.  The independent producer
+    # commits once, only after every source has a successful final status.
+    return store.remember_merged(merged) if persist else merged
 
 
 async def online_search(keyword: str, client: httpx.AsyncClient,
-                        fast_only: bool = True) -> list:
+                        fast_only: bool = False) -> SearchResult:
+    """Return cards plus explicit partial/final state without owning the producer.
+
+    Search, chart and folder callers all join the same producer; ``fast_only``
+    only bounds the first-screen wait, so heavy/T4 results already present are
+    never hidden and 20 concurrent identical queries still share one fan-out.
+    """
+    del client  # provider fan-out owns its bounded clients; no request client is captured.
+    aggregate_key = _aggregate_key(keyword, "fast" if fast_only else "full")
+    cache_key = (aggregate_key[0], aggregate_key[1], aggregate_key[2], fast_only)
     now = time.time()
-    cache_key = keyword if not fast_only else keyword + "\x00fast"
-    if cache_key in _search_cache and now - _search_cache[cache_key][0] < CACHE_TTL:
-        return _search_cache[cache_key][1]
-    fut = _search_inflight.get(cache_key)
-    if fut is None:
-        fut = asyncio.get_event_loop().create_future()
-        _search_inflight[cache_key] = fut
+    cached = _search_cache.get(cache_key)
+    if cached and now - cached[0] < CACHE_TTL:
+        return cached[1]
+    raw_result = await _aggregate_briefs(
+        keyword, fast_only=fast_only, soft_timeout=_SEARCH_FIRST_SCREEN_WAIT)
+    if isinstance(raw_result, dict):
+        result = raw_result
+    else:
+        # Compatibility for private extensions/tests which still replace the old
+        # list-returning aggregator.  Real producers always return SearchResult.
+        legacy_items = list(raw_result or [])
+        result = SearchResult({
+            "items": legacy_items, "complete": True, "partial": False,
+            "final": True, "completed_sources": [], "pending_sources": [],
+            "pending_count": 0, "failed_sources": {}, "producer_error": "",
+            "source_status": {}, "source_epoch": aggregate_key[1], "search_id": "",
+            "cache_control": "public, max-age=120", "refetch": False,
+        })
+    briefs = result["items"]
+    items = [_get_t4_browser().media_card(b)
+             if b.get("locator", {}).get("kind") == "t4" else inj.search_item(b)
+             for b in briefs]
+    # No poster/playback prewarm here: search only returns this query's cards.
+    payload = SearchResult(dict(result))
+    payload["items"] = items
+    if result["complete"]:
+        _search_cache[cache_key] = (time.time(), payload)
+        if len(_search_cache) > _AGG_CACHE_MAX:
+            for old in list(_search_cache)[:_AGG_CACHE_MAX // 2]:
+                _search_cache.pop(old, None)
+    return payload
 
-        async def work():
-            try:
-                # 全局搜索框走 fast_only：只查秒回的标准 CMS 直链源（实测 ~2.4s
-                # 数十条）。若带上几十个 redroid 真机源（加固/spider/drpy），它们
-                # 争抢仅有的 3 台设备、单源可能长时间不返回，而搜索 HTTP 预算很短，
-                # 会导致整个在线搜索结果为空。真机源在各自媒体库/详情与播放回源里
-                # 仍照常使用，不影响其可见性。
-                briefs = await _aggregate_briefs(
-                    keyword, fast_only=fast_only,
-                    # 软超时略小于搜索路由 6s 硬窗口：到时返回已完成源的部分
-                    # 结果，避免 gather 全有或全无导致个别慢源拖空整个在线结果。
-                    soft_timeout=5.2 if fast_only else None)
-                items = [_get_t4_browser().media_card(b) if
-                         b.get("locator", {}).get("kind") == "t4" else inj.search_item(b)
-                         for b in briefs]
-                # 搜索结果首屏：后台轻量预测每条片的最快线，点击即秒播（去重/限并发在内部）
-                for b in briefs[:10]:
-                    if b.get("locator", {}).get("kind") != "t4":
-                        schedule_prewarm_title(b.get("guid", ""), 0)
-                _search_cache[cache_key] = (time.time(), items)
-                if not fut.done():
-                    fut.set_result(items)
-            except Exception:
-                # 客户端断连会让 fut 被取消，此时再 set_result 会抛 InvalidStateError
-                if not fut.done():
-                    fut.set_result([])
-            finally:
-                _search_inflight.pop(cache_key, None)
 
-        asyncio.create_task(work())
-    return await fut
+def _title_known_year(title: str, year: str = "") -> str:
+    """An explicit year field or a trailing title year is known; never invent one."""
+    if str(year or "").strip():
+        return str(year).strip()
+    match = re.search(r"((?:19|20)\d{2})\s*$", title or "")
+    return match.group(1) if match else ""
 
 
 def _norm_title(t: str) -> str:
@@ -2125,6 +4037,24 @@ def _catalog_card(brief: dict, cat: str) -> dict:
     row["ancestor_category"] = catalogmod.catalog_mdb(cat)
     row["video_guid"] = video_guid(brief["guid"])
     return _vod_directory_card(row)
+
+
+def _remember_catalog_brief(guid: str) -> dict | None:
+    """独立库/榜单列表卡从未写入 store：按需把 catalog 内存反查的 brief 落库。
+
+    纯本地、零网络（catalog.find_brief_by_guid 只查已缓存列表/分页）。命中后
+    详情与播放链路才能走本地 store；找不到返回 None，调用方继续官方透传。"""
+    try:
+        cb = catalog.find_brief_by_guid(guid)
+    except Exception:  # noqa: BLE001
+        return None
+    if not cb:
+        return None
+    try:
+        store.remember_merged([cb])
+    except Exception:  # noqa: BLE001
+        pass
+    return cb
 
 
 def _catalog_filter(rows: list[dict], body: dict) -> list[dict]:
@@ -2672,6 +4602,11 @@ def _vod_line_card(brief: dict, line: str, index: int, parent: str) -> dict:
         # poster/path/runtime 等会整库“加载失败”或卡片不渲染。detail_item 不含这些
         # 列表字段，这里按 search_item 的合规形状补齐，保证二级线路墙在各端可渲染。
         "video_guid": ep_video_guid(episode_guid(og, "", index), line),
+        # App（Flutter 严格模型）起播身份读 item.media_guid；若缺省(None)会回退
+        # 历史续播的 CMS 通用 mg，导致点指定线路卡却播竞速线。必须与 video_guid
+        # 同一 eg/line 补齐 line-locked media_guid，使 item→stream→media/range
+        # 全程锁定本线路（小雅/网盘/CMS 固定线均适用），不自动竞速。
+        "media_guid": ep_media_guid(episode_guid(og, "", index), line),
         "poster": row.get("posters") or inj._poster(inj._f(brief, "poster")),
         "path": "",
         "lan": "zh-CN",
@@ -2699,6 +4634,54 @@ def _vod_pansou_card(brief: dict, index: int, parent: str) -> dict | None:
 # 这里登记 guid→(og,index)，_fixed_media_target 据此还原网盘手动线目标。
 # lite 构建 _pansou_available() 恒 False，登记为空操作，绝不出现网盘线。
 _PANSOU_MEDIA_MAP: dict[str, tuple] = {}
+# 映射必须持久化：重启后 titles.json 重建、净盘-only 片 brief 不在 store，
+# 客户端缓存的网盘卡 mg 若无法反查身份，main/direct 会落通用占位/retry 环→无法播放。
+_PANSOU_MEDIA_STATE = Path(
+    os.environ.get("FNM_STATE_DIR")
+    or (Path(__file__).resolve().parent.parent / "state")
+) / "pansou_media.json"
+_PANSOU_MEDIA_LOCK = threading.Lock()
+_PANSOU_MEDIA_TIMER: threading.Timer | None = None
+
+
+def _pansou_flush_media_map() -> None:
+    global _PANSOU_MEDIA_TIMER
+    with _PANSOU_MEDIA_LOCK:
+        _PANSOU_MEDIA_TIMER = None
+        try:
+            _PANSOU_MEDIA_STATE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = _PANSOU_MEDIA_STATE.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"map": dict(_PANSOU_MEDIA_MAP)},
+                                      ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, _PANSOU_MEDIA_STATE)
+        except Exception:  # noqa: BLE001  落盘失败不影响本次播放
+            pass
+
+
+def _pansou_schedule_media_save() -> None:
+    global _PANSOU_MEDIA_TIMER
+    with _PANSOU_MEDIA_LOCK:
+        if _PANSOU_MEDIA_TIMER is not None:
+            return
+        _PANSOU_MEDIA_TIMER = threading.Timer(2.0, _pansou_flush_media_map)
+        _PANSOU_MEDIA_TIMER.daemon = True
+        _PANSOU_MEDIA_TIMER.start()
+
+
+def _pansou_load_media_map() -> None:
+    try:
+        j = json.loads(_PANSOU_MEDIA_STATE.read_text(encoding="utf-8"))
+        rows = []
+        for mg, ref in (j.get("map") or {}).items():
+            if isinstance(ref, (list, tuple)) and len(ref) == 2:
+                rows.append((str(mg), (str(ref[0]), int(ref[1]))))
+        with _PANSOU_MEDIA_LOCK:
+            _PANSOU_MEDIA_MAP.update(rows)
+    except Exception:  # noqa: BLE001  无文件/损坏=空映射，首次渲染会重新登记
+        pass
+
+
+_pansou_load_media_map()
 
 
 def _pansou_register_media(og: str, index: int = 0) -> None:
@@ -2708,17 +4691,35 @@ def _pansou_register_media(og: str, index: int = 0) -> None:
         idx = int(index or 0)
         eg = episode_guid(og, "", idx)
         ref = (og, idx)
-        _PANSOU_MEDIA_MAP[ep_media_guid(eg, PANSOU_LINE)] = ref
-        _PANSOU_MEDIA_MAP[ep_video_guid(eg, PANSOU_LINE)] = ref
+        mg_key = ep_media_guid(eg, PANSOU_LINE)
+        vg_key = ep_video_guid(eg, PANSOU_LINE)
+        with _PANSOU_MEDIA_LOCK:
+            is_new = (_PANSOU_MEDIA_MAP.get(mg_key) != ref
+                      or _PANSOU_MEDIA_MAP.get(vg_key) != ref)
+            _PANSOU_MEDIA_MAP[mg_key] = ref
+            _PANSOU_MEDIA_MAP[vg_key] = ref
+        if is_new:
+            _pansou_schedule_media_save()
     except Exception:  # noqa: BLE001  登记失败不得影响卡片/播放信息返回
         pass
 
 
-def _fixed_media_target(mg: str, request: Request | None = None) -> dict | None:
-    """线路卡/季卡 guid -> 固定线路播放目标；不进入任何自动选优。
-
-    line-season guid 解析为该线路该季的第 0 集，使播放页对季节点请求
-    stream/list 时也能拿到流容器（否则返回空、右下角集数与选集入口消失）。"""
+def _fixed_media_target(mg: str, request: Request | None = None,
+                        line: str | None = None,
+                        index: int | None = None) -> dict | None:
+    """恢复真实URL哈希/线路卡携带的固定线身份，绝不自动竞速。"""
+    query_line = line or ""
+    query_index = index
+    if request is not None:
+        query_line = query_line or request.query_params.get("line", "")
+        if query_index is None and request.query_params.get("index") is not None:
+            try:
+                query_index = int(request.query_params.get("index"))
+            except (TypeError, ValueError):
+                query_index = None
+    recovered = store.recover_fixed_line_target(mg, query_line or None, query_index)
+    if recovered is not None:
+        return recovered
     parts = _parse_line_item_parts(mg)
     parsed = parts[:3] if parts else None
     fixed_season = parts[3] if parts else 1
@@ -2737,6 +4738,23 @@ def _fixed_media_target(mg: str, request: Request | None = None) -> dict | None:
             if ref:
                 parsed = (ref[0], XIAOYA_LINE, ref[1])
                 fixed_season = int(ref[2]) if len(ref) > 2 else 1
+            elif _is_xiaoya_line_name(query_line):
+                # 冷启动/映射未回填：通用 media_guid 显式带小雅线时，按 store 反解
+                # 影片身份现场恢复小雅目标，绝不 return None 让 _fixed_line_rejected
+                # 判 410（用户点的小雅卡明明有持久化绑定）。title 级用
+                # online_guid_by_media，episode 级用 resolve_media_guid 取 og+index。
+                _rog = store.online_guid_by_media(mg)
+                _ridx = query_index
+                if not _rog:
+                    _rt = store.resolve_media_guid(mg)
+                    if _rt:
+                        _rog = _rt.get("online_guid")
+                        if _ridx is None:
+                            _ridx = _rt.get("index")
+                if _rog:
+                    parsed = (_rog, XIAOYA_LINE, max(0, int(_ridx or 0)))
+                else:
+                    return None
             else:
                 return None
     og, line, index = parsed
@@ -2767,7 +4785,8 @@ def _fixed_media_target(mg: str, request: Request | None = None) -> dict | None:
         target = _xiaoya_manual_target(og, index, fixed_season)
     else:
         target = store.resolve_episode(og, line, index)
-        if not target:
+        # 普通 store 对非法 line 有默认线兼容；固定线路入口必须禁止该回落。
+        if not target or target.get("line") != line:
             return None
     is_tv = inj.is_tv(brief)
     base_eg = (_xiaoya_episode_guid(og, index, fixed_season)
@@ -2779,12 +4798,46 @@ def _fixed_media_target(mg: str, request: Request | None = None) -> dict | None:
                 _fixed_line=True)
 
 
+def _fixed_line_rejected(mg: str, request: Request, target: dict | None,
+                         line: str | None = None,
+                         index: int | None = None) -> bool:
+    """显式固定线/集号失效时给明确错误，不能借普通默认线冒充成功。"""
+    wanted_line = line or request.query_params.get("line", "")
+    raw_index = index if index is not None else request.query_params.get("index")
+    auto = request.query_params.get("auto") == "1"
+    if target is not None:
+        if wanted_line and not auto and target.get("line") != wanted_line:
+            return True
+        if raw_index is not None and (wanted_line or target.get("_fixed_line")):
+            try:
+                return int(target.get("index", 0) or 0) != int(raw_index)
+            except (TypeError, ValueError):
+                return True
+        return False
+    if _parse_line_item_parts(mg) or _parse_line_season_guid(mg):
+        return True
+    if wanted_line or raw_index is not None:
+        return bool(store.recover_fixed_line_target(mg)
+                    or store.online_guid_by_media(mg))
+    return False
+
+
+def _fixed_line_error_response() -> JSONResponse:
+    return JSONResponse({
+        "code": -1, "msg": "固定线路已失效或缺少该分集，请重新打开线路列表", "data": None,
+    }, status_code=410)
+
+
 def _vod_folder_detail_data(guid: str) -> dict | None:
     """构造二级线路文件夹的 Directory 详情对象（不含响应包装）。"""
     og = _parse_line_folder_guid(guid)
     if not og:
         return None
     brief = store.get_title_by_guid(og)
+    if not brief:
+        # 重启后 titles.json 重建可能不含净盘-only 片：folders/catalog 快照兜底，
+        # 否则目录详情透传官方 invalid sign，整条网盘/小雅链入口即死。
+        brief = _play_brief(og) or None
     if brief:
         row = inj.detail_item(brief)
     else:
@@ -2940,22 +4993,268 @@ def _vod_line_season_detail(guid: str, client) -> JSONResponse | None:
                          clientmod.normalize_detail(row, client)})
 
 
-# 二级目录绑定等待策略（按用户要求：给足加载时间，宁可在加载画面内等待也不提前返回空）。
-# 实测客户端对 item/list 的等待可容忍很久（真机长轮询 300s 仍不报错、不显示加载失败），
-# 因此把首次绑定等待窗口从 8s 放宽到 25s：冷片进入二级目录时，在客户端「加载中」
-# 画面内完成全网搜索绑定，命中即出线路，避免「等不及就先返回空→显示加载失败」。
-# 快源未命中即在同一请求内继续全源搜索直到命中或耗尽预算，后台兜底继续。
-_FOLDER_BIND_WAIT = 25.0
-_FOLDER_FAST_SOFT = 2.0
-# 快源搜索的硬超时（wait_for 上限）：并发争用时快源可能 1.5s+ 才返回，给 4s 防止
-# 本来能命中的搜索被短超时截断。正常情况下提前返回参数会让它在 ~0.5s 就收手。
-_FOLDER_FAST_HARD = 4.0
-# 详情请求内等待绑定的上限：与列表一致，二者经 _FOLDER_BIND_FUT 单飞共享同一任务。
-_FOLDER_DETAIL_BIND_WAIT = 25.0
-# 二级目录快源搜索的提前返回参数：最快 CMS 源 ~0.46s 即返回 20 条，达到首屏量
-# （15 条）且过 0.4s 最小等待就提前收手；不满足时继续等满软超时，不会因早退而漏片。
-_FOLDER_EARLY_WAIT = 0.4
-_FOLDER_EARLY_RESULTS = 15
+# 二级目录按需 join 本片任务：快源先给首屏，前台 4 秒硬截止。
+# 超时返回 LKG/空列表，后台同一 producer 继续补全；不再有 25/65 秒串行等待。
+_FOLDER_BIND_WAIT = 1.6
+_FOLDER_FULL_WAIT = 1.6
+_FOLDER_FAST_SOFT = 1.2
+_FOLDER_FAST_HARD = 1.6
+_FOLDER_DETAIL_BIND_WAIT = 1.6
+# 兼容旧调用签名；结果数量不会触发 producer 取消。
+# 到点收口的"剩余预算"容差：小于此值视为预算已用完，不再 wait_for（防 2×预算）。
+_FOLDER_REMAINING_EPS = 0.005
+_FOLDER_EARLY_WAIT = 1.4
+_FOLDER_EARLY_RESULTS = 3
+# W2（beta.5）：冷开墙单次响应内分档。先给 2s 让"凑到 4 条"立即返回；
+# 不足再宽限到 5s 硬上限，到点仍返回真实条数 + partial，绝不后台两段式。
+_FOLDER_WALL_TIER1_WAIT = 2.0
+_FOLDER_WALL_HARD_WAIT = 4.0
+_FOLDER_WALL_FULL_LINES = 4
+# 乙（DP/言 2026-11-28 10:50 定稿）：同代软超时计满 SOFT_MAX 次后，墙不再"举牌 + 白等"，
+# 直接返回上一代快照 + partial=true。计数器键 (guid, source_hash)：换代自动从头计数、
+# 绝无按 guid 全局累加（否则换源后永不吐 refreshing，用户看不到"还在加载"）。
+# 与退避的关系：退避到期重开时计数不清零（否则每 6s 又举一次牌，等于没限流）；
+# 只有真 final 提交（complete + 全源 settled + soft_marked=0）或换代才清零。
+_FOLDER_WALL_SOFT_MAX = 3
+# 停车冷却（言 10:57 定稿）：计满 3 次后本代不再自动聚合，但 10 分钟后放行一次
+# 自动尝试（先 reset reason=park_ttl）。没有它，所有 real<4 的卡在源配置不变前
+# 会永久停在旧数据——从"一直加载"变成"永远不更新"，是更坏的失败形状。
+_FOLDER_WALL_SOFT_PARK_TTL = 600.0
+_FOLDER_SOFT_PARK_TS: dict[tuple[str, str], float] = {}
+_FOLDER_SOFT_COUNT: dict[tuple[str, str], int] = {}
+# 幂等键表：(guid, source_hash, bind_gen) 已计过 ⇒ 本代只 +1 一次。
+# `_wall_tiered_wait` 有路由与 `_job` 两个调用者，等的是同一代同一件事；
+# 没有这道闸，同代双调用会把"3 次上限"变成 1.5 次（DP 11:44 定稿）。
+# 无增长提前退出：只在进入时 real<4 启用；每 200ms 读一次真实线数，
+# 到 2.0s 相对进入时零增长即返回（有增长就继续等到硬顶）。
+_FOLDER_WALL_POLL = 0.2
+# 重聚合冷却：`_FOLDER_FORCE_TS[parent] = (source_hash, mono, ttl)`。
+# 成功 6s、零行 20s；source_hash 一变立即放行（换源不用等 TTL）。
+_FOLDER_WALL_FORCE_TTL_OK = 6.0
+_FOLDER_WALL_FORCE_TTL_ZERO = 20.0
+_FOLDER_FORCE_TS: dict[str, tuple] = {}
+# 轮数上限 = 冻钟（或聚合永不返回）时的唯一退出路径。取 64 的依据：
+# 正常钟在 1.4s 窗口内实测让出 R=37 轮后到点退出；cap 必须显著大于 R，
+# 否则机器更快/负载更轻时 cap 会先于 deadline 触发，把「到点提交」变成
+# 「撞顶提交」（本轮修过的片名快照缺口就在那条路径上）。64 ≈ 1.73×R，
+# 满足 R/cap=0.578 ≤ 0.7；冻钟退出按 ~80ms/轮实测约 5.1s，仍在 8s 内。
+# 它不承诺防"全局冻结 stdlib 时钟"——那会让 asyncio 定时器一起停摆，产品侧不做忙等。
+# 算术口径：64 × 0.05s = 3.2s > 1.4s 窗口（即 cap 只可能在窗口外触发）。
+# 改 `_FOLDER_EARLY_WAIT` 必须同步复测 R 并重算本值。
+_FOLDER_EARLY_MAX_ROUNDS = 64
+# 前 SPIN 轮用零延迟让出（不消耗真实预算）：同步/立即完成的聚合（单测 stub、
+# 缓存命中）一两个事件循环轮次就 done，不该被 50ms 定时器拖住；之后才降到
+# 50ms 节奏，正常时钟下 1.4s 窗口内仍是 28 轮量级，不影响早返回触发点。
+_FOLDER_EARLY_SPIN = 8
+# 有内容即返回只能有一处提交：`_FOLDER_EARLY_SRC[(guid, source_hash, bind_gen)]`
+# -> {"early_ms": int, "gen": bind_gen}。一名一值：日志 `early_ms=` 与响应头
+# `X-Fnmedia-Folder-Early-Ms` 都从这一个值取，不另设同义字段。
+# 键里必须带 bind_gen：只用 (guid, source_hash) 会跨次冷开永久命中，导致第二次
+# 冷开第一轮就 break，把"驱逐"这条判据变成测缓存。
+_FOLDER_EARLY_SRC_MAX = 64
+
+
+class _BoundedEarlyTable(dict):
+    """有界标记表：写入即按插入序淘汰最旧键，且绝不淘汰刚写入的那一个。
+
+    产品侧只在兜底任务里写；测试会直接 `table[k] = v` 压到上限来验证有界，
+    所以上限必须在 `__setitem__` 里生效，而不是依赖调用点手写 while pop。
+    """
+
+    def __init__(self, limit=None):  # noqa: D107 - 见类文档
+        super().__init__()
+        self._limit = int(_FOLDER_EARLY_SRC_MAX if limit is None else limit)
+
+    def __setitem__(self, key, value):  # noqa: D105 - 见类文档
+        super().__setitem__(key, value)
+        while len(self) > self._limit:
+            oldest = next(iter(self))
+            if oldest == key:
+                break
+            super().__delitem__(oldest)
+
+
+_FOLDER_EARLY_SRC: "_BoundedEarlyTable" = _BoundedEarlyTable()
+# 每次"绑定"（含强制刷新）自增，用来把标记表按代切片。
+# 这是**单调计数表**，不是待办标记：真机每次冷开都会留一条，所以必须自己
+# 有界（插入序淘汰最旧卡），否则随冷开过的卡片数无限增长。刻意不做 pop：
+# 计数一旦回退到旧值，就可能与上一代 `(guid, source_hash, bind_gen)` 键撞车，
+# 把"新一代还没提交"误判成"已提交"，直接丢掉早返回。
+_FOLDER_BIND_GEN_MAX = 256
+_FOLDER_BIND_GEN: "_BoundedEarlyTable" = _BoundedEarlyTable(_FOLDER_BIND_GEN_MAX)
+
+
+def _folder_response_headers(guid: str, total: int) -> dict[str, str]:
+    """Tell non-auto-refresh clients whether this is a partial cold wall.
+
+    Empty is a valid terminal generation too; only the source epoch, not the
+    number of cards, distinguishes a complete wall from one still refreshing.
+    """
+    if guid in _FOLDER_FULL_DONE \
+            and _FOLDER_SOURCE_SEEN.get(guid) == _FOLDER_SOURCE_HASH:
+        return {}
+    # 乙：本代软超时次数用尽 ⇒ 不再举 refreshing 牌子（墙停在 LKG + partial=true）。
+    # 上限只管"嘴"：真 final 到达时 FULL_DONE 仍会置位、头自然消失。
+    if _wall_soft_used(guid) >= int(_FOLDER_WALL_SOFT_MAX):
+        return {}
+    if (str(guid), str(_FOLDER_SOURCE_HASH)) in _FOLDER_NO_MATCH:
+        # 本代已确认"搜回来没有一条匹配"：空墙是终态事实，不是还在跑。
+        # 仍带 Retry-After，让客户端按退避重进（重进会重新聚合一次）。
+        return {"X-Fnmedia-Folder-State": "no_match", "Retry-After": "30",
+                "Cache-Control": "no-store"}
+    retry_after = 1
+    retry_at, _delay = _FOLDER_DEGRADED_RETRY.get(
+        (guid, _FOLDER_SOURCE_HASH), (0.0, 0.0))
+    if retry_at > _clock.monotonic():
+        retry_after = max(1, math.ceil(retry_at - _clock.monotonic()))
+    return {"X-Fnmedia-Folder-State": "refreshing",
+            "Retry-After": str(retry_after), "Cache-Control": "no-store"}
+
+
+def _wall_soft_key(guid: str) -> tuple[str, str]:
+    return (str(guid), str(_FOLDER_SOURCE_HASH))
+
+
+def _wall_soft_used(guid: str) -> int:
+    """本代（guid + source_hash）已用掉的软超时次数。"""
+    try:
+        return int(_FOLDER_SOFT_COUNT.get(_wall_soft_key(guid), 0))
+    except Exception:
+        return 0
+
+
+def _wall_soft_bump(guid: str, gen: int | None = None) -> int:
+    """本代"未达 final 的刷新尝试" +1。
+
+    不按代去重（gen 参数仅为兼容保留）：route 在一次请求里只调一次
+    `_wall_tiered_wait`、只有一个出口，"一次请求一格"是结构性质；用
+    `(guid, hash, gen)` 去重反而会吞掉"同一代里用户又打开两次"。
+    """
+    key = _wall_soft_key(guid)
+    used = int(_FOLDER_SOFT_COUNT.get(key, 0)) + 1
+    _FOLDER_SOFT_COUNT[key] = used
+    return used
+
+
+def _wall_soft_reset(guid: str, reason: str = "epoch") -> None:
+    used = _wall_soft_used(guid)
+    _FOLDER_SOFT_COUNT.pop(_wall_soft_key(guid), None)
+    _log.info("wall_soft_reset reason=%s used=%s\u21920 guid=%s hash=%s "
+              "caller=route gen=%s",
+              str(reason), used, str(guid)[:16],
+              str(_FOLDER_SOURCE_HASH or "")[:8],
+              int(_FOLDER_BIND_GEN.get(guid, 0)))
+
+
+def _wall_cooldown_ok(parent: str, source_hash: str) -> bool:
+    """重聚合冷却：同代同片在 TTL 内不重复聚合；换源或过期立即放行。"""
+    rec = _FOLDER_FORCE_TS.get(parent)
+    if not rec:
+        return True
+    try:
+        _sh, _mono, _ttl = rec
+    except (TypeError, ValueError):
+        return True
+    if str(_sh) != str(source_hash):
+        return True
+    return (_clock.monotonic() - float(_mono)) >= float(_ttl)
+
+
+def _wall_cooldown_left(parent: str) -> int:
+    """冷却剩余毫秒（只进日志）。"""
+    rec = _FOLDER_FORCE_TS.get(parent)
+    if not rec:
+        return 0
+    try:
+        _sh, _mono, _ttl = rec
+    except (TypeError, ValueError):
+        return 0
+    return max(0, int((float(_ttl) - (_clock.monotonic() - float(_mono))) * 1000))
+
+
+async def _wall_tiered_wait(refresh, t0: float, read_count, entered: int | None = None,
+                            parent: str = "", gen: int | None = None,
+                            caller: str = "route",
+                            count: bool = True) -> tuple[bool, str]:
+    """W2：单次响应内分档等待绑定，返回"仍有源在跑"（partial 判据）。
+
+    档 1：最多 2s；期间凑满 `_FOLDER_WALL_FULL_LINES` 条立即返回（一次出多条）。
+    档 2：不足则同一请求内宽限到 4s 硬顶；到点无论几条都返回，绝不另起后台两段式。
+    共享 future 用 shield 等，超时不取消 producer（后台继续补全是既有契约）。
+
+    乙（DP 11:55 定稿）：**所有 return 走同一个 `_exit`**——每次进入分档等待，
+    只要结束时分档真线仍 <4 就 +1（`done`/`no_growth`/`hard_cap` 都算、`soft_timeout`
+    另有自己的出口但共用幂等键），同代 `(guid, source_hash, bind_gen)` 只 +1 一次。
+    """
+    if refresh is None:
+        return False, "done"
+    _tier1 = min(float(_FOLDER_WALL_TIER1_WAIT), float(_FOLDER_WALL_HARD_WAIT))
+    _hard = float(_FOLDER_WALL_HARD_WAIT)
+    _poll = float(_FOLDER_WALL_POLL) if int(entered) < int(_FOLDER_WALL_FULL_LINES) else 0.0
+    # 时间只按"实际等掉的切片"累计，不读 monotonic：FakeClock 夹具每次读数前进
+    # 0.5s，按读数算预算会在几轮轮询内把 4s 假耗尽，producer 还没跑完就返回 0 条
+    # （收敛用例 6 轮全 refreshing）。切片求和与真实睡眠一一对应，两种时钟下同义。
+    _spent = 0.0
+
+    # 计数只在 `_exit` 一处（QA 11:02 根因 / 言 11:03 定案）：入口再 bump 一次
+    # 会让同一请求 +2（入口 gen 与退出 gen 不等时幂等表挡不住），"连续 3 次"
+    # 实际只等于 1.5 次。入口只读，不写。
+    _used_before = _wall_soft_used(parent)
+    _used_at_entry = _used_before
+
+    _hash8 = str(_FOLDER_SOURCE_HASH or "")[:8]
+
+    def _exit(pending: bool, reason: str) -> tuple[bool, str]:
+        real_now = int(read_count())
+        used_after = int(_wall_soft_used(parent))
+        if count and real_now < int(_FOLDER_WALL_FULL_LINES):
+            # 不传 gen：route 在一次请求里只有一个出口，"一次请求一格"由结构保证。
+            # 用 `(guid, hash, gen)` 去重会把"同一代里用户再打开两次"吞掉
+            # （used 永远停在 1、budget_exhausted 永不触发）。
+            used_after = int(_wall_soft_bump(parent))
+        # 日志无条件打：`caller=job` 那行是"后台确实进了等待且没计数"的唯一正面
+        # 证据；只在 count=True 时打，会让那一格只能靠"没有 bump"侧面推断。
+        if count:
+            _log.info("wall_wait_exit=%s at_ms=%s guid=%s real=%s entered=%s "
+                      "soft_used=%s\u2192%s hash=%s caller=%s bind_gen=%s count=1",
+                      reason, int(_spent * 1000), parent, real_now, int(entered),
+                      _used_before, used_after, _hash8, caller,
+                      int(_FOLDER_BIND_GEN.get(parent, 0)))
+        else:
+            _log.info("wall_wait_exit=%s at_ms=%s guid=%s real=%s entered=%s "
+                      "soft_used_unchanged=%s hash=%s caller=%s bind_gen=%s count=0",
+                      reason, int(_spent * 1000), parent, real_now, int(entered),
+                      used_after, _hash8, caller,
+                      int(_FOLDER_BIND_GEN.get(parent, 0)))
+        return pending, reason
+
+    while not refresh.done() and _spent < _tier1 - _FOLDER_REMAINING_EPS:
+        left = _tier1 - _spent
+        _slice = min(_poll, left) if _poll > 0 else left
+        try:
+            await asyncio.wait_for(asyncio.shield(refresh), timeout=_slice)
+        except asyncio.TimeoutError:
+            # 切片超时 = 只是"这一小段没等到"，必须照常读一次真实线数：
+            # 直接 continue 会让"4 条已经凑满"也白等到 2s 档末（V2' 首响变慢）。
+            pass
+        except Exception:  # noqa: BLE001
+            break
+        _spent += _slice
+        if int(read_count()) >= int(_FOLDER_WALL_FULL_LINES):
+            break
+    _reason = "done"
+    if not refresh.done() and int(read_count()) < int(_FOLDER_WALL_FULL_LINES):
+        hard_left = _hard - _spent
+        if hard_left > _FOLDER_REMAINING_EPS:
+            try:
+                await asyncio.wait_for(asyncio.shield(refresh), timeout=hard_left)
+            except asyncio.TimeoutError:
+                _reason = "hard_cap"
+                _log.warning("folder wall hard cap reached guid=%s lines=%s hard_ms=%s",
+                             parent, int(read_count()), int(_hard * 1000))
+            except Exception:  # noqa: BLE001
+                pass
+    return _exit(bool(not refresh.done()), _reason)
 
 
 async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
@@ -2964,46 +5263,152 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
     文件夹打开必须快速返回：已有绑定立即出线路；未绑定只给极短等待，后台单飞继续
     绑定，下一次轮询/重进即可显示完整线路，避免二级菜单卡 8 秒。
     """
-    # 强制刷新指令：body 带 refresh=1/force=1 时清除该 guid 的绑定缓存与在途任务，
-    # 重新触发全网搜索绑定。用于「刷出空白/加载中」时手动强制刷新出资源。
+    # 只用 monotonic：测试用 SimpleNamespace 替身冻结 app.time，未提供 perf_counter。
+    _wall_t0 = _clock.monotonic()
+    _wall_stopped = False  # 乙：本代软超时计满，墙停在 LKG（不再等、不再举牌）
+    # 手动刷新只 bypass 缓存并 join/启动新代；保留 LKG，失败时不得清空可用线路。
     _force = str(body.get("refresh") or body.get("force") or "") in ("1", "true", "yes")
-    if _force:
-        try:
-            store._titles.pop(parent, None)
-            store._orig.pop(parent, None)
-            store._rebuild_index()
-            _FOLDER_BIND_FUT.pop(parent, None)
-        except Exception:  # noqa: BLE001
-            pass
     brief = store.get_title_by_guid(parent)
     if not brief:
-        # 冷片（榜单 chart 或海量分类 catalog，均可能尚未落库）：进入二级目录即
-        # 主动按片名快速搜索并在本次请求内短等待绑定，命中后直接列出可播线路，
-        # 无需用户手动下拉刷新。单飞去重，第二次进入复用在途/已落库结果。
-        brief = await ensure_folder_bound(parent)
+        brief = await ensure_folder_bound(parent, force=_force)
         if not brief:
             _CHART_FAILED_TS.pop(parent, None)
             _CHART_FAIL_LEVEL.pop(parent, None)
+        if not brief:
+            # 净盘-only 片 CMS 无源、绑定必空：仅 folders.json 真实片名快照兜底出墙，
+            # 保证小雅/网盘手动卡可渲染（重启后 titles 重建不缺入口）。
+            # 不用 chart/catalog 提示：搜索过但全源空（DONE-empty）的 guid 也有
+            # chart 提示，若据此出墙会破坏「空墙=complete、不再重查」契约。
+            _rec = _folders_state_load().get(str(parent)) or {}
+            _has_manual = (parent in _XIAOYA_MAN_EPS
+                           or any(r[0] == parent
+                                  for r in _PANSOU_MEDIA_MAP.values()))
+            if _rec.get("title") and _has_manual:
+                brief = {"guid": parent, "title": str(_rec["title"]),
+                         "year": str(_rec.get("year") or "")}
     title = (brief or chart_cache.get_guid(parent) or
              catalog.find_brief_by_guid(parent) or {}).get("title", "")
     if not brief:
-        # 未命中：客户端对 item/list 的等待可容忍很久（实测 300s 仍不报错），
-        # 这里返回空列表让客户端继续显示「加载中」并自动重试；后台绑定
-        # （单飞 + 全源兜底）命中后，客户端重试/重进即出真实线路。
-        # 不塞占位卡——can_play=None 会被 TV 严格模型解析为「无数据/加载失败」。
+        # 冷片已在前台 4 秒内 join 本片任务；此处绝不二次串行等待完整搜索。
+        # 不塞占位卡，客户端可重试，后台 producer 完成后落库。
         return JSONResponse({"code": 0, "msg": "", "data": {
             "mdb_name": title or "线路", "mdb_category": "Movie", "top_dir": "",
-            "dir": parent, "total": 0, "list": [], "jump_list": None}})
+            "dir": parent, "total": 0, "list": [], "jump_list": None,
+            "partial": True}},
+            headers=_folder_response_headers(parent, 0))
     index = _vod_resume_index(brief)
     lines = store.target_lines({"online_guid": parent, "index": index})
+    # 已绑定影片正常秒回；仅源版本过期或显式刷新时，在 4 秒总预算内 join 本片补全。
+    # 注意：下列变量在 try 内赋值，但日志在 try 外使用；任何 try 内异常都会让它们
+    # 未绑定（DP 10:45 抓到的 500）。先给默认值，异常路径只能"退化"不能 500。
+    _wall_reason = "none"
+    _wall_cool_ok = False
+    _wall_real = len(lines)
+    _wall_waited = False
+    try:
+        _folder_sources_changed()
+        source_stale = _FOLDER_SOURCE_SEEN.get(parent) != _FOLDER_SOURCE_HASH
+        # W2（beta.5）：先判要不要聚合，避免每条都白起一次 bind（≥4 条应零聚合）。
+        _wall_real = len(lines)
+        _wall_inflight_task = _FOLDER_FULL_TASKS.get(parent)
+        _wall_inflight = (_wall_inflight_task is not None
+                          and not _wall_inflight_task.done())
+        _wall_cool_ok = _wall_cooldown_ok(parent, _FOLDER_SOURCE_HASH)
+        # 乙：本代计满后不再发起新的 full refresh（架构 11:50）——只复用 LKG +
+        # partial=true；否则 bind_gen 会 4→5→6 继续涨、上游照样被打。
+        _wall_gen_now = int(_FOLDER_BIND_GEN.get(parent, 0))
+        _wall_soft_key_now = _wall_soft_key(parent)
+        _wall_soft_full = _wall_soft_used(parent) >= int(_FOLDER_WALL_SOFT_MAX)
+        if _wall_soft_full and not _force:
+            _park_ts = float(_FOLDER_SOFT_PARK_TS.get(_wall_soft_key_now, 0.0) or 0.0)
+            # 没有停车时间戳（进程内第一次看到"已满"）必须直接停：否则 0 会被
+            # 当成 1970 年，`now-0 >= 600` 恒真 ⇒ 立刻放行 ⇒ 乙一次也不生效
+            # （p0 `test_budget_exhausted` 实测 dt=2.02s 拦下了这个错）。
+            if _park_ts > 0.0 and (_clock.monotonic() - _park_ts) >= float(
+                    _FOLDER_WALL_SOFT_PARK_TTL):
+                # 停车到期：清零后放行一次自动尝试；仍不足会重新累计再停。
+                _wall_soft_reset(parent, "park_ttl")
+                _wall_soft_full = False
+                _log.info("wall_soft_park_expired ttl=%s guid=%s",
+                          int(float(_FOLDER_WALL_SOFT_PARK_TTL)), parent)
+        # `_force`（用户下拉/点刷新）永不被计数挡住——那是用户唯一的自救手段；
+        # 自动路径才受"计满 3 次"约束。_force 那轮也不计数（不算自动重试额度）。
+        needs_full = bool((_force or not _wall_soft_full)
+                          and (source_stale or _wall_inflight
+                               or (_wall_real < int(_FOLDER_WALL_FULL_LINES)
+                                   and _wall_cool_ok)))
+        _wall_reason = ("force" if _force else "stale" if source_stale
+                        else "inflight" if _wall_inflight else "short")
+        refresh = _start_folder_bind(parent, force=_force) if needs_full else None
+        if needs_full:
+            refresh = _FOLDER_FULL_TASKS.get(parent) or refresh
+        _wall_stopped = bool(_wall_soft_full and not needs_full and not _force)
+        if _wall_stopped:
+            _FOLDER_SOFT_PARK_TS[_wall_soft_key_now] = _clock.monotonic()
+        if _wall_stopped:
+            # 乙：计满后不再进分档等待——多等 3.5s 拿到的内容与立刻返回完全一样，
+            # 还少了"还在加载"的提示；立刻给 LKG + partial=true 才是诚实收敛。
+            _log.info("wall_wait_exit=budget_exhausted at_ms=%s soft_used_total=%s "
+                      "max=%s reason=%s guid=%s hash=%s caller=route bind_gen=%s "
+                      "parked=1 real=%s",
+                      int((_clock.monotonic() - _wall_t0) * 1000),
+                      _wall_soft_used(parent),
+                      int(_FOLDER_WALL_SOFT_MAX),
+                      _wall_reason, parent,
+                      str(_FOLDER_SOURCE_HASH or "")[:8], _wall_gen_now,
+                      len(lines))
+        _wall_waited = bool(needs_full and refresh is not None and not _wall_stopped)
+        if _wall_waited:
+            def _wall_read_lines() -> int:
+                nonlocal brief, index, lines
+                _b = store.get_title_by_guid(parent)
+                if _b:
+                    brief = _b
+                    index = _vod_resume_index(_b)
+                    lines = store.target_lines({"online_guid": parent, "index": index})
+                return len(lines)
+
+            _wall_exit = "done"
+            # 计数在 helper 内部（no_growth / hard_cap 出口）加，并按
+            # (guid, source_hash, bind_gen) 幂等：路由与 `_job` 谁先进都只算一次。
+            _wall_pending, _wall_exit = await _wall_tiered_wait(
+                refresh, _wall_t0, _wall_read_lines, _wall_real, parent,
+                _wall_gen_now, caller="route", count=not _force)
+            refreshed = store.get_title_by_guid(parent)
+            if refreshed:
+                brief = refreshed
+                index = _vod_resume_index(brief)
+                lines = store.target_lines({"online_guid": parent, "index": index})
+            _log.info("folder response after full refresh guid=%s lines=%s done=%s "
+                      "tier1_ms=%s hard_ms=%s", parent, len(lines),
+                      bool(refresh.done()),
+                      int(float(_FOLDER_WALL_TIER1_WAIT) * 1000),
+                      int(float(_FOLDER_WALL_HARD_WAIT) * 1000))
+    except Exception:  # noqa: BLE001
+        pass
     # 同一资源站常有“解析线 + m3u8直放线”两种技术线路。二级海报墙按来源聚合，
     # 每个来源只展示一张卡，优先 m3u8/直放线；解析线仍可进入播放后的线路菜单。
     source_rows: dict[str, dict] = {}
+    _wall_bind_ms = int((_clock.monotonic() - _wall_t0) * 1000)
+    _line_alias = _folder_source_alias()
+    _alias_of = dict((brief or {}).get("alias_of") or {})
+
+    def _wall_provider(value: str) -> str:
+        # 同一 owner 的 legacy 显示名前缀线与新 id 前缀线只出一张卡；
+        # store 里两条线都保留，老 guid 仍可播放（不销毁身份）。
+        # 权威表是 store 写的 ``alias_of``（写入时已判定前缀 != canonical owner），
+        # 比在投影现场反推 owner 更可靠；未入账的线再走配置别名兜底。
+        owner = _alias_of.get(value)
+        if owner:
+            return str(owner)
+        return _folder_line_owner(value, _line_alias) or \
+            str(value).split("::", 1)[0]
+
     for t in lines:
         line = t.get("line")
         if not line:
             continue
-        provider = line.split("::", 1)[0]
+        provider = _wall_provider(line)
         old = source_rows.get(provider)
         if old is None:
             source_rows[provider] = t
@@ -3012,8 +5417,13 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
         new_direct = bool(t.get("m3u8") or not t.get("resolve"))
         if new_direct and not old_direct:
             source_rows[provider] = t
+    ordered_targets = sorted(
+        source_rows.values(),
+        key=lambda t: (-providers.source_priority(
+            {"id": _wall_provider(str(t.get("line") or ""))},
+            config.get().get("source_priority") or {}), str(t.get("line") or "")))
     rows = [_vod_line_card(brief, t["line"], index, parent)
-            for t in source_rows.values() if t.get("line")]
+            for t in ordered_targets if t.get("line")]
     # 小雅固定手动卡：此处不搜索，点击后的 direct 起播才按片名/年份找资源。
     if _xiaoya_available():
         _xiaoya_manual_target(parent, index)  # 登记虚拟 media/video guid 反查
@@ -3022,13 +5432,59 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
     pansou_card = _vod_pansou_card(brief, index, parent)
     if pansou_card is not None:
         rows.append(pansou_card)
+    # 全部线路排序、按源去重后才分页；total 始终是完整线路数，不是当前页条数。
+    total = len(rows)
+    _page_size, _start, _end = _page_args(body, total)
+    rows = rows[_start:_end]
     rows = clientmod.normalize_cards(rows, client)
     # 电视剧线路墙仍归入 TV，保证客户端加载剧集模型与选集入口。
     mdb_category = "TV" if inj.is_tv(brief) else "Movie"
+    # C3：本代若由早返回提交，路由要能自证——否则判据只能在 journal 里事后
+    # grep（架构 2026-11-27） 。键与 `_FOLDER_EARLY_SRC` 完全同源（含 bind_gen），
+    # 新一代未提交时天然取不到，不会把上一代的时刻串到这一代。
+    _early_rec = _FOLDER_EARLY_SRC.get(
+        (parent, _FOLDER_SOURCE_HASH, int(_FOLDER_BIND_GEN.get(parent, 0))))
+    _early_ms = (_early_rec or {}).get("early_ms") \
+        if isinstance(_early_rec, dict) else None
+    _log.info("needs_full reason=%s cool=%s real=%s rows=%s last=%s ttl=%s left=%s "
+              "guid=%s", _wall_reason, int(_wall_cool_ok), _wall_real, total,
+              "ok" if _wall_cool_ok else "zero_row",
+              int(_FOLDER_WALL_FORCE_TTL_OK * 1000),
+              _wall_cooldown_left(parent), parent)
+    _wb_fmt = ("wall_budget fast=%s slow=%s total_ms=%s guid=%s bind_ms=%s rows=%s "
+               "lines=%s total=%s early=- lines_at_commit=- path=route")
+    _wb_args = [int(_FOLDER_FAST_SOFT * 1000), int(_FOLDER_BIND_WAIT * 1000),
+                int((_clock.monotonic() - _wall_t0) * 1000), parent,
+                _wall_bind_ms, len(rows), _wall_real, total]
+    # C3：route 行一律不带 `early_ms=`——一名一值，早提交遥测只出现在
+    # `path=full` 的那一条 `_job` 行上（架构 2026-11-27：头与 journal 必须
+    # 同一次 bind 唯一对齐，多一条同名字段会把"唯一性"判据破坏掉）。
+    _log.info(_wb_fmt, *_wb_args)
+    _resp_headers = _folder_response_headers(parent, total)
+    if _early_ms is not None:
+        _resp_headers = dict(_resp_headers)
+        _resp_headers["X-Fnmedia-Folder-Early-Ms"] = str(int(_early_ms))
+    # W2：本次响应是否"仍有源在跑"。前端据此决定是否自动补拉，用户不需要手动下拉。
+    # partial 语义 = "本次响应不完整"（真实线 < 4），与"是否还在等"解耦：
+    # 源确实只有 2 条（S3 源不足）也必须是 True，否则前端会把缺线当完整墙。
+    # partial 语义 = (真实线 < 4) 且"仍有源未终态"：settled 的 2 条卡是完整响应
+    # （只是小），报 true 会让客户端永远等下去。
+    # partial 三分支（架构终裁 11:03，冻结用例 `test_settled_two_lines_is_not_partial`
+    # 已钉死"真终态 2 条 = 完整响应、partial 必须 False"）：
+    #   ①走过等待且 real<4 ⇒ true（这次真没等到）
+    #   ②停车（计满直接回 LKG）⇒ true，且**必须显式写**（缺键 ≠ false）
+    #   ③真终态收口且 real<4 ⇒ false（完整但小）
+    # "还会不会自动补"不进响应体，只进日志（计满那行由 `budget_exhausted`
+    # 独家回答，其它行不带同类字段）。
+    _short = len(lines) < int(_FOLDER_WALL_FULL_LINES)
+    _wall_partial = bool(_short and (_wall_waited or _wall_stopped)) \
+        or ((str(parent), str(_FOLDER_SOURCE_HASH)) in _FOLDER_NO_MATCH)
     return JSONResponse({"code": 0, "msg": "", "data": {
-        "mdb_name": f"{brief.get('title', '')} · {len(rows)}条线路",
+        "mdb_name": f"{brief.get('title', '')} · {total}条线路",
         "mdb_category": mdb_category, "top_dir": "", "dir": parent,
-        "total": len(rows), "list": rows, "jump_list": None}})
+        "total": total, "list": rows, "jump_list": None,
+        "partial": _wall_partial}},
+        headers=_resp_headers)
 
 
 @app.post("/v/api/v1/item/list")
@@ -3058,7 +5514,7 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
             return JSONResponse({"code": 0, "msg": "", "data": {
                 "mdb_name": T4_LIB_TITLE, "mdb_category": "Mix", "top_dir": "",
                 "dir": T4_LIB_TITLE, "jump_list": [], "total": 0, "list": []}})
-        started = time.monotonic()
+        started = _clock.monotonic()
         try:
             if node and node["kind"] == "title":
                 await asyncio.wait_for(_get_t4_service().ensure_detail(
@@ -3071,7 +5527,7 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
                 "T4 browse timeout source=%s node=%s kind=%s page=%s elapsed_ms=%d",
                 (node or {}).get("source_id", ""), parent,
                 (node or {}).get("kind", "root"), body.get("page", 1),
-                int((time.monotonic() - started) * 1000))
+                int((_clock.monotonic() - started) * 1000))
             return JSONResponse({"code": -1, "msg": "T4 浏览超时，请稍后重新进入",
                                  "data": None}, status_code=504)
         except t4.T4Error as exc:
@@ -3185,28 +5641,7 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
     page_size, start, end = _page_args(body, len(all_rows))
     out_rows = all_rows[start:end]
     out_rows = clientmod.normalize_cards(out_rows, client)
-    # 浏览热门库本页卡片时，后台提前搜源绑定（不阻塞列表）。这样用户点进某部片时
-    # 多数已绑定，preset/main 不必现场等 9~25s 的榜单匹配，实现热门库也“秒播”。
-    # 仅预解析首页前若干张（通常就是屏幕可见区），避免一次性压垮聚合源。
-    # 浏览热门库【每一页】都后台搜源绑定（不阻塞列表），按展示顺序处理、显示一页
-    # 匹配一页：用户翻到第 2/3 页点进去时也大多已绑定，preset/main 不必现场等。
-    # 仅本页前若干张（≈屏幕可见区）、去重 + 冷却限流，避免翻页压垮聚合源。
-    try:
-        # 只后台绑定当前屏幕可见的前6张，避免一页18张并发聚合拖慢二次进入；
-        # 绑定是单飞且不阻塞海报墙，二级文件夹可直接复用结果。
-        _pre = [r.get("guid") for r in out_rows[:6] if r.get("guid")]
-        for g in _pre:
-            if chart_cache.is_chart_guid(g) and not store.get_title_by_guid(g) \
-                    and g not in _chart_resolving \
-                    and g not in _CHART_SLOW_RUNNING \
-                    and _chart_cooldown_left(g) <= 0:
-                # 浏览期预绑定走快速通道：2s 软超时、跳过全源兜底，使二级文件夹
-                # 单飞复用的是“快任务”，不会被 25s 兜底占住而拖到 App 网关超时。
-                start_resolve_chart(g, prefetch=True,
-                                    fast_soft_timeout=_FOLDER_FAST_SOFT,
-                                    fast_skip_fallback=True)
-    except Exception:
-        pass
+    # 浏览海报墙不启动搜源/播放预热；仅显式详情或播放请求按需 join 本片任务。
     _payload = {"code": 0, "msg": "", "data": {
         "mdb_name": mdb_name,
         "mdb_category": mdb_cat,
@@ -3234,23 +5669,35 @@ async def search_list(request: Request):
     if not isinstance(items, list):
         items = []
     online = []
-    # 子账号权限：未获“在线片源”授权的账号只搜本地，不注入在线结果
+    online_result = None
+    search_meta: dict = {}
+    search_cache_control = ""
     _viewer = fnusers.resolve(request)
     if q and _should_online(q) and vlibs.account_online_allowed(_viewer):
         try:
-            online = await asyncio.wait_for(online_search(q, src_client(request)),
-                                            timeout=6.0)
+            online_result = await asyncio.wait_for(
+                online_search(q, src_client(request), fast_only=True), timeout=6.0)
         except asyncio.TimeoutError:
             # 偶发慢源/直连抖动会撞上 6s 外窗，旧实现直接当“零结果”并造成
             # 后续播放绑定也失败。只在超时时快速重试一次；正常空结果不重试。
             _log.info("online search timeout, retry once: %s", q)
             try:
-                online = await asyncio.wait_for(
-                    online_search(q, src_client(request)), timeout=4.0)
+                online_result = await asyncio.wait_for(
+                    online_search(q, src_client(request), fast_only=True), timeout=4.0)
             except Exception:
                 online = []
         except Exception:
-            online = []
+            online_result = []
+    if isinstance(online_result, dict):
+        online = list(online_result.get("items") or [])
+        search_meta = {key: online_result.get(key) for key in (
+            "complete", "partial", "final", "completed_sources",
+            "pending_sources", "pending_count", "failed_sources",
+            "source_epoch", "search_id", "refetch")}
+        search_cache_control = str(online_result.get("cache_control") or "no-store")
+    else:
+        # Compatibility for extensions/tests which still provide a plain list.
+        online = list(online_result or [])
     # 在线片库更齐全，默认把在线结果排到前面；可在管理页关闭
     if online:
         online = clientmod.normalize_cards(online, _client_of(request))
@@ -3258,8 +5705,13 @@ async def search_list(request: Request):
         data["data"] = online + items
     else:
         data["data"] = items + online
-    return JSONResponse(data, status_code=200,
-                        headers={"Content-Type": "application/json; charset=utf-8"})
+    if search_meta:
+        data["fnmedia_search"] = search_meta
+    headers = {"Content-Type": "application/json; charset=utf-8"}
+    if search_cache_control:
+        headers["Cache-Control"] = search_cache_control
+        headers["X-FnMedia-Search-Id"] = str(search_meta.get("search_id") or "")
+    return JSONResponse(data, status_code=200, headers=headers)
 
 
 # ------------------------------------------------------------- 详情 / 播放
@@ -3533,9 +5985,27 @@ async def item_detail(guid: str, request: Request):
         return JSONResponse({"code": 0, "msg": "",
                              "data": clientmod.normalize_detail(data, client)})
     brief = store.get_title_by_guid(guid)
+    catalog_fallback = False
     if not brief:
-        return await forward_upstream(request)
+        # 独立库/榜单列表卡由 catalog brief 直接造卡，从未进 store；红果等库片
+        # 既非 chart guid 也无 folder 前缀 → 官方后端不认识（code=5000）。这里
+        # 纯本地零网络兜底：落库 + 构造详情，并【非阻塞】触发线路墙绑定，
+        # 绝不 await 搜索拖慢详情；找不到才走官方透传。
+        cb = _remember_catalog_brief(guid)
+        if not cb:
+            return await forward_upstream(request)
+        catalog_fallback = True
+        brief = store.get_title_by_guid(guid) or cb
+        try:
+            _start_folder_bind(guid)
+        except Exception:  # noqa: BLE001
+            pass
     data = inj.detail_item(brief)
+    if catalog_fallback and not (brief.get("lines") or {}):
+        # 冷片：目录命中但尚无线路，诚实告知不可播，绑定完成后再刷新。
+        data["can_play"] = 0
+        data["play_item_guid"] = ""
+        data["play_error"] = "暂无在线片源"
     _apply_marks(data)
     return JSONResponse({"code": 0, "msg": "",
                          "data": clientmod.normalize_detail(data, client)})
@@ -3571,8 +6041,9 @@ async def season_list_route(guid: str, request: Request):
     fixed_season = parsed_line[2] if parsed_line else 1
     if parsed_line:
         guid = parsed_line[0]
-    brief = store.get_title_by_guid(guid)
-    if not brief or not inj.is_tv(brief):
+    brief = _play_brief(guid)
+    _tv_ok = bool(brief and inj.is_tv(brief))
+    if not brief or not _tv_ok:
         return await forward_upstream(request)
     client = _client_of(request)
     rows = inj.season_list(brief)
@@ -3584,6 +6055,14 @@ async def season_list_route(guid: str, request: Request):
                 sn = 1
             row["guid"] = _line_season_guid(guid, fixed_line, sn)
             row["parent_guid"] = _line_item_guid(guid, fixed_line, 0)
+    # 固定线路季卡集数报真实集数：App 选集入口以季卡集数>0 判定是否拉
+    # episode/list；报 0/null 时 App 不拉集列表→右下无选集（真机实测：CMS 基础
+    # 路径报真实集数有选集，固定线路报 0 无选集）。小雅用绑定网盘集数兜底。
+    if fixed_line and rows:
+        _real_n = _line_episode_count(guid, fixed_line)
+        if _real_n:
+            for row in rows:
+                row["number_of_episodes"] = _real_n
     # 飞牛 Web 对 can_play=null / 集数 0 的“合成包装季”不渲染选集入口（拉完
     # season/list 后不再请求 episode/list），表现为剧集不显示、无法切集；而 App/TV
     # 依赖原生 CMS 包装形状（null/0，由其自行统计），给真实集数反而隐藏集列表。
@@ -3611,6 +6090,18 @@ async def episode_list_route(guid: str, request: Request):
     parsed_season = _parse_line_season_guid(guid)
     parsed_line = (parsed_item[:3] if parsed_item else parsed_season)
     fixed_line = parsed_line[1] if parsed_line else None
+    _force_bound = False
+    if not fixed_line:
+        # App 选集菜单用基础季 guid（md5）拉集列表，不带线路；若该影片刚以
+        # 指定线路播放过，把集列表锁回该线路，否则点任意集会落回 CMS 竞速。
+        for _og, _ln in list(_FIXED_LINE_CTX.items()):
+            for _sn in (1, 2, 3, 4):
+                if season_guid(_og, _sn) == guid:
+                    fixed_line, fixed_season, _force_bound = _ln, _sn, True
+                    guid = _og
+                    break
+            if fixed_line:
+                break
     fixed_season = (parsed_item[3] if parsed_item and parsed_item[3]
                     else parsed_season[2] if parsed_season else None)
     if parsed_line:
@@ -3618,8 +6109,9 @@ async def episode_list_route(guid: str, request: Request):
     season = store.get_season(guid)
     tv = season["online_guid"] if season else None
     if not tv:
-        brief = store.get_title_by_guid(guid)
-        if brief and inj.is_tv(brief):
+        brief = _play_brief(guid)
+        _tv_ok = bool(brief and inj.is_tv(brief))
+        if brief and _tv_ok:
             tv = guid
     if not tv:
         return await forward_upstream(request)
@@ -3628,7 +6120,31 @@ async def episode_list_route(guid: str, request: Request):
         return error
     client = _client_of(request)
     season_number = season["season"] if season else fixed_season
-    rows = inj.episode_list(store.get_title_by_guid(tv), season_number)
+    # titles.json 可能被 4MB 裁剪淘汰净盘-only 剧的 brief；用 _play_brief 兜底
+    # （catalog/chart/folders 快照），否则 episode_list 拿空 brief 出 0 集→无选集。
+    rows = inj.episode_list(_play_brief(tv), season_number)
+    # 小雅/净盘-only 剧的 brief 可能无 CMS lines（titles 裁剪或纯网盘绑定），
+    # inj.episode_list 出 0 集→App 无选集。改用已绑定的网盘真实集列表兜底，
+    # 集号/季号以绑定文件为准；下方 fixed_line 循环再统一换成带线路 guid。
+    if fixed_line and _is_xiaoya_line_name(fixed_line) and (not rows or _force_bound):
+        _bound = (_XIAOYA_MAN_EPS.get(tv) or (0, []))[1]
+        rows = []
+        for i, e in enumerate(_bound):
+            sn = int(e.get("season") or 1)
+            if season_number and sn != int(season_number):
+                continue
+            eg = _xiaoya_episode_guid(tv, i, sn)
+            rows.append(inj._base_item(
+                guid=eg, type="Episode",
+                title=e.get("ep_title") or e.get("title") or f"第{i+1}集",
+                parent_guid=season_guid(tv, sn),
+                parent_title=inj.season_title(sn),
+                tv_title=(_play_brief(tv).get("title") or ""),
+                season_number=sn,
+                episode_number=int(e.get("number") or (i + 1)),
+                number_of_seasons=1, can_play=1, poster="",
+                media_guid=ep_media_guid(eg), video_guid=ep_video_guid(eg),
+                audio_guid="", subtitle_guid=""))
     if fixed_line:
         line_season = _line_season_guid(tv, fixed_line, season_number or 1)
         for row in rows:
@@ -3668,6 +6184,16 @@ async def stream_list_post(request: Request):
     if not guid:
         return await forward_upstream(request)
     return await _stream_list_impl(guid, request)
+
+
+def _relay_absolute_ts_on() -> bool:
+    """iOS relay 是否保留源绝对时间轴（进度条显示全片位置）。
+
+    默认开启；FNMEDIA_RELAY_ABSOLUTE_TS=0 可回退到旧的零基时间轴。"""
+    try:
+        return str(os.environ.get("FNMEDIA_RELAY_ABSOLUTE_TS", "1")).strip() != "0"
+    except Exception:  # noqa: BLE001
+        return True
 
 
 def _relay_job_media_end(j: dict) -> float:
@@ -3731,13 +6257,49 @@ def _ios_relay_job_for(target: dict, request: Request = None) -> tuple[dict, int
     return {}, resume, resume_key
 
 
-def _ios_relay_url_identity(target: dict, request: Request = None) -> tuple[int, str]:
-    """把fncache资源代际放进URL；job尚未创建时预留，创建后保持不变。"""
+def _relay_url_identity(mg: str, line: object, index: object,
+                        start: object, season: object = None) -> str:
+    """代际账本的键只由 relay URL 的 query 身份决定，与解析出的 target 无关。
+    mint 与 play 都从这里派生，故"同一 URL 同一代际"是构造性事实。"""
+    raw = "|".join([str(mg or ""), str(line or ""), str(int(index or 0)),
+                    "start:%d" % int(start or 0), "season:%d" % int(season or 0)])
+    return "url:" + hashlib.md5(raw.encode()).hexdigest()
+
+
+def _relay_reserve_generation(identity: str, alias_key: str = "") -> str:
+    """按 URL 身份预留代际；alias_key（旧 _relay_key）保留同值，兼容进程内预热。"""
+    generation = (_RELAY_RESERVED_GENERATION.get(identity)
+                  or (_RELAY_RESERVED_GENERATION.get(alias_key) if alias_key else "")
+                  or os.urandom(8).hex())
+    _RELAY_RESERVED_GENERATION[identity] = generation
+    if alias_key:
+        _RELAY_RESERVED_GENERATION[alias_key] = generation
+    return generation
+
+
+def _ios_relay_url_identity(target: dict, request: Request = None,
+                            identity_of=None) -> tuple[int, str]:
+    """把fncache资源代际放进URL；job尚未创建时预留，创建后保持不变。
+    identity_of(resume) 只接受 URL 身份；缺省时退回 _relay_key（旧行为）。"""
     j, resume, key = _ios_relay_job_for(target, request)
     generation = str(j.get("generation") or "")
+    identity = identity_of(resume) if callable(identity_of) else ""
+    if not generation and identity:
+        # mint 与 play 的 resume 来源不同会派生不同 key；按 URL 身份找到在跑 job，
+        # 直接复用它的代际，绝不另发新号（否则同一链接必 410）。
+        live = _RELAY_JOBS.get(_RELAY_JOB_IDENTITY.get(identity, ""))
+        if live is not None:
+            generation = str(live.get("generation") or "")
     if not generation:
-        generation = _RELAY_RESERVED_GENERATION.get(key) or os.urandom(8).hex()
-        _RELAY_RESERVED_GENERATION[key] = generation
+        if identity:
+            generation = _relay_reserve_generation(identity, alias_key=key)
+        else:
+            generation = _relay_reserve_generation(key)
+    elif identity:
+        # 预热任务创建 job 时 target 还没有 URL 身份（_relay_gid 只在 play 路由塞），
+        # job 自带一个号。这里把身份绑到该 job：play 按身份找回在跑 job 并复用代际，
+        # 而不是往预留表里塞号（预留被消费后旧链接必 410，既有 13 例明确禁止）。
+        _relay_bind_identity(identity, str(j.get("key") or key))
     return resume, generation
 
 
@@ -3852,15 +6414,20 @@ async def _stream_list_impl(guid: str, request: Request):
         return error
     # TVBox 固定线路卡：按 guid 中携带的影片/线路/集序号返回流容器。
     fixed = _fixed_media_target(guid, request)
+    if _fixed_line_rejected(guid, request, fixed):
+        return _fixed_line_error_response()
     if fixed is not None:
-        brief = store.get_title_by_guid(fixed["online_guid"]) or {}
+        brief = _play_brief(fixed["online_guid"])
         ep_guids = store.tv_episode_guids(fixed["online_guid"], regular_only=True) \
             if inj.is_tv(brief) else []
         ep = store.get_episode(ep_guids[fixed["index"]]) if ep_guids and fixed["index"] < len(ep_guids) else None
         if ep is not None:
             sl = inj.episode_stream_list(ep)
         else:
-            sl = inj.stream_list(brief)
+            # brief 可能来自目录墙兜底（titles.json 已裁剪），inj.stream_list 需要
+            # guid；缺 guid 时补固定卡 online_guid，绝不抛 KeyError 500 让 App 回退竞速。
+            sl = inj.stream_list(brief if brief.get("guid")
+                                 else {**brief, "guid": fixed["online_guid"]})
         target = fixed
         # 所有固定线路的流容器都必须与 _vod_play_info 使用同一组带线路
         # media/video guid。旧实现仅 PanSou 特判，普通 CMS 仍回基础影片 guid，
@@ -3922,6 +6489,11 @@ async def _stream_list_impl(guid: str, request: Request):
                 "play_link": f"{ONLINE_PREFIX}/{_p_mg}/direct?{_xy_q}",
                 "qualities": [], "cloud_storage_info": None,
             }
+            _xy_ready, _xy_meta, _xy_compat = await _xiaoya_prepare(fixed, request)
+            _xiaoya_stream_contract(sl, _xy_ready, _xy_meta, _xy_compat, _p_mg)
+            if (_client_of(request).kind == clientmod.IOS
+                    and _xy_compat.get("mode") in ("audio", "video")):
+                _relay_spawn_background(_xy_ready, request)
     else:
         ep = store.get_episode(guid)
         target = None
@@ -3955,6 +6527,20 @@ async def _stream_list_impl(guid: str, request: Request):
                 target = store.get_episode_target(resume_guid)
         else:
             target = store.resolve_media_guid(media_guid(guid))
+    if target and target.get("_xiaoya_manual"):
+        target, _meta, _compat = await _xiaoya_prepare(target, request)
+        _mg = (sl.get("video_streams") or [{}])[0].get("media_guid") or guid
+        _xiaoya_stream_contract(sl, target, _meta, _compat, _mg)
+        if _compat.get("mode") in ("audio", "video") \
+                and _client_of(request).kind == clientmod.IOS:
+            # 不兼容媒体必须走转码 relay：stream 阶段就预热 ffmpeg 索引，
+            # 否则 media/range 首次请求才冷启动，起播多等 1~3 秒。
+            try:
+                _relay_spawn_background(target, request)
+            except Exception:  # noqa: BLE001
+                pass
+        if _client_of(request).kind == clientmod.IOS and _compat.get("mode") in ("audio", "video"):
+            _relay_spawn_background(target, request)
     quals = _qualities(target) if target else []
     if target and target.get("t4"):
         # Menus never start a media probe. Reuse an exact episode/line result.
@@ -3982,18 +6568,15 @@ async def _stream_list_impl(guid: str, request: Request):
         # 固定线路卡的入参 guid 是页面条目 fnmedia-line-item:...，不是播放
         # 媒体 guid。play_link 必须与 files/video_streams/play/info 使用同一个
         # 带线路 media guid，否则 iOS 在 stream 后因身份不匹配而不请求媒体地址。
-        _link_mg = guid
-        if fixed is not None:
-            _link_mg = ((sl.get("video_streams") or [{}])[0].get("media_guid")
-                        or guid)
-        sl["play_link"] = _stream_play_link(target, _link_mg, request)
-        if _client_of(request).kind == clientmod.IOS and _guess_wrapper(target)[1] \
+        _link_mg = _attach_stream_play_link(guid, sl, target, request, fixed)
+        if _link_mg and _client_of(request).kind == clientmod.IOS \
+                and _guess_wrapper(target)[1] \
                 and not _is_xiaoya_line_name(target.get("line", "")):
             # iOS fncache relay：stream/list 与 stream POST 共用同一 MKV 元数据。
             _tb = store.get_title_by_guid(target.get("online_guid", "")) or {}
             _apply_ios_relay_metadata(sl, _tb, target, request)
             try:
-                asyncio.create_task(_ensure_relay_job(target, request))
+                _relay_spawn_background(target, request)
             except Exception:  # noqa: BLE001
                 pass
     return JSONResponse({"code": 0, "msg": "", "data": sl})
@@ -4365,6 +6948,7 @@ def _vod_play_info(guid: str, client, request: Request = None) -> JSONResponse |
         return None
     og, line, index, fixed_season = parts
     fixed_season = fixed_season or 1
+    _FIXED_LINE_CTX[og] = line
     brief = store.get_title_by_guid(og)
     if not brief:
         return _vod_play_info_from_snapshot(
@@ -4393,6 +6977,16 @@ def _vod_play_info(guid: str, client, request: Request = None) -> JSONResponse |
     base_guid = eg if is_tv else og
     if is_tv:
         ep = store.get_episode(eg)
+        if not ep and is_xiaoya:
+            # 净盘集不在 store.episodes：用已绑定网盘集合成 Episode，避免落回
+            # 历史快照（未播过的集无快照→返回 None→透传官方→App 回退竞速）。
+            _bnd = (_XIAOYA_MAN_EPS.get(og) or (0, []))[1]
+            _pk = _xiaoya_pick_episode(_bnd, og, index, fixed_season) if _bnd else None
+            if _pk:
+                ep = {"ep_guid": eg, "online_guid": og, "index": index,
+                      "season": fixed_season, "episode_number": index + 1,
+                      "ep_title": _pk.get("ep_title") or f"第{index + 1}集",
+                      "season_guid": _line_season_guid(og, line, fixed_season)}
         if not ep:
             return _vod_play_info_from_snapshot(
                 og, line, index, client, request, fixed_season)
@@ -4424,9 +7018,19 @@ def _vod_play_info(guid: str, client, request: Request = None) -> JSONResponse |
         info = inj.episode_play_info(ep)
     else:
         info = inj.play_info(brief)
-    info["guid"] = base_guid
-    # TVBox/VOD：点击即播当前续播集，但保留TV模型以显示选集入口。
-    info["type"] = "TV" if is_tv else "Movie"
+    # App/TV 起播后会拿 play/info 返回的 item.play_item_guid/guid 再次请求
+    # play/info 与 stream。若这里给基础集 guid（不带线路），App 下一步就解析回
+    # CMS 通用 mg（真机 trace：item_guid=基础eg→stream mg=CMS），指定线路被丢弃。
+    # 故对外 guid/play_item_guid 必须用带线路身份的 line-item guid（与 WEB 分支
+    # 同构），使 item→play/info→stream→media/range 全程锁定本线路；历史/ts 仍按
+    # 基础集 guid 读取，TV 选集模型(parent_guid=og)不变。
+    _li_guid = _line_item_guid(og, line, index,
+                               fixed_season if is_xiaoya else None)
+    info["guid"] = _li_guid
+    # 真机对照：官方基础路径（有选集）play/info 返回 type=Episode；固定线路此前
+    # 返回 TV 导致 App 不渲染选集菜单。故剧集统一用 Episode 形状（与官方/快照
+    # 分支同构），parent 指向 line-season 使选集锁本线路。
+    info["type"] = "Episode" if is_tv else "Movie"
     info["media_guid"] = ep_media_guid(eg, line)
     info["video_guid"] = ep_video_guid(eg, line)
     item = inj.detail_item(brief)
@@ -4437,17 +7041,35 @@ def _vod_play_info(guid: str, client, request: Request = None) -> JSONResponse |
         # 按具体线路统计集数，解析线为 0 时回退全局集索引（见 _line_episode_count）
         ep_count = _line_episode_count(og, line) if is_tv else 0
         source_label = _provider_display(line.split('::', 1)[0])
+    # App/TV 选集契约（与 season/list、inject.season_item 的原生 CMS 包装一致）：
+    # 移动端靠 number_of_episodes=0/null 自行经 episode/list 统计并渲染「选集」；
+    # 给真实集数反而隐藏选集入口。parent_guid 必须指向带线路身份的 line-season，
+    # 使 App 拉选集时沿固定线路分支取集（小雅/网盘/CMS 固定线），不串回基础 CMS。
+    # episode_number/season_number 给出当前集，供播放页显示「第 N 集」并与
+    # episode/list 行 guid 匹配高亮；历史/ts 仍按基础集 guid 读取（下方不变）。
+    _tv_season = int(fixed_season or 1)
+    _cur_ep = (index + 1) if is_tv else 0
     item.update({
-        "guid": base_guid,
-        "type": "TV" if is_tv else "Movie",
+        "guid": _li_guid,
+        "type": "Episode" if is_tv else "Movie",
         "can_play": 1,
-        "play_item_guid": base_guid,
-        "parent_guid": og,
-        "parent_title": brief.get("title", ""),
-        "number_of_episodes": ep_count,
+        "play_item_guid": _li_guid,
+        # item 级 media/video 也必须带线路：App 选集/连播会直接消费 item.media_guid，
+        # 基础 eg mg 会落回 store 解析→CMS 竞速线。
+        "media_guid": ep_media_guid(eg, line),
+        "video_guid": ep_video_guid(eg, line),
+        "parent_guid": (_line_season_guid(og, line, _tv_season)
+                        if is_tv else og),
+        "ancestor_guid": og if is_tv else "",
+        "parent_title": (inj.season_title(_tv_season) if is_tv
+                         else brief.get("title", "")),
+        "tv_title": brief.get("title", "") if is_tv else "",
+        "number_of_episodes": 0 if is_tv else ep_count,
         "number_of_seasons": 1 if is_tv else 0,
         "local_number_of_episodes": 0,
         "local_number_of_seasons": 0,
+        "season_number": _tv_season if is_tv else 0,
+        "episode_number": _cur_ep,
         "overview": f"来源：{source_label}\n"
                     f"指定线路直接播放，不自动竞速。\n\n{brief.get('overview') or ''}",
     })
@@ -4455,6 +7077,36 @@ def _vod_play_info(guid: str, client, request: Request = None) -> JSONResponse |
     rec = history.get(base_guid)
     if rec:
         info["ts"] = rec.get("ts", 0)
+    # 净盘剧 brief 无 runtime 时 item.duration=0，_ensure_resume_duration 会把它
+    # 抬到 ts+60，导致播到真实片尾仍「差 60 秒」→App 判定未播完→不自动下一集。
+    # 用 relay 任务实测全片时长回填真实 duration（播放中/播完时任务必在）。
+    if is_tv and is_xiaoya:
+        try:
+            _rj, _rs, _rk = _ios_relay_job_for(target, request)
+            _rd = float((_rj or {}).get("duration") or 0)
+            if _rd <= 0:
+                # 源探测失败时 job.duration=0；落盘 MKV 收尾后自带真实 Duration，
+                # 本地 ffprobe 毫秒级可读，供片尾判定/自动连播使用。
+                _mp = (_rj or {}).get("path") or ""
+                if _mp and os.path.exists(_mp):
+                    _pr = subprocess.run(
+                        ["ffprobe", "-v", "error", "-show_entries",
+                         "format=duration", "-of", "json", _mp],
+                        capture_output=True, text=True, timeout=5)
+                    _rd = float((json.loads(_pr.stdout or "{}")
+                                 .get("format") or {}).get("duration") or 0)
+            if _rd <= 0:
+                # 起播瞬间 MKV 仍在增长（ffprobe 无时长）：读绑定/优选阶段已完成
+                # 的源探测缓存，保证首帧 item.duration 就是真实片长。
+                try:
+                    _rd = _xiaoya_cached_duration(target)
+                except Exception:
+                    pass
+            if _rd > 0:
+                item["duration"] = int(_rd)
+                item["runtime"] = max(1, int(_rd / 60))
+        except Exception:
+            pass
     _ensure_resume_duration(info)
     # App/TV（Flutter 严格模型）起播定位读 item.watched_ts / runtime，而 Web 读
     # 外层 ts。TV 模型若只给外层 ts、item.watched_ts=0/runtime=0，移动端会从头播。
@@ -4509,7 +7161,7 @@ async def play_info(request: Request):
                 # iOS 走 MKV relay：详情页即启动 ffmpeg remux，把转封装等待前移到
                 # 用户浏览详情阶段，掩盖首次 Range 的起播延迟（单飞，不重复启动）。
                 if _guess_wrapper(target)[1]:
-                    asyncio.create_task(_ensure_relay_job(target, request))
+                    _relay_spawn_background(target, request)
         except Exception:
             _log.debug("iOS play/info relay prewarm failed", exc_info=True)
 
@@ -4782,7 +7434,10 @@ async def stream_post(request: Request):
     import json
     body = json.loads(await request.body() or b"{}")
     mg = body.get("media_guid", "")
-    target = _fixed_media_target(mg, request) or store.resolve_media_guid(mg)
+    target = _fixed_media_target(
+        mg, request, body.get("line"), body.get("index")) or store.resolve_media_guid(mg)
+    if _fixed_line_rejected(mg, request, target, body.get("line"), body.get("index")):
+        return _fixed_line_error_response()
     if not target and chart_guid_by_media(mg):
         # 网页播放器会在进入播放页前连续请求 stream；这里必须瞬时返回，不能等待搜源，
         # 否则三个请求串起来仍会把用户留在海报墙。真实匹配推迟到播放器请求 preset。
@@ -4791,7 +7446,7 @@ async def stream_post(request: Request):
     if not target:
         return await forward_upstream(request)
     if target.get("t4"):
-        started = time.monotonic()
+        started = _clock.monotonic()
         _log.info("T4 stream start media=%s client=%s",
                   mg, _client_of(request).label)
         menu_target = target
@@ -4811,7 +7466,7 @@ async def stream_post(request: Request):
         except t4.T4Error as exc:
             _log.warning("T4 stream failed media=%s client=%s stage=resolve elapsed_ms=%d",
                          mg, _client_of(request).label,
-                         int((time.monotonic() - started) * 1000))
+                         int((_clock.monotonic() - started) * 1000))
             return JSONResponse({"code": -1, "msg": str(exc), "data": None},
                                 status_code=502)
         if target.get("kind") == "episode":
@@ -4820,7 +7475,7 @@ async def stream_post(request: Request):
             sl = inj.stream_list(store.get_title_by_guid(target["online_guid"]))
         metadata = await _get_t4_media().metadata.for_playback(
             ext_client(request), playback,
-            wait=max(0.0, T4_STREAM_READY_BUDGET - (time.monotonic() - started)))
+            wait=max(0.0, T4_STREAM_READY_BUDGET - (_clock.monotonic() - started)))
         t4_metadata.apply(sl, playback.wrapper, metadata)
         f, v = sl["files"][0], sl["video_streams"][0]
         if not f["size"]:
@@ -4855,7 +7510,7 @@ async def stream_post(request: Request):
                   mg, _client_of(request).label, playback.wrapper,
                   "server" if playback.needs_proxy else "direct", len(choices),
                   len(qualities), len(sl["audio_streams"]),
-                  int((time.monotonic() - started) * 1000))
+                  int((_clock.monotonic() - started) * 1000))
         return JSONResponse({"code": 0, "msg": "", "data": data})
     playlist_meta = await _ios_stream_playlist_meta(mg, target, request)
     if target.get("kind") == "episode":
@@ -4884,33 +7539,15 @@ async def stream_post(request: Request):
     else:
         v["guid"] = video_guid(target["online_guid"])
     if _is_xiaoya_line_name(target.get("line", "")):
-        # 小雅是网盘真实完整文件：iOS fncache 以真实 size/wrapper 判可播，size=0
-        # 会被判不可播而不取流。绑定（搜索+fs/list）是该线路的必需解析而非额外
-        # 探测，在 stream 阶段完成使 media/range 直接命中单飞缓存，总耗时不变。
-        try:
-            _xy = await _ensure_xiaoya_manual(
-                target.get("online_guid", ""), int(target.get("index", 0) or 0),
-                int(target.get("season", 1) or 1))
-            if _xy:
-                # 绑定结果只带 _xiaoya_manual，不带 _fixed_line；小雅是用户明确点选
-                # 的固定手动线，必须保留固定身份，否则 _stream_play_link 误加 auto=1
-                # 触发竞速，违反二级线路墙固定线禁竞速约定（与 play/play 不一致）。
-                target = dict(_xy, _fixed_line=True)
-        except Exception:  # noqa: BLE001
-            pass
-        _b = store.get_title_by_guid(target["online_guid"]) or {}
-        _t = _b.get("title", "") or "小雅资源"
-        _ext, _wrap, _size = _xiaoya_file_meta(target)
-        v["wrapper"] = _wrap
-        v["codec_name"] = "hevc"
-        f["file_name"] = _t + _ext
-        f["path"] = "网盘/" + _t + _ext
-        if _size > 0:
-            f["size"] = _size
-        if not v.get("duration") and _b.get("runtime"):
+        # 真实绑定、媒体探测和固定线身份统一在prepare处理；不在路由重复搜索。
+        target, _meta, _compat = await _xiaoya_prepare(target, request)
+        _xiaoya_stream_contract(sl, target, _meta, _compat, mg)
+        v = sl["video_streams"][0]
+        if _compat.get("mode") in ("audio", "video") \
+                and _client_of(request).kind == clientmod.IOS:
             try:
-                v["duration"] = int(float(_b["runtime"]) * 60)
-            except (TypeError, ValueError):
+                _relay_spawn_background(target, request)
+            except Exception:  # noqa: BLE001
                 pass
     elif _client_of(request).kind == clientmod.IOS and _guess_wrapper(target)[1]:
         # iOS HLS(fncache) 零分片坏路径 → 渐进式 MKV relay。镜像本地契约：
@@ -4918,7 +7555,7 @@ async def stream_post(request: Request):
         _b = store.get_title_by_guid(target["online_guid"]) or {}
         _apply_ios_relay_metadata(sl, _b, target, request)
         try:
-            asyncio.create_task(_ensure_relay_job(target, request))
+            _relay_spawn_background(target, request)
         except Exception:  # noqa: BLE001
             pass
     quals = _qualities(target)
@@ -4938,7 +7575,7 @@ async def stream_post(request: Request):
         v["bps"] = cur["bitrate"]
     return JSONResponse({"code": 0, "msg": "", "data": {
         "file_stream": f, "video_stream": v,
-        "audio_streams": [], "subtitle_streams": [],
+        "audio_streams": sl.get("audio_streams", []), "subtitle_streams": [],
         "qualities": quals, "cloud_storage_info": None,
         "play_link": _stream_play_link(target, mg, request)}})
 
@@ -4952,6 +7589,8 @@ async def media_range(mg: str, request: Request):
     非在线 mg 原样流式透传官方。
     """
     target = _fixed_media_target(mg, request) or store.resolve_media_guid(mg)
+    if _fixed_line_rejected(mg, request, target):
+        return _fixed_line_error_response()
     chart_g = "" if target else chart_guid_by_media(mg)
     if not target and chart_g:
         # 无论匹配中、快源未命中还是已确认无源，都【绝不返回 503】（会弹“播放出错”）：
@@ -4981,7 +7620,8 @@ async def media_range(mg: str, request: Request):
     # 名是为了在无更快预测时回落到它。用户从线路菜单手切的请求不带 auto=1，
     # 严格尊重所选线。
     params = {"line": target["line"], "index": target["index"]}
-    if not target.get("_fixed_line"):
+    # 小雅手动卡是用户明确点选，绝不能带 auto=1 被竞速改回普通 CMS 线。
+    if not target.get("_fixed_line") and not target.get("_xiaoya_manual"):
         params["auto"] = "1"
     q = urllib.parse.urlencode(params)
     if is_hls:
@@ -5020,7 +7660,11 @@ async def media_range(mg: str, request: Request):
             resume_target = dict(
                 resume_target,
                 _relay_start=_ios_resume_seconds(resume_target, request))
-            resume, generation = _ios_relay_url_identity(resume_target, request)
+            resume, generation = _ios_relay_url_identity(
+                resume_target, request,
+                identity_of=lambda r: _relay_url_identity(
+                    mg, params.get("line", ""), params.get("index", 0),
+                    r, params.get("season")))
             # start与generation共同固定fncache资源；重建后旧偏移不能进入新MKV。
             params["start"] = resume
             params["g"] = generation
@@ -5035,7 +7679,24 @@ async def media_range(mg: str, request: Request):
     return RedirectResponse(f"{ONLINE_PREFIX}/{mg}/direct?{q}", status_code=302)
 
 
-_RELAY_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state", "relay")
+# FNM_WORK_DIR：只读安装位下把可写产物落工作目录，避免装到只读卷即不可用。
+_RELAY_DIR = (os.path.join(os.environ["FNM_WORK_DIR"], "relay")
+              if os.environ.get("FNM_WORK_DIR")
+              else os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "state", "relay"))
+# 磁盘水位与孤儿宽限：按字节上限淘汰空闲成品，运行中/在播永不淘汰。
+_RELAY_MAX_BYTES = int(os.environ.get("FNM_RELAY_MAX_BYTES") or (9 * 1024 ** 3))
+_RELAY_ORPHAN_GRACE_S = float(os.environ.get("FNM_RELAY_ORPHAN_GRACE_S") or 600.0)
+# 首轮限速：单次清理最多淘汰这么多文件/字节，多轮收敛，避免 25GB 一次性删除卡 IO。
+_RELAY_EVICT_MAX_FILES = int(os.environ.get("FNM_RELAY_EVICT_MAX_FILES") or 20)
+_RELAY_EVICT_MAX_BYTES = int(os.environ.get("FNM_RELAY_EVICT_MAX_BYTES") or (2 * 1024 ** 3))
+_RELAY_SEEK_METRICS = {"relay_seek_ok": 0, "relay_seek_waited_ok": 0,
+                       "relay_seek_wait_503": 0,
+                       "relay_seek_unsatisfiable_416": 0}
+_RELAY_SEEK_WAIT = 1.2  # 播放路径等待窗口：覆盖一两次刷盘，绝不挂分钟级
+_RELAY_PROBE_WAIT = 10.0  # 探针（bytes=0-1）沿用旧的行为预算，语义不变
+_RELAY_RETRY_AFTER = "2"  # 503 建议重试间隔：不猜码率，固定 2s
+_RELAY_PAD_MAX = 4 * 1024 * 1024  # 估值超出实测这么多就不再补 Void，直接收敛
 _RELAY_JOBS: dict = {}
 # 失败的 resume key → full key。映射在进程生命周期内固定；即使 full 文件因空闲
 # 被清理，后续同URL也只能重建full，绝不能重新spawn suffix导致字节资源切换。
@@ -5044,9 +7705,107 @@ _RELAY_RESUME_FALLBACK: dict[str, str] = {}
 _RELAY_REUSE_ALIAS: dict[str, tuple[str, int]] = {}
 # 尚无job时由play_link预留代际，创建job时消费；重建必须换新URL使fncache废弃旧偏移。
 _RELAY_RESERVED_GENERATION: dict[str, str] = {}
+_RELAY_JOB_IDENTITY: dict[str, str] = {}
+_RELAY_IDENTITY_MAX = 4096
+# D 批：已死代际的墓碑。键是 URL 身份（url:<md5>），值是死时的代际与原因，
+# 让"job 已死"的旧 URL 得到可解释的 502，而不是被当成 rotation 契约回 410。
+_RELAY_DEAD_GENERATIONS: dict[str, dict] = {}
+_RELAY_DEAD_TOMB_MAX = 512
+_RELAY_DEAD_TOMB_TTL = 600.0
+_RELAY_DEAD_TAIL = 400
+
+
+def _relay_bind_identity(identity: str, key: str) -> None:
+    """URL 身份 → job key：插入序保留，超过上限淘汰最旧。空值 no-op。"""
+    if not identity or not key:
+        return
+    _RELAY_JOB_IDENTITY[identity] = key
+    while len(_RELAY_JOB_IDENTITY) > _RELAY_IDENTITY_MAX:
+        try:
+            _RELAY_JOB_IDENTITY.pop(next(iter(_RELAY_JOB_IDENTITY)))
+        except (StopIteration, KeyError):
+            break
+
+
+def _relay_unbind_key(key: str) -> None:
+    """job 消失时同步清掉指向它的身份；空 key 是 no-op。"""
+    if not key:
+        return
+    for _identity, _key in [kv for kv in _RELAY_JOB_IDENTITY.items() if kv[1] == key]:
+        _RELAY_JOB_IDENTITY.pop(_identity, None)
+
+
+def _relay_dead_prune(now: float | None = None) -> None:
+    """墓碑有界：先按 TTL，再按插入序淘汰最旧。只在写入路径调用；
+    读路径（_relay_dead_probe）刻意不按 TTL 删，见那里的说明。"""
+    now = time.time() if now is None else now
+    for _identity, _row in list(_RELAY_DEAD_GENERATIONS.items()):
+        try:
+            age = now - float(_row.get("at") or 0)
+        except (TypeError, ValueError):
+            age = _RELAY_DEAD_TOMB_TTL + 1
+        if age > _RELAY_DEAD_TOMB_TTL:
+            _RELAY_DEAD_GENERATIONS.pop(_identity, None)
+    while len(_RELAY_DEAD_GENERATIONS) > _RELAY_DEAD_TOMB_MAX:
+        try:
+            _RELAY_DEAD_GENERATIONS.pop(next(iter(_RELAY_DEAD_GENERATIONS)))
+        except (StopIteration, KeyError):
+            break
+
+
+def _relay_dead_note(identity: str, generation: str, reason: str,
+                     stderr_tail: str = "") -> None:
+    """登记一次死亡。同一身份后到的死代际覆盖先前条目（旧墓碑不得挡住新死代）。"""
+    if not identity or not generation:
+        return
+    _RELAY_DEAD_GENERATIONS.pop(identity, None)
+    _RELAY_DEAD_GENERATIONS[identity] = {
+        "generation": str(generation),
+        "reason": str(reason or "remux_failed"),
+        "stderr_tail": str(stderr_tail or "")[-_RELAY_DEAD_TAIL:],
+        "at": time.time(),
+    }
+    _relay_dead_prune()
+
+
+def _relay_dead_clear(identity: str) -> None:
+    """新一代成功起播时必须清墓碑，否则该身份会永久 502。"""
+    if identity:
+        _RELAY_DEAD_GENERATIONS.pop(identity, None)
+
+
+def _relay_dead_probe(identity: str, generation: str) -> dict | None:
+    """只对"同一身份 + 同一代际"返回墓碑；别的代际仍走 rotation 的 410。"""
+    if not identity or not generation:
+        return None
+    # 读路径不按 TTL 删：TTL 只在写入时清旧条（内存由 512 上限兜底），否则
+    # 一次"很久以前死掉的代际"会因时间流逝被静默丢成 410，正是 D 要修的症状。
+    row = _RELAY_DEAD_GENERATIONS.get(identity)
+    if row and str(row.get("generation") or "") == str(generation):
+        return row
+    return None
 # 同一relay URL已公布的HTTP总字节数只可增加，不能因完成或TTL重建而缩小。
 _RELAY_PUBLISHED_TOTAL: dict[str, int] = {}
 _RELAY_LOCK = asyncio.Lock()
+# R1：交不出可解析身份的播放链接时按原因计数（进程内累计，重启归零）。
+# R1：播放链接可下发的 error_code 单源清单（文档/测试/代码都从这里派生）。
+PLAY_LINK_ERROR_CODES = frozenset({"media_guid_unavailable", "line_not_ready"})
+
+
+def _play_link_error(code: str) -> str:
+    """错误码只能取 PLAY_LINK_ERROR_CODES 里的值，防止文档与代码漂移。"""
+    if code not in PLAY_LINK_ERROR_CODES:
+        raise ValueError(f"未知 play_link error_code: {code}")
+    return code
+
+
+_RELAY_LINK_MISS: dict[str, int] = {}
+
+
+def _relay_link_resolve_miss(reason: str) -> None:
+    """记录"解析不到就不下发"的打点；只保留稳定的 error_code 枚举值。"""
+    key = str(reason or "unknown")
+    _RELAY_LINK_MISS[key] = _RELAY_LINK_MISS.get(key, 0) + 1
 _RELAY_MAX_JOBS = 3  # 软上限：优先淘汰已完成任务，不能因此杀掉仍在生成的 ffmpeg。
 _RELAY_HARD_MAX_JOBS = 6
 _RELAY_TTL = 120.0
@@ -5106,8 +7865,12 @@ def _ios_resume_seconds(target: dict, request: Request = None) -> int:
 
 def _relay_key(target: dict) -> str:
     start = int(target.get("_relay_start") or 0)
-    raw = (f"{target.get('online_guid')}|{target.get('line')}|"
-           f"{target.get('index')}|resume:{start}")
+    compat = target.get("_xiaoya_compat") or {}
+    mode = str(compat.get("mode") or "direct")
+    # native签名会刷新，资源身份必须用native路径而非短期URL；转码模式也隔离缓存。
+    source = target.get("_xiaoya_path") or target.get("online_guid")
+    raw = (f"{source}|{target.get('line')}|{target.get('index')}|resume:{start}"
+           f"|compat:{mode}|audio:{compat.get('selected_audio_index', -1)}")
     return hashlib.md5(raw.encode()).hexdigest()
 
 
@@ -5127,6 +7890,267 @@ def _relay_publish_total(j: dict) -> None:
         _RELAY_PUBLISHED_TOTAL[key] = total
 
 
+def _relay_produced(j: dict) -> int:
+    """已产出字节的**唯一**来源：只读磁盘大小。
+
+    绝不能拿 published_total/size_est 冒充已产出——那是给 Content-Range 的分母
+    估值；把估值当产出会产生"206 但 body 为空"的假成功，也会让 seek 判据失真。
+    """
+    try:
+        return os.path.getsize(str(j.get("path") or ""))
+    except OSError:
+        return 0
+
+
+def _relay_seek_metric(name: str) -> None:
+    if name in _RELAY_SEEK_METRICS:
+        _RELAY_SEEK_METRICS[name] += 1
+
+
+def _relay_active_paths() -> set[str]:
+    """在播/运行中的文件路径：只读内存表，任何水位淘汰都必须跳过它们。"""
+    active: set[str] = set()
+    for j in list(_RELAY_JOBS.values()):
+        if not j:
+            continue
+        if j.get("active", 0) > 0 or (j.get("proc") is not None
+                                      and j["proc"].returncode is None):
+            path = str(j.get("path") or "")
+            if path:
+                active.add(path)
+    return active
+
+
+def _relay_scan_disk() -> list[tuple[str, int, float]]:
+    """(path, bytes, mtime) 列表；只认本目录的 .mkv，不递归、不跟随链接。"""
+    out: list[tuple[str, int, float]] = []
+    try:
+        entries = os.listdir(_RELAY_DIR)
+    except OSError:
+        return out
+    for name in entries:
+        if not name.endswith(".mkv"):
+            continue
+        path = os.path.join(_RELAY_DIR, name)
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        if not stat_module.S_ISREG(st.st_mode):
+            continue
+        out.append((path, int(st.st_size), float(st.st_mtime)))
+    return out
+
+
+def _relay_legacy_dir() -> str:
+    """旧版固定路径：升级后这套逻辑仍要能看见历史 25GB，否则永不回收。"""
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "state", "relay")
+
+
+def _relay_scan_dirs() -> list[tuple[str, str, list[tuple[str, int, float]]]]:
+    """[(label, dir, files)]；label 让日志能分清 legacy/work 两处。"""
+    legacy = _relay_legacy_dir()
+    dirs = [("legacy", legacy)]
+    if os.path.abspath(_RELAY_DIR) != os.path.abspath(legacy):
+        dirs.append(("work", _RELAY_DIR))
+    out = []
+    for label, path in dirs:
+        out.append((label, path, _relay_scan_disk_at(path)))
+    return out
+
+
+def _relay_scan_disk_at(path: str) -> list[tuple[str, int, float]]:
+    files: list[tuple[str, int, float]] = []
+    try:
+        entries = os.listdir(path)
+    except OSError:
+        return files
+    for name in entries:
+        if not name.endswith(".mkv"):
+            continue
+        full = os.path.join(path, name)
+        try:
+            st = os.stat(full)
+        except OSError:
+            continue
+        if not stat_module.S_ISREG(st.st_mode):
+            continue
+        files.append((full, int(st.st_size), float(st.st_mtime)))
+    return files
+
+
+def _relay_dir_writable(path: str) -> bool:
+    try:
+        return os.access(path, os.W_OK)
+    except OSError:
+        return False
+
+
+def _relay_max_bytes() -> int:
+    """水位在调用时读环境变量：运维可热调，测试也能注入而不必重启进程。"""
+    raw = os.environ.get("FNM_RELAY_MAX_BYTES")
+    if not raw:
+        return _RELAY_MAX_BYTES
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return _RELAY_MAX_BYTES
+
+
+def _relay_orphan_grace() -> float:
+    raw = os.environ.get("FNM_RELAY_ORPHAN_GRACE_S")
+    if not raw:
+        return float(_RELAY_ORPHAN_GRACE_S)
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return float(_RELAY_ORPHAN_GRACE_S)
+
+
+def _relay_dir() -> str:
+    """relay 目录解析：FNM_WORK_DIR 优先，装到位只读时绝不就地写。
+
+    返回路径不负责建目录（调用方按需 makedirs）；只读安装位上回退由
+    FNM_WORK_DIR 提供，缺省时保持旧路径并打可判读日志，不静默吞掉。
+    """
+    work = os.environ.get("FNM_WORK_DIR")
+    if work:
+        return os.path.join(work, "relay")
+    legacy = _relay_legacy_dir()
+    if not _relay_dir_writable(legacy):
+        _log.warning("iOS relay dir path=legacy skipped=readonly; "
+                     "设置为 FNM_WORK_DIR 才能写入")
+    return legacy
+
+
+def _relay_sweep_orphans(directory: str, keep: set[str] | None = None) -> dict:
+    """启动/周期孤儿清扫：宽限外的 .mkv 全删，宽限内与 active 保持。
+
+    只清 relay 目录内的普通 .mkv；不递归、不跟随链接、不删正在生成的任务。
+    """
+    keep_set = set(keep or ()) | _relay_active_paths()
+    now = time.time()
+    grace = _relay_orphan_grace()
+    files = 0
+    freed = 0
+    for full, size, mtime in _relay_scan_disk_at(directory):
+        if full in keep_set:
+            continue
+        if now - mtime <= grace:
+            continue
+        try:
+            os.remove(full)
+        except OSError:
+            continue
+        files += 1
+        freed += size
+        _job_key = _relay_path_key(full)
+        if _job_key:
+            _relay_unbind_key(_job_key)
+            _RELAY_JOBS.pop(_job_key, None)
+    if files:
+        _log.info("iOS relay orphan swept path=%s files=%d bytes=%d grace=%.0f",
+                  directory, files, freed, grace)
+    return {"files": files, "bytes": freed}
+
+
+def _relay_sweep_all(keep: set[str]) -> dict:
+    """启动/周期清扫：legacy + work 两处，宽限保护 + 每轮限量 + 轮数上限。"""
+    total_files = 0
+    total_bytes = 0
+    rounds = 0
+    for label, path, _files in _relay_scan_dirs():
+        if not _relay_dir_writable(path):
+            _log.info("iOS relay sweep path=%s skipped=readonly", label)
+            continue
+        got = _relay_sweep_orphans(path, keep)
+        total_files += got["files"]
+        total_bytes += got["bytes"]
+        while rounds < 20:
+            rounds += 1
+            before = sum(size for _f, size, _m in _relay_scan_disk_at(path))
+            if before <= _relay_max_bytes():
+                break
+            moved = _relay_enforce_quota(path, keep)
+            if not moved["files"]:
+                break
+            total_files += moved["files"]
+            total_bytes += moved["bytes"]
+    if total_files:
+        _log.info("iOS relay swept_total files=%d bytes=%d rounds=%d",
+                  total_files, total_bytes, rounds)
+    incomplete = False
+    total_now = sum(size for _l, _p, fs in _relay_scan_dirs()
+                    for _f, size, _m in fs)
+    if total_now > _relay_max_bytes():
+        incomplete = True
+        _log.warning("WARN relay_sweep_incomplete bytes=%d limit=%d rounds=%d",
+                     total_now, _relay_max_bytes(), rounds)
+    return {"files": total_files, "bytes": total_bytes, "rounds": rounds,
+            "incomplete": incomplete}
+
+
+def _relay_enforce_quota(directory: str, keep: set[str] | None = None) -> dict:
+    """按字节水位淘汰单个目录：mtime LRU，跳过 active/运行中，单轮限量。"""
+    limit = _relay_max_bytes()
+    keep_set = set(keep or ()) | _relay_active_paths()
+    rows = _relay_scan_disk_at(directory)
+    total = sum(size for _f, size, _m in rows)
+    files = 0
+    freed = 0
+    for _mtime, full, size in sorted((m, f, sz) for f, sz, m in rows):
+        if total - freed <= limit:
+            break
+        if full in keep_set:
+            continue
+        if files >= _RELAY_EVICT_MAX_FILES \
+                or freed + size > _RELAY_EVICT_MAX_BYTES:
+            break
+        try:
+            os.remove(full)
+        except OSError:
+            continue
+        files += 1
+        freed += size
+        _job_key = _relay_path_key(full)
+        if _job_key:
+            _relay_unbind_key(_job_key)
+            _RELAY_JOBS.pop(_job_key, None)
+    if files:
+        _log.info("iOS relay capacity evict path=%s files=%d bytes=%d now=%d limit=%d",
+                  directory, files, freed, total - freed, limit)
+    return {"files": files, "bytes": freed}
+
+
+def _relay_enforce_capacity(keep: set[str]) -> tuple[int, int]:
+    """全局水位：两个目录分别按 LRU 淘汰，返回 (files, bytes)。"""
+    files = 0
+    freed = 0
+    for _label, path, _fs in _relay_scan_dirs():
+        if not _relay_dir_writable(path):
+            continue
+        got = _relay_enforce_quota(path, keep)
+        files += got["files"]
+        freed += got["bytes"]
+    return files, freed
+
+
+def _relay_path_key(path: str) -> str:
+    """反查 job key（仅用于淘汰后同步内存表，找不到返回空串）。"""
+    for key, job in list(_RELAY_JOBS.items()):
+        if str(job.get("path") or "") == path:
+            return key
+    return ""
+
+
+def _relay_storage_status() -> dict:
+    items = [row for _l, _p, fs in _relay_scan_dirs() for row in fs]
+    return {"files": len(items), "bytes": sum(s for _p, s, _m in items),
+            "limit_bytes": _relay_max_bytes(),
+            "orphan_grace_s": _relay_orphan_grace()}
+
+
 def _relay_kill(j: dict):
     p = j.get("proc")
     if p is not None and p.returncode is None:
@@ -5137,7 +8161,30 @@ def _relay_kill(j: dict):
 
 
 def _relay_drop(key: str):
+    j = _RELAY_JOBS.get(key)
+    dying = None
+    if j is not None:
+        proc = j.get("proc")
+        rc = getattr(proc, "returncode", None)
+        failed = bool(j.get("error")) or (rc is not None and rc != 0)
+        if failed and j.get("generation"):
+            tail = j.get("stderr_tail") or b""
+            if isinstance(tail, (bytes, bytearray)):
+                try:
+                    tail = tail.decode("utf-8", "replace")
+                except Exception:  # noqa: BLE001
+                    tail = ""
+            dying = (str(j.get("generation")), str(j.get("reason") or j.get("error") or "remux_failed"), str(tail or ""))
+        ident = [i for i, k in _RELAY_JOB_IDENTITY.items() if k == key]
+    else:
+        ident = []
+    if dying is not None:
+        # 先写墓碑、再解绑：反过来的话，两步之间到达的 play 会看不到墓碑而落到
+        # "随机新代际 → 410"，正是 D 要堵的窗口。
+        for _identity in ident:
+            _relay_dead_note(_identity, dying[0], dying[1], dying[2])
     j = _RELAY_JOBS.pop(key, None)
+    _relay_unbind_key(key)
     if not j:
         return
     # cancel不会终止已交给to_thread的索引写。与线程共用index_lock，等待
@@ -5165,11 +8212,24 @@ def _relay_cleanup():
         if now - j["ts"] <= _RELAY_FILE_TTL:
             continue
         _relay_drop(k)
+    keep = _relay_active_paths()
+    _relay_sweep_all(keep)
+    _relay_enforce_capacity(keep)
 
 
 def _relay_only_shared_probe(j: dict) -> bool:
     """仅交付过两种资源共同的EBML魔数时，才可同URL透明切到full。"""
     return j.get("delivered", 0) <= j.get("compatible_delivered", 0)
+
+
+def _relay_dead_clear_job(j: dict) -> None:
+    """首个真实字节交付后清墓碑：只有这件事能证明代际是活的。"""
+    key = str(j.get("key") or "")
+    if not key:
+        return
+    for identity, bound_key in list(_RELAY_JOB_IDENTITY.items()):
+        if bound_key == key:
+            _relay_dead_clear(identity)
 
 
 def _relay_reuse(key: str):
@@ -5186,29 +8246,182 @@ def _relay_reuse(key: str):
     return None
 
 
+class _RelayManualPending(Exception):
+    """占位线路（pansou/xiaoya manual）尚未解析出真实媒体地址。"""
+
+    def __init__(self, kind: str, state: str, payload: dict | None = None):
+        super().__init__("relay input unresolved %s %s" % (kind, state))
+        self.kind = str(kind)
+        self.state = str(state)
+        self.payload = dict(payload or {})
+
+
+_RELAY_MANUAL_POLL = 0.2
+
+
+def _relay_input_wait() -> float:
+    """占位线路等待解析的有界预算（秒）；调用期读环境，便于运维/用例收紧。"""
+    try:
+        return max(0.0, float(os.environ.get("FNM_RELAY_INPUT_WAIT") or 8.0))
+    except (TypeError, ValueError):
+        return 8.0
+
+
+def _relay_sentinel_kind(target: dict) -> str:
+    """识别手动占位线路：这类 target 的 url 只是占位符，绝不能交给 ffmpeg。"""
+    tgt = target or {}
+    url = str(tgt.get("url") or "")
+    if tgt.get("_pansou_manual") or url.startswith("pansou://"):
+        return "pansou"
+    if tgt.get("_xiaoya_manual") or url.startswith("xiaoya://"):
+        return "xiaoya"
+    return ""
+
+
+def _relay_pending_headers() -> dict:
+    return {"Cache-Control": "no-store", "Retry-After": "2",
+            "X-Fnmedia-Relay-Pending": "1"}
+
+
+async def _relay_resolve_manual(mg: str, target: dict) -> dict:
+    """路由侧解析：占位线路在事件循环内有界等待，成功返回合并后的 target。
+
+    pansou 的搜索/转存任务必须在运行中的事件循环里调度（触发函数内部 create_task），
+    所以这里不能用 to_thread；等待用 asyncio.sleep，不阻塞其它请求。
+    """
+    kind = _relay_sentinel_kind(target)
+    if not kind:
+        return target
+    if kind == "xiaoya":
+        raise _RelayManualPending(
+            kind, "invalid_file_or_episode",
+            {"status": 404, "reason": "invalid_file_or_episode"})
+    _mg = str(mg or "")
+    budget = _relay_input_wait()
+    deadline = _clock.monotonic() + budget
+    state = _pansou_manual_state(_mg)
+    if state == "dead":
+        raise _RelayManualPending("pansou", "pansou_dead",
+                                  {"status": 404, "reason": "pansou_dead"})
+    if state == "need_login":
+        raise _RelayManualPending("pansou", "pansou_need_login",
+                                  {"status": 404, "reason": "pansou_need_login"})
+    title = ""
+    try:
+        og = str(target.get("online_guid") or "")
+        title = str((store.get_title_by_guid(og) or {}).get("title") or "")
+    except Exception:  # noqa: BLE001
+        title = ""
+    if not state:
+        _pansou_manual_arm(_mg, title, int(target.get("index") or 0))
+    _pansou_manual_kick(_mg)
+    while True:
+        snap = _PANSOU_MAN_SNAP.get(_mg) or {}
+        state = _pansou_manual_state(_mg)
+        if snap.get("url") and state == "ready":
+            merged = dict(target)
+            merged.update({k: v for k, v in snap.items() if v not in (None, "")})
+            merged["url"] = str(snap["url"])
+            scheme = ("http" if str(merged.get("url") or "").startswith(("http://", "https://"))
+                      else "file")
+            _log.info("relay input resolved line=%s kind=%s",
+                      str(merged.get("line") or ""), scheme)
+            return merged
+        if state == "dead":
+            _log.info("relay input pansou dead mg=%s err=%s",
+                      _mg, _PANSOU_MAN_ERR.get(_mg, ""))
+            raise _RelayManualPending("pansou", "pansou_dead",
+                                      {"status": 404, "reason": "pansou_dead"})
+        if state == "need_login":
+            raise _RelayManualPending("pansou", "pansou_need_login",
+                                      {"status": 404, "reason": "pansou_need_login"})
+        if _clock.monotonic() >= deadline:
+            raise _RelayManualPending("pansou", "pending",
+                                      {"status": 503, "retry_after": "2",
+                                       "headers": _relay_pending_headers()})
+        await asyncio.sleep(min(_RELAY_MANUAL_POLL, 0.05))
+
+
+def _relay_manual_pending_response(pend: "_RelayManualPending",
+                                   line: str = "", wait_ms: int = 0) -> Response:
+    """pending → 503+Retry-After+Pending 头；明确失败 → 404+reason；都不带哨兵。"""
+    payload = dict(pend.payload or {})
+    reason = str(payload.get("reason") or pend.state or "pending")
+    status = int(payload.get("status") or 503)
+    if status == 503:
+        reason = "pending"
+    _log.info("relay input unresolved line=%s reason=%s wait_ms=%d",
+              str(line or ""), reason, int(wait_ms))
+    if status == 503:
+        headers = dict(payload.get("headers") or _relay_pending_headers())
+        headers.setdefault("Cache-Control", "no-store")
+        headers.setdefault("Retry-After", "2")
+        headers.setdefault("X-Fnmedia-Relay-Pending", "1")
+        return Response("线路正在解析，请稍后重试", status_code=503, headers=headers)
+    headers = {"Cache-Control": "no-store",
+               "X-Fnmedia-Relay-Manual": "%s:%s" % (pend.kind, reason)}
+    return JSONResponse({"code": 404, "error_code": _play_link_error("line_not_ready"),
+                         "reason": reason, "msg": "线路暂无可用资源"},
+                        status_code=404, headers=headers)
+
+
 def _relay_input_args(target: dict) -> list[str]:
     """ffmpeg/ffprobe 共用输入 UA/鉴权头。
 
     普通 CMS 延续真机验证过的“不额外带 Referer”策略；需解析/专有源显式声明的
     Referer 则是播放契约的一部分，必须与 Cookie/Authorization 一起传到分片和密钥。
     """
-    raw = target.get("headers") or {}
-    headers = {str(k).lower(): str(v) for k, v in raw.items()}
-    ua = headers.get("user-agent") or "Mozilla/5.0"
-    args = ["-user_agent", ua.replace("\r", " ").replace("\n", " ")]
-    full = bool(target.get("_relay_full_headers") or target.get("xsrc")
-                or any(target.get(k) for k in ("catvod", "drpy", "guard", "spider_src")))
-    names = ["cookie", "origin", "authorization"] + (["referer"] if full else [])
-    labels = {"cookie": "Cookie", "origin": "Origin",
-              "authorization": "Authorization", "referer": "Referer"}
-    lines = []
-    for name in names:
-        value = headers.get(name, "")
-        if value:
-            value = value.replace("\r", " ").replace("\n", " ")
-            lines.append(f"{labels[name]}: {value}\r\n")
-    if lines:
-        args += ["-headers", "".join(lines)]
+    if target.get("_xiaoya_manual") and target.get("_xiaoya_ffmpeg_args"):
+        args = [str(value) for value in target["_xiaoya_ffmpeg_args"]]
+    else:
+        raw = target.get("headers") or {}
+        headers = {str(k).lower(): str(v) for k, v in raw.items()}
+        ua = headers.get("user-agent") or "Mozilla/5.0"
+        args = ["-user_agent", ua.replace("\r", " ").replace("\n", " ")]
+        full = bool(target.get("_relay_full_headers") or target.get("xsrc")
+                    or any(target.get(k) for k in ("catvod", "drpy", "guard", "spider_src")))
+        names = ["cookie", "origin", "authorization"] + (["referer"] if full else [])
+        labels = {"cookie": "Cookie", "origin": "Origin",
+                  "authorization": "Authorization", "referer": "Referer"}
+        lines = []
+        for name in names:
+            value = headers.get(name, "")
+            if value:
+                value = value.replace("\r", " ").replace("\n", " ")
+                lines.append(f"{labels[name]}: {value}\r\n")
+        if lines:
+            args += ["-headers", "".join(lines)]
+    # 生产 args 只有编码/头参数，永不携带输入标记或占位地址；出现即契约被破坏。
+    # 静默清洗会留下悬空 `-i`（ffmpeg 会吞下一个 token），头值里的 protocol 哨兵
+    # 更会被 ffmpeg 当 URL 打开，所以一律中止而不是过滤。
+    # 头值也要扫：未进入 args 的头同样可能被上游污染，透传出去就会被当 URL 打开。
+    scan = list(args)
+    if not target.get("_xiaoya_manual"):
+        scan += [str(v) for v in (target.get("headers") or {}).values()]
+    for arg in scan:
+        if arg in ("-i", "-input"):
+            raise _RelayManualPending(_relay_sentinel_kind(target) or "xiaoya", "invalid_input_args")
+        if "pansou://" in arg or "xiaoya://" in arg:
+            raise _RelayManualPending(_relay_sentinel_kind(target) or "xiaoya", "invalid_input_args")
+    return args
+
+
+def _relay_codec_args(target: dict) -> list[str]:
+    """按需兼容输出；原CMS保持-c copy，小雅不全局重编码。"""
+    compat = target.get("_xiaoya_compat") or {}
+    mode = compat.get("mode", "direct")
+    if mode not in ("audio", "video"):
+        return ["-c", "copy"]
+    audio = int(compat.get("selected_audio_index", -1) or -1)
+    args = ["-map", "0:v:0"]
+    args += ["-map", f"0:{audio}?"] if audio >= 0 else ["-map", "0:a:0?"]
+    if mode == "video":
+        # 全局relay硬上限约束任务数；视频线程也有界，不无条件启动4K重编码。
+        args += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+                 "-pix_fmt", "yuv420p", "-threads", "2"]
+    else:
+        args += ["-c:v", "copy"]
+    args += ["-c:a", "aac", "-b:a", "192k", "-ac", "2"]
     return args
 
 
@@ -5417,8 +8630,8 @@ def _mkv_index_payload(segment_data: int, index_start: int, capacity: int,
 
 def _wait_process_stopped(pid: int, timeout: float = 0.1) -> bool:
     """等待SIGSTOP真正生效；只有stopped状态才保证没有进行中的文件write。"""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    deadline = _clock.monotonic() + timeout
+    while _clock.monotonic() < deadline:
         try:
             with open(f"/proc/{pid}/stat", "rb") as src:
                 stat = src.read()
@@ -5735,6 +8948,16 @@ def _relay_finalize_file_size(j: dict) -> bool:
             actual = os.path.getsize(path)
             total = max(actual, int(j.get("published_total")
                                     or j.get("size_est") or 0))
+            if total - actual > _RELAY_PAD_MAX:
+                # 估值远大于实测：不补几十/几百MB 的 Void，把总长收敛到真实大小。
+                j["published_total"] = actual
+                j["size_est"] = actual
+                if key:
+                    _RELAY_PUBLISHED_TOTAL[key] = actual
+                j["size_finalized"] = True
+                _log.info("iOS relay final size converged file=%s bytes=%d",
+                          os.path.basename(path), actual)
+                return True
             if total - actual == 1:
                 # 最短EBML元素是2字节；唯一无法精确填充的gap向上修正1字节。
                 total = actual + 2
@@ -5881,7 +9104,7 @@ async def _relay_refresh_index(j: dict, force: bool = False):
     """限频在后台线程更新活动索引，避免Range读路径同步扫描大文件。"""
     if j["proc"].returncode not in (None, 0) or j.get("index_finalized"):
         return
-    now = time.monotonic()
+    now = _clock.monotonic()
     if not force and now - float(j.get("index_refresh") or 0) < 1.0:
         return
     j["index_refresh"] = now
@@ -5916,8 +9139,94 @@ async def _relay_index_worker(j: dict):
                        os.path.basename(j.get("path", "")))
 
 
+_RELAY_STDERR_TAIL = 400
+
+
+async def _relay_drain_stderr_fd(fd: int, job: dict) -> None:
+    """从自有 stderr 管道 fd 收集末段。
+
+    不走 asyncio 子进程的读管道：那条管道在关环竞态下会让
+    `loop.subprocess_exec` 卡在 `_wait()`（CPython 3.11），而这里只需一个线程读完。
+    """
+
+    def _tail() -> None:
+        tail = bytearray()
+        try:
+            while True:
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                tail += chunk
+                if len(tail) > _RELAY_STDERR_TAIL:
+                    del tail[:len(tail) - _RELAY_STDERR_TAIL]
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            job["stderr_tail"] = bytes(tail[-_RELAY_STDERR_TAIL:])
+
+    try:
+        await asyncio.to_thread(_tail)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _relay_spawn_background(target: dict, request: Request = None):
+    """后台预热：直接排 task（保持与旧调用同一调度形态），仅用回调吞占位线异常。
+
+    2026-11-27 事故：pansou 占位线预热让 _RelayManualPending 从无人 await 的
+    task 抛出（journal: future: <Task ... exception=_RelayManualPending>）。
+    这里不改 task 创建时机，只在 done 回调里记账；503/404 只在请求上下文映射。"""
+    task = asyncio.create_task(_ensure_relay_job(target, request))
+    key = _relay_key(target)
+
+    def _mark(kind: str, exc: BaseException) -> None:
+        # 失败壳必须落到 job 上再解绑/移除：只记日志等于没修——
+        # 下一次请求会复用它（永久 502）或永远等它（无限 503）。
+        j = _RELAY_JOBS.get(key)
+        if j is not None:
+            j["error"] = kind
+            j["reason"] = str(exc)
+            j["error_at"] = time.time()
+        _relay_unbind_key(key)
+        _RELAY_JOBS.pop(key, None)
+
+    def _settle(t: "asyncio.Task") -> None:
+        try:
+            exc = t.exception()
+        except asyncio.CancelledError:
+            return
+        if isinstance(exc, _RelayManualPending):
+            _log.info("relay bg job unresolved kind=%s reason=%s line=%s job=%s",
+                      exc.kind, exc.state, str(target.get("line") or ""), key)
+            _mark("pending", exc)
+        elif exc is not None:
+            _log.warning("relay bg job failed job=%s line=%s reason=%r", key,
+                         str(target.get("line") or ""), exc)
+            _mark("failed", exc)
+
+    task.add_done_callback(_settle)
+    return task
+
+
 async def _ensure_relay_job(target: dict, request: Request = None) -> dict:
-    """单飞启动/复用 ffmpeg remux；续播从对应源时间开始但保留绝对时间戳。"""
+    """单飞启动/复用渐进MKV；小雅兼容任务复用同一Range/索引/代际管线。"""
+    generation_identity = str(target.get("_relay_gid") or "")
+    sentinel = _relay_sentinel_kind(target)
+    if target.get("_xiaoya_manual"):
+        target, _meta, _compat = await _xiaoya_prepare(target, request)
+        sentinel = sentinel or _relay_sentinel_kind(target)
+        if sentinel:
+            # 兜底：任何调用方都别把占位地址交给 ffmpeg（占位是菜单/二维码用的）。
+            raise _RelayManualPending(sentinel, "pending")
+        if _compat.get("mode", "direct") not in ("audio", "video"):
+            raise ValueError("小雅该客户端无需兼容转码，应走原画direct")
+    elif _relay_sentinel_kind(target):
+        raise _RelayManualPending(_relay_sentinel_kind(target), "pending")
     resume = int(target.get("_relay_start") or 0)
     if (not target.get("_relay_start") and request is not None
             and _client_of(request).kind == clientmod.IOS):
@@ -5941,6 +9250,23 @@ async def _ensure_relay_job(target: dict, request: Request = None) -> dict:
                 resume = 0
                 target = dict(target, _relay_start=0)
                 key = alias_full
+
+    def reuse_identity():
+        # mint 期预热创建的 job 没有 URL 身份；mint 已把身份绑到该 job，
+        # 这里按身份取回，保证 play 的 g 与在跑 job 的代际一致（否则必 410）。
+        # 只复用"活着且没标错"的 job：一次 ffmpeg 失败后若继续返回坏 job，
+        # 同一 URL 会永久 502 且用户无法重试（解绑后落回 spawn 老路）。
+        if not generation_identity:
+            return None
+        ident_key = _RELAY_JOB_IDENTITY.get(generation_identity, "")
+        if not ident_key:
+            return None
+        bound = _RELAY_JOBS.get(ident_key)
+        if bound is None or bound.get("error"):
+            _relay_unbind_key(ident_key)
+            return None
+        _RELAY_REUSE_ALIAS[requested_key] = (ident_key, int(bound.get("start") or 0))
+        return _relay_reuse(ident_key)
 
     def reuse_covering():
         if resume <= 0:
@@ -5977,6 +9303,9 @@ async def _ensure_relay_job(target: dict, request: Request = None) -> dict:
             covering = reuse_covering()
             if covering is not None:
                 return covering
+            j = reuse_identity()
+            if j is not None:
+                return j
         # 只在真正需要解析的后台任务里联网；普通 CMS 直链没有额外起播探测。
         target = dict(target, _relay_full_headers=True)
         target = await _resolve_if_needed(target, request) or target
@@ -5999,6 +9328,9 @@ async def _ensure_relay_job(target: dict, request: Request = None) -> dict:
         covering = reuse_covering()
         if covering is not None:
             return covering
+        j = reuse_identity()
+        if j is not None:
+            return j
         while len(_RELAY_JOBS) >= _RELAY_MAX_JOBS:
             # 软上限只淘汰已完成且空闲的文件；达到硬上限前允许正在生成的任务
             # 暂时超额，避免第四个请求把前三路ffmpeg杀掉后迫使客户端重新下载。
@@ -6030,27 +9362,49 @@ async def _ensure_relay_job(target: dict, request: Request = None) -> dict:
         # iOS 可直接播 MKV（本地库实证），无需 MP4/faststart。remux 为 matroska。
         # -y 覆盖服务重启后留下的同 key 文件，避免 ffmpeg 等待交互而直接退出。
         cmd += _relay_input_args(target)
+        _abs_ts = _relay_absolute_ts_on()
         if resume:
             # HLS 输入 seek 直接跳到对应分片，避免从 0 顺序下载整部片。
             cmd += ["-ss", str(resume)]
-        cmd += ["-i", target["url"], "-c", "copy"]
-        if resume:
-            # fncache续播需要零基时间轴：输入仍跳到全片resume，输出从0开始。
+            if _abs_ts:
+                # 保留源绝对时间戳：MKV 时间轴从 resume 起，播放器进度条
+                # 显示全片位置（如 58:51/94:00），而不是 0:00/剩余。
+                cmd += ["-copyts"]
+        cmd += ["-i", target["url"], *_relay_codec_args(target)]
+        if resume and not _abs_ts:
+            # 旧零基时间轴：输入仍跳到全片resume，输出从0开始。
             cmd += ["-avoid_negative_ts", "make_zero"]
         cmd += ["-reserve_index_space", str(_RELAY_INDEX_SPACE),
                 "-cluster_time_limit", "1000", "-cluster_size_limit", "262144",
                 "-flush_packets", "1", "-f", "matroska", path]
-        proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL)
+        _err_r, _err_w = os.pipe()
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=_err_w)
+        except BaseException:
+            for _fd in (_err_r, _err_w):
+                try:
+                    os.close(_fd)
+                except OSError:
+                    pass
+            raise
+        try:
+            os.close(_err_w)
+        except OSError:
+            pass
         cached_duration = _relay_duration_fallback(target)
         remaining = max(0, cached_duration - resume)
-        generation = _RELAY_RESERVED_GENERATION.pop(key, None) or os.urandom(8).hex()
+        generation = _RELAY_RESERVED_GENERATION.pop(generation_identity, None) if generation_identity else None
+        generation = generation or _RELAY_RESERVED_GENERATION.pop(key, None) or os.urandom(8).hex()
+        for _alias in [k for k, v in _RELAY_RESERVED_GENERATION.items()
+                       if v == generation]:
+            _RELAY_RESERVED_GENERATION.pop(_alias, None)
         j = {"proc": proc, "path": path, "ts": time.time(), "key": key,
              "generation": generation,
              "base_key": _relay_key(dict(target, _relay_start=0)),
              "start": resume, "requested_start": int(target.get("_relay_start") or 0),
-             "zero_based": bool(resume), "timeline_start": float(resume),
+             "zero_based": bool(resume) and not _abs_ts,
+             "timeline_start": 0.0 if _abs_ts else float(resume),
              "origin_resolved": not bool(resume),
              "duration": cached_duration,
              "duration_source": "playlist" if cached_duration else "",
@@ -6060,7 +9414,23 @@ async def _ensure_relay_job(target: dict, request: Request = None) -> dict:
              "media_end": float(resume), "cues": [], "index_scan": 0,
              "index_refresh": 0.0, "index_full": False,
              "index_lock": threading.Lock()}
+        j["stderr_tail"] = b""
+        j["stderr_task"] = None
         _RELAY_JOBS[key] = j
+        if generation_identity:
+            # 墓碑只在“这一代真的起播成功”时清；建 job 对象时清会把刚写下的
+            # 死代际抹掉，重放就落回 410（D 的第二层洞）。
+            _relay_bind_identity(generation_identity, key)
+        j["stderr_fd"] = _err_r
+        try:
+            j["stderr_task"] = asyncio.create_task(_relay_drain_stderr_fd(_err_r, j))
+        except Exception:  # noqa: BLE001
+            try:
+                os.close(_err_r)
+            except OSError:
+                pass
+            j["stderr_tail"] = b""
+            j["stderr_task"] = None
         j["index_task"] = asyncio.create_task(_relay_index_worker(j))
         if resume:
             _log.info("iOS resume relay start=%ss path=%s", resume, os.path.basename(path))
@@ -6073,7 +9443,11 @@ async def _ensure_relay_job(target: dict, request: Request = None) -> dict:
 
 
 def _relay_duration_fallback(target: dict) -> int:
-    """从已缓存清单的 EXTINF 求和得时长（无网络、快），ffprobe 不可靠时的兜底。"""
+    """优先使用真实文件时长；HLS再读已缓存EXTINF，不发起额外网络请求。"""
+    if target.get("_xiaoya_manual"):
+        info = _XIAOYA_MEDIA_INFO.get(str(target.get("_xiaoya_path") or ""))
+        if info:
+            return int(float(info[0].get("duration") or 0))
     try:
         hit = _PLAYLIST_CACHE.get(_playlist_cache_key(target))
         body = hit[1] if hit else None
@@ -6150,10 +9524,7 @@ async def _relay_wait_size(j: dict, n: int, timeout: float,
     while loop.time() < end:
         if j["proc"].returncode == 0 and not j.get("size_finalized"):
             await asyncio.to_thread(_relay_finalize_file_size, j)
-        try:
-            sz = os.path.getsize(j["path"])
-        except OSError:
-            sz = 0
+        sz = _relay_produced(j)
         if sz >= 4096:
             task = j.get("index_task")
             if task is None or task.done():
@@ -6167,10 +9538,7 @@ async def _relay_wait_size(j: dict, n: int, timeout: float,
         if (sz >= n and not index_pending) or j["proc"].returncode is not None:
             return sz
         await asyncio.sleep(0.15)
-    try:
-        return os.path.getsize(j["path"])
-    except OSError:
-        return 0
+    return _relay_produced(j)
 
 
 def _relay_has_media(j: dict) -> bool:
@@ -6199,11 +9567,68 @@ async def ios_relay(mg: str, request: Request):
     # 与 main/preset 共用选线：play/play 写入 URL 的显式 line 必须覆盖默认线，
     # 固定线路 guid 仍由 _pick_episode 优先解析，不在这里重新竞速。
     target = _pick_episode(mg, request)
+    # 选线阶段可能已带身份标注（如测试/内部调用直接给 url:<md5>）；保留它作为
+    # 墓碑查表的第二个候选，避免"标注与 query 派生值不同"时查不到死代际。
+    _pick_gid = str((target or {}).get("_relay_gid") or "")
+    relay_gid = ""
+    if request is not None:  # R1 用例会以 None 直接调路由（无 HTTP 上下文）
+        relay_gid = _relay_url_identity(
+            mg, request.query_params.get("line", ""),
+            request.query_params.get("index", 0),
+            request.query_params.get("start", 0),
+            request.query_params.get("season", 0))
+    if target:
+        target = dict(target, _relay_gid=relay_gid)
     if not target or not target.get("url"):
-        return Response("线路未就绪", status_code=404,
-                        headers={"Cache-Control": "no-store"})
+        # R1：行级 guid（fnmedia-line-item:…）本来就不是 relay 的合法身份，
+        # 只有 media 级 guid 才能解析出播放目标；两者给不同枚举便于客户端区分。
+        # 枚举只保留两个：media_guid_unavailable / line_not_ready。
+        # 行级 guid 不单独识别（不给 _pick_episode 加行级分支），统一按未就绪。
+        _relay_link_resolve_miss("line_not_ready")
+        _log.info("ios relay link resolve miss mg=%s", str(mg)[:18])
+        return JSONResponse({"code": 404, "error_code": _play_link_error("line_not_ready"),
+                             "msg": "线路未就绪，请重新打开线路列表"},
+                            status_code=404,
+                            headers={"Cache-Control": "no-store"})
+    # D：死代际的重放必须在**建 job 之前**就被墓碑拦住，否则每次重放都会先
+    # spawn 一个 ffmpeg 再判死——垃圾文件越堆越多，比原来的 410 更糟。
+    if request is not None:
+        _early_g = str(request.query_params.get("g") or "")
+        if _early_g:
+            for _early_ident in (relay_gid, _pick_gid,
+                                 str((target or {}).get("_relay_gid") or "")):
+                _early_tomb = (_relay_dead_probe(_early_ident, _early_g)
+                               if _early_ident else None)
+                if _early_tomb is not None:
+                    _log.info("iOS relay dead generation replay ident=%s reason=%s",
+                              _early_ident[:16], _early_tomb.get("reason"))
+                    _early_body = json.dumps({
+                        "code": 502,
+                        "error": "媒体任务已失败，请重新进入播放",
+                        "reason": str(_early_tomb.get("reason") or "remux_failed"),
+                        "generation": str(_early_tomb.get("generation") or ""),
+                    }, ensure_ascii=False)[:600]
+                    return Response(_early_body, status_code=502,
+                                    media_type="application/json",
+                                    headers={"Cache-Control": "no-store",
+                                             "x-fnmedia-relay-dead": "1",
+                                             "X-Fnmedia-Relay-Produced": "0"})
+    _input_line = str((target or {}).get("line") or "")
+    _input_started = time.time()
     try:
+        if target.get("_xiaoya_manual"):
+            target, _meta, _compat = await asyncio.wait_for(
+                _xiaoya_prepare(target, request), timeout=_relay_input_wait())
+        target = await asyncio.wait_for(
+            _relay_resolve_manual(mg, target), timeout=_relay_input_wait())
         j = await _ensure_relay_job(target, request)
+    except (asyncio.TimeoutError, TimeoutError):
+        return _relay_manual_pending_response(
+            _RelayManualPending("manual", "pending"), _input_line,
+            int((time.time() - _input_started) * 1000))
+    except _RelayManualPending as pend:
+        return _relay_manual_pending_response(
+            pend, _input_line, int((time.time() - _input_started) * 1000))
     except Exception as exc:  # noqa: BLE001
         _log.warning("ios relay spawn failed: %r", exc)
         return Response("relay 不可用", status_code=502)
@@ -6248,6 +9673,37 @@ async def ios_relay(mg: str, request: Request):
         if fallback_key == j.get("key") or (
                 covering and covering[0] == j.get("key")):
             return _redirect_to_job(j)
+        # D：job 已死的旧代际要给出可解释的 502（原因 + stderr 摘要），
+        # 不能与 rotation 契约的 410 混在一起；rotation 仍走下面的 410。
+        _dead_idents = [_relay_url_identity(
+            mg, request.query_params.get("line", ""),
+            request.query_params.get("index", 0),
+            request.query_params.get("start", 0),
+            request.query_params.get("season", 0)),
+            _pick_gid, str(j.get("_relay_gid") or "")]
+        _tomb = None
+        for _dead_ident in _dead_idents:
+            _tomb = _relay_dead_probe(_dead_ident, requested_generation)
+            if _tomb is not None:
+                break
+        if _tomb is not None:
+            try:
+                _dead_produced = os.path.getsize(path)
+            except OSError:
+                _dead_produced = 0
+            _dead_body = json.dumps({
+                "code": 502,
+                "error": "媒体任务已失败，请重新进入播放",
+                "reason": str(_tomb.get("reason") or "remux_failed"),
+                "generation": str(_tomb.get("generation") or ""),
+                "stderr_tail": str(_tomb.get("stderr_tail") or "")[-_RELAY_DEAD_TAIL:],
+            }, ensure_ascii=False)[:600]
+            _log.info("iOS relay dead generation file=%s reason=%s",
+                      os.path.basename(path), _tomb.get("reason"))
+            return Response(_dead_body, status_code=502, media_type="application/json",
+                            headers={"Cache-Control": "no-store",
+                                     "x-fnmedia-relay-dead": "1",
+                                     "X-Fnmedia-Relay-Produced": str(_dead_produced)})
         # 旧fncache的高Range不得落到重建后的新资源；新播放链接会携带新代际。
         _log.info("iOS relay stale generation file=%s", os.path.basename(path))
         return Response("媒体资源已更新，请重新进入播放", status_code=410,
@@ -6294,8 +9750,14 @@ async def ios_relay(mg: str, request: Request):
                 candidate, _RELAY_PUBLISHED_TOTAL.get(key, 0))
         return candidate
 
-    def _hdr(total: int):
-        return {**H, "File-Size": str(total)}
+    def _hdr(total: int, produced: int | None = None):
+        h = {**H, "File-Size": str(total)}
+        if produced is not None:
+            h["X-Fnmedia-Relay-Produced"] = str(produced)
+        if not j.get("size_finalized"):
+            # 未定稿前总长只能算估值，必须让客户端知道；定稿后这个头消失。
+            h["X-Fnmedia-Relay-Size-Estimated"] = "1"
+        return h
 
     async def _retry_full_without_media():
         """空/header-only suffix在未交付不兼容字节时，固定回退到full资源。"""
@@ -6341,9 +9803,26 @@ async def ios_relay(mg: str, request: Request):
                 return Response(b"", status_code=416,
                                 headers={**H, "Content-Range": f"bytes */{_total(cur)}"})
             probe = (s == 0 and (e is None or e <= 1))
+            # 先判后等：produced 是唯一"已产出"口径，published/size_est 只作分母估值。
+            produced = _relay_produced(j)
+            published = int(j.get("published_total")
+                            or _RELAY_PUBLISHED_TOTAL.get(j.get("key") or "", 0)
+                            or j.get("size_est") or 0)
+            if (s > max(published, produced)
+                    and j["proc"].returncode is None
+                    and not j.get("size_finalized")):
+                # ③ 越过"仍在产出"的已公布末端：立即 416、零等待（拖动误触不能挂 60s）。
+                # 已 finalize 的 job 末端是已知的，走下面 legacy 分支给出精确分母。
+                _relay_seek_metric("relay_seek_unsatisfiable_416")
+                return Response(b"", status_code=416,
+                                media_type="application/octet-stream",
+                                headers={**H, "Content-Range": "bytes */*",
+                                         "Cache-Control": "no-store",
+                                         "X-Fnmedia-Relay-Produced": str(produced)})
             sz = await _relay_wait_size(
-                j, s + 1, 10 if probe else 60,
+                j, s + 1, _RELAY_PROBE_WAIT if probe else _RELAY_SEEK_WAIT,
                 wait_index=(s == 0 and not probe))
+            produced = _relay_produced(j)
             if _stale_job():
                 return _stale_response()
             rc = j["proc"].returncode
@@ -6360,11 +9839,57 @@ async def ios_relay(mg: str, request: Request):
                 return Response("续播位置没有媒体数据，请从头播放", status_code=416,
                                 media_type="application/octet-stream",
                                 headers={**_hdr(total), "Content-Range": f"bytes */{total}"})
+            if produced <= s and rc is None:
+                # ② 已产出但还没到请求点：有界等待后仍不够就 503 + Retry-After，
+                #    客户端重试同一偏移；绝不返回 206 空 body，也不伪装成 416。
+                _relay_seek_metric("relay_seek_wait_503")
+                return Response("媒体尚未生成到请求位置", status_code=503,
+                                media_type="application/octet-stream",
+                                headers={**H, "Retry-After": _RELAY_RETRY_AFTER,
+                                         "X-Fnmedia-Relay-Produced": str(produced)})
             if sz <= s:
                 if rc is not None:
                     if rc != 0:
-                        return Response("relay 转封装失败", status_code=502,
-                                        headers={"Cache-Control": "no-store"})
+                        task = j.get("stderr_task")
+                        if task is not None and not task.done():
+                            try:
+                                await asyncio.wait_for(asyncio.shield(task), 1.0)
+                            except Exception:  # noqa: BLE001 — drain 失败不得改判 502
+                                if task.done():
+                                    task.exception()
+                        _dead_tail = (j.get("stderr_tail") or b"")[-_RELAY_STDERR_TAIL:].decode(
+                            "utf-8", "replace")
+                        _log.warning(
+                            "iOS relay remux failed rc=%s file=%s stderr=%s",
+                            rc, os.path.basename(path), _dead_tail)
+                        # D：真失败当场落墓碑并清 job，之后的重放由墓碑给出可解释 502
+                        # （否则 job 带 error 留在表里，重放落到 stale→410，D 等于没生效）。
+                        _dead_key = j.get("key") or ""
+                        _dead_generation = str(j.get("generation") or "")
+                        # 墓碑键必须与探测侧同源：优先用 URL 身份（现算，与请求的 g 同源），
+                        # 反查只作兜底；否则会出现“墓碑写了但查不到”的第三种假象。
+                        _dead_ident = str(j.get("_relay_gid") or "")
+                        if not _dead_ident:
+                            _dead_ident = next(
+                                (i for i, k in _RELAY_JOB_IDENTITY.items()
+                                 if k == _dead_key), "")
+                        if _dead_ident and _dead_key:
+                            _relay_bind_identity(_dead_ident, _dead_key)
+                        j["error"] = j.get("error") or "remux_failed"
+                        j["reason"] = str(j.get("reason") or "remux_failed")
+                        async with _RELAY_LOCK:
+                            _relay_drop(_dead_key)
+                        _dead_body = json.dumps({
+                            "code": 502,
+                            "error": "媒体任务已失败，请重新进入播放",
+                            "reason": "remux_failed",
+                            "generation": _dead_generation,
+                        }, ensure_ascii=False)[:600]
+                        return Response(_dead_body, status_code=502,
+                                        media_type="application/json",
+                                        headers={"Cache-Control": "no-store",
+                                                 "x-fnmedia-relay-dead": "1",
+                                                 "X-Fnmedia-Relay-Produced": str(sz)})
                     total = _total(sz)
                     return Response(b"", status_code=416, media_type="application/octet-stream",
                                     headers={**_hdr(total), "Content-Range": f"bytes */{total}"})
@@ -6383,8 +9908,12 @@ async def ios_relay(mg: str, request: Request):
                     len(j.get("cues") or []), float(j.get("media_end") or 0))
                 return Response("媒体尚未生成到请求位置", status_code=503,
                                 headers={"Cache-Control": "no-store", "Retry-After": "1"})
-            requested_end = e if e is not None else sz - 1
-            end = min(requested_end, sz - 1, s + _RELAY_RANGE_MAX - 1)
+            produced = _relay_produced(j)
+            produced_end = produced - 1
+            requested_end = e if e is not None else max(produced_end, sz - 1)
+            end = min(requested_end, produced_end)
+            if e is None:
+                end = min(end, s + _RELAY_RANGE_MAX - 1)
             with open(path, "rb") as f:
                 f.seek(s)
                 data = f.read(end - s + 1)
@@ -6395,16 +9924,19 @@ async def ios_relay(mg: str, request: Request):
             if not data:
                 return Response("媒体读取竞态，请重试", status_code=503,
                                 headers={"Cache-Control": "no-store", "Retry-After": "1"})
+            _relay_dead_clear_job(j)
             actual_end = s + len(data) - 1
             total = _total(sz, actual_end + 1)
             j["delivered"] = j.get("delivered", 0) + len(data)
             if s == 0 and len(data) <= 4 and data == b"\x1a\x45\xdf\xa3"[:len(data)]:
                 # 两种MKV共享的EBML魔数不算不兼容suffix负载。
                 j["compatible_delivered"] = j.get("compatible_delivered", 0) + len(data)
+            _relay_seek_metric("relay_seek_ok")
             return Response(data, status_code=206,
                             media_type="application/octet-stream",
-                            headers={**_hdr(total),
-                                     "Content-Range": f"bytes {s}-{actual_end}/{total}"})
+                            headers={**_hdr(total, produced),
+                                     "Content-Range": f"bytes {s}-{actual_end}/{total}",
+                                     "Content-Length": str(len(data))})
 
     if j["proc"].returncode == 0 and j.get("start") and not _relay_has_media(j):
         retry = await _retry_full_without_media()
@@ -6509,21 +10041,80 @@ def _absolute_media_url(request: Request, path: str) -> str:
     return f"{proto}://{host}{path}"
 
 
+def _stream_link_media_guid(guid: str, sl: dict, request: Request = None,
+                            fixed: dict | None = None) -> str:
+    """play_link 的身份：iOS relay 必须用 media 级 guid。
+
+    固定线路卡的入参 guid 是页面条目 ``fnmedia-line-item:...``，只要不是 media
+    级，``ios_relay``→``_pick_episode`` 就解析不到 target，客户端在 stream 之后
+    紧接的一次 GET 必然 404（真机表现为点开即黑屏）。iOS 1.13+ 直接 GET 这个
+    ``play_link`` 起播，因此这里与 ``play/play`` 统一身份：有 media guid 就用它。
+    """
+    vs_mg = ((sl.get("video_streams") or [{}])[0] or {}).get("media_guid")
+    if fixed is not None or (vs_mg and request is not None
+                             and _client_of(request).kind == clientmod.IOS):
+        # 固定线/iOS 只能下发 media 级身份：取不到就返回空串让调用方
+        # 不下发链接（4xx + error_code），绝不退回行级 guid 制造必然 404。
+        return str(vs_mg or "")
+    return guid
+
+
+def _attach_stream_play_link(guid: str, sl: dict, target: dict, request: Request = None,
+                             fixed: dict | None = None) -> str:
+    """给线路卡挂 play_link（R1）：身份取不到就不下发链接。
+
+    返回实际用于铸造的 media 级身份；空串表示前置判断已挡住，调用方不得
+    再拼 URL（错误码走 PLAY_LINK_ERROR_CODES）。
+    """
+    link_mg = _stream_link_media_guid(guid, sl, request, fixed)
+    if not link_mg:
+        _relay_link_resolve_miss("media_guid_unavailable")
+        sl["play_link"] = ""
+        sl["play_error"] = "线路缺少可播放的媒体标识"
+        sl["error_code"] = _play_link_error("media_guid_unavailable")
+        return ""
+    link = _stream_play_link(target, link_mg, request)
+    if not link:
+        # 运行期数据条件（target 解析不到）：不下发链接，但必须给可读原因。
+        _relay_link_resolve_miss("line_not_ready")
+        sl["play_link"] = ""
+        sl["play_error"] = "线路暂不可解析"
+        sl["error_code"] = _play_link_error("line_not_ready")
+        return link_mg
+    sl["play_link"] = link
+    return link_mg
+
+
 def _stream_play_link(target: dict, mg: str, request: Request = None) -> str:
     """新版飞牛 App（1.13+）起播读 stream/play-info 的 play_link，不再调 media/range。
     iOS HLS 给 /relay（渐进式 MKV）、Web/TV HLS 给 preset.m3u8、直连文件给 /direct；
     固定线路不带 auto（不竞速）。iOS 与官方 play/play 一样返回相对路径复用当前会话。"""
+    if not target:
+        # 解析不到 target 就不下发链接（冻结 QA 契约：返回空串、不得让调用方 500）。
+        return ""
+    if not mg:
+        # 身份必须非空：空 mg 会拼出 /v/media/online//relay 这种畸形 URL。
+        # 请求路径必须先判空再调用；漏判属程序错误，这里直接炸出来。
+        raise ValueError("play_link 身份必须非空")
     params = {"line": target.get("line", ""), "index": int(target.get("index", 0) or 0)}
     if _is_xiaoya_line_name(target.get("line", "")):
         params["season"] = int(target.get("season", 1) or 1)
-    if not target.get("_fixed_line"):
+    # 小雅手动卡是用户明确点选，绝不能带 auto=1 被竞速改回普通 CMS 线。
+    if not target.get("_fixed_line") and not target.get("_xiaoya_manual"):
         params["auto"] = "1"
     _w, is_hls = _guess_wrapper(target)
     _ios = request is not None and _client_of(request).kind == clientmod.IOS
+    if (_ios and target.get("_xiaoya_manual")
+            and (target.get("_xiaoya_compat") or {}).get("mode") in ("audio", "video")):
+        is_hls = True  # 仅iOS按需兼容文件复用relay；原画仍走既有direct。
     if is_hls and _ios:
         resume_target = dict(
             target, _relay_start=_ios_resume_seconds(target, request))
-        resume, generation = _ios_relay_url_identity(resume_target, request)
+        resume, generation = _ios_relay_url_identity(
+            resume_target, request,
+            identity_of=lambda r: _relay_url_identity(
+                mg, params.get("line", ""), params.get("index", 0),
+                r, params.get("season")))
         params["start"] = resume  # start=0同样是不可变资源身份的一部分。
         params["g"] = generation
         # 1.13+可能纯走play-info/stream取play_link而不经media_range；在此同样绑定
@@ -6546,19 +10137,47 @@ def _stream_play_link(target: dict, mg: str, request: Request = None) -> str:
     return path
 
 
+def _play_link_gone() -> JSONResponse:
+    """我们的链接解析不到时的统一 4xx：机器可读枚举 + 可读 reason。"""
+    return JSONResponse({"code": -1, "msg": "线路已失效或缺少该分集",
+                         "reason": "line_not_ready", "data": None,
+                         "error_code": _play_link_error("line_not_ready")},
+                        status_code=410,
+                        headers={"Cache-Control": "no-store"})
+
+
 @app.post("/v/api/v1/play/play")
 async def play_play(request: Request):
     import json
     body = json.loads(await request.body() or b"{}")
     mg = body.get("media_guid", "")
-    base_target = _fixed_media_target(mg, request) or store.resolve_media_guid(mg)
+    base_target = _fixed_media_target(
+        mg, request, body.get("line"), body.get("index")) or store.resolve_media_guid(mg)
+    if _fixed_line_rejected(mg, request, base_target, body.get("line"), body.get("index")):
+        return _fixed_line_error_response()
     if not base_target and chart_guid_by_media(mg):
         # 未绑定榜单片：play/play 也立即返回占位 HLS，播放器先进入加载页；
         # preset/main 请求时再等待后台匹配，避免 play/info+stream+play 串行等待。
         start_resolve_chart(chart_guid_by_media(mg))
         return _instant_play_response(mg, body.get("video_guid", ""))
     if not base_target:
-        return await forward_upstream(request)
+        # 我们的 guid 解析不到 = 链接已失效（4xx + 枚举），不把官方
+        # "200 + Auth Failed" 透传给客户端；官方 guid 未知则照旧 forward。
+        if store.media_guid_known(mg):
+            _relay_link_resolve_miss("line_not_ready")
+            return _play_link_gone()
+        # 官方 guid 仍要 forward；官方信封总带 code（成功=0），所以按**值**判：
+        # 只有明确非 0 才转 4xx，解析失败/无 code 一律放行，放行路径不计数。
+        resp = await forward_upstream(request)
+        if resp.status_code == 200:
+            try:
+                payload = json.loads(bytes(resp.body) or b"{}")
+            except Exception:  # noqa: BLE001
+                payload = None
+            if isinstance(payload, dict) and payload.get("code") not in (0, None):
+                _relay_link_resolve_miss("line_not_ready")
+                return _play_link_gone()
+        return resp
     if base_target.get("t4"):
         try:
             target = _t4_selected_target(mg, base_target, body, request)
@@ -6582,7 +10201,7 @@ async def play_play(request: Request):
             _t0 = base_target.get("title") or base_target.get("ep_title") or ""
             if not _t0:
                 _og0 = base_target.get("online_guid") or store.online_guid_by_media(mg)
-                _rec0 = store.get_title_by_guid(_og0) if _og0 else None
+                _rec0 = _play_brief(_og0) if _og0 else None
                 _t0 = (_rec0 or {}).get("title") or ""
             if _t0:
                 _pansou_manual_arm(mg, _t0, _pidx0)
@@ -6608,7 +10227,7 @@ async def play_play(request: Request):
             _t0 = base_target.get("title") or base_target.get("ep_title") or ""
             if not _t0:
                 _og0 = base_target.get("online_guid") or store.online_guid_by_media(mg)
-                _rec0 = store.get_title_by_guid(_og0) if _og0 else None
+                _rec0 = _play_brief(_og0) if _og0 else None
                 _t0 = (_rec0 or {}).get("title") or ""
             if _t0:
                 _pansou_manual_arm(mg, _t0, _pidx)
@@ -6643,24 +10262,17 @@ async def play_play(request: Request):
     if chosen_line == XIAOYA_LINE:
         # 原画 MP4/MKV 走 direct；搜索、剧集定位和签名 /d 均在播放器取流时执行。
         _xidx = int(base_target.get("index", 0) or 0)
-        # 绑定是该线路必需解析（与 stream/media-range 共用单飞缓存，不增总耗时）；
-        # wrapper 必须报真实容器：MKV 字节标 MP4 会让 fncache 选错解封装。
-        try:
-            _xb = await _ensure_xiaoya_manual(
-                base_target.get("online_guid", ""), _xidx,
-                int(base_target.get("season", 1) or 1))
-            if _xb:
-                base_target = _xb
-        except Exception:  # noqa: BLE001
-            pass
-        _xext, _xwrap, _xsize = _xiaoya_file_meta(base_target)
-        _xq = urllib.parse.urlencode({
-            "line": XIAOYA_LINE, "index": _xidx,
-            "season": int(base_target.get("season", 1) or 1)})
-        _xpl = _absolute_media_url(request, f"{ONLINE_PREFIX}/{mg}/direct?{_xq}")
+        base_target, _xmeta, _xcompat = await _xiaoya_prepare(base_target, request)
+        _xsl = {"files": [{}], "video_streams": [{}]}
+        _xiaoya_stream_contract(_xsl, base_target, _xmeta, _xcompat, mg)
+        _xa = (_xsl.get("audio_streams") or [{}])[0]
+        _xwrap = _xsl["video_streams"][0].get("wrapper") or _xiaoya_file_meta(base_target)[1]
+        _xpl = _stream_play_link(base_target, mg, request)
+        if _xcompat.get("mode", "direct") != "direct" and _client_of(request).kind == clientmod.IOS:
+            _relay_spawn_background(base_target, request)
         return JSONResponse({"code": 0, "msg": "", "data": {
-            "audio_guid": "", "audio_index": -1, "hls_time": 6,
-            "is_subtitle_external": 0, "media_guid": mg,
+            "audio_guid": _xa.get("guid", ""), "audio_index": _xa.get("index", -1),
+            "hls_time": 6, "is_subtitle_external": 0, "media_guid": mg,
             "play_link": _xpl,
             "subtitle_guid": "", "subtitle_index": -1,
             "subtitle_link": "", "video_guid": body.get("video_guid", vg_for(mg)),
@@ -6688,7 +10300,8 @@ async def play_play(request: Request):
     use_ios_relay = is_hls and _client_of(request).kind == clientmod.IOS
     # 固定线路卡等价于用户手动选线：不带 auto=1，禁止被自动选优覆盖。
     params = {"line": target["line"], "index": target["index"]}
-    if not target.get("_fixed_line"):
+    # 小雅手动卡是用户明确点选，绝不能带 auto=1 被竞速改回普通 CMS 线。
+    if not target.get("_fixed_line") and not target.get("_xiaoya_manual"):
         params["auto"] = "1"
     q = urllib.parse.urlencode(params)
     if is_hls:
@@ -6696,7 +10309,11 @@ async def play_play(request: Request):
             # iOS HLS(fncache) 零分片坏路径 → 渐进式 MKV relay（真机唯一可播）。
             resume_target = dict(
                 target, _relay_start=_ios_resume_seconds(target, request))
-            resume, generation = _ios_relay_url_identity(resume_target, request)
+            resume, generation = _ios_relay_url_identity(
+                resume_target, request,
+                identity_of=lambda r: _relay_url_identity(
+                    mg, params.get("line", ""), params.get("index", 0),
+                    r, params.get("season")))
             params["start"] = resume
             params["g"] = generation
             q = urllib.parse.urlencode(params)
@@ -6706,7 +10323,7 @@ async def play_play(request: Request):
                                     session=str(body.get("play_link") or ""))
             # 预热：提前 remux 首段掩盖起播延迟（有界后台任务，TTL 自动清理）。
             try:
-                asyncio.create_task(_ensure_relay_job(target, request))
+                _relay_spawn_background(target, request)
             except Exception:  # noqa: BLE001
                 pass
         else:
@@ -7136,6 +10753,13 @@ def _ios_relay_history_body(body: dict, request: Request) -> tuple[dict, bool]:
             if reg and reg[0] == mg and reg[1] == str(media_ctx.get("generation") or ""):
                 ctx = media_ctx
         if ctx is None:
+            # 盘搜例外：native HLS（seg 代理透传网盘 m3u8）与 /pan/play mp4 透传
+            # 的时间轴是全局的，不是零基 remux；snap ready 即证明源已解析。
+            # 真 remux 的盘搜 relay 会话带 ctx.zero_based，走下面原有映射分支。
+            _ps_target = _pick_episode(mg, request)
+            if (_ps_target or {}).get("line") == PANSOU_LINE \
+                    and _PANSOU_MAN_SNAP.get(mg):
+                return body, True
             # 会话能解析出代际但job已淘汰：无法证明坐标，保守拒绝，
             # 避免把相对ts当全局写入。
             if session and _ios_relay_session_generation(mg, session, user):
@@ -7632,6 +11256,18 @@ async def _direct_eligible(client: httpx.AsyncClient, url: str) -> bool:
 
 
 
+if not features.CATVOD:
+    # 公开构建剥离小雅实现后，共享分支仍需有符号定义；关闭特性时不会进入这些分支。
+    _XIAOYA_MEDIA_INFO = {}
+
+    async def _xiaoya_prepare(target: dict, request: Request = None):
+        return target, {}, {"mode": "direct", "selected_audio_index": 0,
+                            "audio_index": 0, "reason": "catvod-disabled"}
+
+    def _xiaoya_stream_contract(sl: dict, target: dict, meta: dict,
+                                compat: dict, mg: str = "") -> dict:
+        return sl
+
 
 
 # —— 多网盘识别注册表 ———————————————————————————————————————————————
@@ -7693,7 +11329,13 @@ _XIAOYA_MAN_EPS: dict[str, tuple[float, list[dict]]] = {}
 # 冷启动恢复：小雅 media/video guid 是哈希（不可反解），重启后内存映射清空会让
 # App 复用缓存 media_guid 直接取 media/range|direct 时反查不到 → 落兜底透传官方
 # 报 403/404「无法播放」。落盘映射并在启动时回填，使重启后旧 guid 仍可恢复播放。
-_XIAOYA_MEDIA_STATE = Path(__file__).resolve().parent.parent / "state" / "xiaoya_media.json"
+# b7：状态目录可注入，与 store.py 同口径（`FNM_STATE_DIR` 只作覆盖，默认仍是
+# repo/state）。原先硬编码导致跑测试会写真实 state/，gate 的
+# test_wrote_install_state 因此必然红。
+_XIAOYA_MEDIA_STATE = Path(
+    os.environ.get("FNM_STATE_DIR")
+    or (Path(__file__).resolve().parent.parent / "state")
+) / "xiaoya_media.json"
 _XIAOYA_MEDIA_LOCK = threading.Lock()
 _XIAOYA_MEDIA_TIMER: threading.Timer | None = None
 
@@ -9454,6 +13096,284 @@ def _m3u8_resp(body, request: Request, headers: dict = None) -> Response:
                     media_type="application/vnd.apple.mpegurl", headers=h)
 
 
+# ===== 小雅 Web 端 HLS 转码管道 =====
+# 浏览器不支持 Matroska 容器，也不支持 AC3/EAC3/DTS 与 10bit 视频。Web 端命中
+# 这些条件时，play_link 指向本管道：master 输出 VOD 清单，分片按需 ffmpeg 转码
+# 为独立可解码的 fMP4（6s/片），落盘缓存后按字节服务，拖动进度条只转对应分片。
+_XYHLS_SEG = 6.0
+# 单次 ffmpeg 的超时上限：模块级常量，测试可 patch 成 0.2s 验证重试与 503。
+_XYHLS_FFMPEG_TIMEOUT = 120.0
+_XYHLS_SLOTS = asyncio.Semaphore(2)
+_XYHLS_LOCKS: dict[str, asyncio.Lock] = {}
+_XYHLS_DIR = os.path.join(os.path.dirname(_RELAY_DIR), "xyhls")
+
+
+_XYHLS_TARGETS: dict[str, tuple[float, dict, dict, dict]] = {}
+_XYHLS_READY = False
+
+
+async def _xyhls_spawn(*args, **kwargs):
+    """spawn 缝：生产直连 create_subprocess_exec，测试替换这里注入假进程。
+
+    只在函数体内动态取 asyncio.create_subprocess_exec，不写模块级别名，
+    否则现有测试对 asyncio.create_subprocess_exec 的 patch 会失效。
+    """
+    return await asyncio.create_subprocess_exec(*args, **kwargs)
+
+
+def _xyhls_boot() -> None:
+    """首次使用时清空分片目录：重启后旧分片对应的源可能已失效，且避免磁盘堆积。"""
+    global _XYHLS_READY
+    if _XYHLS_READY:
+        return
+    _XYHLS_READY = True
+    try:
+        if os.path.isdir(_XYHLS_DIR):
+            for name in os.listdir(_XYHLS_DIR):
+                try:
+                    os.remove(os.path.join(_XYHLS_DIR, name))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+async def _xyhls_prepare(mg: str, request: Request):
+    """解析并缓存播放目标：分片请求每 6s 一次，绝不能每次都 ffprobe。"""
+    _xyhls_boot()
+    key = "|".join((mg, request.query_params.get("line", ""),
+                    request.query_params.get("index", "0"),
+                    request.query_params.get("season", "1")))
+    hit = _XYHLS_TARGETS.get(key)
+    if hit and time.time() - hit[0] < 300:
+        return hit[1], hit[2], hit[3]
+    picked = _pick_episode(mg, request)
+    if not picked:
+        return None, {}, {}
+    target, meta, compat = await _xiaoya_prepare(picked, request)
+    if not target.get("_xiaoya_path"):
+        return None, meta, compat
+    _XYHLS_TARGETS[key] = (time.time(), target, meta, compat)
+    if len(_XYHLS_TARGETS) > 64:
+        for old_key in list(_XYHLS_TARGETS)[:16]:
+            _XYHLS_TARGETS.pop(old_key, None)
+    return target, meta, compat
+
+
+def _xyhls_query(target: dict) -> str:
+    return urllib.parse.urlencode({
+        "line": target.get("line", ""),
+        "index": int(target.get("index", 0) or 0),
+        "season": int(target.get("season", 1) or 1)})
+
+
+@app.api_route(f"{ONLINE_PREFIX}/{{mg}}/xyhls/master.m3u8", methods=["GET", "HEAD"])
+async def xyhls_master(mg: str, request: Request):
+    target, meta, _compat = await _xyhls_prepare(mg, request)
+    if not target:
+        return Response("not found", status_code=404,
+                        headers={"Cache-Control": "no-store"})
+    duration = int(float(meta.get("duration") or 0) or 0)
+    if not duration:
+        brief = store.get_title_by_guid(target.get("online_guid", "")) or {}
+        try:
+            duration = int(float(brief.get("runtime") or 0) * 60)
+        except (TypeError, ValueError):
+            duration = 0
+    if duration <= 0:
+        # 时长未知时不能瞎猜分片数：让播放器稍后重拉（探测通常几秒内完成）。
+        return Response("duration unknown", status_code=503,
+                        headers={"Retry-After": "5", "Cache-Control": "no-store"})
+    count = max(1, int(math.ceil(duration / _XYHLS_SEG)))
+    q = _xyhls_query(target)
+    lines = ["#EXTM3U", "#EXT-X-VERSION:3",
+             f"#EXT-X-TARGETDURATION:{int(math.ceil(_XYHLS_SEG))}",
+             "#EXT-X-MEDIA-SEQUENCE:0", "#EXT-X-PLAYLIST-TYPE:VOD",
+             "#EXT-X-INDEPENDENT-SEGMENTS"]
+    for i in range(count):
+        lines.append(f"#EXTINF:{_XYHLS_SEG:.3f},")
+        lines.append(f"seg_{i}.ts?{q}")
+    lines.append("#EXT-X-ENDLIST")
+    return Response("\n".join(lines) + "\n",
+                    media_type="application/vnd.apple.mpegurl",
+                    headers={"Cache-Control": "no-store"})
+
+
+@app.api_route(f"{ONLINE_PREFIX}/{{mg}}/xyhls/seg_{{n}}.ts", methods=["GET", "HEAD"])
+async def xyhls_segment(mg: str, n: int, request: Request):
+    target, _meta, compat = await _xyhls_prepare(mg, request)
+    if not target:
+        return Response("not found", status_code=404,
+                        headers={"Cache-Control": "no-store"})
+    path = target["_xiaoya_path"]
+    mode = str(compat.get("mode") or "video")
+    ai = int(compat.get("selected_audio_index", -1) or -1)
+    key = hashlib.md5(f"{path}|{n}|{mode}|{ai}".encode()).hexdigest()
+    os.makedirs(_XYHLS_DIR, exist_ok=True)
+    out = os.path.join(_XYHLS_DIR, key + ".ts")
+    if os.path.exists(out) and os.path.getsize(out) > 0:
+        return FileResponse(out, media_type="video/mp2t",
+                            headers={"Cache-Control": "public, max-age=3600"})
+    async with _XYHLS_LOCKS.setdefault(key, asyncio.Lock()), _XYHLS_SLOTS:
+        if os.path.exists(out) and os.path.getsize(out) > 0:
+            return FileResponse(out, media_type="video/mp2t",
+                                headers={"Cache-Control": "public, max-age=3600"})
+        try:
+            import xiaoya_media
+            url, in_args = await xiaoya_media.resolve_input(path)
+        except Exception as exc:  # noqa: BLE001
+            # 502 只在"我们拿不出来"时出现；暂时性失败用 503 让播放器退避重试，
+            # 否则 hls.js 会把一次抖动当死链、静默黑屏（网页端"播放失败"根因）。
+            _log.warning("xyhls seg fail n=%s reason=resolve err=%r stderr_tail=%r",
+                         n, type(exc).__name__, "")
+            return Response("source unavailable", status_code=503,
+                            headers={"Retry-After": "2",
+                                     "Cache-Control": "no-store"})
+        ss = n * _XYHLS_SEG
+        fd, tmp = tempfile.mkstemp(prefix=key + ".", suffix=".tmp.ts", dir=_XYHLS_DIR)
+        os.close(fd)
+        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+               "-ss", f"{ss:.3f}", "-t", f"{_XYHLS_SEG:.3f}"]
+        cmd += in_args
+        cmd += ["-i", url, "-map", "0:v:0"]
+        # 分片必须独立可解码：统一重编码，避免 -c copy 从非关键帧起切导致花屏。
+        # Web 端屏幕尺寸有限，>1080p 源等比缩到 1080p，显著降低转码压力。
+        cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+                "-pix_fmt", "yuv420p", "-threads", "2",
+                "-vf", "scale='min(1920,iw)':-2"]
+        cmd += ["-map", f"0:{ai}?" if ai >= 0 else "0:a:0?",
+                "-c:a", "aac", "-b:a", "192k", "-ac", "2"]
+        # MPEG-TS 分片：hls.js 与浏览器原生 HLS 均原生支持，无需 EXT-X-MAP
+        # 初始化段（fMP4 缺 init 段时 hls.js 会直接报错无法起播）。
+        cmd += ["-f", "mpegts", tmp]
+
+        async def _build(attempt: int) -> tuple[bool, str]:
+            """跑一次 ffmpeg 并校验 TS 头。返回 (ok, stderr 尾)。绝不抛到路由外。"""
+            proc = None
+            err = ""
+            try:
+                proc = await _xyhls_spawn(
+                    *cmd, stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.PIPE)
+                # 只用 wait()+并发 drain stderr（不用 communicate()）：
+                # 超时判定只需要"进程结束"，而 stderr 末段由独立 task 收，
+                # 这样既有 stderr_tail 可诊断，也不要求替身实现 communicate()。
+                _stream = None
+                if getattr(proc, "stderr", None) is not None:
+                    _stream = asyncio.create_task(proc.stderr.read())
+                try:
+                    await asyncio.wait_for(
+                        proc.wait(), timeout=_XYHLS_FFMPEG_TIMEOUT)
+                    if _stream is not None:
+                        _err = await _stream
+                        err = (_err or b"").decode("utf-8", "replace")[-400:]
+                finally:
+                    if _stream is not None and not _stream.done():
+                        _stream.cancel()
+                        await asyncio.gather(_stream, return_exceptions=True)
+            except asyncio.CancelledError:
+                if proc is not None and proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except (ProcessLookupError, OSError):
+                        pass
+                if proc is not None:
+                    await asyncio.gather(proc.wait(), return_exceptions=True)
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+            except asyncio.TimeoutError:
+                # 超时是"可重试失败"，不能和 spawn 失败共用 reason（原来会记成
+                # reason=spawn，把"跑太久"误报成"起不来"）。
+                err = f"TimeoutError: >_XYHLS_FFMPEG_TIMEOUT={_XYHLS_FFMPEG_TIMEOUT}"[-400:]
+                if proc is not None and proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except (ProcessLookupError, OSError):
+                        pass
+                if proc is not None:
+                    await asyncio.gather(proc.wait(), return_exceptions=True)
+                _log.warning(
+                    "xyhls seg fail n=%s attempt=%s reason=timeout err=%r",
+                    n, attempt, err)
+                return False, err
+            except Exception as exc:  # noqa: BLE001
+                err = f"{type(exc).__name__}: {exc}"[-400:]
+                if proc is not None and proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except (ProcessLookupError, OSError):
+                        pass
+                if proc is not None:
+                    await asyncio.gather(proc.wait(), return_exceptions=True)
+                _log.warning(
+                    "xyhls seg fail n=%s attempt=%s reason=spawn err=%r",
+                    n, attempt, err)
+                return False, err
+            ok = False
+            try:
+                if proc.returncode == 0 and os.path.getsize(tmp) >= 188:
+                    with open(tmp, "rb") as fh:
+                        head = fh.read(376)
+                    ok = (head[:1] == b"\x47" and
+                          (len(head) < 376 or head[188:189] == b"\x47"))
+            except OSError:
+                ok = False
+            if not ok:
+                _log.warning(
+                    "xyhls seg fail n=%s attempt=%s reason=bad_ts rc=%s "
+                    "size=%s stderr_tail=%r",
+                    n, attempt, proc.returncode,
+                    (os.path.getsize(tmp) if os.path.exists(tmp) else -1),
+                    err)
+            return ok, err
+
+        # 重试一次：转码失败多为读取抖动（115 环回 CONNECT 的 RST、源站瞬时 5xx），
+        # 一次重试就能把大部分抖动吃掉；两次都失败才对外报错，且用 503 + Retry-After
+        # 让播放器退避重试，而不是把 502 当死链静默黑屏。
+        ok, err = await _build(1)
+        if not ok:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            # attempt 2 复用同一个 tmp：ffmpeg 带 -y 会重建它，失败时下面统一删除。
+            # 重试前重新换链：抖动通常换一个 CDN IP 就好，重放同一条 URL 无效。
+            try:
+                import xiaoya_media
+                url, in_args = await xiaoya_media.resolve_input(path)
+                cmd = cmd[:cmd.index("-i") + 1] + [url] + cmd[cmd.index("-i") + 2:]
+            except Exception as exc:  # noqa: BLE001
+                # 换链失败不换回旧 URL 也能跑到 _build(2)，但必须留痕：
+                # 否则"重试了还是失败"在日志里看起来像"根本没换链"。
+                _log.warning("xyhls retry relink failed err=%r", exc)
+            ok, err = await _build(2)
+        if not ok:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            return Response("segment failed", status_code=503,
+                            headers={"Retry-After": "2",
+                                     "Cache-Control": "no-store"})
+        try:
+            os.replace(tmp, out)
+        except OSError as exc:  # noqa: BLE001
+            _log.warning("xyhls seg fail n=%s reason=replace err=%r stderr_tail=%r",
+                         n, type(exc).__name__, err)
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            return Response("segment failed", status_code=503,
+                            headers={"Retry-After": "2",
+                                     "Cache-Control": "no-store"})
+    return FileResponse(out, media_type="video/mp2t",
+                        headers={"Cache-Control": "public, max-age=3600"})
+
+
 @app.api_route(f"{ONLINE_PREFIX}/{{mg}}/preset.m3u8", methods=["GET", "HEAD"])
 async def hls_preset(mg: str, request: Request):
     _pl = request.query_params.get("line")
@@ -10244,18 +14164,72 @@ async def placeholder_ts(mg: str, request: Request):
 @app.get(f"{ONLINE_PREFIX}/{{mg}}/seg")
 async def hls_seg(mg: str, request: Request):
     u = request.query_params.get("u", "")
+    if not u:
+        return Response("bad u", status_code=400)
     try:
         src_url = b64d(u)
     except Exception:
         return Response("bad u", status_code=400)
-    await _await_pending_chart(mg)
-    picked = _pick_episode(mg, request)
+    # 控制字符/空白/不可打印一律 400，且必须在 urlsplit 之前：这是 header 注入面
+    #（分片 URL 会进上游请求），不能先出站再失败。
+    if any((c in "\r\n\t ") or (not c.isprintable()) for c in src_url):
+        return Response("bad u", status_code=400)
+    try:
+        _scheme = urllib.parse.urlsplit(src_url).scheme.lower()
+    except ValueError:
+        return Response("bad u", status_code=400)
+    if _scheme not in ("http", "https"):
+        # ftp/file/data 之类属"参数坏"（400）；http 属"认得出但不许"（403，见下）。
+        return Response("bad u", status_code=400)
+    # pan 播放占位 mg（pan-{provider}-{fid}）不是真媒体：chart 等待与分集解析对它
+    # 毫无意义，且属于不可控外部查询 ⇒ 直接跳过，picked=None，Cookie 靠 host 注入。
+    _is_pan_seg = mg.startswith("pan-")
+    if _is_pan_seg:
+        picked = None
+    else:
+        await _await_pending_chart(mg)
+        picked = _pick_episode(mg, request)
     headers = picked["headers"] if picked else {}
     # 透传 Range（播放器 seek）
     fwd = dict(headers)
     # 域名解析为通用逻辑（公开版也需要，用于下方网盘 Cookie 判定），不放进私有块，
     # 否则剥离 GUARD 块后下方 _host 引用会 NameError。
     _host = urllib.parse.urlsplit(src_url).netloc.lower()
+    # pan 播放占位 mg（pan-{provider}-{fid}）：分片 URL 由调用方随清单给出，
+    # 所以这里把可出网域收窄到该 provider 自家 CDN；不命中直接 403，零出站。
+    # 非 pan- 前缀的 mg 一行不动（其它所有源的 /seg 行为零变化）。
+    if mg.startswith("pan-"):
+        _pseg = mg.split("-", 2)
+        _pv = _pseg[1] if len(_pseg) > 1 else ""
+        _allow = {
+            "quark": ("quark.cn",),
+            "uc": ("uc.cn",),
+            "ali": ("alipan.com", "aliyundrive.com"),
+        }.get(_pv)
+
+        def _cdn_ok(h: str, suf: str) -> bool:
+            return h == suf or h.endswith("." + suf)
+
+        # host 必须取 hostname（netloc 会带 userinfo@ 与 :port），并去掉尾点：
+        # https://drive.quark.cn@evil.example/ 与 drive.quark.cn. 都是绕过写法。
+        _us = urllib.parse.urlsplit(src_url)
+        _seg_host = (_us.hostname or "").lower().rstrip(".")
+        try:
+            _seg_port = _us.port
+        except ValueError:
+            # urlsplit().port 对 ":abc" 之类会抛 ValueError，没 catch 就是 500。
+            _log.warning("pan seg reject mg=%s reason=bad_port", mg)
+            return Response("bad seg target", status_code=403)
+        if (not _allow
+                or _us.scheme.lower() != "https"
+                or "@" in (_us.netloc or "")
+                or _seg_port not in (None, 443)
+                or not any(_cdn_ok(_seg_host, _s) for _s in _allow)):
+            _log.warning("pan seg reject mg=%s host=%s", mg, _host)
+            return Response("bad seg target", status_code=403)
+        # 白名单判的是归一化 hostname，Cookie 注入也必须用同一个值：否则
+        # https://drive.quark.cn./x.ts 过闸却匹配不上 _host，上游 412（必死 URL）。
+        _host = _seg_host
     # 加密 HLS 由本服务解密：不能按密文转发任意字节 Range，需完整拉取后回传纯 TS。
     if request.query_params.get("dec") == "1":
         fwd.pop("Range", None)
@@ -10273,15 +14247,32 @@ async def hls_seg(mg: str, request: Request):
     try:
         # 普通分片从 TCP 响应开始就是流式，不能再经 client.get() 预读整段。
         # AES/网盘 Cookie 路径维持原整段重试语义。
+        # pan 分片必须不跟 302：app.state.ext 是 follow_redirects=True，CDN 一个
+        # 302 就能把 NAS 带出白名单，而 Cookie 是我们显式塞进 headers 的（不经过
+        # cookie jar，跨域是否被剥不能赌）。其它源的调用保持 None（沿用现状）。
+        _fr = False if _is_pan_seg else None
         if _stream_transport:
-            r = await ext_get_stream_retry(request, src_url, fwd, tries=4, timeout=30.0)
+            r = await ext_get_stream_retry(request, src_url, fwd, tries=4,
+                                           timeout=30.0, follow_redirects=_fr)
         else:
-            r = await ext_get_retry(request, src_url, fwd, tries=4, timeout=30.0)
+            r = await ext_get_retry(request, src_url, fwd, tries=4, timeout=30.0,
+                                    follow_redirects=_fr)
     except Exception as exc:
         _log.warning("seg fetch fail %s %s", type(exc).__name__,
                      urllib.parse.urlsplit(src_url).netloc)
         return Response(f"seg fail {type(exc).__name__}", status_code=502)
 
+    # pan 分片的上游 3xx：既不跟随（上面已关），也不许把外部 Location 透给播放器。
+    # 必须在读 body 之前判，否则流式响应已建立、还得手动 aclose。
+    if _is_pan_seg and 300 <= r.status_code < 400:
+        try:
+            await r.aclose()
+        except Exception:
+            pass
+        _log.warning("pan seg cdn_redirect host=%s status=%s",
+                     urllib.parse.urlsplit(src_url).netloc, r.status_code)
+        return Response("seg redirected", status_code=502,
+                        headers={"X-Fnmedia-Relay": "none"})
     # 流式快路径：普通、无需服务端处理的分片【边收边发】，首字节不再等整段下完。
     # PNG 伪装分片在生成器里读首块嗅探，发现 PNG 头则转缓冲剥壳；非 identity
     # 编码先由 httpx 读完整并解码，避免 raw 流与响应头编码语义冲突。
@@ -10331,7 +14322,7 @@ async def hls_seg(mg: str, request: Request):
         _tidx = int((picked or {}).get("index", request.query_params.get("index", 0)) or 0)
         _tline = request.query_params.get("line") or \
             ((picked or {}).get("line", ""))
-        _t0 = time.monotonic()
+        _t0 = _clock.monotonic()
 
         async def _stream_seg():
             buf = b""
@@ -10377,7 +14368,7 @@ async def hls_seg(mg: str, request: Request):
                 if _tog and _tline and not _is_pansou_line_name(_tline):
                     try:
                         linepredict.record_seg(
-                            _tog, _tidx, _tline, time.monotonic() - _t0,
+                            _tog, _tidx, _tline, _clock.monotonic() - _t0,
                             nbytes=nbytes)
                     except Exception:
                         pass
@@ -10394,6 +14385,9 @@ async def hls_seg(mg: str, request: Request):
         if r.status_code in _RETRY_STATUS:
             _log.warning("seg upstream %s %s", r.status_code,
                          urllib.parse.urlsplit(src_url).netloc)
+        if _is_pan_seg:
+            # 分片由本机带 Cookie 中转（浏览器带不了），Reason 只打在清单上。
+            hs["X-Fnmedia-Relay"] = "fallback"
         return StreamingResponse(_stream_seg(),
                                  status_code=r.status_code, headers=hs)
 
@@ -10449,6 +14443,8 @@ async def hls_seg(mg: str, request: Request):
     if r.status_code in _RETRY_STATUS:
         _log.warning("seg upstream %s %s", r.status_code,
                      urllib.parse.urlsplit(src_url).netloc)
+    if _is_pan_seg:
+        h["X-Fnmedia-Relay"] = "fallback"
     return Response(content=body, status_code=decrypt_resp_status, headers=h)
 
 
@@ -10760,13 +14756,24 @@ def _up_status() -> str:
 
 @app.get("/v/api/ext/whoami")
 async def ext_whoami(request: Request):
-    """回显当前请求被判定为哪种客户端，供在出问题的设备上打开管理台自检。"""
+    """回显当前请求被判定为哪种客户端，供在出问题的设备上打开管理台自检。
+
+    同时带只读登录态（known/is_admin/name，不含 token），供管理页登录桥轮询：
+    应用中心 iframe 的浏览器可能只登录了 fnOS shell 而未同域登录影视 Web，
+    此时 ext 写操作会被管理员鉴权拒绝（403），UI 据此引导同域登录。"""
     cl = _client_of(request)
+    try:
+        u = fnusers.resolve(request)
+    except Exception:
+        u = {}
     return {"code": 0, "msg": "", "data": {
         "kind": cl.kind, "label": cl.label, "is_tv": cl.is_tv,
         "is_mobile": cl.is_mobile, "is_web": cl.is_web,
         "strict_card": cl.strict_card,
-        "ua": request.headers.get("user-agent", "")}}
+        "ua": request.headers.get("user-agent", ""),
+        "known": bool(u.get("known")),
+        "is_admin": bool(u.get("is_admin")),
+        "name": str(u.get("name") or u.get("username") or "")}}
 
 
 @app.get("/v/api/ext/live")
@@ -10954,19 +14961,90 @@ async def ext_takeover_disable(request: Request):
     return {"ok": True, "accepted": True, "restore": "app_center"}
 
 
+_STATUS_SECRET_KEYS = {
+    "admin_token", "subscription_proxy", "source_proxy", "update_proxy",
+    "tmdb_api_key", "pansou_url",
+}
+_STATUS_SOURCE_KEYS = {
+    "id", "name", "kind", "enabled", "searchable", "standalone",
+    "loose_filter", "adult", "timeout", "disabled", "remarks",
+}
+
+
+def _status_config_dto(cfg: dict) -> dict:
+    """递归白名单管理状态；秘密只回has_*，任何嵌套源配置都不原样回显。"""
+    out = {}
+    for key, value in (cfg or {}).items():
+        if key == "sources" and isinstance(value, list):
+            rows = []
+            for source in value:
+                if not isinstance(source, dict):
+                    continue
+                row = {k: source.get(k) for k in _STATUS_SOURCE_KEYS if k in source}
+                for secret_key, secret_value in source.items():
+                    lk = str(secret_key).lower()
+                    if (lk in {"api", "ext", "cookie", "token", "key", "secret",
+                               "password", "proxy", "headers"}
+                            or lk.endswith(("_key", "_token", "_cookie", "_secret",
+                                            "_password", "_proxy"))):
+                        row[f"has_{secret_key}"] = bool(secret_value)
+                rows.append(row)
+            out[key] = rows
+        elif key in _STATUS_SECRET_KEYS:
+            out[f"has_{key}"] = bool(value)
+        elif key in getattr(cfgmod, "DEFAULTS", {}):
+            # DEFAULTS是顶层公开键白名单；未知嵌套配置默认不公开。
+            out[key] = value
+    return out
+
+
+def _admin_write_allowed(request: Request) -> bool:
+    """自定义头只是CSRF信号，真正鉴权只信官方账号库的管理员身份。"""
+    try:
+        user = fnusers.resolve(request)
+        return bool(user.get("known") and user.get("is_admin"))
+    except Exception:
+        return False
+
+
+@app.middleware("http")
+async def _require_admin_for_ext_writes(request: Request, call_next):
+    if request.url.path.startswith("/v/api/ext/") \
+            and request.method.upper() not in ("GET", "HEAD", "OPTIONS") \
+            and not _admin_write_allowed(request):
+        return JSONResponse({"code": 403, "msg": "需要已登录的管理员账号"},
+                            status_code=403)
+    return await call_next(request)
+
+
+@app.middleware("http")
+async def _status_no_store(request: Request, call_next):
+    """status 是实时运行态，任何中间缓存都可能给出过期线路判断。"""
+    response = await call_next(request)
+    if request.url.path.rstrip("/") == "/v/api/ext/status":
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 @app.get("/v/api/ext/status")
 async def ext_status(request: Request):
     overrides = config.get().get("source_priority") or {}
     priorities = {s["id"]: providers.source_priority(s, overrides)
                   for s in config.all_sources()}
-    return {"ok": True,
-            "takeover_active": True,
-            "config": {k: v for k, v in config.get().items() if k != "admin_token"},
-            "source_priority": priorities,
-            "cached_titles": len(store._titles),
-            "hot": hot_cache.status(),
-            "charts": chart_cache.status(),
-            "catalog": catalog.status()}
+    payload = {"ok": True,
+               "takeover_active": True,
+               "config": _status_config_dto(config.get()),
+               "source_priority": priorities,
+               "cached_titles": len(store._titles),
+               "folder_title_noise_match": _folder_noise_hits(),
+               "relay_link_resolve_miss": dict(_RELAY_LINK_MISS),
+               **{k: int(v) for k, v in _RELAY_SEEK_METRICS.items()},
+               "relay_storage": _relay_storage_status(),
+               "relay_dead_tombstones": len(_RELAY_DEAD_GENERATIONS),
+               "hot": hot_cache.status(),
+               "charts": chart_cache.status(),
+               "catalog": catalog.status()}
+    return payload
 
 
 # --------------------------------------------------------------- 版本更新
@@ -11301,9 +15379,18 @@ async def ext_set_config(request: Request):
         for k in ("titles_cache_max_entries", "titles_cache_max_mb",
                   "titles_flush_debounce"):
             patch.pop(k, None)
+    # 秘密字段write-only：空/缺省保持，显式clear才删除，响应永不回显原值。
+    clear_secrets = {str(v) for v in (body.get("clear_secrets") or [])}
+    for secret_key in ("update_proxy", "tmdb_api_key"):
+        if body.get(f"clear_{secret_key}") is True or secret_key in clear_secrets:
+            patch[secret_key] = ""
+        elif not str(patch.get(secret_key) or "").strip():
+            patch.pop(secret_key, None)
     if "update_proxy" in patch:
         pu = str(patch["update_proxy"]).strip()[:300]
-        patch["update_proxy"] = pu if re.match(r"^(https?|socks5h?)://", pu) else ""
+        if pu and not re.match(r"^(https?|socks5h?)://", pu):
+            return JSONResponse({"code": 400, "msg": "更新代理地址无效"}, status_code=400)
+        patch["update_proxy"] = pu
     if "update_channel" in patch:
         ch = str(patch["update_channel"]).strip().lower()
         if ch in ("stable", "beta"):
@@ -11316,7 +15403,9 @@ async def ext_set_config(request: Request):
         patch["douban_enabled"] = bool(patch["douban_enabled"])
     if "tmdb_api_key" in patch:
         tk = str(patch["tmdb_api_key"]).strip()[:64]
-        patch["tmdb_api_key"] = tk if re.match(r"^[0-9a-fA-F]{32}$", tk) or tk == "" else ""
+        if tk and not re.match(r"^[0-9a-fA-F]{32}$", tk):
+            return JSONResponse({"code": 400, "msg": "TMDB API Key 格式无效"}, status_code=400)
+        patch["tmdb_api_key"] = tk
     if "tmdb_libs" in patch:
         # TMDB 识别库白名单：字符串数组（库类型或具体库键）；非法输入忽略该项。
         # 空数组合法=所有库都不识别；后期管理页按库开关写这里。
@@ -11363,8 +15452,11 @@ async def ext_set_config(request: Request):
                     sources_changed = True
                 if isinstance(ch.get("loose_filter"), bool):
                     cur[sid]["loose_filter"] = ch["loose_filter"]
-                if isinstance(ch.get("adult"), bool):
-                    cur[sid]["adult"] = ch["adult"] and bool(cur[sid].get("standalone"))
+                if isinstance(ch.get("adult"), bool) and ch["adult"]:
+                    # 通道同步只能"保持"已有成人分类，不能把普通内容源变成成人源；
+                    # 成人分类的唯一入口是管理端显式成人开关（见 config）。
+                    cur[sid]["adult"] = bool(cur[sid].get("adult")) and \
+                        bool(cur[sid].get("standalone"))
         patch["sources"] = list(cur.values())
     config.save(patch)
     _search_cache.clear(); _AGG_CACHE.clear()
@@ -11387,7 +15479,11 @@ async def ext_set_subscription_proxy(request: Request):
     会即时保存并用该代理探测一次（拉一个轻量 URL），返回连通结果。
     """
     body = await request.json()
-    px = str(body.get("proxy", "") or "").strip()
+    raw_proxy = body.get("proxy")
+    if body.get("clear") is not True and not str(raw_proxy or "").strip():
+        return {"code": 0, "msg": "unchanged",
+                "data": {"has_proxy": bool(config.get().get("subscription_proxy")), "mode": "on"}}
+    px = "" if body.get("clear") is True else str(raw_proxy or "").strip()
     ok, msg = config.set_subscription_proxy(px)
     if not ok:
         return JSONResponse({"code": 400, "msg": msg}, status_code=400)
@@ -11405,7 +15501,7 @@ async def ext_set_subscription_proxy(request: Request):
         except Exception as exc:  # noqa: BLE001
             test_msg = f"{type(exc).__name__}: {str(exc)[:100]}"
     return {"code": 0, "msg": "",
-            "data": {"proxy": subfetch.subscription_proxy(),
+            "data": {"has_proxy": bool(subfetch.subscription_proxy()),
                      "test_ok": (True if not px else test_ok),
                      "test_msg": ("直连（未设置代理）" if not px else test_msg)}}
 
@@ -11417,7 +15513,12 @@ async def ext_set_source_proxy(request: Request):
     issue #30：部分运营商直连资源站超时/被墙。保存后即时用该代理对一个内置源做
     一次轻量测速，返回连通结果（失败也保存，由用户自行决定）。"""
     body = await request.json()
-    px = str(body.get("proxy", "") or "").strip()
+    raw_proxy = body.get("proxy")
+    if body.get("clear") is not True and not str(raw_proxy or "").strip():
+        return {"code": 0, "msg": "unchanged",
+                "data": {"has_proxy": bool(config.get().get("source_proxy")),
+                         "mode": config.source_proxy_mode()}}
+    px = "" if body.get("clear") is True else str(raw_proxy or "").strip()
     ok, msg = config.set_source_proxy(px)
     if not ok:
         return JSONResponse({"code": 400, "msg": msg}, status_code=400)
@@ -11446,7 +15547,7 @@ async def ext_set_source_proxy(request: Request):
         except Exception as exc:  # noqa: BLE001
             test_msg = f"{type(exc).__name__}: {str(exc)[:100]}"
     return {"code": 0, "msg": "",
-            "data": {"proxy": netutil.source_proxy(),
+            "data": {"has_proxy": bool(netutil.source_proxy()),
                      "mode": mode,
                      "test_ok": (True if not px else test_ok),
                      "test_msg": ("直连（未设置代理）" if not px else test_msg)}}
@@ -11496,6 +15597,8 @@ async def ext_source_update(request: Request):
         return JSONResponse({"code": 404, "msg": "源不存在"}, status_code=404)
     name = body.get("name") if body.get("name") is not None else None
     api = body.get("api") if body.get("api") is not None else None
+    if api is not None and not str(api).strip():
+        api = "" if body.get("clear_api") is True else None
     if api is not None and cur.get("guard"):
         return JSONResponse({"code": 400, "msg": "加固源订阅请在「TVBox 加固」页管理"},
                             status_code=400)

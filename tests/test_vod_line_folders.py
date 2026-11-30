@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -33,6 +35,22 @@ def target(line="baofeng::bfzym3u8", index=0):
     return {"url": "https://baofeng.test/v.m3u8", "headers": {},
             "line": line, "index": index, "total": 1,
             "ep_title": "第01集", "m3u8": True}
+
+
+def aggregate_result(items, *, final=True, complete=True):
+    sources = {}
+    for item in items:
+        for line in (item.get("lines") or {}):
+            sid = str(line).split("::", 1)[0]
+            sources[sid] = {"id": sid, "kind": "cms"}
+    return appmod.SearchResult({
+        "items": items, "final": final, "complete": complete,
+        "sources": sources,
+        "source_status": {sid: "success_rows" for sid in sources},
+        "completed_sources": list(sources), "pending_sources": [],
+        "failed_sources": {}, "source_epoch": appmod._AGG_SOURCE_EPOCH,
+        "search_id": "legacy-test", "refetch": not complete,
+    })
 
 
 def multi_episode_brief(ep_count=8):
@@ -82,8 +100,9 @@ class VodResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["type"], "Episode")
 
     def test_ios_tv_model_carries_watched_ts_and_runtime_for_resume(self):
-        # App/TV（Flutter）固定线路走 TV 模型，起播定位读 item.watched_ts/runtime；
-        # 若这两个字段为 0 而只有外层 ts，移动端会从头播放。
+        # App/TV（Flutter）固定线路走 Episode 形状（与官方基础路径同构以渲染
+        # 选集），起播定位读 item.watched_ts/runtime；若这两个字段为 0 而只有
+        # 外层 ts，移动端会从头播放。
         all_eg = [episode_guid("og", "", i) for i in range(8)]
         appmod.history.set_position(all_eg[4], 2130, 2830)
         with patch.object(appmod.store, "get_title_by_guid", return_value=self.brief), \
@@ -104,7 +123,7 @@ class VodResumeTests(unittest.IsolatedAsyncioTestCase):
                 line_guid, clientmod.Client(kind="ios"))
         data = json.loads(response.body)["data"]
         item = data["item"]
-        self.assertEqual(data["type"], "TV")
+        self.assertEqual(data["type"], "Episode")
         self.assertEqual(data["ts"], 2130)
         # Flutter 定位字段必须带续播点（秒）与非零时长（分钟）
         self.assertEqual(item["watched_ts"], 2130)
@@ -429,6 +448,7 @@ class VodPansouCardTests(unittest.IsolatedAsyncioTestCase):
     async def test_folder_appends_pansou_card_at_end(self):
         m3u8 = dict(target("lzi::lzm3u8"), resolve=False, m3u8=True)
         with patch.object(appmod.store, "get_title_by_guid", return_value=self.b), \
+                patch.object(appmod, "_start_folder_bind", return_value=None), \
                 patch.object(appmod.store, "target_lines", return_value=[m3u8]), \
                 patch.object(appmod.store, "list_episodes", return_value=["ep1"]), \
                 patch.object(appmod.history, "resume_episode",
@@ -454,6 +474,44 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
         xy_off = patch.object(appmod, "_xiaoya_available", return_value=False)
         xy_off.start()
         self.addCleanup(xy_off.stop)
+        appmod._FOLDER_BIND_FUT.clear()
+        appmod._FOLDER_FULL_FB.clear()
+        appmod._FOLDER_FULL_TASKS.clear()
+        appmod._FOLDER_FULL_TASK_SOURCES.clear()
+        appmod._FOLDER_FULL_DONE.clear()
+        appmod._FOLDER_SOURCE_SEEN.clear()
+        appmod._FOLDER_DEGRADED_RETRY.clear()
+
+    def test_folder_detail_falls_back_to_play_brief_after_restart(self):
+        # 重启后 titles.json 重建不含净盘-only 片：目录详情不得透传官方
+        # invalid sign，须用 folders/catalog 快照兜底出 Directory。
+        fg = appmod._line_folder_guid("og-netdisk")
+        with patch.object(appmod.store, "get_title_by_guid", return_value=None), \
+                patch.object(appmod.chart_cache, "get_guid", return_value=None), \
+                patch.object(appmod, "_play_brief",
+                             return_value={"guid": "og-netdisk",
+                                           "title": "给阿嬷的情书", "year": "2026"}):
+            resp = appmod._vod_folder_detail(fg, clientmod.Client(kind="android"))
+        self.assertIsNotNone(resp)
+        data = json.loads(resp.body)["data"]
+        self.assertEqual(data["type"], "Directory")
+        self.assertEqual(data["guid"], fg)
+
+    async def test_xiaoya_card_auto_appended_when_available(self):
+        # 对接保存且自检通过（_xiaoya_available True）后，二级墙自动追加小雅卡，
+        # 无需额外开关；卡 guid 为带线路身份的 line-item。
+        with patch.object(appmod, "_xiaoya_available", return_value=True), \
+                patch.object(appmod, "_pansou_available", return_value=False), \
+                patch.object(appmod, "_start_folder_bind", return_value=None), \
+                patch.object(appmod.store, "get_title_by_guid",
+                             return_value=brief()):
+            resp = await appmod._vod_line_folder(
+                "og", {}, clientmod.Client(kind="android"))
+        rows = json.loads(resp.body)["data"]["list"]
+        xy = [r for r in rows
+              if (appmod._parse_line_item_guid(r["guid"]) or (None, None))[1]
+              == appmod.XIAOYA_LINE]
+        self.assertEqual(len(xy), 1)
 
     def test_first_level_chart_is_directory(self):
         row = appmod.chart_card({"guid": "og", "cat": "movie", "title": "蜘蛛侠：崭新之日",
@@ -555,6 +613,7 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
     async def test_tv_folder_keeps_tv_model_and_episode_count(self):
         b = brief(tv=True)
         with patch.object(appmod.store, "get_title_by_guid", return_value=b), \
+                patch.object(appmod, "_start_folder_bind", return_value=None), \
                 patch.object(appmod.store, "target_lines", return_value=[
                     target("baofeng::bfzym3u8"), target("lzi::lzm3u8")]), \
                 patch.object(appmod.store, "list_episodes", return_value=["ep1"]), \
@@ -582,6 +641,7 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
         m3u8_line = dict(target("dytt::dyttm3u8"), resolve=False, m3u8=True)
         resolve_line = dict(target("dytt::dytt"), resolve=True, m3u8=False)
         with patch.object(appmod.store, "get_title_by_guid", return_value=b), \
+                patch.object(appmod, "_start_folder_bind", return_value=None), \
                 patch.object(appmod.store, "target_lines", return_value=[
                     resolve_line, m3u8_line]), \
                 patch.object(appmod.store, "list_episodes", return_value=["ep1"]), \
@@ -597,6 +657,7 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
         # 卡片集数仍须按 tv_episode_guids 的真实集数显示，不能变 0。
         b = brief(tv=True)
         with patch.object(appmod.store, "get_title_by_guid", return_value=b), \
+                patch.object(appmod, "_start_folder_bind", return_value=None), \
                 patch.object(appmod.store, "target_lines", return_value=[
                     target("lzi::lzm3u8")]), \
                 patch.object(appmod.store, "list_episodes", return_value=[]), \
@@ -633,12 +694,24 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
                 appmod._line_item_guid("og", "lzi::lzm3u8", 0),
                 clientmod.Client(kind="android"))
             app_data = json.loads(app_resp.body)["data"]
-            self.assertEqual(app_data["type"], "TV")
-            self.assertEqual(app_data["item"]["type"], "TV")
-            self.assertEqual(app_data["guid"], eg)
+            self.assertEqual(app_data["type"], "Episode")
+            self.assertEqual(app_data["item"]["type"], "Episode")
+            # 对外 guid/play_item_guid 必须带线路身份：App 起播后会用它再次请求
+            # play/info/stream，若给基础集 guid 会解析回 CMS 通用 mg 丢线路。
+            # 历史/ts 仍按基础集 guid 读取（_vod_play_info 内部 history.get(base_guid)）。
+            self.assertEqual(app_data["guid"],
+                             appmod._line_item_guid("og", "lzi::lzm3u8", 0))
+            self.assertEqual(app_data["item"]["play_item_guid"],
+                             appmod._line_item_guid("og", "lzi::lzm3u8", 0))
             self.assertEqual(app_data["media_guid"],
                              ep_media_guid(eg, "lzi::lzm3u8"))
-            self.assertEqual(app_data["item"]["number_of_episodes"], 1)
+            # App 选集入口以集数>0 判定是否拉 episode/list（真机：CMS 基础路径
+            # 报真实集数有选集）；固定线路 likewise 报真实集数；parent 指向
+            # line-season 使选集锁本线路。
+            self.assertEqual(app_data["item"]["number_of_episodes"], 0)
+            self.assertEqual(app_data["item"]["parent_guid"],
+                             appmod._line_season_guid("og", "lzi::lzm3u8", 1))
+            self.assertEqual(app_data["item"]["episode_number"], 1)
 
     async def test_web_vod_play_info_uses_episode_shape_with_line_scoped_guids(self):
         # 回归：Web 只在 play/info 为 Episode 形状时显示选集入口；二级线路墙此前返回
@@ -674,27 +747,27 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cold_folder_waits_for_binding_to_avoid_empty_page(self):
         b = brief()
-        async def slow_bind(*args, **kwargs):
-            await asyncio.sleep(0.05)
         with patch.object(appmod, "store") as store_mock, \
-                patch.object(appmod.chart_cache, "is_chart_guid", return_value=True), \
-                patch.object(appmod, "start_resolve_chart", return_value=None), \
-                patch.object(appmod, "_chart_resolving", {"chart-og": slow_bind()}), \
-                patch.object(appmod, "chart_card", return_value={"title": "测试"}):
-            store_mock.get_title_by_guid.side_effect = [None, b]
+                patch.object(appmod, "ensure_folder_bound",
+                             new=AsyncMock(return_value=b)) as ensure, \
+                patch.object(appmod, "_start_folder_bind", return_value=None), \
+                patch.object(appmod, "_FOLDER_SOURCE_SEEN", {"chart-og": appmod._FOLDER_SOURCE_HASH}):
+            store_mock.get_title_by_guid.return_value = None
             store_mock.target_lines.return_value = [target("lzi::lzm3u8")]
             response = await appmod._vod_line_folder(
                 "chart-og", {}, clientmod.Client(kind="web"))
         data = json.loads(response.body)["data"]
         self.assertEqual(data["total"], 1)
+        ensure.assert_awaited_once()
 
     async def test_cold_folder_invokes_ensure_bound_and_clears_cooldown(self):
         # 冷片进入二级目录：必须触发 ensure_folder_bound 主动搜索绑定；
         # 仍未绑定时清掉短冷却，避免重进被 45s 冷却挡住持续空目录。
         called = {}
 
-        async def fake_ensure(guid):
+        async def fake_ensure(guid, force=False):
             called["guid"] = guid
+            called["force"] = force
             return None
 
         with patch.object(appmod, "store") as store_mock, \
@@ -716,13 +789,11 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("chart-og", appmod._CHART_FAIL_LEVEL)
 
     async def test_cold_folder_wait_constants_within_client_timeout(self):
-        # 用户要求：给足加载时间，宁可在加载画面内等待也不提前返回空。客户端对
-        # item/list 的等待可容忍很久（真机长轮询 300s 仍不报错），故首次绑定等待窗口
-        # 放宽到 25s，让冷片在客户端「加载中」内完成全网绑定，而不是 8s 就放弃返回空。
-        self.assertLessEqual(appmod._FOLDER_BIND_WAIT, 25.0)
-        self.assertLessEqual(appmod._FOLDER_DETAIL_BIND_WAIT, 25.0)
+        # 冷片前台最多4秒，后台同一producer继续补全，不能恢复旧25/65秒阻塞。
+        self.assertLessEqual(appmod._FOLDER_BIND_WAIT, 4.0)
+        self.assertLessEqual(appmod._FOLDER_DETAIL_BIND_WAIT, 4.0)
         self.assertLess(appmod._FOLDER_FAST_SOFT, appmod._FOLDER_BIND_WAIT)
-        self.assertLess(appmod._FOLDER_FAST_HARD, appmod._FOLDER_BIND_WAIT)
+        self.assertLessEqual(appmod._FOLDER_FAST_HARD, appmod._FOLDER_BIND_WAIT)
 
     async def test_ensure_folder_bound_searches_by_title_and_binds_guid(self):
         # 未绑定冷片：按片名快速搜索，命中同名同年结果后把身份换成该 guid 落库。
@@ -731,7 +802,7 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
                   "lines": {"lzi::lzm3u8": [{"url": "https://x/1.m3u8"}]}}
 
         async def fake_agg(title, maxn, **kw):
-            return [picked]
+            return aggregate_result([picked])
 
         with patch.object(appmod, "store") as store_mock, \
                 patch.object(appmod, "_folder_title_hint", return_value="冷片"), \
@@ -742,13 +813,13 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
                              return_value={"title": "冷片", "year": "2026"}), \
                 patch.object(appmod.catalog, "find_brief_by_guid",
                              return_value={"year": "2026"}):
-            # 未绑定返回 None；落库后返回已绑定 brief
-            store_mock.get_title_by_guid.side_effect = \
-                lambda x: picked if store_mock.remember_merged.called else None
+            store_mock.get_title_by_guid.return_value = None
+            store_mock.merge_source_results.return_value = {
+                "accepted": True, "brief": dict(picked, guid=g), "sources": {}}
             out = await appmod.ensure_folder_bound(g)
         self.assertIsNotNone(out)
-        store_mock.remember_merged.assert_called_once()
-        bound = store_mock.remember_merged.call_args[0][0][0]
+        store_mock.merge_source_results.assert_called()
+        bound = store_mock.merge_source_results.call_args.args[4]
         self.assertEqual(bound["guid"], g)  # 身份换成请求的 folder guid
         appmod._FOLDER_BIND_FUT.clear()
 
@@ -756,10 +827,361 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
         # 已绑定直接返回，不触发任何搜索。
         existing = {"guid": "hot-og", "title": "热片", "lines": {}}
         with patch.object(appmod.store, "get_title_by_guid", return_value=existing), \
-                patch.object(appmod, "_aggregate_briefs") as agg:
+                patch.object(appmod, "_aggregate_briefs") as agg, \
+                patch.object(appmod, "_folder_sources_changed", return_value=False), \
+                patch.object(appmod, "_FOLDER_FULL_DONE", {"hot-og"}), \
+                patch.object(appmod, "_FOLDER_SOURCE_SEEN",
+                             {"hot-og": appmod._FOLDER_SOURCE_HASH}):
             out = await appmod.ensure_folder_bound("hot-og")
         self.assertIs(out, existing)
         agg.assert_not_called()
+
+    async def test_full_folder_refresh_bypasses_partial_cache_and_keeps_strict_match(self):
+        existing = {"guid": "og", "title": "测试片", "year": "2026",
+                    "lines": {"old::m3u8": [{"title": "正片", "url": "https://old/v"}]}}
+        matches = [
+            {"title": "测试片", "year": "2026",
+             "lines": {"custom_new::m3u8": [{"title": "正片", "url": "https://new/v"}]}},
+            {"title": "测试片续集", "year": "2026",
+             "lines": {"wrong::m3u8": [{"title": "错片", "url": "https://wrong/v"}]}},
+            {"title": "测试片", "year": "2027",
+             "lines": {"wrong_year::m3u8": [{"title": "错年份", "url": "https://wrong/y"}]}},
+            {"title": "测试片2027", "year": "2026",
+             "lines": {"wrong_suffix_year::m3u8": [{"title": "错后缀年份", "url": "https://wrong/sy"}]}},
+        ]
+        with patch.object(appmod, "_FOLDER_FULL_FB", set()), \
+                patch.object(appmod, "_FOLDER_FULL_DONE", set()), \
+                patch.object(appmod.store, "get_title_by_guid", return_value=existing), \
+                patch.object(appmod.store, "merge_source_results") as merge, \
+                patch.object(appmod, "_aggregate_briefs",
+                             new=AsyncMock(return_value=aggregate_result(matches))) as aggregate:
+            merge.return_value = {"accepted": True, "brief": {"lines": {}}, "sources": {}}
+            task = appmod._schedule_folder_full_fallback("og", "测试片", "2026", force=True)
+            self.assertIsNotNone(task)
+            await task
+        self.assertTrue(aggregate.await_args.kwargs["refresh"])
+        bound = merge.call_args.args[4]
+        self.assertIn("custom_new::m3u8", bound["lines"])
+        self.assertNotIn("wrong::m3u8", bound["lines"])
+        self.assertNotIn("wrong_year::m3u8", bound["lines"])
+        self.assertNotIn("wrong_suffix_year::m3u8", bound["lines"])
+
+    def test_title_suffix_year_is_checked_on_both_sides(self):
+        self.assertEqual(appmod._folder_title_rank(
+            "测试片2026", "", {"title": "测试片2027", "year": ""}), 99)
+        self.assertEqual(appmod._folder_title_rank(
+            "测试片", "2026", {"title": "测试片2027", "year": "2026"}), 99)
+        # 没有任何年份信号的同名结果继续沿用既有兼容策略，避免误伤缺元数据CMS。
+        self.assertEqual(appmod._folder_title_rank(
+            "测试片", "2026", {"title": "测试片", "year": ""}), 0)
+
+    async def test_full_refresh_reuses_the_same_inflight_task(self):
+        existing = {"guid": "og", "title": "测试片", "year": "2026",
+                    "lines": {"old::m3u8": [{"title": "正片", "url": "https://old/v"}]}}
+        incoming = {"title": "测试片", "year": "2026",
+                    "lines": {"new-cms::m3u8": [{"title": "正片", "url": "https://new/v"}]}}
+        release = asyncio.Event()
+
+        async def search(*args, **kwargs):
+            await release.wait()
+            return aggregate_result([incoming])
+
+        with patch.object(appmod, "_FOLDER_FULL_FB", set()), \
+                patch.object(appmod, "_FOLDER_FULL_TASKS", {}), \
+                patch.object(appmod, "_FOLDER_FULL_DONE", set()), \
+                patch.object(appmod.store, "get_title_by_guid", return_value=existing), \
+                patch.object(appmod.store, "merge_source_results") as merge, \
+                patch.object(appmod, "_aggregate_briefs", side_effect=search) as aggregate:
+            merge.return_value = {"accepted": True, "brief": {"lines": {}}, "sources": {}}
+            first = appmod._schedule_folder_full_fallback("og", "测试片", "2026")
+            second = appmod._schedule_folder_full_fallback("og", "测试片", "2026")
+            self.assertIsNotNone(first)
+            self.assertIs(first, second)
+            release.set()
+            await asyncio.gather(first, second)
+        self.assertEqual(aggregate.await_count, 1)
+        self.assertIn("new-cms::m3u8", merge.call_args.args[4]["lines"])
+
+    async def test_new_source_starts_new_refresh_without_reusing_old_generation(self):
+        existing = {"guid": "og", "title": "测试片", "year": "2026", "lines": {}}
+        old_result = {"title": "测试片", "year": "2026",
+                      "lines": {"old::m3u8": [{"title": "正片", "url": "https://old/v"}]}}
+        new_result = {"title": "测试片", "year": "2026",
+                      "lines": {"new-cms::m3u8": [{"title": "正片", "url": "https://new/v"}]}}
+        sources = [{"id": "old", "api": "https://old.test/api.php", "enabled": 1}]
+        old_wait = asyncio.get_running_loop().create_future()
+        new_wait = asyncio.get_running_loop().create_future()
+        calls = 0
+
+        async def search(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return await (old_wait if calls == 1 else new_wait)
+
+        old_hash = appmod._FOLDER_SOURCE_HASH
+        self.addCleanup(setattr, appmod, "_FOLDER_SOURCE_HASH", old_hash)
+        with patch.object(appmod.config, "enabled_sources", side_effect=lambda: sources), \
+                patch.object(appmod, "_FOLDER_FULL_FB", set()), \
+                patch.object(appmod, "_FOLDER_FULL_TASKS", {}), \
+                patch.object(appmod, "_FOLDER_FULL_TASK_SOURCES", {}), \
+                patch.object(appmod, "_FOLDER_FULL_DONE", set()), \
+                patch.object(appmod, "_FOLDER_SOURCE_SEEN", {}) as seen, \
+                patch.object(appmod.store, "get_title_by_guid", return_value=existing), \
+                patch.object(appmod.store, "merge_source_results") as merge, \
+                patch.object(appmod, "_aggregate_briefs", side_effect=search) as aggregate:
+            # beta.8 契约：0 行落库不锁卡，故这里给 1 行真实线路，
+            # 让"新源换代必须锁到当前 source_hash"这条断言仍然成立；
+            # "0 行不锁卡"由 test_zero_line_commit_does_not_lock_folder 钉住。
+            merge.return_value = {
+                "accepted": True, "sources": {},
+                "brief": {"lines": {"new-cms::m3u8": [
+                    {"title": "正片", "url": "https://new/v"}]}}}
+            appmod._FOLDER_SOURCE_HASH = ""
+            old_task = appmod._schedule_folder_full_fallback("og", "测试片", "2026")
+            sources.append({"id": "new-cms", "api": "https://new.test/api.php", "enabled": 1})
+            new_task = appmod._schedule_folder_full_fallback("og", "测试片", "2026")
+            self.assertIsNot(old_task, new_task)
+            current_hash = appmod._FOLDER_SOURCE_HASH
+            new_wait.set_result(aggregate_result([new_result]))
+            await new_task
+            self.assertEqual(seen["og"], current_hash)
+            old_wait.set_result(aggregate_result([old_result]))
+            await old_task
+            self.assertEqual(seen["og"], current_hash)
+        self.assertEqual(aggregate.await_count, 2)
+        self.assertEqual(merge.call_count, 2)
+        self.assertTrue(all(call.kwargs["wait_complete"] for call in aggregate.await_args_list))
+
+    async def test_zero_line_commit_does_not_lock_folder(self):
+        """0 行落库不许锁卡（beta.8 P0：抓到又丢必须留待重试）。"""
+        existing = {"guid": "og0", "title": "测试片", "year": "2026", "lines": {}}
+        result = {"title": "测试片", "year": "2026",
+                  "lines": {"new-cms::m3u8": [
+                      {"title": "正片", "url": "https://new/v"}]}}
+        sources = [{"id": "new-cms", "api": "https://new.test/api.php", "enabled": 1}]
+        old_hash = appmod._FOLDER_SOURCE_HASH
+        self.addCleanup(setattr, appmod, "_FOLDER_SOURCE_HASH", old_hash)
+        with patch.object(appmod.config, "enabled_sources",
+                          side_effect=lambda: sources), \
+                patch.object(appmod, "_FOLDER_FULL_FB", set()), \
+                patch.object(appmod, "_FOLDER_FULL_TASKS", {}), \
+                patch.object(appmod, "_FOLDER_FULL_TASK_SOURCES", {}), \
+                patch.object(appmod, "_FOLDER_FULL_DONE", set()) as done, \
+                patch.object(appmod, "_FOLDER_SOURCE_SEEN", {}) as seen, \
+                patch.object(appmod.store, "get_title_by_guid",
+                             return_value=existing), \
+                patch.object(appmod.store, "merge_source_results") as merge, \
+                patch.object(appmod, "_aggregate_briefs",
+                             return_value=aggregate_result([result])):
+            merge.return_value = {"accepted": True, "brief": {"lines": {}},
+                                  "sources": {}}
+            appmod._FOLDER_SOURCE_HASH = ""
+            await appmod._schedule_folder_full_fallback("og0", "测试片", "2026")
+            self.assertNotIn("og0", seen)
+            self.assertNotIn("og0", done)
+
+    async def test_old_aggregate_cannot_overwrite_new_source_cache_or_future(self):
+        sources = [{"id": "old", "api": "https://old.test/api.php", "enabled": 1}]
+        old_wait = asyncio.get_running_loop().create_future()
+        new_wait = asyncio.get_running_loop().create_future()
+        started = asyncio.Event()
+        calls = 0
+
+        async def search(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            started.set()
+            return await (old_wait if calls == 1 else new_wait)
+
+        old_hash = appmod._FOLDER_SOURCE_HASH
+        self.addCleanup(setattr, appmod, "_FOLDER_SOURCE_HASH", old_hash)
+        with patch.object(appmod.config, "enabled_sources", side_effect=lambda: sources), \
+                patch.object(appmod, "_AGG_CACHE", {}) as cache, \
+                patch.object(appmod, "_AGG_INFLIGHT", {}) as inflight, \
+                patch.object(appmod, "_AGG_PROGRESS", {}), \
+                patch.object(appmod.store, "remember_merged"), \
+                patch.object(appmod.providers, "search_all", side_effect=search):
+            appmod._FOLDER_SOURCE_HASH = ""
+            old_task = asyncio.create_task(appmod._aggregate_briefs("测试片", wait_complete=True))
+            await asyncio.wait_for(started.wait(), timeout=1)
+            sources.append({"id": "new", "api": "https://new.test/api.php", "enabled": 1})
+            appmod._folder_sources_changed()
+            new_task = asyncio.create_task(appmod._aggregate_briefs("测试片", wait_complete=True))
+            new_wait.set_result([])
+            await new_task
+            key = appmod._aggregate_key("测试片")
+            marker = {"marker": "new-generation"}
+            cache[key] = (time.monotonic(), marker)
+            newer_future = asyncio.create_task(asyncio.sleep(60))
+            inflight[key] = newer_future
+            old_wait.set_result([])
+            await old_task
+            self.assertIs(cache[key][1], marker)
+            self.assertIs(inflight[key], newer_future)
+            newer_future.cancel()
+            await asyncio.gather(newer_future, return_exceptions=True)
+
+    async def test_refresh_failure_does_not_leak_future_exception(self):
+        loop = asyncio.get_running_loop()
+        previous_handler = loop.get_exception_handler()
+        warnings = []
+        loop.set_exception_handler(lambda _loop, context: warnings.append(context))
+        self.addCleanup(loop.set_exception_handler, previous_handler)
+        with patch.object(appmod.config, "enabled_sources",
+                          return_value=[{"id": "cms", "api": "https://cms.test"}]), \
+                patch.object(appmod, "_AGG_CACHE", {}), \
+                patch.object(appmod, "_AGG_INFLIGHT", {}), \
+                patch.object(appmod, "_AGG_PARTIAL", {}), \
+                patch.object(appmod, "_AGG_PROGRESS", {}), \
+                patch.object(appmod.providers, "search_all",
+                             new=AsyncMock(side_effect=RuntimeError("boom"))):
+            result = await appmod._aggregate_briefs("测试片", refresh=True)
+            await asyncio.sleep(0)
+        self.assertTrue(result.get("final"))
+        self.assertFalse(result.get("complete"))
+        self.assertIn("RuntimeError", result.get("producer_error", ""))
+        self.assertEqual(warnings, [])
+
+    async def test_first_old_folder_after_source_change_waits_for_new_lines(self):
+        original = dict(brief())
+        original["lines"] = {"old::m3u8": [{"title": "正片", "url": "https://old/v"}]}
+        merged = dict(original)
+        merged["lines"] = dict(original["lines"],
+                               **{"new-cms::m3u8": [{"title": "正片", "url": "https://new/v"}]})
+        current = {"brief": original}
+        fut = asyncio.get_running_loop().create_future()
+
+        async def finish():
+            await asyncio.sleep(0.01)
+            current["brief"] = merged
+            fut.set_result(merged)
+
+        def start(_guid, force=False):
+            appmod._folder_sources_changed()
+            return fut
+
+        old_hash = appmod._FOLDER_SOURCE_HASH
+        self.addCleanup(setattr, appmod, "_FOLDER_SOURCE_HASH", old_hash)
+        pending = asyncio.create_task(finish())
+        with patch.object(appmod, "_FOLDER_SOURCE_SEEN", {"og": "old-source"}), \
+                patch.object(appmod.config, "enabled_sources",
+                             return_value=[{"id": "new", "api": "https://new.test/api.php"}]), \
+                patch.object(appmod.store, "get_title_by_guid",
+                             side_effect=lambda _guid: current["brief"]), \
+                patch.object(appmod.store, "target_lines",
+                             side_effect=lambda _brief: [target(line) for line in current["brief"]["lines"]]), \
+                patch.object(appmod, "_start_folder_bind", side_effect=start), \
+                patch.object(appmod.chart_cache, "is_chart_guid", return_value=True), \
+                patch.object(appmod, "_vod_resume_index", return_value=0), \
+                patch.object(appmod, "_vod_pansou_card", return_value=None):
+            appmod._FOLDER_SOURCE_HASH = "old-source"
+            response = await appmod._vod_line_folder(
+                "og", {}, clientmod.Client(kind="ios"))
+        await pending
+        self.assertTrue(fut.done())
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("new-cms｜", response.body.decode())
+
+    async def test_new_cms_revision_reopens_completed_folder_with_many_providers(self):
+        old_hash = appmod._FOLDER_SOURCE_HASH
+        self.addCleanup(setattr, appmod, "_FOLDER_SOURCE_HASH", old_hash)
+        sources = [{"id": "old", "api": "https://old.test/api.php", "enabled": 1}]
+        with patch.object(appmod.config, "enabled_sources", return_value=sources):
+            appmod._FOLDER_SOURCE_HASH = ""
+            self.assertTrue(appmod._folder_sources_changed())
+            self.assertFalse(appmod._folder_sources_changed())
+        existing = {"guid": "og", "title": "测试片", "year": "2026",
+                    "lines": {f"old{i}::m3u8": [{"title": "正片", "url": f"https://old/{i}"}]
+                              for i in range(7)}}
+        added = sources + [{"id": "new-cms", "api": "https://new.test/api.php", "enabled": 1}]
+        incoming = {"title": "测试片", "year": "2026",
+                    "lines": {"new-cms::m3u8": [{"title": "正片", "url": "https://new/v"}]}}
+        with patch.object(appmod.config, "enabled_sources", return_value=added), \
+                patch.object(appmod, "_FOLDER_FULL_FB", set()), \
+                patch.object(appmod, "_FOLDER_FULL_DONE", {"og"}), \
+                patch.object(appmod, "_AGG_CACHE", {"partial": (1.0, [])}) as cache, \
+                patch.object(appmod.store, "get_title_by_guid", return_value=existing), \
+                patch.object(appmod.store, "merge_source_results") as merge, \
+                patch.object(appmod, "_aggregate_briefs",
+                             new=AsyncMock(return_value=aggregate_result([incoming]))) as aggregate:
+            merge.return_value = {"accepted": True, "brief": dict(incoming, guid="og"),
+                                  "sources": {}}
+            task = appmod._start_folder_bind("og")
+            self.assertFalse(task.done())
+            await task
+        self.assertFalse(cache)  # 新源版本使部分聚合缓存与旧完成标记失效。
+        self.assertFalse(aggregate.await_args.kwargs["refresh"])
+        self.assertTrue(all(call.kwargs["refresh"] is False
+                            for call in aggregate.await_args_list))
+        self.assertTrue(any("new-cms::m3u8" in call.args[4]["lines"]
+                            for call in merge.call_args_list))
+        # 第二部旧影片也不能被全局“配置已检查过”跳过；同一代仍join唯一producer。
+        second = dict(existing, guid="og2")
+        with patch.object(appmod.config, "enabled_sources", return_value=added), \
+                patch.object(appmod.store, "get_title_by_guid", return_value=second), \
+                patch.object(appmod.store, "merge_source_results") as second_merge, \
+                patch.object(appmod, "_aggregate_briefs",
+                             new=AsyncMock(return_value=aggregate_result([incoming]))) as second_aggregate:
+            second_merge.return_value = {"accepted": True, "brief": dict(incoming, guid="og2"),
+                                         "sources": {}}
+            second_task = appmod._start_folder_bind("og2")
+            self.assertFalse(second_task.done())
+            await second_task
+        self.assertFalse(second_aggregate.await_args.kwargs["refresh"])
+
+    async def test_folder_waits_for_source_refresh_before_building_cards(self):
+        original = dict(brief())
+        original["lines"] = {"old::m3u8": [{"title": "正片", "url": "https://old/v"}]}
+        merged = dict(original)
+        merged["lines"] = dict(original["lines"],
+                               **{"new-cms::m3u8": [{"title": "正片", "url": "https://new/v"}]})
+        current = {"brief": original}
+        fut = asyncio.get_running_loop().create_future()
+
+        async def finish():
+            await asyncio.sleep(0.01)
+            current["brief"] = merged
+            fut.set_result(merged)
+
+        pending = asyncio.create_task(finish())
+        with patch.object(appmod.store, "get_title_by_guid",
+                          side_effect=lambda _guid: current["brief"]), \
+                patch.object(appmod.store, "target_lines",
+                             side_effect=lambda _brief: [target(line) for line in current["brief"]["lines"]]), \
+                patch.object(appmod, "_start_folder_bind", return_value=fut), \
+                patch.object(appmod.chart_cache, "is_chart_guid", return_value=True), \
+                patch.object(appmod, "_vod_resume_index", return_value=0), \
+                patch.object(appmod, "_vod_pansou_card", return_value=None):
+            response = await appmod._vod_line_folder(
+                "og", {}, clientmod.Client(kind="ios"))
+        await pending
+        data = json.loads(response.body)["data"]
+        self.assertEqual(data["total"], 2)
+        identities = []
+        for row in data["list"]:
+            identity = row["guid"].split(":", 1)[1]
+            identities.append(base64.urlsafe_b64decode(
+                identity + "=" * (-len(identity) % 4)).decode())
+        self.assertTrue(any("new-cms::m3u8" in identity for identity in identities))
+
+    async def test_cancelling_folder_request_does_not_cancel_shared_refresh(self):
+        fut = asyncio.get_running_loop().create_future()
+        with patch.object(appmod.store, "get_title_by_guid", return_value=brief()), \
+                patch.object(appmod.store, "target_lines", return_value=[target()]), \
+                patch.object(appmod, "_start_folder_bind", return_value=fut), \
+                patch.object(appmod.chart_cache, "is_chart_guid", return_value=True), \
+                patch.object(appmod, "_vod_resume_index", return_value=0), \
+                patch.object(appmod, "_vod_pansou_card", return_value=None):
+            pending = asyncio.create_task(appmod._vod_line_folder(
+                "og", {}, clientmod.Client(kind="ios")))
+            await asyncio.sleep(0)
+            pending.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await pending
+        self.assertFalse(fut.cancelled())
+        self.assertFalse(fut.done())
+        fut.set_result(brief())
+        await asyncio.sleep(0)
 
     def test_folder_picker_accepts_year_language_suffix_rejects_contains(self):
         # 资源站常把片名写成《美人余2026》《璀璨之城粤语》，二级目录应能匹配；
@@ -779,7 +1201,7 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
         g = "fast-miss-og"
         with patch.object(appmod, "_folder_title_hint", return_value="冷片"), \
                 patch.object(appmod, "_aggregate_briefs",
-                             new=AsyncMock(return_value=[])), \
+                             new=AsyncMock(return_value=aggregate_result([]))), \
                 patch.object(appmod, "_norm_title", side_effect=lambda s: s), \
                 patch.object(appmod, "schedule_prewarm_title"), \
                 patch.object(appmod.chart_cache, "get_guid",
@@ -806,7 +1228,7 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
 
         async def fake_agg(keyword, maxn, **kw):
             agg_calls.append(kw)
-            return []  # 快源/全源均无命中
+            return aggregate_result([])  # 同一producer最终无命中
 
         with patch.object(appmod, "_folder_title_hint", return_value="冷片"), \
                 patch.object(appmod, "_aggregate_briefs", side_effect=fake_agg), \
@@ -821,10 +1243,9 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(appmod.store, "remember_merged"):
             out = await appmod.ensure_folder_bound(g)
         self.assertIsNone(out)
-        # 先快源（fast_only）、再补一次全源（非 fast_only）
-        self.assertEqual(len(agg_calls), 2)
+        # 唯一producer完成即返回；后台full task继续join，不再实时二次扇出。
+        self.assertEqual(len(agg_calls), 1)
         self.assertTrue(agg_calls[0].get("fast_only"))
-        self.assertFalse(agg_calls[1].get("fast_only"))
         # 实时预算耗尽仍无，后台全源兜底被调度
         fb.assert_called_once()
         appmod._FOLDER_BIND_FUT.clear()
@@ -986,7 +1407,7 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
                     "files": [{"guid": "file1", "can_play": 1}],
                     "video_streams": [{"media_guid": "media1"}],
                     "audio_streams": [], "subtitle_streams": []}), \
-                patch.object(appmod, "_warm_playlist", new=AsyncMock()):
+                patch.object(appmod, "_warm_playlist", new=MagicMock()):
             response = await appmod.stream_list_post(request)
         data = json.loads(response.body)["data"]
         self.assertEqual(response.status_code, 200)
@@ -1009,7 +1430,7 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
                     "files": [{"guid": "file1", "can_play": 1}],
                     "video_streams": [{"media_guid": "media1"}],
                     "audio_streams": [], "subtitle_streams": []}), \
-                patch.object(appmod, "_warm_playlist", new=AsyncMock()):
+                patch.object(appmod, "_warm_playlist", new=MagicMock()):
             response = await appmod.stream_list(line_guid, Request(
                 {"type": "http", "method": "GET", "path": "/v/api/v1/stream/list/x",
                  "query_string": b"", "headers": [], "app": appmod.app}))
@@ -1031,7 +1452,7 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(appmod, "_line_choices", return_value=[target(), target("lzi::lzm3u8")]), \
                 patch.object(appmod, "_guess_wrapper", return_value=("HLS", True)), \
                 patch.object(appmod, "_warm_preset_lines"), \
-                patch.object(appmod, "_warm_playlist", new=AsyncMock()):
+                patch.object(appmod, "_warm_playlist", new=MagicMock()):
             response = await appmod.play_play(request)
         data = json.loads(response.body)["data"]
         self.assertIn("line=baofeng%3A%3Abfzym3u8", data["play_link"])
@@ -1049,7 +1470,9 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_web_season_card_playable_with_real_count_android_keeps_wrapper(self):
         # 回归：飞牛 Web 不展开 can_play=null/集数0 的包装季，导致剧集不显示；
-        # App/TV 必须保持 v1.0.0 包装形状（null/0），给真实集数反而隐藏集列表。
+        # 真机实测 App 选集入口 likewise 以季卡集数>0 判定是否拉 episode/list
+        # （CMS 基础路径报真实集数有选集、固定线路报 0 无选集），故 App 季卡也报
+        # 真实集数；can_play 仍保持 App 包装 null（不使季卡本身可点播放）。
         b = brief(tv=True)
         line_guid = appmod._line_item_guid("og", "lzi::lzm3u8", 0)
         season_guid = appmod._line_season_guid("og", "lzi::lzm3u8", 1)
@@ -1067,9 +1490,9 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
                 line_guid, self._season_req("android"))).body)["data"]
         self.assertEqual(web[0]["can_play"], 1)
         self.assertEqual(web[0]["number_of_episodes"], 12)
-        # App 端保持 CMS 包装形状不变
+        # App 端 can_play 保持包装 null，但集数报真实值以触发选集入口
         self.assertIsNone(android[0]["can_play"])
-        self.assertEqual(android[0]["number_of_episodes"], 0)
+        self.assertEqual(android[0]["number_of_episodes"], 12)
 
     async def test_web_line_season_detail_playable(self):
         # line-season guid 的 item 详情在 Web 端同样要可播放、带真实集数。

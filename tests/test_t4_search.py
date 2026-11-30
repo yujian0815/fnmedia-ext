@@ -70,9 +70,9 @@ class T4ProtocolTests(unittest.IsolatedAsyncioTestCase):
         sources += [dict(SOURCE, id=f"t4-{i}") for i in range(12)]
         with patch.object(providers, "search_source", side_effect=search):
             await providers.search_all("Test", sources, budget=0.02)
-        self.assertEqual(len(started), 8)
-        self.assertEqual(sum(sid.startswith("t4-") for sid in started), 4)
-        self.assertEqual(sum(sid.startswith("cms-") for sid in started), 4)
+        self.assertEqual(len(started), 20)
+        self.assertEqual(sum(sid.startswith("t4-") for sid in started), 8)
+        self.assertEqual(sum(sid.startswith("cms-") for sid in started), 12)
 
 
     async def test_remote_subscription_wrapper_and_relative_api(self):

@@ -68,18 +68,34 @@ class NetworkResilienceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(name.startswith("blocking-source"), name)
 
     async def test_refresh_skips_empty_aggregate_cache(self):
-        key = "家弑服务\x001\x000"
-        appmod._AGG_CACHE[key] = (appmod.time.time(), [])
-        appmod._AGG_INFLIGHT.pop(key, None)
-        expected = [{"guid": "bound", "title": "家弑服务", "lines": {}}]
-        with patch.object(appmod, "__aggregate_briefs_inner", new=AsyncMock(return_value=expected)) as inner, \
-                patch.object(appmod.store, "remember_merged", side_effect=lambda rows: rows):
-            cached = await appmod._aggregate_briefs("家弑服务", fast_only=True, include_t4=False)
-            fresh = await appmod._aggregate_briefs(
-                "家弑服务", fast_only=True, include_t4=False, refresh=True)
-        self.assertEqual(cached, [])
-        self.assertEqual(fresh, expected)
-        self.assertEqual(inner.await_count, 1)
+        source = {"id": "cms", "name": "CMS", "kind": "cms",
+                  "api": "https://cms.test/api.php", "enabled": True}
+        title = appmod.providers._map_vod({
+            "vod_id": "1", "vod_name": "家弑服务", "type_name": "电影",
+            "vod_play_from": "A", "vod_play_url": "正片$https://media.test/movie.mp4",
+        }, source)
+        with patch.object(appmod, "_AGG_CACHE", {}) as cache, \
+                patch.object(appmod, "_AGG_INFLIGHT", {}), \
+                patch.object(appmod, "_AGG_PROGRESS", {}), \
+                patch.object(appmod, "_AGG_PARTIAL", {}), \
+                patch.object(appmod.config, "enabled_sources", return_value=[source]):
+            key = appmod._aggregate_key("家弑服务", "fast")
+            cache[key] = (appmod.time.time(), {
+                "sources": {}, "results": {}, "completed_sources": [],
+                "pending_sources": [], "failed_sources": {}, "source_status": {},
+                "final": True, "search_id": "empty",
+            })
+            search = AsyncMock(return_value=[title])
+            with patch.object(appmod.providers, "search_all", new=search), \
+                    patch.object(appmod.store, "remember_merged", side_effect=lambda rows: rows):
+                cached = await appmod._aggregate_briefs(
+                    "家弑服务", fast_only=True, include_t4=False)
+                fresh = await appmod._aggregate_briefs(
+                    "家弑服务", fast_only=True, include_t4=False, refresh=True)
+        self.assertEqual(list(cached), [])
+        self.assertEqual([row["title"] for row in fresh], ["家弑服务"])
+        self.assertTrue(fresh["complete"])
+        self.assertEqual(search.await_count, 1)
 
 
 if __name__ == "__main__":

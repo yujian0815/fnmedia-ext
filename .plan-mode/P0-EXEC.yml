@@ -1,0 +1,1660 @@
+meta:
+  artifact: P0-EXEC
+  version: 1.4.1-beta.4
+  filled_by: 测试工程师
+  filled_at: '2026-11-27T17:34:00+08:00'
+  interpreter: /vol2/@appcenter/fnmedia-ext/repo/.venv/bin/python
+  runner_note: 证据一律 unittest（gate 同款；pytest 只作辅助，不作证据）
+  repo: /vol1/1000/Ai工作区/fnmedia-ext
+  updated_at: '2026-11-27T20:52:00+08:00'
+anchors:
+  proxy_app_py_sha256: 7e49aecc353075a6d24cc27cb1a63d7fd71525e7246c9fcab3ff152b6967fdab
+  proxy_store_py_sha256: b797a9266cc8576aa89b05cf34c00c7bfa74ba10d0f93a9277357f309abcc47d
+  tests_test_folder_wall_p0_regression_qa_sha256: 5c9e9a13badc7b8be4621f703c54a31a1d2bb5ad8a4540d7941c7121a9ee0cd7
+  tests_p0_candidate_10_12_sha256: 65b27e4fa281c23ae3153390015d95344e6b0a4ce975f193a3a13ac3d00dbf4d
+  tests_files: 122
+  files_count_expected: 109
+  expected_failures: 36
+  frozen_dir: .botharness/frozen-74c1a615
+  probe: .botharness/fnm-gate/wall_beta3_accept.py
+  probe_sha256: ae9f7946a3c410786a7f1d76777c7339b9918c596282065daf5b72b675f63d5a
+  manifest_sha256: c018e8a2825e35a7a621b66b780da94b15b497b63ad2f13a29c85cdb228a4f44
+  aggregate: 6a6ed1c8ab53fc03c8cc2df6ab75449e5085051299cb1af75fca637e44342fdc
+  dir_entries: 111
+  tests_collection_digest: b4588709b75fa425935ccf7d7f42ca86e1ac4f977a18ff6faac2e060da084d1f
+  tree_drift: 0
+incident:
+  verdict: beta.3 未交付；P0 阻断；17:29:28 已回滚 beta.2
+  sequence: 三次冻结（6a6ed1c8 作废 / 74c1a615 部署 / 无第四次）→ 部署 17:22:54 --no-restart → restart
+    17:23:44 → 17:25:52–17:25:59 抓到 P0 → 17:29:28 回滚 restart → 线上 beta.2
+  p0:
+    summary: 全源兜底到点分支把 0 线空壳当提交，provisional 合并把用户已缓存的线路洗成 0 条
+    journal:
+    - 17:25:52 folder merge guid=432d2083… phase=provisional revision=1 before=2 after=0
+      added=[] removed=['m3u8','mgtv'] reason=folder-full
+    - 17:25:55 folder merge guid=f2ecdb19… revision=2 before=2 after=0 removed=['m3u8','mgtv']
+    - 17:25:59 folder merge guid=7e56b5c7… revision=3 before=2 after=0 removed=['m3u8','mgtv']
+    violated_contracts:
+    - lines=0 绝不发 provisional
+    - lines_at_commit=0 ⟺ 无 provisional 提交
+    user_impact: 瞬时用户可见影响（空墙）：三张卡上一代已缓存的 2 条线在 provisional 里被替换成 0 条；范围=三张卡、beta.3
+      在线约 5 分 34 秒（17:23:44–17:29:28）。**不是数据损坏**：被洗的是内存/展示态，重启后不留持久损坏，重新 bind 即恢复——证据=回滚后同片重开
+      `第三调解室 lines=5`、`第三调解室 2022 lines=4`
+    not_qa_fault: '`432d2083…` / `f2ecdb19…` / `7e56b5c7…` 是重启前那一代墙卡号，restart 后 titles.json
+      重建、卡池换号——**不是 QA 选卡不当**，写清以免复盘时误记'
+    retracted_instruction: 言 17:33 收回“删 folders.json 坏缓存键”的指令：该文件只存 guid→{title,year,at}，不含线路快照，三个
+      guid 均 ABSENT，删无可删（此条记入记录，不作待办）
+    root_cause: 重构把提交点从 _work 搬进 _schedule_folder_full_fallback._job 时丢掉「0 线不提交」守卫（beta.2
+      对照 proxy.prev/app.py:3135-3164 到点用 `or None` 不提交）
+    fix_owner: '开发，beta.4（A: 到点分支 _folder_line_count(snap)>0 才提交；B: remaining=max(0,
+      deadline-now) 不再重复 wait）；并需一格会红的回归断言（0 线到点 → 旧快照保留、folders.json 条目不变、removed=[]）'
+  rollback:
+    at: '2026-11-27T17:29:28+08:00'
+    backup: /vol1/1000/Ai工作区/fnmedia-ext-backups/deploy/fnmedia-deploy-backup-20261127-172254/proxy.prev
+    verify: proxy80 expected=actual=9e9a4d66… 80/80 missing0 unexpected0 junk0 residual0；app.py=73327673…；store.py=badf426c…；VERSION=1.4.1-beta.2
+    restart: MainPID 1197135 → 1235504；ActiveEnterTimestamp 17:23:44 → 17:29:28；active
+  state_folders_json:
+    sha_after_rollback: 4db9d07204da372c04ecf59edf8ff5b72ed088074c2e5397787d5f70b810cbc7
+    keys: 7
+    wiped_keys_present: false
+    note: 432d2083… / f2ecdb19… / 7e56b5c7… 三个被洗 guid 在 folders.json 里根本不存在（0 线时 _folder_remember_title
+      不写），故无坏缓存可删；现有 7 键为 f76d196f(东北插班生)、95d42e3b(生化危机：爆发夜)、bcf1d835(可能的爱)、dd9c3570(黑球)、35796770(珠穆朗玛：云中彼岸)、ad6c6519(第三调解室)、dc1f7cbd(第三调解室
+      2022)
+  process_bill:
+    freezes: 3
+    freezes_note: frozen-6a6ed1c8（17:05:50，因 check_freeze 白名单未含 _producer_state 而不可部署，作废）/
+      frozen-74c1a615（17:13:57，部署锚）/ 无第四次
+    deploys: 2
+    deploys_note: 17:22:54 beta.3 部署（--no-restart）+ 17:29:28 回滚部署（架构执行）；前者被 P0 阻断
+    gate_blocks: 1
+    gate_blocks_note: check_freeze 越界方法 ['_producer_state'] 拦截部署（fail-closed，零副作用）；根因是白名单人肉维护
+  artifacts:
+  - /tmp/rollback-b3/journal（17:23:44→ 全文）sha256 fff2a732e634b413…
+  - /tmp/rollback-b3/folders-before.json（5 键）sha256 22440ff9142818fb…
+  - state/folders.json（回滚后 7 键）sha256 4db9d07204da372c…
+checks:
+- id: P0-01
+  title: 墙上用例全绿且三次一致
+  command: FNM_REPO_ROOT=$PWD TMPDIR=/tmp/fnm-gate $PY -B -m unittest tests.test_folder_wall_latency_qa
+  expect: Ran 22 / OK
+  measured:
+  - Ran 22 / OK (36.197s，冻结树 2e07eda4 + 0f761188)
+  - 38 例×3 见 P0-18
+  status: pass
+- id: P0-02
+  title: 相邻回归全绿（convergence/search_open/regressions/2a2/hongguo）
+  command: $PY -B -m unittest tests.test_folder_wall_convergence_qa tests.test_search_open_chain_qa
+    tests.test_folder_generation_view_regressions tests.test_folder_full_revision_2a2
+    tests.test_hongguo_update_schedule_qa
+  expect: Ran 41 / OK
+  measured:
+  - Ran 41 / OK (1.496s，冻结树)
+  status: pass
+- id: P0-03
+  title: 全量基线不漂移（36 = preflight 22 + portability 14，errors=0）
+  command: $PY -B -m unittest discover -s tests -t tests
+  expect: Ran 1200 / failures=36 / errors=0
+  measured:
+  - 冻结树（2e07eda4 + 四测试 sha）：Ran 1200 tests in 149.734s / FAILED (failures=36) / errors=0
+  - 36 = test_portability_preflight_qa 22 + test_portability_qa 14（逐模块计数，与 expected
+    相等）
+  status: pass
+- id: P0-04
+  title: 陈旧夹具机械闸（禁 patch.object(appmod,"time",…)）
+  command: $PY -B -m unittest tests.test_folder_wall_latency_qa.TestHygieneGuards
+  expect: OK（当前树 0 命中）
+  measured:
+  - OK：tests/ 全量 AST 扫描命中 0
+  - '变异（注入 test_stale_fixture_demo.py）→ AssertionError: [(''test_stale_fixture_demo.py'',
+    7)] != []'
+  status: pass
+- id: P0-05
+  title: 2a.2 取号时机锚点跟随重构且不放宽
+  command: $PY -B -m unittest tests.test_folder_full_revision_2a2
+  expect: Ran 2 / OK（找不到 await …agg 时 assertIsNotNone 红）
+  measured:
+  - Ran 2 / OK (0.010s)
+  status: pass
+- id: P0-06
+  title: 门禁 fail-closed 行为（未设必填变量即 rc=2，且不吃 attempt）
+  command: bash tools/run-gate.sh --self-test / 裁决模式缺变量
+  expect: self_test_ok rc=0；缺 FNM_EXPECT_FAILURES → GATE_CRASH rc=2；缺 FNM_FROZEN_DIR
+    → GATE_CRASH rc=2
+  measured:
+  - env -u FNM_FROZEN_DIR bash tools/run-gate.sh --self-test → GATE_VERDICT self_test_ok,
+    rc=0
+  - 未设 FNM_EXPECT_FAILURES → GATE_CRASH reason=expect_failures_unset, rc=2
+  - FNM_EXPECT_FAILURES=36 但未设 FNM_FROZEN_DIR → GATE_CRASH reason=frozen_dir_unset,
+    rc=2
+  status: pass
+- id: P0-07
+  title: 冻结件 11 判据（含 G8/G9）
+  command: 'python .botharness/fnm-gate/accept_freeze.py --root . --frozen <abs frozen
+    dir> --baseline <prev MANIFEST> --expect-added <新增> --expect-changed proxy/app.py
+    --require-sha tests/test_folder_wall_latency_qa.py=922d6d25… '
+  expect: 判据 11 项，失败 0 项 / VERDICT=PASS；files_count 声明==实扫；tests=121
+  measured:
+  - G1 PASS / G2 declared=108 unique=108 / G3 disk=111 allow=111 extra=0 missing=0
+    / G3_no_pyc
+  - G4 ADDED=0 REMOVED=0 CHANGED=9（VERSION、app.py、store.py、2a2、wall_alias、wall_convergence、wall_latency、search_open_chain、deploy-local.sh）
+  - G5 121 files digest=b4588709b75fa425 / G6 run_gate inline=disk=2b4d86f1 / G6 verify_deploy
+    inline=disk=eaa391d0
+  - G7 expected=36 red 两项 / G8 disk=121 managed=25 baseline_unmanaged=96 / G9 wall=0f761188d5ba
+  - 判据 11 项，失败 0 项 / VERDICT=PASS
+  status: pass
+- id: P0-08
+  title: 静默窗口（≥10 分钟双向采样）
+  command: snapshot A/B + diff
+  expect: 窗口内被测树零写入
+  measured:
+  - A 17:12:20 / B 17:22:35，238 行，diff=1 行：tools/deploy-local.sh 84221388→ae62b81a（17:13:47
+    加 _producer_state 白名单，已公告）
+  - 定性：旧锚 frozen-6a6ed1c8 因此作废（其自带脚本过不了自己的守卫）；新锚 frozen-74c1a615 由我独立复算 11 判据 PASS（CHANGED=1
+    仅 deploy-local.sh、drift=0、MANIFEST=8f34aedc…、aggregate=74c1a615…、files 108、tests
+    121/b4588709、expected 36）
+  - 结论：不是静默窗口失败，而是窗口内发生了已公告的工具批变更，锚随之更新；beta.3 的部署锚合法
+  status: pass
+- id: P0-09
+  title: 部署产物（pre/expected/actual、attempts=1、full_suite、per-file red）
+  command: tools/verify-deploy.py + QA verify_deploy.py <backup>/deploy-verify.json
+  expect: ok=true, gate_exit=0, attempts 恰 1 条, expected==actual, ran=1200/failures=36/errors=0
+  measured:
+  - 部署 17:22:54，备份 fnmedia-deploy-backup-20261127-172254；pre=9e9a4d66…、expected=actual=45df7fd7…、app_py=2e07eda4…、files
+    80/80、gate_exit=0、attempts=1（manifest=8f34aedc…）
+  - 我的 verify_deploy.py（23 判据）→ 判据 23 项 失败 0 项 PASS；冻结件 frozen-74c1a615 11 判据 PASS（CHANGED=1
+    仅 deploy-local、drift=0）
+  - restart 17:23:44（ActiveEnterTimestamp 14:47:07→17:23:44，MainPID 173972→1197135，ready
+    <1s）；部署后到 restart 前 ActiveEnterTimestamp 未变 → --no-restart 生效
+  status: pass
+- id: P0-10
+  title: 三次真冷开（单次 restart，每卡先清 folders.json 条目）
+  command: 架构唯一一次 restart 后 30s 内 wall_accept.py / journal 取 wall_budget 行
+  expect: 至少一次 path=full 且 early=1 且 bind_ms≤1400；rows≥3 且 lines≥3； 客户端 dt≤1400（路由级另取）；三次都不中则如实报未达成、不调阈值
+  measured:
+  - 判据未测量（不是三次都失败）：restart 17:23:44，首请求 17:26:47，超出 30s 窗；直接原因是旧卡 4d9bfd4c… 重启后已不在
+    titles.json（148 卡），现选卡耗掉了窗口
+  - 窗口外的生产观测（不作判据）：三张红果专用卡 rows=3 lines=3、dt=2.300/2.038/2.311s、path=route bind_ms=2291/1601/1611；无
+    early=1
+  - 随后 17:25:52–59 同一批卡暴露 P0（0 线 provisional 洗线）→ beta.3 于 17:29:28 回滚；本判据在其有效期内从未被测量过
+  - 结论：未测量；beta.4 重做，且冷开协议必须先跑通脚本化取卡（现读重启后新建 titles.json，绝不预写 guid）
+  status: fail
+- id: P0-11
+  title: 零行卡（未知 uuid 形态）
+  command: python memory/.botharness/fnm-gate/wall_speed.py --zero-row <uuid>
+  expect: rows=0、dt<100ms、journal 零条目（不 bind、不编片名、不扇出）
+  measured:
+  - 未知 uuid ×3：c6a0de3a… 2.4ms / 2a2c2098… 8.4ms / 40b8c348… 5.6ms，rows=0，VERDICT=PASS
+  - 真实无源卡 dd9c3570…/35796770…：rows=0（1.272s/1.458s，fast rows=0 后全源兜底），未编片名
+  status: pass
+- id: P0-12
+  title: 红果 6h 周期检查 live
+  command: journalctl -u fnmedia-ext --since "<restart>" | grep "hongguo update check"
+  expect: restart 后 ≤150s 出现一条 status=ok
+  measured:
+  - restart 17:23:44 → 17:25:49 hongguo update check status=ok message=已是最新 digest（125s
+    ≤150s）
+  status: pass
+- id: P0-13
+  title: relay 不回归（n410/n502/墓碑/pending）
+  command: python memory/.botharness/fnm-gate/accept_relay_p0.py
+  expect: n410=0；task_escape_pending=0；墓碑计数与 pending 语义不劣化
+  measured:
+  - accept_relay_p0.py 28 项 / 5 红，红全为上游：A_hongguo_range_206（416，size=0 cues=0 media_end=0.000，上游空）、A_hongguo_pending_headers（探针把
+    seek 503 与 pending 503 混判，属探针缺陷）、A_xiaoya_link（404 invalid_file_or_episode 数据缺失）、A_pansou_range_206（503
+    pending→404 dead）、G_pansou_resolved_http_kind
+  - n410=0、n410_dead_job=0、task_escape_pending=0、relay_dead_tombstones=0（≤512）、C_pansou_dead_sticky
+    PASS、C_pansou_pending_once_per_window PASS、relay_seek_wait_503=1
+  - 结论：relay 侧无回归；上游三条（红果 5XX/空、小雅数据缺失、PanSou 无源）维持既有口径
+  status: pass
+- id: P0-14
+  title: 测试不得写生产 state（FNM_STATE_DIR 隔离）
+  command: FNM_STATE_DIR=/tmp/fnm-qa-state $PY -B -m unittest discover -s tests -t
+    tests
+  expect: 跑前跑后 state/folders.json sha 相同；测试键只落 /tmp
+  measured:
+  - 全量 1200/36/0 前后 state/folders.json sha 均 44136fa3…（未变）
+  - 垃圾键落在 /tmp/fnm-qa-state/folders.json（25 键），生产 state 干净
+  status: pass
+- id: P0-15
+  title: 前台立退（早提交后 _job 立即返回、聚合转后台续跑）
+  command: $PY -B -m unittest tests.test_folder_wall_latency_qa.WallLatencyContractTests.test_full_fallback_early_return_when_lines_reached
+  expect: 聚合 sleep 3.0s、0.3s 有 3 线时：await task < 1.5s 且 _FOLDER_CONT_TASKS ≥ 1
+  measured:
+  - 单测通过（实测 ≈0.35s 收口、后台续跑任务存活）；真实客户端 dt 待部署后三次冷开
+  status: pass
+- id: P0-16
+  title: lines_at_commit 诚实化 + folders.json 与提交原子落
+  command: $PY -B -m unittest tests.test_folder_wall_latency_qa.WallLatencyContractTests.test_full_fallback_never_hangs_when_clock_frozen
+  expect: lines_at_commit == 本次提交 lines=；state/folders.json 出现该 guid ⟺ lines_at_commit>0；
+    provisional 撞顶不改 _FOLDER_FULL_DONE
+  measured:
+  - 修前 RED：wrote=False lines_at_commit=1（冻钟撞顶 accepted 路径未写片名快照）
+  - 修后（accepted 且 lines>0 才写）：Ran 1 / OK（4.444s）——folders.json 出现该 guid ⟺ lines_at_commit>0
+    成立；state sha 跑前跑后均 44136fa3…
+  status: pass
+- id: P0-17
+  title: 2a.2 取号时机锚点跟随重构（语义不放宽）
+  command: $PY -B -m unittest tests.test_folder_full_revision_2a2
+  expect: Ran 2 / OK；找不到 await …agg 时红
+  measured:
+  - Ran 2 / OK；before 9db0f909… → after 446586a8…
+  status: pass
+- id: P0-18
+  title: 三文件 38 例 ×3 全绿 + 变异证据（M1/M3/M4）
+  command: $PY -B -m unittest tests.test_folder_wall_latency_qa tests.test_folder_wall_convergence_qa
+    tests.test_folder_wall_alias_2a2   （farm /tmp/mut10 做变异）
+  expect: Ran 38 / OK ×3；M1/M3/M4 各自只红预期格
+  measured:
+  - Ran 38 tests in 36.195s / 36.191s / 36.159s —— 三轮全 OK
+  - M1 cap 64→40：AssertionError 37 not less than or equal to 28.0（35.0s）
+  - M3 谓词改 if True:：红 2 格（provisional 空提交 / 2 线 0.001s 就提交）
+  - M4 cap 64→1000：AssertionError 1000 not less than or equal to 111（83.5s）
+  status: pass
+- id: P0-19
+  title: 冻结件与树同源（drift=0）+ 四锚同值
+  command: 逐文件重算 files[] sha；sha256sum 四锚
+  expect: drift_files=0 missing=0；app/deploy-local/run-gate/verify-deploy 与内联锚相等
+  measured:
+  - drift_files=0 missing=0（108 条）
+  - app.py=2e07eda4 / deploy-local.sh=84221388（:234 eaa391d0、:257 2b4d86f1）/ run-gate.sh=2b4d86f1
+    / verify-deploy.py=eaa391d0
+  status: pass
+- id: P0-20
+  title: P0 回归断言（0 线到点必须不提交）RED→GREEN
+  command: 农场（实体 proxy+tests；旧码用 frozen-74c1a615/proxy，新码用现树）unittest tests.test_folder_wall_p0_regression_qa
+  expect: 真 beta.3 代码上必红；A 修复后必绿；并覆盖“真 final 0 行仍须 complete”
+  measured:
+  - 候选 tests/test_folder_wall_p0_regression_qa.py sha256=3f240ca1… / 2 例（暂存 memory
+    仓 .botharness/beta4-candidate/，**未落树**，按纪律 10:00 落 tests/）
+  - 夹具要点（架构 17:45 指正后改）：`progress_out` 里**有卡、但每卡 lines 为空**（空壳）；用 `briefs=[]` 造格在旧代码上也绿，没牙
+  - '真 beta.3 代码（frozen-74c1a615/proxy/app.py=2e07eda4…）：FAILED (failures=1) → `AssertionError:
+    Lists differ: [{''phase'': ''provisional'', ''reason'': ''folder-full'', ''lines'':
+    0}] != []`（RED 成立）'
+  - A 修复树（proxy/app.py=86dfca1c…）：`Ran 2 tests in 1.669s OK`，日志 `folder full refresh
+    skip reason=no_lines … rows=0`（GREEN 成立）
+  - 变异（现树 skip_no_lines 强制 False）：同样 FAILED (failures=1)，与真旧码同形 → 该格对守卫有牙
+  - 相邻回归（农场）：latency 22 + convergence 15 + alias 7 = OK；convergence 审计 trace 全 removed=[]
+  - 落树后计数（beta.4 现算）：tests 122、files_count 109、FROZEN_FILES 26→27（title_noise 升管）、ran
+    1210、expected_failures 36（不变）
+  status: pass
+- id: P0-22
+  title: 断言归类（docstring 必须写"断言类型"）+ :227 补端到端 lines_removed
+  command: unittest discover -s tests -t tests -p 'test_folder_wall_p0_regression_qa.py'（真树，安装位
+    venv，FNM_STATE_DIR 临时目录）
+  expect: '三格 docstring 各带 `断言类型: tombstone_injected` 或 `断言类型: lines_removed`；`:227`
+    从入参升为端到端（真 store 落库后断 after/removed/removed_detail）'
+  measured:
+    tree_sha: proxy/app.py=2d271f94…（21834 行，跑前跑后同 sha）
+    edited_file: tests/test_folder_wall_p0_regression_qa.py=f49dec67ae0e167100eee84907580e41f5a9232f95b6bd36904deab9623cf86c
+      / 396 行 / 9 例
+    docstring_labels: ':227 → 断言类型: lines_removed（端到端）；:248 → 断言类型: tombstone_injected（入参）'
+    end_to_end_assertions: brief.lines 只留 alive_src::m4s、after==1（before=1 + 新增1 -
+      删1）、removed==["dead_src::m3u8"]、removed_detail status 全为 disabled
+    run: Ran 9 tests in 1.818s / OK（gate 跑法 discover -s tests -t tests）
+    alias_case: test_alias_table_available_dead_source_clears_end_to_end —— 补“无 owner
+      样本”盲区：alias 可用、legacyName→dead_src 正向解析，complete+settled 后真库删线（brief.lines 只留
+      alive、removed==[legacyName::m3u8]）
+    first_attempt_red: 首版断 after==0 假红（本次同时新增 alive 线 → after=1）；已按仓库真语义改为 after==1
+      并断 brief.lines，红因属我的断言错误、非产品缺陷
+  status: pass
+- id: P0-23
+  title: 两次反向变异（墓碑注入闸 / owner 退裸名）与恢复实测
+  command: 农场 /vol1/1000/Ai工作区/.qa-farm-mut（cp -a --link proxy + 实体 app.py + 实体 tests，与仓库同文件系统）
+  expect: 变异①去掉墓碑注入闸 → 反向格全红；变异②owner 解析退裸名 → 前进向格必须红；恢复后 sha 回到 2d271f94 且 30 例全绿
+  measured:
+    mut1: 注入闸改 if False and (...) → farm app.py=111f6c35…，Ran 30 / FAILED (failures=3)：p0_regression:227、:248、owner_and_relay_2a:122
+      ②
+    mut2_prediction: 预期红：bare_line_name_never_treated_as_disabled、:227、:248；预期绿：owner_and_relay:122（其夹具把所有源
+      patch 空，本就无 owner 可解析）
+    mut2_rerun_with_alias_case: owner 退裸名 → Ran 9 / FAILED (failures=3)：:227、:248、test_alias_table_available_dead_source_clears_end_to_end（新格有牙）；恢复
+      2d271f94 后 Ran 9 / OK
+    mut2: _folder_line_owner 首行 return str(line) → farm app.py=52ee2543…，Ran 30 /
+      FAILED (failures=3)：:227、:248、test_display_name_prefixed_line_survives_tombstone；owner_and_relay:122
+      未红（与预期一致，且实证言"无 owner 样本守不住生产正向解析路径"的担心成立）
+    restore: cp 仓库 app.py → farm：sha256=2d271f94e43a5ae8…，Ran 30 tests in 1.834s /
+      OK（测后贴出）
+  status: pass
+- id: P0-24
+  title: 七件"最后写入者"现取 sha（冻前基线）
+  command: sha256sum proxy/app.py tests/test_folder_title_noise_2a.py tests/test_folder_owner_and_relay_2a.py
+    tests/test_folder_wall_p0_regression_qa.py tools/make_freeze.py CHANGELOG.md VERSION
+  expect: 七个值在 make_freeze 前后一致，任何不一致视为 drift → 冻结作废重来
+  measured:
+    app_py: 2d271f94e43a5ae8
+    title_noise_2a: 427b3df3af54556b
+    owner_and_relay_2a: ccd51a0f44b57c9c
+    p0_regression_qa: e004830e1ac57050
+    make_freeze: b7e051c63b58052e
+    CHANGELOG: cad87cf2f82f6e0b
+    VERSION: 55c196047d3b0d96
+  status: pass
+- id: P0-21
+  title: 根因格（裸名 vs 正向解析的墓碑成对 + provisional 删线 + final 门槛）
+  command: 农场 unittest tests.test_folder_wall_p0_regression_qa（旧码 frozen-74c1a615/proxy=2e07eda4，新码现树=86dfca1c）
+  expect: 三格拆分：①裸行名（解析不出 owner）→ 不注入 disabled、不删；②正向解析出 owner 且不在 enabled_ids + settled
+    complete → 必须注入并删；③provisional + disabled → 不删（store 门槛）
+  measured:
+    measured_tree: proxy/app.py=d52ad6fd…/21832 行（测量时仍在变）
+    p0_8cases: gate 跑法 discover -s tests -t tests -p 该文件 → Ran 8 / OK（a7e96813…/318
+      行，已落 tests/，tests=122）
+    folder_family: test_folder_*.py → Ran 117 / FAILED (failures=4, errors=1)：atomic_integration(ERROR
+      TypeError None)、noop_complete_reuses_revision_delta0、disabled_source_still_clears_its_lines、disabled_still_clears_in_provisional、final_empty_with_unsettled_source_never_commits
+    full_suite_at_86dfca1c: Ran 1208 / failures=48 / errors=1（=36 基线 + 3 我格 + 9 遗留），已过期
+    final_tree_1836: app.py=7e49aecc353075a6（21839 行）+ store.py=b797a9266cc8576a：p0_regression
+      Ran 9 / OK；folder* Ran 118 / OK；wall* Ran 47 / OK；全量 Ran 1209 / failures=36
+      / errors=0；跑前跑后三件 sha 一致（UNCHANGED=yes）
+    verdict: 合格：三格拆分成立——裸名不注入（CASE1 `source_results {}`）、正向解析且 settled+disabled 必删（CASE2/CASE4
+      `removed=['custom_qa::m3u8']`）、provisional+disabled 不删（CASE3 `before=1 after=1
+      removed=[]`）
+  status: pass
+- id: P0-25
+  title: 两条"废止契约第 3/4 份拷贝"改判 + 变异③（别名表）
+  command: unittest tests.test_store_atomic_generations tests.test_relay_and_folder_contract_qa；变异在农场
+    .qa-farm-mut
+  expect: provisional 语义冲突的测试按"换相位/成对"处置；别名表被忽略时仅正向解析格红
+  measured:
+    store_atomic: tests/test_store_atomic_generations.py=185224df…（先把 :216 夹具相位提到
+      complete，Ran 37/OK）
+    d6_case: tests/test_relay_and_folder_contract_qa.py:448 = 开发截断那条；三值 phase=provisional
+      / source_status={custom_live:success_rows}（custom_dead 未 settled）/ seed custom_dead=success_rows
+      → 同类；已提到 complete 并给 custom_dead=disabled，Ran 37/OK；sha=e3486242…
+    mut3_invalid: 变异 table={} if alias is None else alias → farm 60a2001b…，Ran 9/OK；无效变异（prepare
+      显式传 alias，绕过该分支），非用例缺牙
+    mut3_valid: 变异 table={}（显式也忽略）→ farm 1555819e…，Ran 9/FAILED(failures=1)：仅 test_alias_table_available_dead_source_clears_end_to_end
+      红；bare_line_name 未红（它守"解析失败不得注入"，不吃该变异）
+    restore: farm app.py=2d271f94e43a5ae8…（测后取）
+    junk_patterns: tools/junk-patterns.txt sha256=a92b42d66ca0b96bfc83a77d0bb8f6362c12941654ca70df14cf1784ed523518
+      / 7 行 / 未跟踪（?? ）→ 本批以该值钉死，四次全等；验收文档须写明"无版本基线"
+  status: pass
+- id: P0-26
+  title: 四列只读补证（安装位 titles.json 副本 + 产品函数现算）
+  command: cp /vol2/@appcenter/fnmedia-ext/repo/state/titles.json /tmp/titles-install.json;
+    安装位 venv 导入 proxy/app.py，用 _folder_line_owner/_folder_source_alias/config.all_sources/config.enabled_sources
+    现算
+  expect: 每条现存线给出 line= owner= alias_hit= known_ids_hit= enabled_ids_hit=，并统计"owner
+    解析成功但不在 enabled"（新契约下会被清）的条数
+  measured:
+    data: titles=118 / lines_total=149 / distinct line keys=16 / 形态 prefixed=93 bare=56
+    shapes_sample: prefixed 例 custom_0a98083b36::红果短剧(Web容器)、custom_be0af2f3d4::m3u8；bare
+      例 黄果短剧(dx150加密)、在线一线（owner 均为 None，按新契约保留）
+    bare_stats: bare_total=2 / bare_with_owner=0 / bare_no_owner=2（现存库里裸名线极少，与 11-27
+      事故卡不同源）
+    columns_unreliable: known=58、enabled=11、alias=59，但红果线 owner=custom_0a98083b36
+      的 known_hit/enabled_hit 都是 False —— 而红果线上是能播的；说明我用的 config.all_sources()/enabled_sources()
+      不是产品在 _folder_prepare_generation 里用的那套 accessor，这两列在用我这套外部复算时不可信
+    implication: 四列里 line=/owner=/alias_hit= 可用（16 条 distinct 已给），known_ids_hit=/enabled_ids_hit=
+      必须由产品在 prepare 内部打点（它自己算 enabled_ids/known），外部复算会给出假阴性；因此本项判"部分成立"，不作为"owner
+      解析坏了"的证据
+  status: partial
+- id: P0-27
+  title: 事故：QA 农场硬链写穿仓库 proxy/store.py（新版本丢失）
+  command: stat -c '%i %h' proxy/store.py；sha256sum proxy/store.py .botharness/frozen-74c1a615/proxy/store.py；git
+    log --all -- proxy/store.py；find /vol1/1000/Ai工作区 /vol2/@appcenter -maxdepth 8
+    -name store.py
+  expect: 仓库文件与农场不得共享 inode；任何覆盖前先确认 nlink==1
+  measured:
+    trigger: cp -a --link proxy 建农场（.qa-farm-halfA）→ store.py 与仓库同一 inode（nlink=3）；随后
+      cp frozen-74c1a615/proxy/store.py 到农场同名文件，直接写穿仓库
+    lost_version: 仓库曾为 proxy/store.py=7e93723b7505016c78（相对 HEAD 0fbf7c67 的 506 插入/19
+      删除），被覆盖后不可恢复
+    recovery_attempts: git log --all -- proxy/store.py 无该内容；全盘按 sha 扫 /vol1/1000/Ai工作区
+      + /vol2/@appcenter（depth 8）零命中；/tmp 各副本为 badf426c / e04ff2e0
+    current_state: proxy/store.py=e04ff2e052e48d168a（独立 inode，nlink=1，与 frozen-74c1a615
+      逐字节一致）；出事农场已删；/tmp/store.repo.keep 留副本
+    owner_action: 请开发工程师重做该次 store 改动（QA 无原文，不猜不代写）；若即 B-2「disabled 分支加 phase 门槛」，则该块今晚归零
+    discipline: 农场一律 cp -a 实体拷贝，禁止 --link；建完与跑测前后各打 stat 的 nlink，>1 拒绝跑；只读测试目录才允许软链
+    technical_gain: 'd6 半支 A 要在旧码上红，必须 app.py 与 store.py 同时取 frozen-74c1a615 的版本；只换
+      app.py 会得到假绿——实测旧 app 2e07eda4 + 旧 store e04ff2e0 才红（AssertionError: custom_dead::m3u8
+      not found）'
+    dev_redo: 18:30 按函数级清单重做落盘 proxy/store.py=b797a9266cc8576a（merge_source_results
+      的 provisional+disabled 门槛 + _folder_log 的 removed_detail/ctx），真树复跑 p0 9/OK、folder*
+      118/OK、store* 13/OK、全量 1209/36/0
+    recovery_check: git fsck --lost-found --dangling = 24 个 dangling blob；全量 blob
+      按 50k–70k 过滤后逐个 cat-file 找 merge_source_results = 0 命中；git stash list 空；proxy/*.py~|.orig|.swp
+      无残留 → 不可恢复（与 QA 结论一致）
+    status_note: 事故本身按'已处置'结项：丢失件由开发重做（非伪造原文），纪律（禁 --link、nlink>1 拒绝跑、每次报读数带跑前=跑后
+      sha）即刻生效
+  status: pass
+- id: P0-28
+  title: 对照矩阵（旧树红/新树绿）与 store.py 丢失后的现状复测
+  command: 当前树 unittest discover -s tests -t tests -p 'test_folder_wall_p0_regression_qa.py'；-p
+    'test_folder_*.py'；农场旧树=app.py+store.py 取 frozen-74c1a615
+  expect: 新增或改判的断言在旧树至少红一次；纯换相位半支允许旧树绿并事前写明理由；矩阵四列+两 sha 齐全才可冻
+  measured:
+    tree_now: app.py=2d271f94e43a5ae8 / store.py=e04ff2e052e48d16（= frozen-74c1a615
+      的 store，7e93723b 已丢）
+    p0_file: Ran 9 / FAILED (failures=1)：test_provisional_never_removes_lines_even_when_disabled
+    folder_family: Ran 118 / FAILED (failures=4)：上述 + test_disabled_source_keeps_in_provisional_and_clears_when_complete
+      + test_disabled_in_provisional_keeps_lines_and_complete_clears + test_noop_complete_reuses_revision_delta0
+    matrix_d6_A: '旧树预期红 / 旧树实测红（AssertionError: custom_dead::m3u8 not found，Ran 1
+      / FAILED failures=1，app=2e07eda4 + store=e04ff2e0）/ 新树未测（等 store 重做）'
+    matrix_d6_B: 预期绿（合法禁用删线既有语义）/ 未单跑 / 未测
+    matrix_p0_227: 旧树红（注入闸变异 111f6c35 下红；2e07eda4 原始亦红）/ 当前红（store 门槛缺失）/ 等 store
+      重做后复测
+    env_proof: 农场打印 app.__file__ = /vol1/1000/Ai工作区/.qa-farm-halfA/proxy/app.py；旧树=旧
+      proxy + 新测试混合态；failures 原文含具体格名
+    new_tree_after_store_redo: app.py=7e49aecc353075a6（21839 行）+ store.py=b797a9266cc8576a：p0
+      文件 Ran 9 / OK；folder* Ran 118 / OK；wall* Ran 47 / OK；store* Ran 13 / OK；全量 Ran
+      1209 / failures=36 / errors=0（36=preflight 22+portability 14）；跑前跑后三件 sha 一致
+    matrix_d6_A_after: 新树绿（store 重做后 FolderCommitContractTests 全绿）
+    blocker: 已解除（store.py 按函数级清单重做落盘）；旧树列与对照矩阵仍待 QA 两半支成对版落盘后补跑
+  status: pass
+- id: P0-29
+  title: 成对版落盘（store_atomic 索引两半支 / d6 原场景A+合法禁用B）
+  command: unittest tests.test_store_atomic_generations；unittest tests.test_relay_and_folder_contract_qa.FolderCommitContractTests；gate
+    跑法
+  expect: 成对两半支同骨架、只差 phase/status；store 门槛缺失时前半支应红、补齐后转绿；d6 半支 A 在旧树与缺门槛树都必须红
+  measured:
+    store_atomic: 'tests/test_store_atomic_generations.py=bebbca4b77bb89d2…/288 行；Ran
+      6 / FAILED (failures=1)：test_disabled_remove_source_and_remove_title_invalidate_indexes
+      → AssertionError: Lists differ: [''alpha::m3u8''] != []（provisional 半支被删线，与
+      store.py 缺 disabled 相位门槛一致）'
+    d6_pairwise: 'tests/test_relay_and_folder_contract_qa.py=a3632ff80506a074…/1227
+      行；FolderCommitContractTests Ran 4 / FAILED (failures=1)：test_d6_… 半支 A 红（AssertionError:
+      ''custom_dead::m3u8'' not found …；现存线=[''custom_live::m3u8'',''红果短剧(Web容器)'']），半支
+      B 绿'
+    tree: proxy/app.py=7e49aecc353075a6（18:26:55 dev 仍在改）/ store.py=e04ff2e052e48d16（=
+      frozen-74c1a615，7e93723b 丢失）
+    interpretation: 两条红都指向同一缺失：store 侧 disabled 相位门槛（随 7e93723b 丢失）；不是测试断言错误。dev 重做落树后应转绿，届时补验
+    next: dev 重做 store 门槛 + B-2 noop revision → 复跑 9 例 + folder* + 38×3 + 全量 → 补矩阵新树列
+    after_store_redo: store.py=b797a9266cc8576a 落盘后：test_store_atomic_generations
+      Ran 6 / OK；FolderCommitContractTests Ran 4 / OK；p0 Ran 9 / OK；folder* Ran 118
+      / OK；两半支同骨架只差 phase/status 已在 QA 成对版里逐字核对
+    redo_checklist: merge_source_results 新增 provisional+disabled+previous_rows → degraded_empty（插在
+      STATUS_DEGRADED_EMPTY 分支前）；_folder_log 实例化 + removed_detail(截4) + ctx；两处调用点补传；常量
+      _REMOVE_DETAIL_LOG_MAX=4
+  status: pass
+- id: P0-30
+  title: store 门槛补丁农场验证 + B-2 根因（#v2 派生行污染签名）
+  command: 农场 /vol1/1000/Ai工作区/.qa-farm-store（实体拷贝、nlink=1）：unittest 19 例；unittest
+    discover -p 'test_folder_*.py'；/tmp/dbg_noop.py 打印 alloc/revs/签名
+  expect: '补丁后成对两半支全绿；folder 家族只剩 B-2 一红；B-2 根因可复现为 stored_sig 含 #v2 派生行'
+  measured:
+    farm: store.py=f7f0a3f4ee54f87a（provisional+disabled+previous_rows → degraded_empty，插在
+      STATUS_SUCCESS_EMPTY/STATUS_DISABLED 分支之前）/ app.py=7e49aecc353075a6
+    new_contracts: test_store_atomic_generations + FolderCommitContractTests + test_folder_wall_p0_regression_qa
+      → Ran 19 / OK
+    folder_family: Ran 118 / FAILED (failures=1)，唯一红 test_noop_complete_reuses_revision_delta0
+      → 门槛未焊死合法删线
+    b2_root_cause: 第二次同内容 complete：stored_sig=(('custom_0a98083b36',('…(Web容器)','…(Web容器)#v2')),)
+      vs commit_sig=(('custom_0a98083b36',('…(Web容器)',)),) → 永不相等 → 每次多取一号（实测 3→4）；#v2
+      在第一次提交后即存在
+    fix_options: 'A) _folder_stored_signature 剥 #v\\d+$ 派生前缀再判等；B) 源头不造 #v2（同一线路重复卡并入同键）'
+    tree_state: 仓库仍 store.py=e04ff2e052e48d16（缺门槛），成对用例在树上分别 6/1 红、4/1 红，符合预期
+    real_tree_replication: store 重做后（store.py=b797a9266cc8576a）在真树跑 QA 的 P0-31 组合：store_atomic+relay_contract+p0+noop
+      → Ran 49 / OK；单跑 noop 文件 ×3（各自 FNM_STATE_DIR 新目录）→ Ran 3 / OK ×3；folder* Ran
+      118 / OK。↔ QA 农场 f7f0a3f4 上的 49/1 红在真树不复现
+    b2_attribution: B-2 红只在农场自写 store.py=f7f0a3f4 上出现；产品源码无 '#v' 派生行（grep -n '
+    noop_state_hygiene: noop 格依赖模块级 appmod.store：不带 FNM_STATE_DIR 时会写仓库 state/titles.json（default
+      _STATE），与历史 qa-d5-guid-00001 残留叠加即红；门禁/全量必须带 FNM_STATE_DIR（gate 已注入 GATE_STATE_DIR），本条并入'测试
+      state 隔离'发布后待办
+  status: pass
+- id: P0-31
+  title: M5 记账（撤除 store 相位门槛必红）+ 丢失件 git 恢复尝试（全失败）+ 重做后复测
+  command: git fsck --lost-found --dangling；git cat-file --batch-all-objects 全量 1997
+    blob 扫描；unittest 4 文件联跑
+  expect: 恢复尝试结论可复算；M5 在旧 store 上必红、重做后转绿；B-2 独立仍红
+  measured:
+    recovery: dangling blob 12 条无 merge_source_results；全量 1997 blob 扫描 store_blobs=0；50–60k/60–70k
+      窗口按 sha256 无命中；/tmp/store*.py 4 份均为 e04ff2e0 或无关 → 该内容从未 git add，不可恢复
+    m5_red: 混合态 app=2d271f94 + store=e04ff2e0：p0 文件 Ran 9/failures=1、folder* Ran 118/failures=4（三条契约前半支
+      + B-2）；逐字原文两条已入 docs/fnmedia-2c-acceptance.md
+    reapply_green: dev 18:30:22 重做 store.py=b797a9266cc8576a；store_atomic+relay+p0+noop
+      联跑 Ran 49 / FAILED (failures=1)，唯一红 B-2（revision 5 -> 6）
+    m5_usage: 把 store.py 换回 e04ff2e0 重跑，前三条必须重红；不红=门槛被绕过，不许冻
+    doc: docs/fnmedia-2c-acceptance.md 追加 M5 节（混合态定义、Ran/failures 原文、恢复尝试原文、未抓到的两条照实登记不补写）
+  status: pass
+- id: P0-32
+  title: B-2 为跑测卫生问题（复用 FNM_STATE_DIR 致标题污染），非产品缺陷；M5 重建件复现；known_ids 无覆盖
+  command: 同一 noop 命令跑三种 FNM_STATE_DIR；titles.json/folders.json 二分；农场 .qa-farm-m5
+    撤门槛/恢复；known_ids 退回窄范围跑 d6
+  expect: 干净 state 下 noop 必须绿；撤 store 门槛必须重红；known_ids 退回后必须有格红（否则记覆盖缺口）
+  measured:
+    b2_root: 'FNM_STATE_DIR=/tmp/fnm-qa-state → Ran 3 / FAILED；mktemp 目录 → OK；未设（仓库默认）→
+      OK；二分＝只放 titles.json 复现红、只放 folders.json OK → 上一次 D5c 持久化标题（含 #v2/第2集）被加载所致'
+    b2_verdict: 产品 D5 逻辑达标；红是 QA 复用固定 state 目录造成。此前 'B-2 产品缺陷'与 '#v2 污染签名'结论作废；纪律：跑测一律
+      FNM_STATE_DIR=$(mktemp -d)
+    clean_numbers: p0 Ran 9 / OK；test_folder*.py Ran 118 / OK；wall 三文件 Ran 38 / OK（36.267s）；app=7e49aecc353075a6
+      / store=b797a9266cc8576a，跑前跑后同值
+    git_show: 仓库 HEAD=dcc88e608a91ef0a（v1.4.1-beta.1），HEAD 无 tests/test_relay_and_folder_contract_qa.py
+      → 改用冻结件：frozen-74c1a615 同名文件 sha=eebc45c17c8c9e93，:26 为 phase='provisional'
+      → 原场景确为 provisional，开发 18:18 的 complete 读自改后树
+    m5_rebuild: 农场 .qa-farm-m5（实体拷贝 nlink=1）撤掉 812 字符门槛块 → store_atomic/d6/p0 三格红
+      Ran 46 FAILED；恢复 → Ran 46 / OK；农场与仓库 store 均 b797a9266cc8576a
+    known_ids_gap: known_ids=enabled_ids|_all_ids|sources 退回 enabled_ids|sources →
+      FolderCommitContractTests Ran 4 / OK（不红）→ dev 那 5 行无覆盖格；需另造 owner 仅在 config.all_sources()、不在
+      enabled_sources 的 complete+settled 格，先窄树红再新树绿
+    snapshot: .botharness/candidates/20261127-1835/SHA256SUMS 复算：app.py OK / store.py
+      OK / p0 测试 OK
+  status: pass
+- id: P0-33
+  title: 分离证明：日志改动惰性（全量 1209/36/0 同失败集）+ wall_budget 格式一字未动 + _folder_log 调用点
+  command: 整仓农场 .qa-farm-sep-full2（排除 dist/state/memory，nlink=1）用 gate-only store=f7f0a3f4
+    跑 discover；三份基线失败集 diff；grep _folder_log(/wall_budget/folder merge
+  expect: '撤 #2/#3 后全量 Ran 1209/failures=36/errors=0 且失败集与基线逐条相同；wall_budget 四行格式原样；folder
+    merge 追加字段须公告'
+  measured:
+    farm: .qa-farm-sep-full2 整仓实体拷贝 1.2G；app=7e49aecc353075a6；store=f7f0a3f4ee54f87a（frozen
+      e04ff2e0 + 仅 812 字符门槛块，_folder_log 保持 @staticmethod）
+    result: Ran 1209 tests in 150.697s / FAILED (failures=36) / errors=0；36 条失败名排序后与
+      full-6a6ed1c8.log、full-2b-now.log、full-final.log 三份基线逐条 diff 零差异
+    lesson: 农场只拷 proxy/tests/VERSION 会缺 tools/、packaging/、.gitignore、service/ → 发布/脚本/u*
+      类必红（首版 Ran 1209/failures=37/errors=3 全是此类）→ 农场必须整仓拷贝才可作数
+    wall_budget_unchanged: 四处打点格式原文核过：:3246 path=full（early_src/rounds）、:3259 path=full
+      early=1、:3436/:3464 path=fast、:6989 path=route；消费方 wall_beta3_accept.py/wall_accept.py/latency
+      测试均按键解析，无顺序/整行依赖
+    folder_merge_change: folder merge 行尾部追加 removed_detail=%s ctx=%s（removed_detail
+      截 4 条；ctx 来自 store._folder_log_ctx）→ 已向言公告；唯一解析方 p0 测试子串 after=0 不受影响
+    folder_log_sites: grep -rn _folder_log( proxy/ = def:738 + 859 + 863 + 1024 +
+      1030，全为 self._folder_log，无模块级 Store._folder_log 调用
+    a3632ff8_provenance: 我落盘：前身 e3486242（最小改判单支 complete+disabled）→ 现盘 a3632ff8/1227
+      行两半支（:485 A provisional+success_rows，:491 B complete+disabled），:461 _commit(phase,
+      source_status) 参数化
+    frozen_d6: frozen-74c1a615 同名文件 sha=eebc45c17c8c9e93，:25/:26 为 success_rows +
+      provisional → 该文件确含 d6 且为原场景；/tmp/farm-b4 才是更早副本；该文件从未入 git
+  status: pass
+- id: P0-34
+  title: known_ids 覆盖格：配置里已禁用的裸 id 死线必须能清（撤 _all_ids 必红）
+  command: tests/test_folder_wall_p0_regression_qa.py::TombstoneInjectionTests::test_bare_id_line_of_configured_disabled_source_clears；农场
+    .qa-farm-known 撤 _all_ids 复跑
+  expect: 现树 OK；known_ids 退回 enabled_ids|sources 时恰好该格红、其余 9 格绿
+  measured:
+    file: tests/test_folder_wall_p0_regression_qa.py=16c2f9229bdf2a24…/451 行/10 例
+    tree_run: p0 Ran 10 / OK；test_folder*.py Ran 119 / OK；wall 三件 Ran 38 / OK（36.322s）；全量
+      Ran 1210 / failures=36 / errors=0（/tmp/full-1810.log）
+    mutation: '农场 .qa-farm-known（cp -a，store nlink=1）app.py=f00939308e38033b…（known_ids
+      = enabled_ids | {sources}）→ FAIL test_bare_id_line_of_configured_disabled_source_clears；AssertionError:
+      None != ''disabled'' : … {''custom_live'': {...}}；Ran 10 / FAILED (failures=1)'
+    case_semantics: '上一代缓存线键为已配置但被禁用源的裸 id（custom_dead，无 :: 前缀、别名表无映射）；现树 known_hit=True
+      → 注入 disabled → complete+settled 真删；narrow 时 positively_resolved=False → 不注入
+      → 死线永不清'
+    counts: tests 文件数 122 不变（同文件加例）；ran 1209→1210；expected_failures 36 不变
+  status: pass
+- id: P0-NEW-M5M6-SEP
+  title: 重建版与 known_ids 的变异/分离证明（18:35 四件补证）
+  status: pass
+  measured:
+    git_show:
+      file: tests/test_relay_and_folder_contract_qa.py
+      in_git: false
+      log: 'git log --oneline -- 该文件 → 空; git show HEAD:… → fatal: path exists on
+        disk, but not in ''HEAD'''
+    M6_known_ids_reverted:
+      app_sha: f00939308e38033bb08e2981591a76434bb0fc29780007de7b947eaa481abfe4
+      ran: 14
+      failures: 1
+      red: tests.test_folder_wall_p0_regression_qa.TombstoneInjectionTests.test_bare_id_line_of_configured_disabled_source_clears
+      note: d6 对该变异不红：hg 行由 alias_hit 保住（日志 line=红果短剧(Web容器) owner='custom_0a98083b36'
+        alias_hit=True known_ids_hit=True）
+    M5_disabled_gate_removed:
+      store_sha: 95e46933623ba9e64ec41e1deba68859a91423ffc77206d75c6ee9b73f9478bd
+      folder_suite_failures: 3
+      p0_failures: 1
+      total_red: 4
+      red:
+      - test_folder_title_noise_2a…test_disabled_in_provisional_keeps_lines_and_complete_clears
+      - test_folder_owner_and_relay_2a…test_disabled_source_keeps_in_provisional_and_clears_when_complete
+      - test_folder_wall_p0_regression_qa.StoreMergePhaseTests.test_provisional_never_removes_lines_even_when_disabled
+    separation_log_only_revert:
+      store_sha: ea528aa23efb96fdbf9bd3fc871cf966ad4f26f3609402b6ee8cf38a120db854
+      ran: 1210
+      failures: 36
+      verdict: inert（无新增红）
+      restored_sha: b797a9266cc8576aa89b05cf34c00c7bfa74ba10d0f93a9277357f309abcc47d
+      note: 此条在仓库内执行（改日志形态后立即还原，前后 sha 已核）
+    matrix_2x2:
+      old: app=2e07eda4 / store=e04ff2e0（frozen-74c1a615）
+      new: app=7e49aecc / store=b797a926
+      rows:
+        deadline_empty_shell_never_commits:
+          oo: red
+          o_newstore: red
+          newstore_o: green
+          nn: green
+        final_empty_with_unsettled_never_commits:
+          oo: red
+          o_newstore: red
+          newstore_o: green
+          nn: green
+        bare_line_name_never_treated_as_disabled:
+          oo: red
+          o_newstore: red
+          newstore_o: green
+          nn: green
+        bare_id_configured_disabled_clears:
+          oo: green
+          o_newstore: green
+          newstore_o: green
+          nn: green
+          note: 只在 M6（known_ids 退回）下红，用于钉产品改动
+        provisional_never_removes_lines:
+          oo: red
+          o_newstore: green
+          newstore_o: red
+          nn: green
+        paired_title_noise:
+          oo: red
+          o_newstore: green
+          newstore_o: red
+          nn: green
+        paired_owner_and_relay:
+          oo: red
+          o_newstore: green
+          newstore_o: red
+          nn: green
+        d6_builtin_hongguo_not_tombstoned:
+          oo: red
+          o_newstore: green
+          newstore_o: red
+          nn: green
+      conclusion: 洗线类红由 store 相位门槛单独消解（d6/成对半支/p0 StoreMergePhase），空壳与裸名误连坐由 app 侧守卫单独消解；4
+        格 × 2 层互不掩盖
+    changelog:
+      sha256: 7b043fab51d4d7e18ac8906737807527b129c0e264e5d19704122f53365fe039
+      added: beta.4 段新增『墓碑归属解析（known_ids 扩到全配置源）』一条
+    candidate_snapshot:
+      dir: .botharness/candidates/20261127-1835
+      recompute: sha256sum -c SHA256SUMS → app.py OK / store.py OK / test_folder_wall_p0_regression_qa.py
+        OK
+      p0_now: 16c2f9229bdf2a240e90ad07ca66246ec0f1b53a9a07563e836e3c34b0c4cd4b（QA
+        18:58 更新，10 例）
+    b2_attribution_final:
+      conclusion: B-2 非产品缺陷：QA 复用 /tmp/fnm-qa-state 造成的持久化标题污染（上一次 D5c 写入的 …(Web容器)#v2
+        被下次加载，stored_signature 不等 → 取新号）
+      evidence:
+        FNM_STATE_DIR=/tmp/fnm-qa-state: Ran 3 / FAILED (failures=1)
+        FNM_STATE_DIR=$(mktemp -d): Ran 3 / OK
+        unset (repo default, clean): Ran 3 / OK
+        bisect: 只放 titles.json → 复现红；只放 folders.json → OK
+        qa_reported_sha:
+          app: 7e49aecc353075a6
+          store: b797a9266cc8576a
+      action: P0-32 跑测卫生：一律 FNM_STATE_DIR=$(mktemp -d)，禁止复用固定目录；_folder_next_revision
+        的 D5 逻辑不改
+      supersedes: 先前『农场 store.py 补丁不等价』的说法作废，与产品无关；'#v2 污染签名'根因作废
+    wall_full_recheck:
+      wall_glob:
+        pattern: test_folder_wall*.py
+        ran: 48
+        result: OK
+        duration_s: 38.144
+      full:
+        ran: 1210
+        failures: 36
+        errors: 0
+        duration_s: 157.784
+      note: QA 报的 wall Ran 38 是单个 latency 文件口径，不等于 glob 口径 48
+    evidence_pack:
+      dir: .botharness/evidence-b4/20261127-1915
+      files:
+      - git-recovery.txt
+      - matrix.md
+      - mutations.txt
+      - baseline.txt
+      - SHA256SUMS
+      sha256sum_verify: 4/4 OK
+      doc: docs/fnmedia-2c-acceptance.md 「补充证据包」段
+      doc_sha256: 2454557aff808d1ba517e65113ec88429d01a47c222b70f925376f8baa15e942
+- id: P0-NEW-WALL-FULL
+  title: 墙套件计数与全量基线（p0 10 例落树后复跑）
+  status: pass
+  measured:
+    wall_suite:
+      pattern: test_folder_wall*.py
+      ran: 48
+      result: OK
+      duration_s: 38.144
+      files:
+      - test_folder_wall_latency_qa.py
+      - test_folder_wall_convergence_qa.py
+      - test_folder_wall_alias_2a2.py
+      - test_folder_wall_p0_regression_qa.py
+    full_suite:
+      ran: 1210
+      failures: 36
+      errors: 0
+      duration_s: 157.784
+      baseline: 36 = preflight 22 + portability 14
+    tree:
+      app: 7e49aecc353075a6d24cc27cb1a63d7fd71525e7246c9fcab3ff152b6967fdab
+      store: b797a9266cc8576aa89b05cf34c00c7bfa74ba10d0f93a9277357f309abcc47d
+      changelog: 7b043fab51d4d7e18ac8906737807527b129c0e264e5d19704122f53365fe039
+      p0_test_count: 10
+      tests_files: 122
+    pre_post_sha_identical: true
+- id: P0-35
+  title: beta.4 计划两格：到点空壳保 accepted 快照（生产裸名形状）+ 预算只花一次
+  command: p0 第 11/12 例；frozen 孪生 .qa-farm-frozen-red（app=2e07eda4 + store=e04ff2e0
+    + 现测试）复跑；.qa-farm-budget-mut 撤 wait_for 复跑
+  expect: 格 1 在 frozen 上红、现树绿；格 2 在 frozen 上绿（frozen 已含 wait_for），以撤 wait_for 的变异证其有牙
+  measured:
+    case1_shape: 上一代线路键为生产裸名 m3u8/mgtv；快照有卡但 lines 空；source_status=custom_qa:timeout（settled）→
+      frozen 产出墓碑 {'m3u8':'disabled','mgtv':'disabled'} → 红；现树 disabled={} 且无 0 行
+      provisional、folders.json 不写
+    case1_first_version: 初版用 pending（未 settled）→ frozen 也绿（不注入），已废弃并记教训：造格必须用生产形状（裸名
+      + settled），否则没牙
+    case2_frozen: frozen beta.3（app=2e07eda4）已含 `wait_for(max(0.05, remaining))` →
+      本格在 frozen 上绿，不能作 red-first；改为变异守卫
+    case2_mutation: '农场 .qa-farm-budget-mut app=b601980ba1001865（wait_for 换成裸 await
+      shield(agg)）→ FAIL test_budget_exhausted_does_not_wait_second_time；AssertionError:
+      6.007s not less than or equal to 1.9s；其余 11 格绿'
+    tree_numbers: p0 Ran 12 / OK（5.043s）；test_folder* Ran 121 / OK（41.945s）；wall 三件
+      Ran 38 / OK（36.289s）；全量 Ran 1212 / failures=36 / errors=0（/tmp/full-1826.log）
+    file: tests/test_folder_wall_p0_regression_qa.py=5c9e9a13badc7b8b…/535 行/12 例
+  status: pass
+- id: P0-NEW-OLDTREE-RED
+  title: 旧树红证据（frozen-74c1a615 副本）与 p0 计数解释
+  status: pass
+  measured:
+    p0_file:
+      sha256: 5c9e9a13badc7b8be4621f703c54a31a1d2bb5ad8a4540d7941c7121a9ee0cd7
+      def_test: 12
+      ran: 12
+      result: OK
+      explains: 此前 10 例为 16c2f922 版；QA 19:2x 追加格1/格2 后为 12
+    old_tree:
+      app: 2e07eda4587aed216589a510df1a56e7a6c816982ca4e5c3627b8fd07e8c43b1
+      store: e04ff2e052e48d168a7b0ec03b86048736c88f50e01f72984f7ae6b120f4a01d
+      nlink: 1
+    case1_zero_lines_at_deadline:
+      result: red
+      assertion: 'AssertionError: {''m3u8'': {''status'': ''disabled''}, ''mgtv'':
+        {''status'': ''disabled''}} != {}'
+    store_half_provisional_never_removes:
+      result: red
+      assertion: 'AssertionError: 0 != 2 : provisional 下 disabled 不得删线（须降级 degraded_empty）'
+      detail: before=2 after=0 removed=['custom_qa::m3u8','custom_qa::mgtv'] removed_detail
+        phase=provisional status=disabled
+    case2_budget_exhausted:
+      result: green_on_old_tree
+      ran_s: 1.608
+      verdict: no teeth — 旧树亦绿，退回 QA 加强（断言唯一一次 wait_for 或收紧 total_ms 上界）
+    evidence:
+      file: .botharness/evidence-b4/old-tree-red/red.txt
+      sha256: 3f0834b33ac8edc721eb05b935445c05b0b1b654f1cc9bd223bcbbb02e520749
+  blocking: 格2 无牙，需 QA 加强后才可作 11:30 判据
+- id: P0-36
+  title: 冷开探针加 C3 闸（full_early_ms/folder_early）+ 冻前工具链一致性实测
+  command: wall_beta3_accept.py 加 --require-c3 与 C3 证据判据后用桩自检三条；sha256sum 工具链五件；grep
+    deploy-local:258
+  expect: 无 C3 → MISSING_C3 rc=1；C3 早提交 900ms → PASS rc=0；C3 1500ms/未早提交 → FAIL rc=1；deploy-local
+    内联 RUN_GATE_SHA 与磁盘 run-gate.sh 相等
+  measured:
+    probe_superseded: 本项记录的 5be27f6c/208 行与 C3_FIELDS=(full_early_ms, folder_early)
+      已被 P0-39 取代（旧名作废，一名一值）
+    stub_checks: stub 无 C3 → MISSING_C3 rc=1；stub full_early_ms=900+folder_early=1+dt=0.9s
+      → VERDICT PASS rc=0；stub full_early_ms=1500+folder_early=0 → VERDICT FAIL rc=1
+    c3_product: proxy/app.py=7e49aecc353075a6… 中 grep full_early_ms|folder_early 无命中
+      → 产品侧 C3 未落，冷开目前只能靠 journal 取证
+    toolchain_sync: tools/deploy-local.sh:258 内联 RUN_GATE_SHA=2b4d86f12cecfcbfdb791c5acdf5346432cd95b05f6bc907def2baa05c3dac5b
+      == 磁盘 tools/run-gate.sh 同 sha（实测一致，无需再同步）
+    tool_shas: make_freeze=b7e051c63b58052e；junk-patterns=a92b42d66ca0b96bfc83a77d0bb8f6362c12941654ca70df14cf1784ed523518（7
+      行，四次全等基线）；check_freeze=ff094147a18f71ae；deploy-local=ae62b81a3f83005d
+    tree: tests/*.py=122；VERSION=55c196047d3b0d96（1.4.1-beta.4）；CHANGELOG=7b043fab51d4d7e1（较
+      18:30 的 cad87cf2 已更新，需开发确认冻前定稿）
+  status: pass
+- id: P0-37
+  title: p0 12 例新旧树对照矩阵（逐例 old/new 实测）
+  command: /tmp/matrix.py 在真树与 frozen 孪生（app=2e07eda4 + store=e04ff2e0 + 同 tests）逐例跑
+    TextTestRunner，输出 JSON 事后拼表
+  expect: 5 例 old=FAIL（盯真缺陷）、7 例 old=ok（反向要件/变异守卫，须说明其牙在何处）
+  measured:
+    new_tree: app=7e49aecc353075a6 / store=b797a9266cc8576a / tests=p0 12 例全部 ok
+    old_tree: .qa-farm-frozen-red app=2e07eda4587aed21 / store=e04ff2e052e48d16；12
+      例中 5 例 FAIL
+    matrix:
+    - case: test_budget_exhausted_does_not_wait_second_time
+      new: ok
+      old: FAIL
+      branch: _finish(wait_budget=True) 且 remaining<=EPS(0.005)：现树 0 次调用；frozen max(0.05,…)
+        恒 1 次
+      note: 见 P0-38（red-first 成立，非回归守卫）
+    - case: test_deadline_empty_shell_never_commits
+      new: ok
+      old: FAIL
+      branch: _job 到点 got=None + briefs_lines<=0 → skip_no_lines（日志 skip reason=no_lines）
+    - case: test_final_empty_all_settled_still_completes
+      new: ok
+      old: ok
+      branch: skip_no_lines 的第二条件 (got is None or not _settled_all) 为假 → 走 prepared
+        收口
+      note: 反向要件；牙由 M7 证明（skip 退化到 briefs_lines<=0 即红）
+    - case: test_final_empty_with_unsettled_source_never_commits
+      new: ok
+      old: FAIL
+      branch: _finish 提交前 _all_settled 为假且 phase=complete → 禁止 0 行提交
+    - case: test_zero_lines_at_deadline_keeps_accepted_snapshot
+      new: ok
+      old: FAIL
+      branch: _folder_prepare_generation 墓碑注入门槛 not enabled_ids + 裸名 owner 解析（_looks_like_source_id('m3u8')→True
+        → owner='m3u8'）
+    - case: test_complete_removed_detail_owners_are_settled_empty
+      new: ok
+      old: ok
+      branch: store removed_detail 逐条 owner 状态核对
+      note: 反向要件
+    - case: test_provisional_never_removes_lines_even_when_disabled
+      new: ok
+      old: FAIL
+      branch: 'store merge_source_results: phase==provisional and status==DISABLED
+        and previous_rows → degraded_empty 不删'
+    - case: test_alias_table_available_dead_source_clears_end_to_end
+      new: ok
+      old: ok
+      branch: _folder_source_alias() 反查 legacyName→dead_src 后 complete+settled 删线
+      note: 牙：变异 1555819e 忽略别名表即红
+    - case: test_bare_id_line_of_configured_disabled_source_clears
+      new: ok
+      old: ok
+      branch: known_ids = enabled_ids | _all_ids | sources 覆盖裸 id
+      note: 牙：变异 f0093930 撤 _all_ids 即红
+    - case: test_bare_line_name_never_treated_as_disabled
+      new: ok
+      old: FAIL
+      branch: 裸行名（m3u8/mgtv）解析不出合法 owner → 不注入 disabled
+    - case: test_prefixed_legal_disabled_complete_injects_and_removes
+      new: ok
+      old: ok
+      branch: complete+settled+owner 真不在 enabled_ids → 注入并删
+      note: 牙：变异 111f6c35 关闭注入闸即红
+    - case: test_settled_complete_still_injects_disabled_tombstone
+      new: ok
+      old: ok
+      branch: 同上（入参级）
+      note: 牙：变异 111f6c35 即红
+    old_red_6: budget_exhausted_does_not_wait_second_time / deadline_empty_shell_never_commits
+      / final_empty_with_unsettled_source_never_commits / zero_lines_at_deadline_keeps_accepted_snapshot
+      / provisional_never_removes_lines_even_when_disabled / bare_line_name_never_treated_as_disabled
+    old_ok_6_note: prefixed_legal_disabled_complete / settled_complete_still_injects
+      / complete_removed_detail_owners / final_empty_all_settled / alias_table_available_dead_source
+      / bare_id_line_of_configured_disabled 为反向要件（牙由 M1 111f6c35 注入闸、M2 9a7cd998 退裸名、M3
+      1555819e 忽略别名表、M4 f0093930 撤 _all_ids、M7 skip_no_lines 退化证明）；budget_exhausted
+      已移入 old=FAIL（P0-38）
+  status: pass
+- id: P0-38
+  title: 格 2 夹具重做：确定性时钟 + wait_for 计数 + 分支自证（red-first 成立）
+  command: 农场 .qa-farm-grid2（实体拷贝 app=7e49aecc/store=b797a926）与 frozen 孪生 .qa-farm-grid2-old（app=2e07eda4/store=e04ff2e0，同
+    tests），各跑 discover -s tests -t tests -p 'test_folder_wall_p0_regression_qa.py'；FNM_STATE_DIR=$(mktemp
+    -d)、TMPDIR=/tmp、安装位 venv
+  expect: 现树 wait_for 调用 0 次 → Ran 12/OK；旧树该支恒调 1 次（max(0.05, BIND-elapsed)）→ 本格红
+  measured:
+    fixture: fake clock 每次读前进 BIND+0.1（不按读序写死：产品在 bind 起点之前也读时钟，按索引写死会把 elapsed 算成
+      0 → 实测 calls=1 timeout=1.6 假红）；patch 只作用于 appmod._clock 与 appmod.asyncio（不冻
+      stdlib time）；断言 span >= BIND + calls == 0 + 日志含 wall_budget path=full early=0（前台支
+      log_wall=True 的独立凭据）
+    new_tree: sha app=7e49aecc353075a6 / store=b797a9266cc8576a / tests=65b27e4fa281c23ae3153390015d95344e6b0a4ce975f193a3a13ac3d00dbf4d（582
+      行 / 12 例）；Ran 12 tests in 3.427s → OK（wait_for calls=0）
+    old_tree: sha app=2e07eda4587aed21 / store=e04ff2e052e48d16 / tests 同上；Ran 12
+      tests in 1.887s → FAILED (failures=6)
+    old_red_grid2: 'AssertionError: 1 != 0 : 预算已耗尽仍调了 wait_for：calls=1 timeouts=[0.05]（span=8.500s
+      BIND=1.600s commits=[{''phase'':''provisional'',''reason'':''folder-full'',''lines'':0}]）→
+      红因就是那一次 max(0.05, …) 的多等'
+    old_red_other5: deadline_empty_shell（provisional lines=0 仍提交）/ final_empty_unsettled（complete
+      0 行仍提交）/ zero_lines_at_deadline（m3u8+mgtv 被注入 disabled）/ provisional_never_removes（before=2
+      after=0 removed=['custom_qa::m3u8','custom_qa::mgtv']）/ bare_line_name（裸名注入
+      disabled）
+    farm_hygiene: 两农场 proxy/app.py、proxy/store.py、tests 文件均 nlink=1；FNM_STATE_DIR
+      每轮 mktemp -d
+  status: pass
+- id: P0-39
+  title: 冷开探针按 beta.4 定稿判据重写（头+唯一 journal 行+逐字相等+bind_gen；bind_ms 不判）
+  command: 重写 wall_beta3_accept.py 的 judge_round/judge，跑 stub_wall_beta4.py 11 例桩自检
+  expect: 头 X-Fnmedia-Folder-Early-Ms 存在且<=1400；同轮该 guid 恰一条 path=full early=1 行且带
+    bind_gen=；early_ms 与头整数相等；dt<=1400 且 rows/lines>=3；bind_ms 只记录
+  measured:
+    probe: wall_beta3_accept.py=ae9f7946a3c410786a7f1d76777c7339b9918c596282065daf5b72b675f63d5a
+      / 260 行
+    stub: stub_wall_beta4.py=7efbc32c0c9594dba748a208aee06cc9d3cc9e6561dfd4fe3ecfff66082c3bad；11
+      例全过（头=journal=900 通过；header_journal_mismatch / early_lines_n=2 / no_bind_gen
+      / no_header / header_gt_1400 / dt_gt_1400 / rows_lines_lt_3 各自判红；两轮达标 PASS；三轮两轮达标
+      PASS；一轮不达标 FAIL）
+    stub_fix: 首跑两例 FAIL 是桩自身用旧变量 r（rows_first=1），修桩后 ALL PASS；探针逻辑未改
+    renamed: C3_FIELDS=(X-Fnmedia-Folder-Early-Ms,)；journal 兜底 early_ms= 且必须同行 path=full
+      early=1；旧名 full_early_ms/folder_early 在文件中 grep=0
+  status: pass
+- id: P0-40
+  title: 矩阵补分支自证列 + 变异→行映射表 + M7 反向牙实测
+  command: 逐行填 branch 列；M7 在农场 .qa-farm-grid2 把 skip_no_lines 退化为 briefs_lines<=0
+    后单跑 p0 12 例；恢复后回读 sha
+  expect: 5 红行各写命中分支标记；每条反向行有独立变异或标未证有牙；M7 只红 final_empty_all_settled
+  measured:
+    m7: 'farm app.py=5364e98fd5aa65932de3142727993a4ed7e884617cd900664957b6a94d79fd81
+      → Ran 12 / FAILED (failures=1)，唯一 FAIL: test_final_empty_all_settled_still_completes（AssertionError:
+      [] is not true : 全源 settled 的 final 0 行必须收口：[]）'
+    m7_restore: 恢复 farm app.py=7e49aecc353075a6…（nlink=1）→ Ran 12 / OK
+    m8: farm store.py=ab4ba6ce3dfef95d41cd25cc7f23c90f254610285a792c6651706818a0f2003b（removed_detail
+      的 status 写成 success_rows）→ Ran 12 / FAILED (failures=2)，红 complete_removed_detail_owners_are_settled_empty
+      + prefixed_legal_disabled_complete_injects_and_removes
+    m8_restore: 恢复 store.py=b797a9266cc8576a… → Ran 12 / OK
+    mapping: M1 111f6c35→prefixed_legal_disabled_complete / settled_complete_still_injects；M2
+      9a7cd998→bare_line_name（:227/:248/title_noise 同红）；M3 1555819e→alias_table_available；M4
+      f0093930→bare_id_line_of_configured_disabled；M6 b601980b→budget_exhausted（回归守卫用）；M7
+      5364e98f→final_empty_all_settled；M8 ab4ba6ce→complete_removed_detail_owners
+      / prefixed_legal_disabled_complete
+    reverse_rows_all_covered: 6 条反向行各自有独立变异（M1×2、M3、M4、M7、M8×2），无「未证有牙」行
+    branch_col: P0-37 matrix 12 行已全部补 branch 列
+  status: pass
+- id: P0-41
+  title: 明早时间线与判决规则（10:20 检查点 / 10:45 三件套 / 11:10 冻结线 / 11:30 三选一）
+  command: 按架构/言 20:40 定稿执行，不临场改口径
+  expect: 10:20 报两件落树与否+现读 sha+四类 red-first 红原文+判定；任一缺 → 立即宣布不出包并通知人类；10:45 三件套；11:10
+    未 make_freeze 即不出包；11:30 三选一
+  measured:
+    checkpoint_1020: 报 app.py/store.py/p0 测试/VERSION/CHANGELOG 现读 sha；四类 red-first
+      红原文（格1 zero_lines_at_deadline / store 相位格 provisional_never_removes / 格2 budget_exhausted
+      / 空快照正向格——最后这格 10:45 才写出，必须在写完后立刻拷进 frozen 农场跑红，顺序不可倒）
+    three_way_verdict: ①冻结且 gate 过（可部署）②冻结但 gate 未过（不出包，件留档）③不冻（不出包）；gate lock_busy（上限
+      5 分钟）/rc=2 不得当通过，不得跳 gate 直接部署
+    rollback: 部署 verify 失败或冷开证据不达 → 不出包+回滚；回滚锚现取，不套用 beta.2 的 9e9a4d66
+    timeline: 10:20 检查 → 10:45 三件落树（晚于 10:45 即不出包）→ 10:55 38×3 → 11:00 全量 → 11:10
+      make_freeze+八件 sha+allow 预演①② → gate 打冻结副本（预演③先过）→ 部署 --no-restart+verify →
+      唯一 restart → 三次冷开（判据见 P0-39）
+    reverse_ledger: 10:45 拿不出变异的反向行标「未证有牙」，发布记录单列：行名/预期绿理由/缺什么证据/承接批次 beta.5/负责人；四类
+      red-first（格1、空快照正向、格2 计数、store 相位）不打折，缺证据即不冻不发
+  status: pending
+- id: P0-42
+  title: 空快照墓碑门槛：终版条件九格真值表（五列表头，三棵树同源实测）
+  command: empty_snapshot_truth.py（_folder_prepare_generation + 假 store 预置上一代线 + patch
+    config.enabled_sources/all_sources + 捕获日志）；拟修农场 .qa-farm-truth 的 :2754 闸已改终版 `not
+    enabled_ids and bool(_all_ids)`；FNM_STATE_DIR=mktemp -d
+  expect: 九格每格给 snapshot_lines/sources/enabled_ids/_all_ids/_settled 五列 + 注入与否 + 日志原文；C1a/C3
+    标「设计格·生产不可达」，清理证据只认 C1c
+  measured:
+    condition_frozen: not enabled_ids and bool(_all_ids)（四人签字冻结；`not sources and not
+      enabled_ids` 与单条件 `not enabled_ids` 均作废，不进 10:20）
+    probe: empty_snapshot_truth.py=a17bc3d98497da90… / 120 行（九格，五列表头）
+    trees: frozen=app 2e07eda4587aed21/store e04ff2e052e48d16；现树=app 7e49aecc353075a6/store
+      b797a9266cc8576a；拟修树 .qa-farm-truth=app f6078b838b17b059（仅 :2754 改终版条件）/store
+      b797a9266cc8576a
+    scope_proof: '`_all_ids` 定义 `proxy/app.py:2690-2693`（try→set()），使用 `:2754`；`enabled_ids`
+      `:2685`（无 try）→ 同函数作用域，无问题（B9 关闭）'
+    grid_C1a: '[设计格·生产不可达] sources={srcA} enabled={} all={srcA} 上一代 srcA::m3u8 → 拟修
+      tombstone inject=True；现树 skip；frozen disabled srcA'
+    grid_C1b: sources={} enabled={} all={} → 拟修 **不注入**（skip）；现树 **inject=True（错方向）**；frozen
+      注入。日志缺口：拟修仍打 reason=empty_snapshot，架构要求 reason=no_configured_sources（交开发）
+    grid_C1c: '[生产可达清理] sources={} enabled={} all={srcA} settled=True 上一代 srcA::m3u8
+      → 拟修 **tombstone inject=True 当代清**；现树 inject=True（靠 _settled）；frozen disabled
+      srcA'
+    grid_C2a: sources={} enabled={srcA} all={srcA,srcB}，上一代 srcA::m3u8 → 三树都不注入
+    grid_C2b: 裸名 m3u8/mgtv + sources={} enabled={srcA,srcB} → 拟修/现树不注入；frozen 注入 ['m3u8','mgtv']
+    grid_C2c: '空快照靶子 sources={} enabled={srcB} all={srcA,srcB}，上一代 srcA:: 死源 → 拟修
+      **skip reason=empty_snapshot**；现树 **inject=True（洗线形状）**；frozen disabled srcA'
+    grid_C3: '[设计格·生产不可达] sources={srcA} enabled={} all={srcA} → 拟修 **tombstone inject=True（当代清，与过渡版相反）**；现树
+      skip；frozen disabled srcA'
+    grid_C4: sources={srcA} enabled={srcA} all={srcA} → 三树都不注入
+    grid_C5: 'sources={srcB} enabled={srcB} all={srcA,srcB} status={srcB:success_rows}，上一代
+      srcA:: → 拟修/现树 inject=True；frozen disabled srcA'
+    reachability_sentence: C3 设计格：生产不可达（_aggregate_sources() 于 :4526-4541 用 config.enabled_sources()
+      过滤 → sources ⊆ enabled_ids）；终版下若可达亦安全（当代清线）。探针照跑，预期不出现；出现即不变式被破，必须解释
+    unit_test_scope: 九格中只落两格单测：C2c（空快照正向格，frozen 必红）与 C1c（生产可达清理）；其余为探针级行为证据
+    pending_gap: C1b 的 reason=no_configured_sources 与 C1c 的 removed owner 归属断言待产品/用例落树
+  status: pass
+- id: P0-43
+  title: 空快照门槛两格终版单测候选（C2c 红在现树/frozen、绿在终版；C1c 三树绿）
+  command: candidate=p0_empty_snapshot_gate_cases.py 拷进三农场 tests/，`discover -s tests
+    -t tests -p 'test_p0_empty_snapshot_candidate.py'`，FNM_STATE_DIR=mktemp -d、TMPDIR=/tmp、安装位
+    venv
+  expect: C2c 在现树与 frozen 都红（注入 disabled = 洗线形状）、终版绿；C1c 三树绿（当代清理 guard，不做 red-first）
+  measured:
+    candidate: p0_empty_snapshot_gate_cases.py=49b4322cbb95e12a… / 110 行（两格；C2c 断言
+      disabled=={} + skip 日志，C1c 断言注入 + 真 store removed_detail owner 全属 srcA）
+    final_tree: .qa-farm-truth app=f6078b838b17b059 / store=b797a9266cc8576a → Ran
+      2 tests in 0.001s / OK；日志 `folder tombstone skip reason=empty_snapshot`（C2c）、`folder
+      merge … before=2 after=0 removed=['srcA::m3u8','srcA::mgtv'] removed_detail=[…status=disabled…]`（C1c）
+    current_tree: '.qa-farm-grid2 app=7e49aecc353075a6 / store=b797a9266cc8576a →
+      FAILED (failures=1)：C2c `AssertionError: {''srcA'': {''status'': ''disabled''}}
+      != {} : 空快照不得把上一代死源线判成 disabled（洗线形状）`；C1c ok'
+    frozen_tree: .qa-farm-grid2-old app=2e07eda4587aed21 / store=e04ff2e052e48d16
+      → FAILED (failures=1)：C2c 同形红；C1c ok
+    conclusion: 终版条件同时消掉现树的 C2c 洗线并保住 C1c 当代清理；两格随同源锁落 tests/ 后计入全量
+  status: pass
+- id: P0-44
+  title: 九格证据分层、基线 1212、B10 农场跑法、state 污染处置
+  command: 按四人签字口径固化；仓库 state/ 污染仅做只读取证与隔离（不跑产品）
+  expect: 报告只把 C1b+C2c 记作「生产可分辨的修复证据」；C1a/C3 记机制；C2b 记 P0 主证据(vs frozen)；C1c/C2a/C4/C5
+    记保绿；全量与 38×3 一律农场跑（B10）
+  measured:
+    evidence_tiers: ①生产可分辨修复证据 = C1b（现树 inject=True 错方向 → 终版不注入）+ C2c（现树 inject=True
+      洗线形状 → 终版 skip reason=empty_snapshot）；②机制证据(设计·生产不可达) = C1a + C3；③P0 主证据(vs
+      frozen) = C2b 裸名（frozen 注入 m3u8/mgtv，现树已不注入，证 beta.3 的修在）；④保绿(三树同值) = C1c（生产可达清理回归闸，非
+      red-first，断言类型 lines_removed 端到端，C1c≡B8 同一次测量）、C2a、C4、C5
+    baseline_1212: 开发重测基线 Ran 1212 tests / failures=36 / errors=0（159.290s，安装位 venv、FNM_STATE_DIR=mktemp
+      -d、TMPDIR=/tmp/fnm-gate），旧 1210 作废；C2c/C1c 落树后 Ran 由 make_freeze 现算，禁手写
+    B10_shape: 38×3 与全量在仓库副本农场跑：cp -a 真拷贝、stat -c '%h %i' 核 nlink==1、打印 app.__file__（须落农场根）、FNM_REPO_ROOT=农场根、FNM_STATE_DIR=mktemp
+      -d；三道同源校验：跑前跑后 仓库与农场 的 app.py/store.py/VERSION/CHANGELOG.md/被测 tests 文件两两 sha
+      相等；仓库 state/* 跑前跑后逐条相同（变了=逃逸，读数无效）；在仓库跑的读数不作冻结证据，不开白名单
+    state_pollution: 20:48 全量在仓库 state/ 写了 3 个文件：douban_cache.json=3015c7b9c80d62fd…、history.json=b63d0f137180c9eb…、xiaoya_media.json=c3da040f1f7110da…；已原样隔离到
+      .botharness/state-pollution-20261127/ 并从 state/ 移除（隔离件 sha 与原件一致）；残留 state/
+      现为 ad_rules/android_last_use/bak/charts/config/folders/guard-native-runtime/guard_native_cache/linepredict_fast/no_android/source_health/titles
+    C1b_log_requirement: C1b 必须由开发与 C3 同批把 skip 日志改成 reason=no_configured_sources（同一函数、纯日志）；冻结后改=新批次；不进独立阻断项但进
+      B6 落树清单
+    B4_real_tree_rerun: 落树后（app.py 含 C3 改动）在真树副本农场重取九格五列读数与日志原文，与拟修农场 f6078b838b17
+      的预演表逐格对齐；不一致即落树有问题
+  status: pass
+- id: P0-48
+  title: 三格并入候选（15 例）四树读数 + M8/M9 在 15 例上复跑 + 计数 53/1215
+  command: 把 C2c/C1c/C1b 三格按定稿名并入现役 p0 文件副本（不落树）：候选 .botharness/beta4-candidate/p0_merged_15_cases.py；农场四树
+    + dev 暂存码（/tmp/c3）各跑 `discover -p test_folder_wall_p0_regression_qa.py`
+  expect: 15 例；终版码 OK；仅缺 skip 文案的树只红 C1b；M9 红 C2c+C1b；M8 只红 C1b；frozen 叠加既有 5 红
+  measured:
+    candidate: p0_merged_15_cases.py=96b176046614649a… / 646 行；`grep -cE '^\s+(async
+      )?def test_'`=15；class 重名空；方法重名空（三条防重命令输出均为空/15）
+    names: C2c=test_complete_empty_snapshot_never_injects_disabled、C1c=test_zero_enabled_sources_with_known_ids_allows_cleanup、C1b=test_empty_config_never_injects（C1b
+      同格断注入面+日志面+store 端到端）
+    dev_staging: .qa-farm-c3（app=/tmp/c3 d039f9c2845b824b、store=b797a9266cc8576a，nlink=1）→
+      `Ran 15 tests in 5.093s / OK`
+    tree_final_gate_only: .qa-farm-truth app=f6078b838b17b059（只改门槛、未改文案）→ `Ran 15
+      / FAILED (failures=1)`：只红 C1b（日志 reason）
+    tree_current_M9: .qa-farm-grid2 app=7e49aecc353075a6（= 写回 `or not sources` 的 M9）→
+      `Ran 15 / FAILED (failures=2)`：C2c + C1b → M9 成立形态确认
+    tree_m8: .qa-farm-c1b-mut app=16fb9d6911701cc7（删 `bool(_all_ids)`）→ `Ran 15 /
+      FAILED (failures=1)`：只红 C1b → M8 成立形态确认
+    tree_frozen: .qa-farm-grid2-old app=2e07eda4587aed21 store=e04ff2e052e48d16 →
+      `Ran 15 / FAILED (failures=7)` = 既有 5 红（deadline_empty_shell / final_empty_unsettled
+      / zero_lines_at_deadline / provisional_never_removes / bare_line_name）+ C2c
+      + C1b
+    counts: 墙子集现数 50（alias 7 + convergence 9 + latency 22 + p0 12）→ 并入后 53，明天跑 53×3；全量
+      1212 → 1215/36/0（农场 skipped=0；gate unittest skipped=1，环境差异）；ENV_SKIP 白名单计数另为一量
+    landed: 已落树（PHASE 2 EXECUTE）：tests/test_folder_wall_p0_regression_qa.py=96b176046614649a…
+      / 647 行 / 15 例 / tests/*.py=122；真树 p0 `Ran 15 / FAILED (failures=2)`（C2c + C1b，待
+      dev 落门槛与日志文案）；墙子集 `Ran 53 / FAILED (failures=2)`（41.331s）；全量 `Ran 1215 tests
+      in 155.574s / FAILED (failures=38)`=36 基线 + C2c + C1b
+    pending: dev 落终版门槛 + skip 文案后复跑 53×3 / 全量（目标 1215/36/0，农场带 .git skipped=0）/ M8/M9
+      挂新 tests sha 复跑
+  status: pass
+- id: P0-51
+  title: state 判据三档（农场/gate/作废）+ 我这次真树全量读数标注
+  command: 查三档运行位置；核 `FNM_STATE_DIR` 被谁绕过；标注 1215/36/0 这次的方法合规性
+  expect: 农场零写仓库；gate 允许写三件并复原；真树全量不作冻结证据
+  measured:
+    hardcoded: proxy/douban.py:21-23 `_STATE_PATH`、proxy/history.py:20 `_STATE`、proxy/app.py:14392
+      `_XIAOYA_MEDIA_STATE` 均硬编码仓库 `state/`、无视 `FNM_STATE_DIR`
+    a_farm: 农场全量（B10 主证据）：仓库侧 `state/*`、`.git/index|HEAD|refs`、五件产品文件跑前跑后 sha 全等；农场自身
+      state 变化允许
+    b_gate: gate 在工作树跑：允许写，但 delta ⊆ {douban_cache.json, history.json, xiaoya_media.json}；跑前快照复原后
+      `state/` 目录 sha 相等并留档；`deploy-local.sh` rsync `--exclude='state/'` 已核
+    c_void: '`仓库 state 前后不变` 只作农场跑判据，不作 gate 判据'
+    my_run: 本批 `Ran 1215 / failures=36` 是在真树跑的 → 数值有效、方法不合规（不作冻结证据）；三次污染分别隔离到 state-pollution-20261127
+      / b / c 并复原到 baa4bc7d324a0484
+    beta5: 三个写者统一 state 根进 beta.5；发布记录写"已知限制"
+  status: pass
+- id: P0-52
+  title: '`path=fast` 行出现 `early=1` 的定性（dev 探针行 vs 产品字段串）'
+  command: 在生产 journal 里查 `path=fast.*early=1`；核本人探针是否合成行
+  expect: 生产日志零命中；若产品能产出即阻断项
+  measured:
+    journal: '`journalctl -u fnmedia-ext --since -24h | grep -c ''path=fast.*early=1''`
+      = **0**（现役安装位是 beta.2 回滚态）'
+    my_probe: '`.botharness/fnm-gate/wall_beta3_accept.py` 只读 journal 增量行，不合成任何行（`_new_journal`
+      只过滤真实行）'
+    dev_line: dev 21:17 贴的 `wall_budget fast=1200 slow=1600 … early=1` 来自其探针树 `/tmp/c3`，**必须由
+      dev 标注"合成探针行、不进冷开证据"**；若产品能打出该行即字段串缺陷（阻断）
+  status: partial
+- id: P0-53
+  title: 真树计数与基线预期更正（终版码已落树）
+  command: 逐文件数用例；读现树 app sha
+  expect: wall 53 / test_folder* 113 / 14 文件；基线 1215/36/0
+  measured:
+    counts: '`test_folder*.py` 14 文件 **113** 例；`test_folder_wall*.py` **53** 例（alias
+      7 + convergence 9 + latency 22 + p0 15）；`tests/*.py` 122 文件'
+    tree: proxy/app.py=32e94c1b3782f8fb…（21:20:04 落终版：门槛/文案/响应头齐）→ 基线预期从 `1215/38`
+      更正为 **`1215/36/0`**（p0 `Ran 15 / OK` 已实测）
+    supersede: 先前"现树 38 是测试已落产品未落"的预期已被 dev 落树取代；若明天全量回到 38 说明门槛没生效 → 不出包
+  status: pass
+- id: P0-50
+  title: 终版树落定：15 例 OK、53 OK、1215/36/0、C1c 夹具改 settled=False、M7/M8/M9/M11 四变异各就位、frozen
+    12→6/15→8
+  command: dev 21:20:04 落终版 app（gate/文案/响应头齐），我改 C1c 夹具 source_status={} 并把 budget
+    格换成 spy 版（calls==0 + 分支自证），随后在真树与六个农场各跑一次
+  expect: 15 OK；53 OK；1215/36/0；M7 只红 C1c；M8 只红 C1b；M9 红 C2c+C1b；M11 只红 C2c；frozen
+    12 例 6 红、15 例 8 红
+  measured:
+    tree: proxy/app.py=32e94c1b3782f8fb… / 21884 行（gate `:2761`、`_skip_reason` `:2801`、`X-Fnmedia-Folder-Early-Ms`
+      `:7038`）；proxy/store.py=b797a9266cc8576a…；VERSION=55c196047d3b0d96（1.4.1-beta.4）
+    p0_file: tests/test_folder_wall_p0_regression_qa.py=b9801d0d0f60023d… / 687 行
+      / 15 例 / tests/*.py=122
+    c1c_fixture: 已改：sources={} enabled=[] all_ids=['srcA'] source_status={}（_settled=False）phase=complete
+      → 门只能由新子句开；旧 settled 版读数按“证据作废”处理
+    budget_case: 已换成 spy 版：fake clock 每次读前进 BIND+0.1（不是按读序写死）+ asyncio.wait_for 计数
+      + `wall_budget path=full early=0` 分支自证；旧 elapsed<=BIND+0.3 版在 frozen 也绿，已废
+    tree_runs: p0 文件 `Ran 15 / OK`（3.429s）；墙子集 `Ran 53 / OK`（39.691s）；全量 `Ran 1215
+      / FAILED (failures=36)`（174.547s，errors=0）
+    mutations: 农场均以 app=32e94c1b 为基、tests=b9801d0d 同一份：M7（删新子句）app=02c33770994ce756
+      → `Ran 15 / failures=1` 只红 C1c；M8（撤 bool(_all_ids)）app=6ff0353c07528728 → failures=1
+      只红 C1b；M9（写回 or not sources）app=d2a43d92d5e5c582 → failures=2（C2c+C1b）；M11（末尾追加
+      `or (not sources and bool(enabled_ids))`，diff 只此一处）app=b998e35108a4314a → failures=1
+      只红 C2c
+    frozen: frozen app=2e07eda4…/store=e04ff2e0…：12 例（去掉三格）`Ran 12 / failures=6`（budget
+      spy + deadline_empty_shell + final_empty_unsettled + zero_lines_at_deadline
+      + provisional_never_removes + bare_line_name）；15 例 `Ran 15 / failures=8`（=6+C2c+C1b）→
+      与 P0-37/38 的 6 红口径一致，“7 vs 8”缺口由旧弱 budget 格解释
+    state: 全量后 state=94cca81ddcbb112c（DIRTY）：douban_cache=aa81afad…、history=b63d0f13…、xiaoya_media=c3da040f…
+      → 隔离到 .botharness/state-pollution-20261127c/（含 SHA256SUMS）并复原 state=baa4bc7d324a0484
+    pending: 落树来源四项（门槛行/分流行/响应头/现取 sha）已齐；01:47 预演前试跑 allow 复算 `PASS 变更 37 行 / 触及
+      3 个授权方法 / 其余方法块等值` RC=0（对 frozen-74c1a615 superseded 件 + 现盘 tests/test_search_open_chain_qa.py）；下一步
+      10:20 B1–B10 复述 + 11:10 make_freeze 前八件 sha 与 allow 预演①②③
+  status: pass
+- id: P0-49
+  title: 全量跑测再次写仓库 state/（第二轮）：三文件隔离 + 复原 + 写者定位
+  command: 落树后跑 p0 文件、墙子集、全量各一次，前后各取 `find state -type f | sort | xargs sha256sum
+    | sha256sum`
+  expect: 跑前跑后 state 聚合 sha 不变；若变则隔离并复原
+  measured:
+    before: state=baa4bc7d324a0484（12 项，含 20:48 事故后复原后的干净基线）
+    p0_run: p0 文件跑后 state=baa4bc7d324a0484（CLEAN）
+    full_run_dirty: 全量跑后 state=43cba8e3531cb22e（DIRTY）：state/douban_cache.json=9a4bffe8082a057d…、state/history.json=b63d0f137180c9eb…、state/xiaoya_media.json=c3da040f1f7110da…（后两者与
+      20:48 那轮内容逐字相同）
+    isolation: 新目录 .botharness/state-pollution-20261127b/（规矩：新隔离件开新目录，不复用旧目录），`SHA256SUMS`
+      三行；隔离件 sha 与原件逐一相同
+    restored: 三文件从 state/ 移除后 state=baa4bc7d324a0484（与跑前逐字节一致）
+    attribution: test_xiaoya_manual_line.py 单跑 → state/xiaoya_media.json 被写（DIRTY），其余
+      8 个候选模块单跑全 CLEAN（test_history_snapshot / test_xiaoya_media / test_portability_qa
+      / test_t4_coexistence / test_xiaoya_real_ip / test_xiaoya_connect_backpressure_qa
+      / test_security_xiaoya_p0 / test_xiaoya_native）；douban_cache.json 与 history.json
+      的写者今晚未定位，记账入 beta.5（与 20:48 同源）
+    implication: 全量跑测会污染仓库 state/ → B10 农场必须整仓副本内跑并在副本内计 state；真树上跑全量一律跑后核聚合 sha 并隔离复原；state
+      隔离属 beta.5 fail-closed 项（未受管 state 写入）
+  status: pass
+- id: P0-47
+  title: 冻结清单口径纠正（27=25+2、ADDED=2、files_count=110）+ gate 缺口措辞纠正 + M8/M9 判别
+  command: AST 解析 tools/make_freeze.py 的 FROZEN_FILES 字面表并与 frozen-74c1a615/MANIFEST.json
+    逐项对照；读 tools/run-gate.sh:520-560 确认 gate 的测试执行面与签名面；农场 M8/M9 两变异对三格
+  expect: pre-extend=27(25 tests+2 tools)、extend=81(80 proxy+VERSION)、总 108=frozen
+    files_count；p0/title_noise/make_freeze/CHANGELOG 均不在 files[]；gate 全盘 discover
+    会执行 p0（只是无签名）
+  measured:
+    frozen_files: pre-extend 27 = tests 25 + tools 2（tools/check_freeze.py、tools/deploy-local.sh）；extend
+      81 = 80 proxy + VERSION；total 108 == frozen-74c1a615/MANIFEST.json files_count=108
+    missing_in_manifest: MANIFEST 命中：p0=0、title_noise_2a=0、relay_and_folder_contract=1、store_atomic_generations=0、tools/make_freeze.py=0、tools/check_freeze.py=1、tools/deploy-local.sh=1、CHANGELOG.md=**0**、VERSION=1
+    expectation_fix: 本批 FROZEN_FILES 预扩展段 29、ADDED 恰 2（p0 + title_noise_2a）、REMOVED
+      空、files_count=110；先前 P0-44/P0-45 的 ‘27 / ADDED=1 / files_count=109’ 与‘CHANGELOG
+      在 files[]’两处作废
+    gate_gap_wording: 纠正：`tools/run-gate.sh:551` 跑 `discover -s tests -t tests`（全盘，p0
+      用例**被执行**，Ran 1212 含其 12 例）；`:547 GATE_TESTS_FROZEN` 只校验冻结 tests/ 的逐字签名，且注释明写‘新增文件允许，由下一次冻结纳入签名’→
+      真缺口是 **p0 自加入起未纳入冻结签名（无字节级锚、可被静默改动）**，不是‘gate 从未执行 P0 回归’
+    make_freeze_unmanaged: tools/make_freeze.py 不在 files[]（0 命中）→ aggregate/MANIFEST
+      由未受管脚本产出；本批必须改它（加两件进 FROZEN_FILES），改动不进 MANIFEST，靠 `tools/deploy-local.sh:66`
+      的外部锚 + 三处 sha 公告
+    m8: 'M8 = 删 `bool(_all_ids)`（保留 not enabled_ids）→ farm app=16fb9d6911701cc7 →
+      `Ran 3 / FAILED (failures=1)`：**只 C1b 红**（`AssertionError: {''srcA'': {''status'':
+      ''disabled''}} != {}`），C2c/C1c 绿'
+    m8_why: 与签字真值表一致：C2c = sources=∅ / enabled={srcB} / _all_ids={srcA,srcB}，enabled
+      非空 → `not enabled_ids` 为假 → C2c 不注入属正确；言/架构‘只红 C1b 即夹具问题’的前提是 C2c enabled=∅，与自家九格表不符
+    m9: M9 = 写回 `or not sources` → farm app=7e49aecc353075a6（与现树逐字节同）→ `Ran 3 / FAILED
+      (failures=2)`：C1b+C2c 同红（两者 sources 皆空）→ 只能证整类门槛、不能判别 C1b 独有方向
+    pair: 两条并用即闭环：M9 证整类门槛被撤（两格红）、M8 证 `_all_ids=∅` 方向只有 C1b 守（一格红）
+    pending: M7/M8/M9 待并入后 15 例文件重跑（现挂 3 例候选 sha）；C1b 转绿依赖产品把 `_all_ids` 空时的 skip
+      reason 改为 no_configured_sources
+  status: pass
+- id: P0-46
+  title: C1b 补强为六断言 + C1b 专属变异（M9/M10）与'撤门槛'判别力纠正
+  command: 候选 p0_empty_snapshot_gate_cases.py 补 journal 无注入行 + 真 store 端到端（kept/removed/after==before）；农场
+    .qa-farm-c1b-mut（cp -a .qa-farm-truth，nlink=1）分别把门槛改 M9=`or not sources` 与 M10=撤
+    `bool(_all_ids)`，跑三格
+  expect: 终版 tree 只 C1b 红（日志 reason 未改）；现树/冻结 tree C1b+C2c 红；M10 只 C1b 红（判别成立）；M9
+    使 C1b 与 C2c 同红（不能作判别）
+  measured:
+    candidate_v3: p0_empty_snapshot_gate_cases.py=e756f9c8767b7786… / 162 行；C1b 断六项：无
+      disabled 注入 / 无 `folder tombstone source=` 行 / skip 行 reason=no_configured_sources
+      / 真 store kept==prev / removed==[] / after 行数==before
+    tree_final: '.qa-farm-truth app=f6078b838b17b059 store=b797a9266cc8576a → `Ran
+      3 / FAILED (failures=1)`，唯一红 C1b：`AssertionError: [] is not true : 配置全空的 skip
+      日志必须是 reason=no_configured_sources（现为 [''folder tombstone skip reason=empty_snapshot
+      guid=uid-c1b rows=1'']）`'
+    tree_current: .qa-farm-grid2 app=7e49aecc353075a6 → `Ran 3 / FAILED (failures=2)`（C1b
+      + C2c 注入）
+    tree_frozen: .qa-farm-grid2-old app=2e07eda4587aed21 store=e04ff2e052e48d16 →
+      `Ran 3 / FAILED (failures=2)`（C1b + C2c）
+    m9: 门槛写回 `or not sources` → .qa-farm-c1b-mut app=7e49aecc353075a6（与现树逐字节同）→ `Ran
+      3 / FAILED (failures=2)`：C1b + C2c 同红 → 该变异**不能判别** C1b 是否多余（C2c 的 sources 也为空）
+    m10: 撤 `bool(_all_ids)`（保留 `not enabled_ids`）→ app=16fb9d6911701cc7 → `Ran 3 /
+      FAILED (failures=1)`：**只 C1b 红**，C2c/C1c 绿 → 这才是 C1b 的专属变异
+    rule_fix: 架构原规则'撤门槛后 C2c 也红 ⇒ C1b 多余撤格'前提不成立：`or not sources` 对 C1b/C2c 同开闸。B2
+      表应记两条：M9（证明整类门槛被撤）= C1b+C2c 红；M10（证明 C1b 独有方向）= 仅 C1b 红
+    blocking_item: C1b 要转绿必须产品把 skip reason 在 `_all_ids` 空时改为 no_configured_sources（开发待落，冻前）；未落则
+      p0 三格并入后无法 `Ran 15 / OK`
+  status: pass
+- id: P0-45
+  title: B10 形状 A 试跑（农场全量 + 双树 sha + state 校验）与 C1b 日志格 red-first
+  command: rsync -a --exclude=state 复制仓库到 .qa-b10-dry 后补 .git；`FNM_REPO_ROOT=农场 FNM_STATE_DIR=$(mktemp
+    -d) TMPDIR=/tmp <安装位venv> -m unittest discover -s tests -t tests`；跑前/跑后取仓库五件+state
+    全文件 sha；C1b 格用 p0_empty_snapshot_gate_cases.py 跑农场
+  expect: 农场内全量 = 1212/36/0(skipped=0)；仓库 state 与五件 sha 跑前跑后全等；农场与仓库逐件 sha 相等；C1b
+    日志格在现树与终版都红（等开发改 reason）
+  measured:
+    farm_shape: .qa-b10-dry = rsync -a --exclude=state 仓库副本（1.2G 级），**必须再补 .git**（否则
+      test_release_artifact_hygiene.test_gitignore_covers_on_disk_registry_trees 走
+      skipTest → skipped=1，读数不纯）
+    nlink: proxy/app.py nlink=1、proxy/store.py nlink=1、.git nlink=1
+    app_file: APP_FILE /vol1/1000/Ai工作区/.qa-b10-dry/proxy/app.py（落农场根，自证非仓库）
+    farm_full_runs: 无 .git → `Ran 1212 tests in 161.218s / FAILED (failures=36, skipped=1)`；补
+      .git → `Ran 1212 tests in 157.196s / FAILED (failures=36)`（skipped=0），36 = preflight
+      22 + portability 14
+    repo_untouched: 跑前/跑后 sha256sum（proxy/app.py、proxy/store.py、VERSION、CHANGELOG.md、tests/test_folder_wall_p0_regression_qa.py
+      + state/ 全部文件）逐条相同（REPO_SHA_UNCHANGED）
+    dual_tree: 农场 vs 仓库：app.py/store.py/VERSION/CHANGELOG.md/p0 测试 五件 sha 全部 EQ
+    c1b_log_case: 候选加第三格 test_config_fully_empty_logs_no_configured_sources：终版农场 f6078b83
+      `Ran 3 / FAILED (failures=1)`（只有日志 reason 红：现为 `reason=empty_snapshot`）；现树 7e49aecc
+      `Ran 3 / FAILED (failures=2)`（日志 + C2c 注入）
+    candidate_v2: p0_empty_snapshot_gate_cases.py=f1c88a40ee48b9be… / 139 行（C2c 标
+      tombstone_gate+red-first、C1c 标 lines_removed 端到端+非 red-first、C1b 标 log_reason）
+  status: pass
+- id: P0-54
+  title: 格2 双断言（调用数主 + 墙钟辅）与 B2 四项证据收口
+  command: '树内 `tests/test_folder_wall_p0_regression_qa.py` 的 budget 格加 `t0=time.monotonic()`
+    包裹 `_drive` + `assertLessEqual(elapsed, BIND+0.3)`；C1b docstring 补 `断言类型: log_reason`；B2：`grep
+    -cE ''^\s+(async )?def test_''`、`^class` 列表、`grep -oE ''^\s+(async )?def (test_\w+)''`
+    查重、`grep -n 断言类型:`、M11 用 `/tmp/m11-base.py` + `/tmp/m11-mut.py` 出 `diff -u`'
+  expect: 树 15/OK；frozen 15 = 8 红；beta.3 上 budget 红在 calls（timeouts 值不判等）；新树 calls=0
+    且 elapsed<=1.9；beta.2 无 `_clock`（结构不同，方向证据用 DP 探针 6.004s）
+  measured:
+    p0_sha: tests/test_folder_wall_p0_regression_qa.py=5612c671511894d6ad819296269dac7c835db57c95d64a856db59262c37bcb4e
+      / 695 行 / 15 例（`grep -cE '^\s+(async )?def test_'`=15）
+    tree: FNM_STATE_DIR=$(mktemp -d) TMPDIR=/tmp/fnm-gate 安装位 venv → `Ran 15 tests
+      in 3.428s / OK`
+    frozen15: .qa-farm-grid2-old（app=2e07eda4…/store=e04ff2e0…，拷入同 sha 测试件）→ `Ran
+      15 tests in 1.894s / FAILED (failures=8)`：complete_empty_snapshot / empty_config
+      / budget / deadline_empty_shell / final_empty_unsettled / zero_lines_at_deadline
+      / provisional_never_removes / bare_line_name
+    frozen_budget_text: '`AssertionError: 1 != 0 : 预算已耗尽仍调了 wait_for：calls=1 timeouts=[0.05]（reads=[0.0,
+      1.70, 3.40, 5.10, 6.80, 8.50] commits=[{''phase'': ''provisional'', ''reason'':
+      ''folder-full'', ''lines'': 0}]）`'
+    beta2_direction: '.qa-farm-b2wall（app=73327673…/store=badf426c…）→ 单跑 budget 格
+      `AttributeError: <module ''app''> does not have the attribute ''_clock''` →
+      该格在 beta.2 结构上不可运行；beta.2 方向证据用 DP 探针 `elapsed=6.004 calls=[12]`（墙钟红），本格不覆盖
+      beta.2'
+    m11_diff: '`@@ -2758,7 +2758,7 @@` 唯一一行：`-    if snapshot_lines > 0 or _settled
+      or (not enabled_ids and bool(_all_ids)):` / `+    if snapshot_lines > 0 or _settled
+      or (not enabled_ids and bool(_all_ids)) or (not sources and bool(enabled_ids)):`'
+    labels: 'C2c `:626 断言类型: tombstone_gate（red-first）`、C1c `:638 断言类型: lines_removed（端到端）；非
+      red-first`、C1b `:663 断言类型: log_reason（red-first）`；断言行 C2c :631/:633、C1c :644/:657/:659、C1b
+      :667/:670/:672/:687/:689/:691'
+    dedup: def test_ 计数=15；class 四个（P0ZeroLineTests / TombstoneInjectionTests / StoreMergePhaseTests
+      / EmptySnapshotGateTests）；`awk '{print $NF}' | sort | uniq -d` 空（无重名方法）
+  status: pass
+- id: P0-55
+  title: B10 主证据：农场全量 1215/36/0 且仓库零写入
+  command: rsync -a --exclude=state --exclude=dist --exclude=memory 到 .qa-farm-final（带
+    .git）；stat 核 nlink；五件 sha 与仓库逐件比；FNM_STATE_DIR=$(mktemp -d) TMPDIR=/tmp/fnm-gate
+    FNM_REPO_ROOT=农场 安装位 venv `discover -s tests -t tests`；跑前/跑后仓库五件 `sha256sum -c`
+    与 state 全文件 sha diff
+  expect: 农场 Ran 1215 / failures=36 / errors=0 / skipped=0；仓库五件与 state 全文件逐条不变；农场与仓库五件
+    sha 相等
+  measured:
+    farm: .qa-farm-final 由仓库 rsync -a（排除 state/dist/memory）；建场后 app=32e94c1b…、store=b797a926…、p0=5612c671…、VERSION=55c19604…、CHANGELOG=95c97b79…，与仓库逐件
+      EQ
+    nlink: proxy/app.py / proxy/store.py / .git / p0 测试件 `stat -c %h` 全为 1
+    baseline: farm 建场时无 state/ 目录（硬编码写者将在农场内自建）；仓库 state/ 为 18 文件基线（同一条 shell 现取 wc
+      -l=18 / diff 空）（三件污染不存在、folders.json=44136fa3…0 键）
+    run: '`Ran 1215 tests in 190.389s / FAILED (failures=36)`；`^(FAIL|ERROR):` 行数
+      = 36；无 errors、无 unittest skip（带 .git）'
+    repo_untouched: 跑后 `sha256sum -c /tmp/repo-files-before.txt` 五件全 OK；`diff /tmp/repo-state-before.txt
+      /tmp/repo-state-after.txt` 为空（REPO_STATE_UNCHANGED）
+    farm_state_after: 农场 state/ 跑后 12 项（ad_rules/android_last_use/bak/charts/config/folders/guard-native-runtime/guard_native_cache/linepredict_fast/no_android/source_health/titles）；无
+      douban_cache/history/xiaoya_media（本次未触发这三个写者）
+    farm_post_sha: 跑后农场 proxy/app.py、proxy/store.py、p0、VERSION 与跑前同值（跑测未改树）
+    note_counts: 1215 = 1200 基线 + 墙批新增（22−13）+ p0 12 + p0 三格 3；p0 本身 loader countTestCases=15；test_folder*
+      由 loader 结案 124（113 为 grep 文本数、作废）
+  status: pass
+delivery:
+  package_live: dist/fnmedia-ext-1.4.1-beta.2.fpk (26,402,507 B / 95150226…)
+  package_next: null
+  void_package: 26,430,592 B / 8598150b…（含 .plan-mode/.pytest_cache/.gate-logs/memory
+    残留，永不作凭证）
+freeze_declaration:
+  path: .botharness/freeze-declaration.txt
+  sha256: 8ccd9ef94e397e909ba2e9505512b08c6cc7520e6abfbddcba44368f5ca2b964
+  added: 2
+  changed: 5
+  conditional: 1
+  removed: 0
+  changed_paths:
+  - VERSION
+  - proxy/app.py
+  - proxy/store.py
+  - tests/test_relay_and_folder_contract_qa.py
+  - tests/test_folder_owner_and_relay_2a.py
+  expected_frozen_files: 110
+  expected_failures: 36
+  predicted_aggregate: 9788969c63beca16b88ddf84fb09ec62f7b1ec66b7f5eaaee844a539765e02b5
+p0_56_503:
+  title: 小城良方 播放 503（relay seek-wait 自身映射，非上游 503）
+  window: 2026-11-27 21:51:03–21:51:59
+  media_guid: 4350b1ec73c3cc9ade077e85e314083a
+  line: custom_29c6eb14f5::jlm3u8 index=16 start=1641
+  stage: relay seek wait（proxy/app.py:11619-11627 _RELAY_SEEK_WAIT=1.2）
+  elapsed_ms: 1206/1212/1211/1207/1211（≈1.2s 窗口）
+  symptom: Range begin size=0 media_end=1641 → 1206ms 后 503 Retry-After=2；同源重试下一次可
+    206（21:51:10 size=1049656），再下一个 range 又 503（21:51:12）
+  verdict: 代理自己吐的 503：_RELAY_SEEK_WAIT=1.2 到期而 resume 任务首字节未出（produced=0）。不是上游 503、不是
+    resolve/T4 失败。非“必现片尾”缺陷——媒体端虽 size=0/cues=0，但见 media_end_semantics。
+  media_end_semantics: 'proxy/app.py:11190 `"media_end": float(resume)` 建任务即初始化为 resume，且
+    "start": resume（:11186），故任何续播任务天生 start==media_end。据 start>=media_end 把 resume
+    改 0 会让每次续播从头转码 → 该修法已否（DP 提出、我按代码复核成立）。'
+  first_byte_evidence: play/info 21:51:03.235 已预热：play_info → _relay_spawn_background（proxy/app.py:8868-8872），同毫秒打
+    `iOS resume relay start=1641s`（:11214）、_RELAY_JOBS[key]=j（:11197）；首个 relay 字节请求
+    21:51:04.678（+1.44s）仍 produced=0 → 1.2s 窗口先到点。结论：预热已存在，缺的是 produced==0 的分级首字节窗口。
+  metric_observability: _RELAY_SEEK_METRICS 是进程内 dict（:9471），只有 :18708 的 /v/api/ext/status
+    暴露，journal 无行；journal grep relay_seek_wait_503 = 0 不能作“未发生”证据，且 17:29:28 重启后计数归零。beta.5
+    需在 503 分支打日志（计数+produced+start）。
+  same_source_check: 21:40–22:05 journal 中 custom_29c6eb14f5 的 relay 行 10 条全部 media=4350b1ec…，窗口内仅此一片
+    → 单片；wall_src 同源 ms=721 status=ok → 源健康，与拖住 complete 的 12 个 guard-native（ms=10044
+    error）无关。两条独立故障。
+  window_503_scope: 21:45–21:56 全窗口 -> 503 仅 4 条，全部 line=custom_29c6eb14f5::jlm3u8；其他卡/源
+    0 条（QA 现取）
+  status: corrected
+  start_media_end_branch:
+    verdict: 永久关闭，任何人不得实现
+    why: 'proxy/app.py:11188 `"start": resume` 与 :11192 `"media_end": float(resume)`
+      建任务即等值；:10525 / :10619 之后才把 media_end 更新为 cues 推算的实际末端（`max(existing, relative_end
+      + timeline_start)`）。按 start>=media_end 改 resume=0 会让每次续播从头转码。'
+    read_sites:
+    - proxy/app.py:7957
+    - proxy/app.py:7959
+    - proxy/app.py:7963
+    - proxy/app.py:7982
+    - proxy/app.py:11506
+    - proxy/app.py:11508
+    - proxy/app.py:11685
+    - proxy/app.py:11686
+    write_sites:
+    - proxy/app.py:10525
+    - proxy/app.py:10619
+    - proxy/app.py:11192
+  s_semantics:
+    s: 客户端 Range 请求的起始字节：`s = int(m.group(1))`（proxy/app.py:11574）；`probe = (s ==
+      0 and (e is None or e <= 1))`（:11583）
+    resume_first_request: start=1641 的首个请求是 `bytes=0-134217727` → s=0、非 probe
+    implication: '`produced <= s` 在 s=0 时等价于 `produced == 0`，即“尚未产出任何字节”，不是“未产出到 1641
+      秒”'
+  runtime_derived:
+    job_start: 21:51:03.235（play/info 200 同毫秒，iOS resume relay start=1641s）
+    first_request: 21:51:04.678（+1.44s），Range begin size=0 cues=0 media_end=1641.000
+      → 503 elapsed=1212ms（produced=0）
+    first_success: 21:51:10.501 → 206 elapsed=1206ms size=1049656（produced 已越过 0，约
+      ≤7.2s 产出 1MB）
+    next_range: 21:51:12.536 → 503 elapsed=1206ms（新 range 追赶播放位点）
+    status_read: 本机 curl --unix-socket /run/fnmedia-ext/listen.sock /v/api/ext/status
+      返回 HTTP 000（权限），瞬时计数未取到；计数是进程内 dict（:9471），17:29:28 重启后归零
+  beta5_relay_actions:
+    log_line: relay seek wait 503 guid=%s mode=resume|fresh start=%s produced=%s wait=%.2f
+      path=%s
+    tiering: produced==0 的新建任务首字节窗口 6–8s；produced>0 稳态保持 1.2s
+    retry: relay 5xx 自动重试 1 次（客户端不认 Retry-After）
+    acceptance: 续播首次请求不 503；relay_seek_wait_503 归零；续播到片尾一次 206
+    probe_tiering: 续播任务 -probesize/-analyzeduration 2M→500k~1M（app.py:11138 现为所有任务统一
+      2M）；首播保持 2M；失败即回落 2M 重试；验收对比续播首请求 elapsed_ms（基线 1206ms）
+  race_facts:
+    tree: proxy/app.py=32e94c1b… / 21884 行
+    auto_mode: proxy/app.py:17201 `auto_mode = _fastest_on() and ((not explicit_line)
+      or _auto_start)`（DP 引 :16834 不成立）
+    auto1_gates:
+    - 'proxy/app.py:11891-11892 `if not target.get("_fixed_line") and not target.get("_xiaoya_manual"):
+      params["auto"] = "1"`'
+    - proxy/app.py:12097 同守卫（注释 :12093「固定线路卡等价于用户手动选线」）
+    - proxy/app.py:9403 params["auto"] = "1"（第三处构造）
+    - 'proxy/app.py:12314 / :12326 查询串 `"auto": "1"`（HLS 重定向）'
+    relay_range: proxy/app.py:11726-11734 是 416「续播位置没有媒体数据」+ 503「relay 文件暂不可用」，与选线无关（架构判断成立）
+    conclusion: 固定线卡（_fixed_line/_xiaoya_manual）不带 auto=1 → 墙上点线不被竞速换线；URL 无 line
+      的网页入口仍会竞速（:17201）→ 关 line_fastest 仍成立
+    my_earlier_error: '先前用 `"auto": "1"` 单模式 grep，漏掉 `params["auto"] = "1"` 三种写法，误报「门不存在」，已撤回'
+    anchors_32e94c1b:
+      _fixed_line_gates:
+      - proxy/app.py:11891-11892
+      - proxy/app.py:12096-12097
+      - proxy/app.py:9403-9406（均在 not _fixed_line and not _xiaoya_manual 守卫内）
+      preset_redirect_auto1_unguarded:
+      - proxy/app.py:12314
+      - proxy/app.py:12326
+      auto_mode: proxy/app.py:17201
+      race_entry: proxy/app.py:16218（_ensure_playable 内 auto 分支）
+      defs:
+        _autofail_on: proxy/app.py:15253
+        _fastest_on: proxy/app.py:15817
+        _race_fastest: proxy/app.py:15903
+        _ensure_playable: proxy/app.py:16208
+        schedule_prewarm_title: proxy/app.py:15999
+        _prewarm_title_task: proxy/app.py:16107
+      defaults:
+        line_fastest: :15819 True
+        line_fastest_max: :15847 8
+        line_fastest_timeout: :15915 4.0
+        line_fastest_prefer: :15916 0.25
+      w0_deliverable_anchor_fix: 言/W0 清单里 15632→15999（schedule_prewarm_title）、15851→16218（_ensure_playable
+        auto 分支）、15903 正确、15601→15968（champion=True in _race_fastest）、15740→16107（_prewarm_title_task）
+  prewarm_facts:
+    schedule_prewarm_title: proxy/app.py:15999-16001 空实现（docstring「v0.2.42 按需模式：不为海报/搜索列表后台预热线路」+
+      `return None`）
+    call_sites:
+    - proxy/app.py:2473
+    - proxy/app.py:3683
+    - proxy/app.py:16020
+    - proxy/app.py:16039
+    prewarm_task: proxy/app.py:16107 `_prewarm_title_task` 只有定义、零调用点（死代码）
+    champion_true:
+    - proxy/app.py:15968（`_race_fastest` 内，点击竞速胜者）
+    - proxy/app.py:16181（死代码 `_prewarm_title_task` 内）
+    implication: 关 line_fastest 会拆掉唯一实际生效的冠军清单构建者（:15968）→ W0 必须补纯预热路径：只探不移、不选线、不改播放线路
+  file_identity_rule: 引用行号前必须先报 `sha256sum proxy/app.py`；今晚行号三方冲突根因 = 一方在读安装位 beta.2（73327673），其余读源码树
+    32e94c1b
+  w0_measurement:
+    spec_version: dp+yan 22:06 定稿（A 基线 / B 对照 / C 配额）
+    A_baseline:
+      tree: 32e94c1b…/21884 行
+      where: 农场副本（`cp -a` 整树 + `FNM_STATE_DIR=$(mktemp -d)`），仓库 state 零写入
+      card: 在册且从未播过的卡（天然冷建，不清任何记录）
+      metrics:
+      - champion 冷建耗时（首次 _get_playlist_cached）
+      - 首播 elapsed_ms（play/info → 首个 206/302）
+      - 同卡同线第二次播放 elapsed_ms
+      samples: 每项 3 次，报中位数 + 三次原始值；同卡同线同时段、无并发跑测
+      cold_card_fallback: 先枚举在册无播放记录的卡；无则在农场副本删该卡键，台账写「农场内清理」，并给未清理对照卡一次读数
+      preconditions:
+      - 首播必须 start=0 从头播（不混 relay 首字节变量）
+      - 三项同段连续跑完，台账记时段 + NAS 负载 + 有无他人跑测
+    B_compare:
+      rule: median_after ≤ median_before × 1.10，或三项 |Δ| 全 < 50ms 且中位数未变慢
+      fail: 回退 W0，只记录结论，不进 beta.5
+      result_enum:
+      - 未退化
+      - 退化
+      - 不可比
+      - 未测
+      required_fields:
+      - 测量机与工作目录绝对路径
+      - app.py sha256+行数
+      - 测量时段
+      - 判定结果
+    C_quota:
+      status: 定案 v4 唯一版本（言 22:10 归一，与 dev 97a6ff30 逐字一致）
+      single_truth: '`_prewarm_sem()` 容量 12→4；`_PREWARM_GLOBAL_MAX` 直接读该容量，不设 `_PREWARM_TASK_MAX`
+        第二常数'
+      object: exclusive prewarm pool only（不新建 `_WALL_PROBE_SEM`、不共用 `_poster_probe_sem`、不碰
+        `_LINE_FILL_SEM`）
+      PREWARM_GLOBAL_MAX: 4
+      PREWARM_CARD_MAX: 1
+      dedup_key: (guid, line)
+      acquire_verified: 'python 3.11.2 `asyncio.Semaphore` 无 `acquire_nowait`（实测 hasattr
+        False；方法仅 acquire/locked/release）⇒ 写法固定为 `if sem.locked(): log skip; return`
+        + `await sem.acquire()`（locked→acquire 间无 await 点，单协程原子）'
+      skip_log: prewarm skip reason=no_slot key=(guid, line)
+      wall_untouched: true
+      poster_untouched: true
+      rejected_forms: &id001
+      - 新建 _WALL_PROBE_SEM 与墙共用（8=8 死锁形状；且等于改墙并发）
+      - 复用 _LINE_FILL_SEM（补线池，队头阻塞）
+      - cap 12 + 内层 _PREWARM_TASK_MAX=4（两处定义同一事实）
+      - acquire_nowait()（该 API 不存在）
+      - 预热探活复用 _poster_probe_sem（:15976-15978 明令禁止与预热共用）
+      acceptance:
+      - 预热占满 4 槽时墙 bind_ms ≤ 预热关闭 ×1.10
+      - median_on(bind_ms) ≤ median_off ×1.10
+      - guard 组 ms 不高于基线（12 源同刻 10044ms）
+      - median_on(play/info→首个 206/302 elapsed_ms) ≤ median_off×1.10
+      pending_confirm: 言对「探测层不走 _poster_probe_sem、并入独占 _prewarm_sem(4)」一句确认；其余三方已签
+      superseded_shas:
+      - a820bd91（poster 3 + 内层 TASK_MAX 4 + card 1）
+      - 5f77ab0e（同上）
+      - 8052f4ef（_prewarm_sem 12→8 + 8/8/2）
+      - eeb44aac（cap 12 + 内层 4 + card 1）
+      b10_first_line_report: 新台账 sha + 四数（_prewarm_sem 4 / _PREWARM_GLOBAL_MAX 4 读容量
+        / _PREWARM_CARD_MAX 1 / dedup (guid,line)）+ 非阻塞取槽两行原文
+      poster_clause_note: 架构 ③ 要求「海报复活时预热迁出 _poster_probe_sem」——本定案预热完全不用 poster，该条款成空条件，记
+        no-op 备查，不加实现
+      code: "sem=_prewarm_sem()\nif sem.locked():\n    _log.info(\"prewarm skip reason=no_slot\
+        \ key=%s\", (guid, line)); return\nawait sem.acquire()"
+      machine_proof_recipe:
+        code: "sem = appmod._prewarm_sem()  # 先触发懒建，取运行期同一实例\nheld = 0\ntry:\n   \
+          \ await asyncio.wait_for(asyncio.gather(*[sem.acquire() for _ in range(4)]),\
+          \ timeout=2.0)\n    held = 4\n    assert sem.locked(), \"容量不是 4：同时验证 _PREWARM_GLOBAL_MAX\
+          \ 与容量同源\"\n    # 此处对【另一张卡】发起墙冷开，量 bind_ms\nfinally:\n    for _ in range(held):\n\
+          \        sem.release()"
+        rules:
+        - gather 必须套 wait_for(timeout=2.0)：预热已在跑时第 4 个 acquire 会永久阻塞，表现为「卡住」而非失败；超时后
+          held 记实际拿到数
+        - release 按 held 归还：固定 release 4 次会在只拿到 3 个时把值抬到 5，同进程后续读数全污染且不报错
+        - assert sem.locked() 同时是容量断言：容量若写成 8，占 4 后 locked()=False 当场红
+        - 占槽与墙冷开必须同一事件循环、同一进程；跨进程会占测试进程的实例、量的墙在另一实例上（假「未退化」）
+        - 必须对另一张卡发墙冷开（同卡会被预热去重命中，测不出）
+        metric: 该卡墙 bind_ms，对比预热关闭同卡同段 ≤1.10×
+      b10_sha_rule: B10 第一行：同一次现取 `sha256sum .plan-mode/P0-EXEC.yml` + checks/ids
+        计数 + 四个数 + 五行走槽原文；不得引用今晚任何旧报文
+      additive_vs_97a6ff30:
+      - superseded_shas（四条作废旧 sha，言要求写进 rejected_forms）
+      - b10_first_line_report / b10_sha_rule
+      - machine_proof_recipe（DP 三处修正）
+      - beta5_prerequisites（海报路径复活须重评两池）
+      measured:
+        checks: 58
+        ids_uniq: 58
+        PREWARM_GLOBAL_MAX: 4
+        PREWARM_CARD_MAX: 1
+        dedup_key: (guid, line)
+        acquire_verified: 'python3.11.2: hasattr(asyncio.Semaphore,''acquire_nowait'')=False;
+          methods=[''acquire'',''locked'',''release'']'
+        tree: proxy/app.py 32e94c1b… 21884 lines / proxy/store.py b797a926…
+        forbid_present: true
+        memory_copy_note: memory/.plan-mode/P0-EXEC.yml = 6483c135…（旧 gate 运行记录，非本台账）⇒「三副本同
+          sha」不成立，待 QA 给绝对路径
+        parent_sha: d0430bd4c57ba5682efc19d9159adc2e48672ca003483fd9780da0b8a8be4745
+        additive_keys_vs_parent:
+        - p0_56_503.w0_measurement.C_quota.measured
+    wall_probe_sem_fact:
+      finding: 现树**没有**可复用的全局墙探活信号量：`_aggregate_briefs`（proxy/app.py:4863）无 semaphore、走裸
+        gather；唯一带并发参数的探活是手工 API `ext_source_probe_start`（proxy/app.py:19706-19722，默认
+        4，范围 1–8），与墙不同路径。
+      action: W0 需**新建**共享 `_WALL_PROBE_SEM = asyncio.Semaphore(M)`，墙聚合与纯预热都 acquire；不是复用既有对象（否则等于空谈）。台账按此写，代码注释同步写
+        N/M。
+    semaphore_facts:
+      poster_comment: proxy/app.py:15976-15978「海报探测必须用【独立】信号量，绝不能与播放清单预热(_prewarm_sem)共用——海报预热每部片会长时间(≤3.6s)占许可，翻页时几十部在途会把播放预热饿死」
+      poster_sem: proxy/app.py:15982-15986 `_poster_probe_sem()` = Semaphore(3)，唯一使用者
+        :16145
+      prewarm_sem: proxy/app.py:16781-16787 `_prewarm_sem()` = Semaphore(12)，**全树零调用点**（grep
+        `_prewarm_sem` 仅 :15976 注释与 :16781 定义）
+      wall_sem: 无专用墙探活信号量；墙线路填充用 `_LINE_FILL_SEM = Semaphore(_LINE_FILL_CONCURRENCY=8)`（:3593-3594,
+        使用 :3619），与墙主路径耦合
+      probe_queue_log: 全树无探活排队时长日志；`.acquire()` 仅 :2436（chart 预取，timeout=30），`grep
+        queue|queued` 零命中 ⇒ 判据用 bind_ms + guard 组 ms 代理
+      probe_limits: '`_PROBE_TIMEOUT=8.0`（:15225）、`_PROBE_MAX_CANDIDATES=8`（:15226）'
+      previous_wall_sem_plan: 作废：原计划新建共享 `_WALL_PROBE_SEM` 与墙共用——与 :15976 的既有设计约束冲突（共用即队头阻塞）
+wall_slow_source:
+  title: complete 晚到 ~10s 的归因（beta.2 线上日志）
+  window: 2026-11-27 21:49:20–21:49:45
+  evidence: wall_src 共 57 行；12 个源在 ms=10045 同时 status=error：guard-native-alllive/appgz/apptt/bttwoo/doubao/firstaid/jpys/livegz/nmyswv/ygp
+    + lzi + ffzy
+  conclusion: 10s 花在这批 guard-native provider 的 10s 网络/探活上限上（与 _SEARCH_FINAL_WAIT=10.0
+    同量级），complete 于 bind 21:49:24.32 后 10.06s 落库（21:49:34.38）；非 browse_page timeout=20
+    那一路
+  next_levers:
+  - full 聚合对 redroid 缺席（ps redroid=0、FNM_REDROID_RESIDENT=0）的 guard-native 走快速降级/剔除
+  - 单源上限收紧到 2s + 慢源熔断
+  - 保留先出 + 前端自动续拉（客户端不改则只剩服务端一次出全/预热）
+  beta5_wall_actions:
+    W0_race: line_fastest 默认 true→false（:15819）；auto=1 或无 line 时取「健康+历史快源排序第一条」，不竞速不换线；_autofail_on
+      保留（:16218）
+    W1_guard: guard-native 组预算 10s→2s，组内前 2 个失败即整组放弃
+    W2_tier: 2s 到点先算行数，lines>=4 立即返回；不足宽限到 5s 硬上限，仍不足也返回并标「部分源加载中」+真实线数；取消早返回两段式（C3
+      遥测保留）
+    W3_snapshot: 有上次全量快照则 0 网络直出，后台刷新后替换
+    W4_order: 历史快源优先、单源超时 2s、并发 8→16 需先压测 CPU
+    acceptance: dt<=5000ms 且 lines>=3（目标 4）连续三次；wall_src guard 组 ms<=2000；「只显示 1 条」中间态计数=0
+state_baseline_compare:
+  at: '2026-11-27T21:59:00+08:00'
+  files: 18
+  identical: 17
+  diff:
+  - state/folders.json
+  baseline_sha: 40d27db01bc7d213e3068e2039ce343f2aab20fa353e62a86fd89329b65bce6a
+  current_sha: 44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a
+  verdict: 预期内的唯一差异：folders.json 按团队裁定保持 {}（不恢复两份不一致的 bak）；其余 17 文件逐字节等于基线；douban_cache/history/xiaoya_media
+    均不存在
+  pollution_files: 0
+w0_prewarm_acceptance:
+  status: defined
+  scope: beta.5 W0（关 line_fastest + 纯预热同批）
+  single_pool:
+    object: _prewarm_sem()  (proxy/app.py:16778-16787)
+    capacity: 4
+    capacity_change: 12 -> 4（该 sem 全树零调用点，改动不触任何现有路径）
+    global_max: _PREWARM_GLOBAL_MAX = 4，直接取 semaphore 容量，不并存第二个常量
+    per_card_max: 1
+    dedup_key: (guid, line)
+    acquire: 'if sem.locked(): log skip reason=no_slot; return  然后 await sem.acquire()（两者之间无
+      await 点，单协程内原子）'
+    forbid: 不要写 sem.acquire_nowait()（该方法在 CPython 3.11 不存在，会 AttributeError）；不要用 wait_for(timeout=0)（会真排队）
+  probe_layer:
+    note: 预热不再另设探测池；_poster_probe_sem 保持 cap 3 且不被预热使用（:15976-15978 注释明确禁止与 _prewarm_sem
+      共用）
+    poster_cap: 3
+    poster_consumers_today: 唯一消费者 :16145 在死代码 _prewarm_title_task 内
+  wall_untouched: true
+  wall_note: 不新建 _WALL_PROBE_SEM；不碰 _LINE_FILL_SEM(:3593-3594，补线用)；_aggregate_briefs(:4863)
+    保持裸 gather
+  rejected_forms:
+  - form: 新建 _WALL_PROBE_SEM 让墙与预热共用
+    reason: 容量 8 与预热上限 8 同行 -> 预热跑满墙拿不到槽（死锁形状），且等于改墙并发结构
+  - form: 复用 _LINE_FILL_SEM
+    reason: 它是补线并发(:3619)，共用=队头阻塞，且会拖慢墙
+  - form: cap 12 + 内层 _PREWARM_TASK_MAX=4
+    reason: 同一个事实两处定义（先读到 12 会误判并发=12），今晚已为'两个真相'付过一次账
+  - form: _prewarm_sem 12->8 / 单卡 2
+    reason: 容量不是墙的对手方，8 与 4 无可证差异却多一个数；单卡 2 在去重键下收益小于噪声
+  baseline_protocol:
+    env: 农场副本 + FNM_STATE_DIR=$(mktemp -d)，仓库 state/ 零字节
+    card: 在册且从未播过的卡（天然冷建，不清任何记录）；无则农场内删键并给未清理对照卡读数
+    batch: 同卡同线同一时段连续跑完、无并发，每项 3 次
+    metrics:
+    - champion 冷建耗时（首次 _get_playlist_cached）
+    - 首播 elapsed_ms（play/info -> 首个 206/302，必须 start=0）
+    - 同卡同线第二次播放 elapsed_ms
+    report: 中位数 + 三次原始值 + 测量机绝对路径 + app.py sha256sum/wc -l + 时段与负载 + 判定(未退化|退化|不可比)
+  compare_rule: median_after <= median_before * 1.10 或 三项 |after-before| 全部 < 50ms
+    且中位数未变慢；否则回退 W0、只记录结论不进 beta.5
+  measurement_caveat:
+  - 同一张卡连续冷开会命中 folders.json/titles.json，第二次 bind_ms 必然掉到 ~0（测的是缓存不是预热）
+  - 预热开/关两组各 3 次必须各自用全新 state，或用 3 张不同的在册未播卡
+  - bind_ms 只证'没拖慢墙'；主指标用 play/info -> 首个 206/302 的 elapsed_ms
+  - 探活排队无日志字段（全树唯一 .acquire() 在 :2436 chart 预取 timeout=30），排队时长不可观测，用 bind_ms 与 guard
+    组 ms 代理
+  machine_proof:
+  - 预热占满 4 个槽时，墙请求 bind_ms <= 预热关闭时 * 1.10（证无间接争用：CPU/源站/事件循环）
+  - median_on(bind_ms) <= median_off(bind_ms) * 1.10
+  - 预热开启时 guard 组 ms 不高于基线（12 源同刻 10044ms 那组）
+  - median_on(elapsed_ms) <= median_off(elapsed_ms) * 1.10 且不出现 prewarm skip 暴涨
+  quota:
+    probe_layer: 并入独占 `_prewarm_sem(4)`（架构形态：不碰 `_poster_probe_sem`，理由 :15976-15978）
+    task_layer: '`_prewarm_sem()` 容量 4，`_PREWARM_GLOBAL_MAX` 读它'
+    card_max: 1
+    dedup_key: (guid, line)
+    acquire: locked() 判空 → await acquire()；locked 即 skip reason=no_slot
+    wall_untouched: true
+    numbers:
+      _prewarm_sem: 4
+      _PREWARM_GLOBAL_MAX: 4
+      _PREWARM_CARD_MAX: 1
+      dedup: (guid, line)
+    rejected_forms: *id001
+    canonical_sha_note: 唯一版本=97a6ff30 段；本段与 p0_56_503.w0_measurement.C_quota 同值
+beta5_prerequisites:
+- 复活海报探测（proxy/app.py:16107 起的 _prewarm_title_task）时，必须重新评估预热池与海报池的划分与容量，且不许把「每片 ≤3.6s
+  占许可」的长占用混进预热池

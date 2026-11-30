@@ -181,12 +181,19 @@ class AdjacentSurfaceFilterTests(unittest.IsolatedAsyncioTestCase):
             self._title("remote-normal", "普通远程", "动作片", "remote", "t4"),
             self._title("remote-adult", "成人远程", "伦理片", "remote", "t4"),
         ]
+        app._AGG_CACHE.clear()
+        app._AGG_PARTIAL.clear()
+        app._AGG_INFLIGHT.clear()
+        app._AGG_PROGRESS.clear()
+        self.addCleanup(app._AGG_CACHE.clear)
+        self.addCleanup(app._AGG_PARTIAL.clear)
+        self.addCleanup(app._AGG_PROGRESS.clear)
         with patch.object(app.config, "enabled_sources", return_value=sources), \
                 patch.object(app.providers, "search_all",
                              new=AsyncMock(return_value=titles)), \
                 patch.object(app.config, "is_junk", return_value=False):
-            briefs = await getattr(app, "__aggregate_briefs_inner")(
-                "影片", 12, False, None, True)
+            briefs = await app._aggregate_briefs(
+                "影片", 12, False, None, include_t4=True)
         self.assertEqual({b["title"] for b in briefs}, {"普通影片", "普通远程"})
 
     async def test_hot_aggregation_filters_adult_sources_and_item_types(self):

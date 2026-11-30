@@ -20,6 +20,25 @@ import t4_browser
 import test_t4_app as fixtures
 
 
+def _time_stub(attr, **kw):
+    """把模块的 `time` 换成"未覆盖属性透传、`attr` 换成 Mock"的桩。
+
+    为什么：`patch.object(<mod>.time, "monotonic", …)` 改的是 **stdlib time 模块本身**
+    （`<mod>.time is time`），会把 asyncio 的事件循环定时器一起冻住 —— 那是本批挂死的
+    根因。换成"只替换模块属性"后，产品代码仍看到假时钟，但事件循环用真时钟。
+    """
+    import time as _real_time
+    from types import SimpleNamespace as _NS
+    from unittest.mock import Mock as _Mock
+    stub = _NS(**{n: getattr(_real_time, n) for n in dir(_real_time)
+                  if not n.startswith("_")})
+    if "new" in kw:
+        setattr(stub, attr, kw["new"])
+    else:
+        setattr(stub, attr, _Mock(**kw))
+    return stub
+
+
 class BrowseTests(unittest.IsolatedAsyncioTestCase):
     import_source = fixtures.AppTests.import_source
 
@@ -517,7 +536,7 @@ class BrowseTests(unittest.IsolatedAsyncioTestCase):
         guid = await self.plugin()
         await self.listing(guid)
         self.assertFalse(any("token" in key for key in self.browser._cache))
-        with patch.object(t4_browser.time, "monotonic", return_value=10**12):
+        with patch.object(t4_browser, "time", _time_stub("monotonic", return_value=10**12)):
             await self.browser._raw(self.network, self.source, "pan")
         self.assertEqual(len(self.browser._cache), 1)
 

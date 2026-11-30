@@ -422,7 +422,7 @@ def episode_list(b: dict, season: int | None = None) -> list[dict]:
         eps = [_st.store.get_episode(eg) for eg in _st.store.tv_episode_guids(guid)]
         eps = [e for e in eps if season is None or e["season"] == season]
     else:
-        eps = [e for e in b["lines"].get(line, [])
+        eps = [e for e in (b.get("lines") or {}).get(line, [])
                if e.get("direct") or e.get("resolve")]
     out = []
     is_t4 = b.get("locator", {}).get("kind") == "t4"

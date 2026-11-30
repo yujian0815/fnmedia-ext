@@ -54,7 +54,7 @@ class CatalogFolderTests(unittest.IsolatedAsyncioTestCase):
                              return_value=(None, 0)):
             resp = await appmod._vod_line_folder(
                 g, {}, clientmod.Client(kind="ios"))
-        ensure.assert_called_once_with(g)
+        ensure.assert_called_once_with(g, force=False)
         data = json.loads(resp.body)["data"]
         self.assertEqual(data["total"], 1)
 

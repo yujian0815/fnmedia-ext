@@ -262,7 +262,7 @@ def _site_root(api: str) -> str:
 
 
 async def search_source(client: httpx.AsyncClient, source: dict,
-                        keyword: str) -> list[OnlineTitle]:
+                        keyword: str, *, _raise: bool = False) -> list[OnlineTitle]:
     if source.get("kind") == "t4":
         import logging
         import t4
@@ -270,6 +270,8 @@ async def search_source(client: httpx.AsyncClient, source: dict,
             return await t4.search(client, source, keyword)
         except t4.T4Error as exc:
             logging.getLogger("fnmedia").warning("T4 search %s: %s", source["id"], exc)
+            if _raise:
+                raise
             return []
     params = {"ac": "detail", "wd": keyword}
     try:
@@ -277,6 +279,8 @@ async def search_source(client: httpx.AsyncClient, source: dict,
                              headers={"User-Agent": "Mozilla/5.0"},
                              timeout=HTTP_TIMEOUT)
         if r.status_code != 200:
+            if _raise:
+                raise RuntimeError(f"http_{r.status_code}")
             return []
         if _is_xml_api(source["api"]):
             # 苹果 CMS at/xml：RSS XML 响应，先转成与 at/json 等价的 dict
@@ -284,8 +288,12 @@ async def search_source(client: httpx.AsyncClient, source: dict,
         else:
             j = r.json()
     except Exception:
+        if _raise:
+            raise
         return []
     if not isinstance(j, dict) or j.get("code") not in (1, "1"):
+        if _raise:
+            raise RuntimeError("invalid_response")
         return []
     out = []
     for v in j.get("list", []) or []:
@@ -507,10 +515,50 @@ def _is_heavy_search_source(s: dict) -> bool:
                 or s.get("guard_native") or s.get("spider_src") or s.get("xsrc"))
 
 
+def _search_progress_init(progress: dict | None, sources: list[dict]) -> None:
+    """Initialise the optional, event-loop-local producer progress dictionary.
+
+    The legacy return value of search_all stays a plain list.  Callers which expose
+    partial/final search states pass ``progress`` and receive real per-source rows,
+    errors and pending state without a second network fan-out.
+    """
+    if progress is None:
+        return
+    progress["results"] = {}
+    progress["completed_sources"] = []
+    progress["pending_sources"] = [str(s.get("id") or "") for s in sources]
+    progress["failed_sources"] = {}
+    progress["source_status"] = {}
+
+
+def _search_progress_done(progress: dict | None, source: dict,
+                          result: list | None = None, reason: str = "") -> None:
+    if progress is None:
+        return
+    sid = str(source.get("id") or "")
+    pending = progress.setdefault("pending_sources", [])
+    completed = progress.setdefault("completed_sources", [])
+    failed = progress.setdefault("failed_sources", {})
+    status = progress.setdefault("source_status", {})
+    if sid in completed or sid in failed:
+        return
+    if reason:
+        failed[sid] = reason
+        status[sid] = "timeout" if reason == "timeout" else "error"
+    else:
+        rows = list(result or [])
+        progress.setdefault("results", {})[sid] = rows
+        completed.append(sid)
+        status[sid] = "success_rows" if rows else "success_empty"
+    if sid in pending:
+        pending.remove(sid)
+
+
 async def _search_cms(keyword: str, sources,
                             soft_timeout: float | None = None,
                             *, early_min_wait: float | None = None,
-                            early_min_results: int | None = None) -> list[OnlineTitle]:
+                            early_min_results: int | None = None,
+                            progress: dict | None = None) -> list[OnlineTitle]:
     """纯普通 CMS 源：不限并发扇出（保留上游软超时），最大化搜索速度。
 
     与含 T4/真机源时的 Semaphore(8) 交错调度分开，避免几个慢 CMS 源占满槽位拖死其它源。
@@ -521,14 +569,29 @@ async def _search_cms(keyword: str, sources,
     目录绑定）传入更激进的值以压进客户端加载窗口；不传则用全局搜索默认。"""
     import asyncio
     enabled = [s for s in sources if s.get("enabled")]
+    _search_progress_init(progress, enabled)
     # 提前返回阈值：在线搜索最终去重后只取 max_per_keyword（默认12）组，原始结果
     # 达到该量级即足以铺满首屏，无需等满软超时被慢源拖尾。
     early_min_results = early_min_results if early_min_results is not None else 25
     # 至少等待这么久，避免快源结果太少时过早收手漏掉更多源
     early_min_wait = early_min_wait if early_min_wait is not None else 0.8
     async with netutil.async_client() as client:
-        tasks = [asyncio.create_task(search_source(client, s, keyword))
-                 for s in enabled]
+        async def one(source):
+            try:
+                if progress is None:
+                    rows = await search_source(client, source, keyword)
+                else:
+                    rows = await search_source(client, source, keyword, _raise=True)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                _search_progress_done(progress, source, reason="error")
+                return []
+            _search_progress_done(progress, source, result=rows)
+            return rows
+
+        tasks = [asyncio.create_task(one(s)) for s in enabled]
+        by_task = {task: source for task, source in zip(tasks, enabled)}
         if not tasks:
             return []
         # 预初始化：搜索任务被取消（CancelledError）时 results 仍已定义，
@@ -562,6 +625,7 @@ async def _search_cms(keyword: str, sources,
                         break
             finally:
                 for t in pending:
+                    _search_progress_done(progress, by_task[t], reason="timeout")
                     t.cancel()
                 if pending:
                     await asyncio.gather(*pending, return_exceptions=True)
@@ -579,10 +643,13 @@ async def search_all(keyword: str, sources=None,
                      soft_timeout: float | None = None,
                      *, budget: float | None = None,
                      early_min_wait: float | None = None,
-                     early_min_results: int | None = None) -> list[OnlineTitle]:
-    """搜索扇出：纯普通 CMS 不限并发；含远程 T4/真机私有源时限并发交错调度。"""
+                     early_min_results: int | None = None,
+                     progress: dict | None = None) -> list[OnlineTitle]:
+    """搜索扇出：普通 CMS 与重源使用独立调度池。
+
+    ``progress`` 是可选的生产者状态字典；旧调用方仍只接收标题列表。
+    """
     import asyncio
-    from itertools import zip_longest
     sources = DEFAULT_SOURCES if sources is None else sources
     enabled = [s for s in sources if s.get("enabled")]
     # 纯普通 CMS（无 T4、无加固/爬虫/drpy/小雅等需要真机保护的源）：不限并发扇出。
@@ -592,27 +659,48 @@ async def search_all(keyword: str, sources=None,
             _early["early_min_wait"] = early_min_wait
         if early_min_results is not None:
             _early["early_min_results"] = early_min_results
+        if progress is not None:
+            _early["progress"] = progress
         return await _search_cms(
-            keyword, sources, soft_timeout if budget is None else budget,
-            **_early)
-    # Imported T4 sources must not wait behind every built-in CMS slow request.
-    remote = [s for s in enabled if s.get("kind") == "t4"]
-    legacy = [s for s in enabled if s.get("kind") != "t4"]
-    scheduled = [s for pair in zip_longest(remote, legacy) for s in pair if s is not None]
-    sem = asyncio.Semaphore(8)
+            keyword, sources, soft_timeout if budget is None else budget, **_early)
+    # Fast CMS tasks start immediately.  Only heavy sources consume the bounded
+    # heavy semaphore, so a fleet of stuck devices cannot starve the fast pool.
+    heavy_sem = asyncio.Semaphore(8)
+    _search_progress_init(progress, enabled)
     if budget is None:
         budget = soft_timeout
     async with netutil.async_client() as client:
         # 按 T4 交错顺序（远程 T4 不排在所有内置慢 CMS 之后）构造每源搜索协程，
         # 私有专有源走各自搜索分支；PanSou 不进全局搜索（仅播放菜单手动线）。
         def _coro_for(s):
-            return search_source(client, s, keyword)
+            if progress is None:
+                return search_source(client, s, keyword)
+            return search_source(client, s, keyword, _raise=True)
+
+        _heavy_src_timeout = 10.0
 
         async def one(source):
-            async with sem:
-                return await _coro_for(source)
+            heavy = _is_heavy_search_source(source)
+            try:
+                if heavy:
+                    async with heavy_sem:
+                        rows = await asyncio.wait_for(
+                            _coro_for(source), timeout=_heavy_src_timeout)
+                else:
+                    rows = await _coro_for(source)
+            except asyncio.CancelledError:
+                raise
+            except asyncio.TimeoutError:
+                _search_progress_done(progress, source, reason="timeout")
+                return []
+            except Exception:
+                _search_progress_done(progress, source, reason="error")
+                return []
+            _search_progress_done(progress, source, result=rows)
+            return rows
 
-        tasks = [asyncio.create_task(one(s)) for s in scheduled]
+        tasks = [asyncio.create_task(one(s)) for s in enabled]
+        by_task = {task: source for task, source in zip(tasks, enabled)}
         # 预初始化：finally 与取消路径都会引用 results，避免 UnboundLocalError
         results: list = []
         try:
@@ -624,7 +712,10 @@ async def search_all(keyword: str, sources=None,
                 if tasks:
                     # 够快即返回：快源结果够多且过了最小等待就提前收手，避免个别
                     # 慢源（实测有 12s）把整个搜索拖满预算，与 _search_cms 同策略。
-                    early_min_results, early_min_wait = 25, 0.8
+                    if early_min_results is None:
+                        early_min_results = 25
+                    if early_min_wait is None:
+                        early_min_wait = 0.8
                     loop = asyncio.get_running_loop()
                     deadline = loop.time() + float(wait_budget)
                     early_gate = loop.time() + min(early_min_wait, float(wait_budget))
@@ -645,6 +736,7 @@ async def search_all(keyword: str, sources=None,
         finally:
             for task in tasks:
                 if not task.done():
+                    _search_progress_done(progress, by_task[task], reason="timeout")
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             # 取消后回收已产出的结果，避免丢失快源数据

@@ -9,6 +9,14 @@ REPO_ROOT="$(cd "${FPK_DIR}/../.." && pwd)"
 VERSION="$(head -n1 "${REPO_ROOT}/VERSION" | tr -d '[:space:]')"
 [ -n "${VERSION}" ] || { echo "ERROR: 无法读取 VERSION" >&2; exit 1; }
 
+# 私有源码副本/临时文件：排除项来自单一事实源，别在脚本里另抄一份。
+JUNK_ARGS=()
+while IFS= read -r _pat || [ -n "$_pat" ]; do
+  case "$_pat" in ''|'#'*) continue ;; esac
+  JUNK_ARGS+=(--exclude="$_pat")
+done < "${REPO_ROOT}/tools/junk-patterns.txt"
+[ "${#JUNK_ARGS[@]}" -gt 0 ] || { echo "ERROR: tools/junk-patterns.txt 为空或缺失" >&2; exit 1; }
+
 FNPACK_BIN="${FNPACK:-}"; STAGE=""; STAGE_ONLY=0; OUT_DIR="${REPO_ROOT}/dist"; PUBLIC=0
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -30,7 +38,11 @@ rsync -a --delete \
   --exclude='.git/' --exclude='dist/' --exclude='logs/' \
   --exclude='state/' --exclude='packaging/fpk/.build/' \
   --exclude='.release/' --exclude='.agents/' --exclude='*.fpk' \
-  --exclude='.DS_Store' \
+  --exclude='.DS_Store' --exclude='.work/' --exclude='.botharness/' \
+  --exclude='.gate-logs/' --exclude='.pytest_cache/' --exclude='.plan-mode/' \
+  --exclude='/memory/' \
+  --exclude='/spider-runner/' \
+  "${JUNK_ARGS[@]}" \
   --exclude='/spider-runner/android/' \
   --exclude='/spider-runner/no_android/' \
   --exclude='/proxy/no_android_router.py' \
@@ -80,8 +92,8 @@ fi
 if [ "${PUBLIC}" -eq 1 ] && [ -f "${STAGE}/app/repo/tools/public_strip.py" ]; then
   PY3="${PYTHON:-python3}"
   "${PY3}" "${STAGE}/app/repo/tools/public_strip.py" "${STAGE}/app/repo"
-  # 构建工具不进包；剥空的 assets 目录也清掉
-  rm -rf "${STAGE}/app/repo/tools"
+  # 构建工具与维护者临时目录不进包；剥空的 assets 目录也清掉
+  rm -rf "${STAGE}/app/repo/tools" "${STAGE}/app/repo/.work"
   rmdir "${STAGE}/app/repo/proxy/assets" 2>/dev/null || true
 fi
 
@@ -109,7 +121,10 @@ if [ -z "${FNPACK_BIN}" ]; then
     chmod +x "${FNPACK_BIN}"
   fi
 fi
-WORK="$(mktemp -d)"; trap 'rm -rf "${WORK}"' EXIT
+WORK_TMP="${FNM_TMPDIR:-${REPO_ROOT}/.work/tmp}"
+mkdir -p "${WORK_TMP}"
+export TMPDIR="${WORK_TMP}"
+WORK="$(mktemp -d -p "${WORK_TMP}" fnpack.XXXXXX)"; trap 'rm -rf "${WORK}"' EXIT
 ( cd "${WORK}" && "${FNPACK_BIN}" build --directory "${STAGE}" )
 BUILT="$(find "${WORK}" "${STAGE}" -maxdepth 2 -name '*.fpk' -print -quit 2>/dev/null || true)"
 [ -n "${BUILT}" ] || { echo "ERROR: fnpack 未产出 .fpk" >&2; exit 1; }

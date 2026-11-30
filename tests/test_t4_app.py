@@ -63,6 +63,18 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             item = patch.object(module, name, value)
             item.start()
             self.addCleanup(item.stop)
+        async def clear_aggregate_state():
+            tasks = list(appmod._AGG_INFLIGHT.values())
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            appmod._AGG_INFLIGHT.clear()
+            appmod._AGG_PROGRESS.clear()
+            appmod._AGG_CACHE.clear()
+
+        await clear_aggregate_state()
+        self.addAsyncCleanup(clear_aggregate_state)
         appmod._search_cache.clear()
         appmod._search_inflight.clear()
         item = patch.object(appmod.vlibs, "config", self.config)
@@ -74,6 +86,12 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         appmod.app.state.ext = self.network
         appmod.app.state.up = self.network
         self.addAsyncCleanup(appmod.t4_media.metadata.close)
+        # These legacy management fixtures exercise source/library behavior as an
+        # already-authenticated administrator.  The dedicated security suite tests
+        # the real fail-closed resolver separately; do not alter viewer identity.
+        item = patch.object(appmod, "_admin_write_allowed", return_value=True)
+        item.start()
+        self.addCleanup(item.stop)
         # Do not run lifespan: it starts production workers and config polling.
         self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=appmod.app),
                                         base_url="http://fnmedia.test")
@@ -564,8 +582,17 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_chart_search_does_not_bind_lazy_t4_cards(self):
         with patch.object(providers, "search_all", return_value=[]) as search:
-            await appmod._aggregate_briefs("测试剧", include_t4=False)
-        self.assertFalse(any(s.get("kind") == "t4" for s in search.call_args.args[1]))
+            briefs = await appmod._aggregate_briefs("测试剧", include_t4=False)
+            # An empty CMS-only view may return immediately, but it still owns the
+            # same producer; join it before the patch scope ends.
+            task = appmod._AGG_INFLIGHT.get(appmod._aggregate_key("测试剧"))
+            if task is not None:
+                await asyncio.shield(task)
+        # One producer per (query, source epoch) may serve both global search
+        # and chart callers.  The chart filter applies to returned cards, not
+        # to a second, differently-shaped upstream fan-out.
+        self.assertTrue(any(s.get("kind") == "t4" for s in search.call_args.args[1]))
+        self.assertFalse(any(b.get("type") == "t4" for b in briefs))
 
     async def test_all_client_profiles(self):
         for ua in ("trimemedia-web", "1.4.2 (com.trim.tv; Android 35) okHttp/4.9.0",
@@ -648,14 +675,13 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         _, eg = await self.load_episode()
         mg = storemod.ep_media_guid(eg)
         # 新编码：bitrate 按线路名稳定哈希（跨片恒定），不再依赖菜单位置序号
-        from proxy.app import _line_bitrate, _line_of_bitrate, _line_choices
         target = storemod.store.resolve_media_guid(mg)
-        names = [c["line"] for c in _line_choices(target)]
+        names = [c["line"] for c in appmod._line_choices(target)]
         line_b = next(n for n in names if n.endswith("B") or n == "B") if \
             any(n.endswith("B") or n == "B" for n in names) else names[-1]
-        bitrate_b = _line_bitrate(line_b)
+        bitrate_b = appmod._line_bitrate(line_b)
         # 哈希编码在任意菜单里都能稳定解回同一条线
-        self.assertEqual(_line_of_bitrate(bitrate_b, names), line_b)
+        self.assertEqual(appmod._line_of_bitrate(bitrate_b, names), line_b)
         response = await self.client.post("/v/api/v1/stream", json={
             "media_guid": mg, "bitrate": bitrate_b})
         self.assertEqual(response.status_code, 200)

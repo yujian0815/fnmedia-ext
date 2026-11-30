@@ -125,6 +125,9 @@ label.btn:hover,label.btn-sm:hover{background:var(--raised);color:var(--text)}
 .pill.on{color:var(--ok);background:#e9f2eb;border-color:rgba(38,115,77,.18)}
 .pill.off{color:var(--muted);background:var(--raised);border-color:var(--line)}
 .pill.warn{color:var(--warn);background:#f6ead9;border-color:rgba(154,91,18,.18)}
+.netdisk-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}
+.sec-title{font-size:15px;font-weight:600;margin:22px 0 8px;letter-spacing:.01em}
+.sec-title:first-of-type{margin-top:6px}
 .chip{display:inline-flex;align-items:center;gap:4px;background:var(--raised);border:1px solid var(--line);color:var(--secondary);
   border-radius:6px;padding:2px 6px 2px 8px;font-size:12px;margin:2px}
 .chip b{cursor:pointer;font-weight:500;color:var(--muted);padding:0 4px}.chip b:hover{color:var(--err)}
@@ -266,8 +269,8 @@ pre.log{max-height:240px;overflow:auto;background:#211f1b;color:#e9e4dc;border-r
   .source-list-card td:nth-child(2) label{margin-left:0!important;font-size:12px!important}.source-list-card td[data-st]::before{content:"状态：";color:var(--muted);margin-right:4px}
   .source-list-card .src-detail>summary{overflow-wrap:anywhere}.source-list-card .src-detail .src-detail-body{min-width:0;margin-left:0}
   .longbox{max-height:56vh}.longbox.collapsed{max-height:240px}.modal{padding:20px;max-height:86dvh}
-  #panFrame{height:70dvh!important}.seg{display:flex}.seg button{flex:1;padding:8px 12px}
-  #toast{bottom:calc(84px + env(safe-area-inset-bottom,0px));font-size:12px}
+  .seg{display:flex}.seg button{flex:1;padding:8px 12px}
+    #toast{bottom:calc(84px + env(safe-area-inset-bottom,0px));font-size:12px}
   .bottom-nav{display:flex;position:fixed;left:0;right:0;bottom:0;z-index:45;height:calc(64px + env(safe-area-inset-bottom,0px));box-sizing:border-box;align-items:stretch;
     background:var(--card);border-top:1px solid var(--line);padding:0 4px env(safe-area-inset-bottom,0px)}
   .bottom-nav .nav-item{flex:1;min-width:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;height:64px;text-align:center;padding:8px 2px;font-size:11px;border:0;border-radius:0;background:transparent;white-space:nowrap}
@@ -697,9 +700,11 @@ pre.log{max-height:240px;overflow:auto;background:#211f1b;color:#e9e4dc;border-r
         <div class="card-title">版本更新代理（可选）</div>
         <p class="card-sub">仅用于检查版本与下载统一安装包；仅本机保存、不随安装包分发，保存后回「关于与更新」重新检查生效。</p>
         <div class="row">
-          <input id="updProxy" type="text" class="input" placeholder="http://用户:密码@代理IP:端口（留空直连）" style="flex:2;min-width:240px">
+          <input id="updProxy" type="text" class="input" autocomplete="off" placeholder="输入新代理地址；留空保持原配置" style="flex:2;min-width:240px">
           <button class="small primary" id="updProxySave">保存代理</button>
+          <button class="small" id="updProxyClear">清空(直连)</button>
         </div>
+        <div id="updProxyMsg" class="hint">仅显示是否已配置，不回显代理地址或凭据。</div>
       </div>
     </section>
 
@@ -748,7 +753,7 @@ pre.log{max-height:240px;overflow:auto;background:#211f1b;color:#e9e4dc;border-r
         </p>
         <div style="display:flex;flex-wrap:wrap;gap:20px;justify-content:center;align-items:flex-start">
           <div style="display:inline-flex;flex-direction:column;align-items:center;gap:8px">
-            <div style="padding:10px;border:1px solid var(--line);border-radius:12px;background:#fff;display:flex;align-items:center;justify-content:center;height:260px">
+            <div style="padding:10px;border:1px solid var(--line);border-radius:12px;background:var(--card);display:flex;align-items:center;justify-content:center;height:260px">
               <img src="/v/ext/alipay-qr" alt="支付宝打赏码"
                    style="width:200px;height:240px;object-fit:contain;display:block;border-radius:6px"
                    onerror="this.style.display='none'"/>
@@ -756,7 +761,7 @@ pre.log{max-height:240px;overflow:auto;background:#211f1b;color:#e9e4dc;border-r
             <div class="muted sm" style="font-weight:600">支付宝扫码打赏</div>
           </div>
           <div style="display:inline-flex;flex-direction:column;align-items:center;gap:8px">
-            <div style="padding:10px;border:1px solid var(--line);border-radius:12px;background:#fff;display:flex;align-items:center;justify-content:center;height:260px">
+            <div style="padding:10px;border:1px solid var(--line);border-radius:12px;background:var(--card);display:flex;align-items:center;justify-content:center;height:260px">
               <img src="/v/ext/wechat-qr" alt="微信赞赏码"
                    style="width:176px;height:240px;object-fit:contain;display:block;border-radius:6px"
                    onerror="this.style.display='none'"/>
@@ -807,8 +812,9 @@ pre.log{max-height:240px;overflow:auto;background:#211f1b;color:#e9e4dc;border-r
             <label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="doubanEnabled"> 豆瓣优先（详情/演员，免 Key）</label>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-            <input type="text" id="tmdbKey" placeholder="TMDB API Key（32 位）" style="flex:1;min-width:220px;padding:6px 8px;border-radius:6px;border:1px solid var(--border,#d0d7de);background:var(--bg,#fff);color:inherit">
+            <input type="text" id="tmdbKey" autocomplete="off" placeholder="输入新 TMDB API Key；留空保持原配置" style="flex:1;min-width:220px;padding:6px 8px;border-radius:6px;border:1px solid var(--border,#d0d7de);background:var(--bg,#fff);color:inherit">
             <button class="btn primary" id="tmdbSave">保存</button>
+            <button class="btn" id="tmdbClear">清空 Key</button>
             <button class="btn" id="tmdbTest">测试 TMDB</button>
             <button class="btn" id="doubanTest">测试豆瓣</button>
           </div>
@@ -848,6 +854,13 @@ pre.log{max-height:240px;overflow:auto;background:#211f1b;color:#e9e4dc;border-r
 </nav>
 
 <div id="toast"></div>
+<div id="adminLoginBanner" style="display:none;position:fixed;top:0;left:0;right:0;z-index:99;
+  background:#7a2e12;color:#ffe8d6;padding:10px 16px;align-items:center;gap:12px;justify-content:center;
+  font-size:14px;box-shadow:0 2px 8px rgba(0,0,0,.4)">
+  <span>本浏览器尚未登录飞牛影视（同域），管理操作被拒绝（403）。请先登录后自动重试。</span>
+  <button onclick="openMediaLogin()" style="background:#ffb27a;color:#3a1608;border:0;border-radius:6px;
+    padding:6px 14px;font-weight:700;cursor:pointer">登录飞牛影视</button>
+</div>
 
 <!-- 资源站编辑弹窗 -->
 <div class="modal-mask" id="srcEditMask" onclick="if(event.target===this)closeSrcEdit()">
@@ -857,11 +870,26 @@ pre.log{max-height:240px;overflow:auto;background:#211f1b;color:#e9e4dc;border-r
     <label class="fld">显示名称</label>
     <input type="text" id="seName" maxlength="40" placeholder="给这个资源站起个名字"/>
     <label class="fld">订阅 / 接口地址（苹果CMS JSON）</label>
-    <input type="text" id="seApi" placeholder="https://xxx.com/api.php/provide/vod/at/json"/>
+    <input type="text" id="seApi" autocomplete="off" placeholder="留空保持原接口；输入新地址以替换"/>
     <div class="hint" id="seHint" style="margin-top:8px"></div>
     <div class="modal-foot">
       <button class="small" onclick="closeSrcEdit()">取消</button>
       <button class="primary small" onclick="saveSrcEdit()">保存</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-mask" id="panQrMask" onclick="if(event.target===this)closePanQr()">
+  <div class="modal">
+    <h3 id="panQrTitle">网盘登录</h3>
+    <div class="hint" id="panQrHint"></div>
+    <img id="panQrImg" alt="二维码" style="width:220px;height:220px;display:none;margin:14px auto;border-radius:10px;background:var(--card)"/>
+    <div class="hint" id="panQrLog" style="min-height:20px"></div>
+    <label class="fld" id="panQrCkLabel">或粘贴 Cookie 导入</label>
+    <input type="text" id="panQrCookie" placeholder="浏览器登录网盘后复制 Cookie（含 __puus/__pus 等）" autocomplete="off"/>
+    <div class="modal-foot">
+      <button class="small" id="panQrSaveBtn" onclick="panCookieSave()">保存 Cookie</button>
+      <button class="small" onclick="closePanQr()">关闭</button>
     </div>
   </div>
 </div>
@@ -891,8 +919,39 @@ function toast(m,kind){const t=$("toast");t.textContent=m;t.className="show "+(k
   clearTimeout(window._tt);window._tt=setTimeout(()=>t.className="",2200);}
 function esc(s){return String(s==null?"":s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));}
 async function jget(p){const r=await fetch(p);if(!r.ok)throw new Error(p+" "+r.status);return r.json();}
+let _adminRetry=null,_adminPoll=null;
+function openMediaLogin(){window.open("/v/","fnmedia_login");}
+function adminNeedLogin(retry){
+  _adminRetry=retry||_adminRetry;
+  const b=$("adminLoginBanner");if(b)b.style.display="flex";
+  if(_adminPoll)return;
+  let n=0;
+  _adminPoll=setInterval(async()=>{
+    n++;
+    try{
+      const w=await (await fetch("/v/api/ext/whoami")).json();
+      const d=(w&&w.data)||{};
+      if(d.known&&d.is_admin){
+        clearInterval(_adminPoll);_adminPoll=null;
+        const b2=$("adminLoginBanner");if(b2)b2.style.display="none";
+        const r=_adminRetry;_adminRetry=null;
+        if(r)r();
+      }else if(d.known&&!d.is_admin){
+        toast("当前登录账号非管理员，无法执行管理操作","fail");
+      }
+    }catch(e){}
+    if(n>80&&_adminPoll){clearInterval(_adminPoll);_adminPoll=null;toast("登录等待超时，请重试","fail");}
+  },1500);
+}
 async function jpost(p,b){const r=await fetch(p,{method:"POST",headers:{"Content-Type":"application/json"},
-  body:JSON.stringify(b||{})});return r.json();}
+  body:JSON.stringify(b||{})});const j=await r.json();
+  if(j&&j.code===403&&String(j.msg||"").includes("管理员")){
+    adminNeedLogin(()=>jpost(p,b).then(x=>{
+      if(x&&x.code===0)toast("登录已恢复，操作成功");
+      else toast((x&&x.msg)||"操作失败","fail");
+    }));
+  }
+  return j;}
 async function toggleTakeover(el){
   if(el.checked)return;
   if(!confirm("确定关闭插件接管吗？\n\n关闭后管理页将不可用，飞牛影视会恢复官方接口。如需恢复，请在飞牛应用中心重新启动插件。")){
@@ -904,6 +963,9 @@ async function toggleTakeover(el){
       headers:{"Content-Type":"application/json","x-fnmedia-admin":"1"},
       body:JSON.stringify({confirm:true})});
     const r=await rr.json();
+    if(r&&r.code===403&&String(r.msg||"").includes("管理员")){
+      el.checked=true;el.disabled=false;adminNeedLogin(null);return;
+    }
     if(!rr.ok||!r.ok)throw new Error(r.msg||("HTTP "+rr.status));
     $("takeoverHint").textContent="正在关闭接管并恢复官方接口，管理页即将不可用…";
     toast("关闭请求已受理");
@@ -935,7 +997,7 @@ async function switchPage(page){
   if(page==="sources"){try{await refreshSources();}catch(e){}try{loadHealth();}catch(e){}try{renderQuality();}catch(e){}
   }
   if(page==="data"){try{loadCacheStatus();}catch(e){}try{loadOnline();}catch(e){}}
-  if(page==="network"){try{if(typeof initSubProxy==="function")initSubProxy();}catch(e){}try{initSrcProxy();}catch(e){}if($("updProxy"))$("updProxy").value=(CFG&&CFG.update_proxy)||"";}
+  if(page==="network"){try{if(typeof initSubProxy==="function")initSubProxy();}catch(e){}try{initSrcProxy();}catch(e){}renderUpdateProxyState(CFG||{});}
   if(page==="playback"){try{loadAdfilter();}catch(e){}}
   if(page==="importsub"){try{if(!CFG)await loadStatus();}catch(e){}try{if(typeof loadDrpyMgmt==="function")loadDrpyMgmt();}catch(e){}}
   if(page==="about"){loadUpdate(false);}
@@ -949,6 +1011,18 @@ $$("[data-page]").forEach(b=>b.addEventListener("click",()=>switchPage(b.dataset
 /* ---------- 版本更新 ---------- */
 let UPD_TIMER=null;
 function $u(id){return document.getElementById(id);}
+function renderUpdateProxyState(c){
+  const configured=!!(c&&c.has_update_proxy),inp=$u("updProxy"),clear=$u("updProxyClear");
+  if(inp){inp.value="";inp.placeholder=configured?"已配置代理；输入新地址以替换（留空保持）":"输入新代理地址；留空保持直连";}
+  if(clear)clear.disabled=!configured;
+  const msg=$u("updProxyMsg");if(msg)msg.textContent=(configured?"已配置更新代理":"未配置更新代理，当前直连")+"；地址与凭据不回显。";
+}
+function renderTmdbKeyState(c){
+  const configured=!!(c&&c.has_tmdb_api_key),inp=$u("tmdbKey"),clear=$u("tmdbClear");
+  if(inp){inp.value="";inp.placeholder=configured?"已配置 Key；输入新 Key 以替换（留空保持）":"输入新 TMDB API Key；留空保持未配置";}
+  if(clear)clear.disabled=!configured;
+  const st=$u("tmdbStatus");if(st)st.textContent=(configured?"API Key 已配置":"API Key 未配置")+"；Key 不回显，留空保存不会清除。";
+}
 function updEdLabel(ed){return "统一版";}
 async function loadUpdate(force){
   const rf=$u("updRefresh"),body=$u("updBody");
@@ -1053,29 +1127,33 @@ document.addEventListener("DOMContentLoaded",()=>{
   });
   const ps=document.getElementById("updProxySave");
   if(ps)ps.addEventListener("click",async()=>{
-    const v=(document.getElementById("updProxy").value||"").trim();
+    const inp=document.getElementById("updProxy"),v=(inp.value||"").trim();
     if(v && !/^(https?|socks5h?):\/\//.test(v)){alert("代理地址需以 http:// 或 https:// 或 socks5:// 开头");return;}
+    const body={};if(v)body.update_proxy=v;
     try{
-      const r=await jpost("/v/api/ext/config",{update_proxy:v});
-      if(r&&r.code===0){if(CFG)CFG.update_proxy=v;ps.textContent="已保存 ✓";setTimeout(()=>ps.textContent="保存代理",1500);loadUpdate(true);}
+      const r=await jpost("/v/api/ext/config",body);
+      if(r&&r.code===0){if(CFG&&v)CFG.has_update_proxy=true;renderUpdateProxyState(CFG||{});ps.textContent="已保存 ✓";setTimeout(()=>ps.textContent="保存代理",1500);loadUpdate(true);}
       else{alert("保存失败："+((r&&r.msg)||"未知错误"));}
     }catch(e){alert("保存失败："+e.message);}
   });
-  // 回填已保存的更新代理
+  const pc=document.getElementById("updProxyClear");
+  if(pc)pc.addEventListener("click",async()=>{
+    if(!confirm("确定清空更新代理并恢复直连？"))return;
+    try{
+      const r=await jpost("/v/api/ext/config",{clear_update_proxy:true});
+      if(r&&r.code===0){if(CFG)CFG.has_update_proxy=false;renderUpdateProxyState(CFG||{});toast("更新代理已清空");loadUpdate(true);}
+      else{alert("清空失败："+((r&&r.msg)||"未知错误"));}
+    }catch(e){alert("清空失败："+e.message);}
+  });
+  // 只读取 has_* 状态，秘密值绝不回填。
   (async()=>{try{
-    const r=await jget("/v/api/ext/status");
-    const inp=document.getElementById("updProxy");
-    if(inp&&r.config&&r.config.update_proxy)inp.value=r.config.update_proxy;
-  }catch(e){}})();
-  // TMDB 设置：回填 + 保存 + 测试
-  (async()=>{try{
-    const r=await jget("/v/api/ext/status");
-    const c=r.config||{};
-    const en=document.getElementById("tmdbEnabled"),k=document.getElementById("tmdbKey");
+    const r=await jget("/v/api/ext/status"),c=r.config||{};
+    renderUpdateProxyState(c);
+    const en=document.getElementById("tmdbEnabled");
     if(en)en.checked=c.tmdb_enabled!==false;
     const db=document.getElementById("doubanEnabled");
     if(db)db.checked=c.douban_enabled!==false;
-    if(k&&c.tmdb_api_key)k.value=c.tmdb_api_key;
+    renderTmdbKeyState(c);
   }catch(e){}})();
   const tmdbSave=document.getElementById("tmdbSave");
   if(tmdbSave)tmdbSave.addEventListener("click",async()=>{
@@ -1083,11 +1161,21 @@ document.addEventListener("DOMContentLoaded",()=>{
     const db=document.getElementById("doubanEnabled").checked;
     const k=(document.getElementById("tmdbKey").value||"").trim();
     if(k && !/^[0-9a-fA-F]{32}$/.test(k)){alert("TMDB API Key 应为 32 位十六进制字符");return;}
+    const body={tmdb_enabled:en,douban_enabled:db};if(k)body.tmdb_api_key=k;
     try{
-      const r=await jpost("/v/api/ext/config",{tmdb_enabled:en,douban_enabled:db,tmdb_api_key:k});
-      if(r&&r.code===0){toast("TMDB 设置已保存");const st=document.getElementById("tmdbStatus");if(st)st.textContent="已保存。富化后台异步生效，详情/历史逐步完善。";}
+      const r=await jpost("/v/api/ext/config",body);
+      if(r&&r.code===0){if(CFG&&k)CFG.has_tmdb_api_key=true;renderTmdbKeyState(CFG||{});toast("TMDB 设置已保存");const st=document.getElementById("tmdbStatus");if(st)st.textContent=(k?"新 Key 已保存；":"设置已保存，原 Key 保持不变；")+"富化后台异步生效。";}
       else{alert("保存失败："+((r&&r.msg)||"未知错误"));}
     }catch(e){alert("保存失败："+e.message);}
+  });
+  const tmdbClear=document.getElementById("tmdbClear");
+  if(tmdbClear)tmdbClear.addEventListener("click",async()=>{
+    if(!confirm("确定清空 TMDB API Key？"))return;
+    try{
+      const r=await jpost("/v/api/ext/config",{clear_tmdb_api_key:true});
+      if(r&&r.code===0){if(CFG)CFG.has_tmdb_api_key=false;renderTmdbKeyState(CFG||{});toast("TMDB API Key 已清空");}
+      else{alert("清空失败："+((r&&r.msg)||"未知错误"));}
+    }catch(e){alert("清空失败："+e.message);}
   });
   const tmdbTest=document.getElementById("tmdbTest");
   if(tmdbTest)tmdbTest.addEventListener("click",async()=>{
@@ -1462,13 +1550,12 @@ function renderQuality(){
   PRIO=STATUS.source_priority||{};
   const ov=CFG.source_priority||{};
   $("prioCount").textContent=Object.keys(ov).length+" 自定义";
-  const rows=CFG.sources.filter(s=>!(s.runtime_unavailable||s.guard||s.spider_src
-    ||(s.api||"").startsWith("guard://")||(s.api||"").startsWith("csprun://"))).map(s=>{
+  const rows=CFG.sources.filter(s=>!(s.runtime_unavailable||s.guard||s.spider_src)).map(s=>{
     const eff=PRIO[s.id]||0, custom=ov[s.id];
     const w=Math.max(4,Math.min(100,(eff+20)));
     return `<tr data-id="${s.id}">
       <td><div style="font-weight:500">${esc(s.name)} ${s.enabled?'':'<span class="muted sm">(停用)</span>'}</div>
-        <div class="meta">${esc(s.api)}</div></td>
+        <div class="meta">${esc(sourceSecretSummary(s))}</div></td>
       <td><input type="number" class="prio-input" min="-100" max="100" data-prio
         value="${custom!=null?custom:''}" placeholder="${eff}"/></td>
       <td style="min-width:120px"><div class="prio-track"><div class="prio-bar" style="width:${w}%"></div></div>
@@ -1493,10 +1580,16 @@ async function savePreferQ(){
 
 
 /* ---------- 资源站 ---------- */
+function sourceSecretSummary(src){
+  const states=[];
+  if(typeof src.has_api==="boolean")states.push(src.has_api?"接口已配置":"接口未配置");
+  if(src.has_ext)states.push("扩展参数已配置");
+  return states.join(" · ")||"接口与密钥不回显";
+}
 function renderSources(){
   const all=CFG.sources;
   const q=($("srcFilter")?.value||"").trim().toLowerCase();
-  const srcs=q?all.filter(s=>(s.name||"").toLowerCase().includes(q)||(s.api||"").toLowerCase().includes(q)):all;
+  const srcs=q?all.filter(s=>(s.name||"").toLowerCase().includes(q)||String(s.id).toLowerCase().includes(q)):all;
   $("srcCount").textContent=all.filter(x=>x.enabled).length+"/"+all.length+" 启用";
   const collapsed=$("srcCollapseBar")?.classList.contains("collapsed");
   const PREVIEW=12;
@@ -1526,7 +1619,7 @@ function renderSources(){
       <td><details class="src-detail">
         <summary>${esc(src.name)}${extraTag}${src.builtin?'':'<span class="tag amber">自定义</span>'}${src.standalone?'<span class="tag">媒体库</span>':''}</summary>
         <div class="src-detail-body">
-          <div class="meta" title="${esc(src.api)}">${esc(src.api)}</div>
+          <div class="meta">${esc(sourceSecretSummary(src))}</div>
           <div class="hint sm" style="margin:4px 0 0">源 ID：${esc(src.id)} · ${androidDep?"已停用 · 安卓运行时已移除":(src.enabled?"已启用":"已停用")}${src.standalone?" · 独立媒体库":""}</div>
         </div>
       </details></td>
@@ -1551,12 +1644,13 @@ function toggleSrcCollapse(){const bar=$("srcCollapseBar");bar.classList.toggle(
 function toggleBox(id,bar){const el=$(id);if(!el)return;el.classList.toggle("collapsed");if(bar)bar.classList.toggle("collapsed");}
 function openSrcEdit(id){
   const s=CFG.sources.find(x=>x.id===id);if(!s)return;
-  $("seId").value=id;$("seName").value=s.name||"";$("seApi").value=s.api||"";
+  $("seId").value=id;$("seName").value=s.name||"";$("seApi").value="";
   const apiInp=$("seApi"),hint=$("seHint"),isGuard=!!s.guard;
   apiInp.disabled=isGuard||!!s.builtin;
-  hint.textContent=isGuard?"该源仅可改显示名称。"
+  apiInp.placeholder=s.has_api?"接口已配置；留空保持，输入新地址以替换":"输入新接口地址";
+  hint.textContent=isGuard?"该源仅可改显示名称；接口与密钥状态见源列表，秘密不回显。"
     :(s.builtin?"内置源仅可改显示名称；更换接口请删除后以自定义源重新添加。"
-    :"自定义源可改名称与接口地址；改地址后源 ID 会重建，搜索缓存自动清空。");
+    :"自定义源可改名称与接口地址；留空保持原接口，输入新地址才会替换。改地址后源 ID 会重建，搜索缓存自动清空。");
   $("srcEditMask").classList.add("show");setTimeout(()=>$("seName").focus(),50);
 }
 function closeSrcEdit(){$("srcEditMask").classList.remove("show");}
@@ -1565,8 +1659,8 @@ async function saveSrcEdit(){
   const id=$("seId").value,name=$("seName").value.trim(),api=$("seApi").value.trim();
   const s=CFG.sources.find(x=>x.id===id);if(!s)return;
   if(!name){toast("名称不能为空","fail");return;}
-  if(!api){toast("接口地址不能为空","fail");return;}
-  const body={id,name};if(!s.builtin&&!s.guard)body.api=api;
+  if(!api&&!s.has_api){toast("新自定义源必须填写接口地址；已有源留空表示保持","fail");return;}
+  const body={id,name};if(api&&!s.builtin&&!s.guard)body.api=api;
   const r=await jpost("/v/api/ext/source/update",body);
   if(r.code===0){toast("已保存");closeSrcEdit();await loadStatus();renderSources();}
   else toast(r.msg||"保存失败","fail");
@@ -1595,8 +1689,7 @@ async function toggleLoose(id,on){
   else{toast(r.msg||"操作失败","fail");renderSources();}
 }
 function setSt(tr,html,cls){const el=tr.querySelector("[data-st]");el.className="st "+cls;el.innerHTML=html;}
-function isAndroidSourceUi(s){return !!(s&&(s.runtime_unavailable||s.guard||s.spider_src
-  ||(s.api||"").startsWith("guard://")||(s.api||"").startsWith("csprun://")));}
+function isAndroidSourceUi(s){return !!(s&&(s.runtime_unavailable||s.guard||s.spider_src));}
 async function testOne(id,tr){
   const src=CFG.sources.find(s=>s.id===id);
   if(isAndroidSourceUi(src)){setSt(tr,"不可用","bad");tr.querySelector("[data-test]").disabled=true;return;}
@@ -1682,12 +1775,13 @@ async function addSource(){
 }
 // ---------- 订阅抓取代理（仅拉订阅与 DRPY 脚本，不影响播放） ----------
 function initSubProxy(){
-  const p=(CFG&&CFG.subscription_proxy)||"";
+  const configured=!!(CFG&&CFG.has_subscription_proxy);
   const en=$("subProxyEnable"),inp=$("subProxyUrl"),sb=$("subProxySaveBtn"),cb=$("subProxyClearBtn"),msg=$("subProxyMsg");
   if(!en)return;
-  inp.value=p;en.checked=!!p;
-  inp.disabled=!en.checked;sb.disabled=!en.checked;cb.disabled=!p;
-  msg.textContent=p?"当前经代理拉取订阅资源":"当前直连（未设代理）";
+  inp.value="";inp.placeholder=configured?"已配置代理；输入新地址以替换":"输入新代理地址";
+  en.checked=configured;
+  inp.disabled=!en.checked;sb.disabled=!en.checked;cb.disabled=!configured;
+  msg.textContent=configured?"当前经代理拉取订阅资源；地址与凭据不回显":"当前直连（未设代理）";
   msg.style.color="";
 }
 function onSubProxyToggle(){
@@ -1704,7 +1798,8 @@ async function saveSubProxy(test){
     const r=await jpost("/v/api/ext/subscription-proxy",{proxy});
     if(r.code!==0){msg.textContent="未保存："+(r.msg||"格式错误");msg.style.color="var(--danger)";return;}
     const d=r.data||{};
-    if(CFG)CFG.subscription_proxy=d.proxy||proxy;
+    if(CFG)CFG.has_subscription_proxy=d.has_proxy!==false;
+    inp.value="";$("subProxyEnable").checked=true;
     if(test){
       msg.textContent=d.test_ok?("✓ 已保存，代理连通（"+(d.test_msg||"")+"），仅作用于订阅资源抓取")
                                :("已保存，但代理测试失败："+(d.test_msg||""));
@@ -1716,8 +1811,8 @@ async function saveSubProxy(test){
 }
 async function clearSubProxy(){
   if(!confirm("清空订阅代理、改为直连？"))return;
-  const r=await jpost("/v/api/ext/subscription-proxy",{proxy:""});
-  if(r.code===0){if(CFG)CFG.subscription_proxy="";$("subProxyUrl").value="";$("subProxyEnable").checked=false;
+  const r=await jpost("/v/api/ext/subscription-proxy",{clear:true});
+  if(r.code===0){if(CFG)CFG.has_subscription_proxy=false;$("subProxyUrl").value="";$("subProxyEnable").checked=false;
     $("subProxyUrl").disabled=true;$("subProxySaveBtn").disabled=true;$("subProxyClearBtn").disabled=true;
     $("subProxyMsg").textContent="已清空，当前直连";$("subProxyMsg").style.color="";toast("已切回直连");}
   else toast(r.msg||"失败","fail");
@@ -1954,7 +2049,172 @@ async function loadOnline(){
     <td>${esc(x.provider)}</td><td>${x.episodes}</td></tr>`).join("");
 }
 
+/* ---------- 网盘账号原生卡片（夸克 / UC / 阿里，替代内嵌 iframe） ---------- */
+const PAN_META={quark:{name:"夸克网盘",tip:"用夸克网盘 App「扫一扫」；若跳到下载页请改用 Cookie 导入"},
+                uc:{name:"UC 网盘",tip:"用 UC 网盘 App 扫码并在手机上确认"},
+                aliWeb:{name:"阿里云盘 · 网页态",tip:"网页态凭据管「转存他人分享 + 取原画直链」：用阿里云盘 App 扫码并在手机上确认"},
+                aliOpen:{name:"阿里云盘 · 开放平台",tip:"开放平台 OAuth 管「读取/管理自己盘」：用阿里云盘 App 扫码授权"}};
+const PAN_ROUTE={quark:"",uc:"uc/",aliWeb:"ali/",aliOpen:"ali/"};
+let PAN_STATUS=null,PAN_CUR="quark",PAN_TIMER=null,PAN_LAST=null,PAN_DEADLINE=0;
+const panApi=(k)=>{const r=PAN_ROUTE[k];return r===undefined?"":("/v/api/ext/pan/"+r);};
+const panIsAliWeb=(k)=>k==="aliWeb";
+const panStartUrl=(k)=>panIsAliWeb(k)?"/v/api/ext/pan/ali/webqr/start":panApi(k)+"qr/start";
+const panPollUrl=(k)=>panIsAliWeb(k)?"/v/api/ext/pan/ali/webqr/poll":panApi(k)+"qr/poll";
+function panFmtSize(n){n=Number(n)||0;if(!n)return"0";if(n>=1073741824)return(n/1073741824).toFixed(2)+" GB";if(n>=1048576)return(n/1048576).toFixed(1)+" MB";return(n/1024).toFixed(0)+" KB";}
+function panFmtAge(s){s=Number(s)||0;if(s<=0)return"刚写入";if(s<3600)return Math.round(s/60)+" 分钟前";if(s<86400)return Math.round(s/3600)+" 小时前";return Math.round(s/86400)+" 天前";}
+function panRenderCards(){
+  const logins=(PAN_STATUS&&PAN_STATUS.logins)||{};
+  const ali=logins.ali||{};
+  const aliTs=ali.saved_ts?(" · 登录于 "+new Date(ali.saved_ts*1000).toLocaleString()):"";
+  Object.keys(PAN_META).forEach(k=>{
+    const card=$("panCard-"+k);if(!card)return;
+    if(k==="aliWeb"){
+      const ok=!!ali.can_share_transfer;
+      card.innerHTML='<div class="card-title">'+PAN_META[k].name+' <span class="pill '+(ok?"on":"off")+'">'+(ok?"已登录":"未登录")+'</span></div>'
+        +'<p class="card-sub">'+(ok?esc(ali.nickname||ali.uid||"已授权"):"未登录")+(ok?aliTs:"")+'</p>'
+        +'<p class="card-sub">网页态凭据负责「转存他人分享 + 取原画直链」；与开放平台凭据并存、互不覆盖。</p>'
+        +'<div class="btn-row"><button class="primary small" onclick="panOpen(\'aliWeb\')">'+(ok?"网页态·重新扫码":"网页扫码")+'</button>'
+        +'<button class="small" onclick="panLogout(\'aliWeb\')" '+(ok?"":"disabled")+'>退出登录</button></div>';
+      return;
+    }
+    if(k==="aliOpen"){
+      const ok=!!ali.has_cred;
+      card.innerHTML='<div class="card-title">'+PAN_META[k].name+' <span class="pill '+(ok?"on":"off")+'">'+(ok?"已授权":"未授权")+'</span></div>'
+        +'<p class="card-sub">'+(ok?esc(ali.nickname||ali.uid||"已授权"):"未授权")+'</p>'
+        +'<p class="card-sub">开放平台 OAuth 负责「读取/管理自己盘」；自有应用可填 client_id/secret。</p>'
+        +'<div class="btn-row"><button class="primary small" onclick="panOpen(\'aliOpen\')">'+(ok?"开放平台·重新授权":"扫码授权")+'</button>'
+        +'<button class="small" onclick="panLogout(\'aliOpen\')" '+(ok?"":"disabled")+'>退出登录</button></div>'
+        +'<label class="fld">自有应用 client_id（可选，不填用内置公开应用）</label>'
+        +'<input type="text" id="aliOpenCid" placeholder="open.alipan.com 创建网页应用后获得" autocomplete="off"/>'
+        +'<label class="fld">client_secret</label>'
+        +'<input type="text" id="aliOpenCsec" placeholder="自建应用才有" autocomplete="off"/>'
+        +'<div class="btn-row"><button class="small" onclick="panCredSave()">保存应用凭据</button></div>'
+        +'<div class="hint" id="aliOpenLog" style="min-height:18px"></div>';
+      return;
+    }
+    const info=logins[k]||{};const ok=!!info.logged_in;
+    const acct=ok?esc(info.nickname||info.uid||"已授权"):"未登录，扫码或用 Cookie 导入";
+    const ts=info.saved_ts?(" · 登录于 "+new Date(info.saved_ts*1000).toLocaleString()):"";
+    card.innerHTML='<div class="card-title">'+PAN_META[k].name+' <span class="pill '+(ok?"on":"off")+'">'+(ok?"已登录":"未登录")+'</span></div>'
+      +'<p class="card-sub">'+acct+ts+'</p>'
+      +'<div class="btn-row">'
+      +'<button class="primary small" onclick="panOpen(\''+k+'\')">'+(ok?"重新扫码":"扫码登录")+'</button>'
+      +'<button class="small" onclick="panLogout(\''+k+'\')" '+(ok?"":"disabled")+'>退出登录</button>'
+      +'</div>';
+  });
+}
+async function panLoadStatus(){
+  try{const r=await jget("/v/api/ext/pan/status");PAN_STATUS=(r.data||{});}catch(e){PAN_STATUS={};}
+  panRenderCards();
+}
+async function panOpen(k){
+  PAN_CUR=k;PAN_LAST=null;PAN_DEADLINE=0;
+  const web=panIsAliWeb(k);
+  $("panQrTitle").textContent=PAN_META[k].name+" · "+(web?"网页扫码":"扫码授权");
+  $("panQrHint").textContent=PAN_META[k].tip;
+  $("panQrLog").textContent="正在生成二维码…";
+  $("panQrImg").style.display="none";$("panQrImg").removeAttribute("src");
+  $("panQrCookie").value="";
+  const showCookie=(k==="quark"||k==="uc"||web);
+  const ck=$("panQrCookie"),ckl=$("panQrCkLabel"),save=$("panQrSaveBtn");
+  if(ck)ck.style.display=showCookie?"":"none";
+  if(ckl){ckl.style.display=showCookie?"":"none";ckl.textContent=web?"或粘贴网页态 refresh_token":"或粘贴 Cookie 导入";}
+  if(save){save.style.display=showCookie?"":"none";save.textContent=web?"保存 refresh_token":"保存 Cookie";}
+  $("panQrMask").classList.add("show");
+  clearInterval(PAN_TIMER);
+  try{
+    const j=await jpost(panStartUrl(k),{});
+    if(j.code!==0){$("panQrLog").textContent="生成失败（code="+j.code+"）："+(j.msg||"未知错误");return;}
+    PAN_LAST=j.data||{};
+    if(PAN_LAST.qr_png){$("panQrImg").src=PAN_LAST.qr_png;$("panQrImg").style.display="block";$("panQrLog").textContent="请用手机扫码确认";}
+    else if(PAN_LAST.qr_text){$("panQrLog").innerHTML='二维码图片未下发，可复制链接在手机浏览器打开：<br><span class="mono">'+esc(PAN_LAST.qr_text)+'</span>';}
+    else{$("panQrLog").textContent="未拿到二维码（响应缺少 qr_png / qr_text）";return;}
+    PAN_DEADLINE=Date.now()+120000;
+    PAN_TIMER=setInterval(panPollOnce,2500);
+  }catch(e){$("panQrLog").textContent="生成失败："+(e&&e.message||e);}
+}
+async function panPollOnce(){
+  if(!PAN_LAST)return;
+  if(PAN_DEADLINE&&Date.now()>PAN_DEADLINE){clearInterval(PAN_TIMER);PAN_TIMER=null;$("panQrLog").textContent="二维码已超过 120 秒未确认，请重新点一次";return;}
+  try{
+    const web=panIsAliWeb(PAN_CUR);
+    const p=await jpost(panPollUrl(PAN_CUR),web?{}:PAN_LAST);
+    const pd=p.data||{};const st=pd.status;
+    if(st==="success"){clearInterval(PAN_TIMER);PAN_TIMER=null;$("panQrLog").textContent="登录成功 ✓ "+(pd.nickname||"");toast(PAN_META[PAN_CUR].name+(web?" 转存凭据已保存":" 已授权"));panLoadStatus();setTimeout(closePanQr,900);}
+    else if(st==="scanned"){$("panQrLog").textContent="已扫码，请在手机上确认…";}
+    else if(st==="expired"){clearInterval(PAN_TIMER);PAN_TIMER=null;$("panQrLog").textContent="二维码已过期，请重新点一次";}
+    else if(st==="error"){clearInterval(PAN_TIMER);PAN_TIMER=null;$("panQrLog").textContent="失败（code="+(p.code||0)+"）："+(pd.msg||p.msg||"扫码异常");}
+  }catch(e){}
+}
+function closePanQr(){clearInterval(PAN_TIMER);PAN_TIMER=null;const m=$("panQrMask");if(m)m.classList.remove("show");}
+async function panCredSave(){
+  const cid=($("aliOpenCid")||{}).value||"",csec=($("aliOpenCsec")||{}).value||"";
+  const cid2=cid.trim(),csec2=csec.trim();
+  const log=$("aliOpenLog");
+  if(!cid2||!csec2){if(log)log.textContent="应用凭据需要 client_id 与 client_secret 同时填写（不填则用内置公开应用，不需要保存）";return;}
+  if(log)log.textContent="保存中…";
+  try{const r=await jpost("/v/api/ext/pan/ali/cred",{client_id:cid2,client_secret:csec2});
+    if(log)log.textContent=r.code===0?"应用凭据已保存 ✓":("保存失败（code="+r.code+"）："+(r.msg||""));
+    if(r.code===0)panLoadStatus();
+  }catch(e){if(log)log.textContent="保存失败："+(e&&e.message||e);}
+}
+async function panCookieSave(){
+  const ck=$("panQrCookie").value.trim();
+  const web=panIsAliWeb(PAN_CUR);
+  if(!ck){$("panQrLog").textContent=web?"请先粘贴 refresh_token":"请先粘贴 Cookie";return;}
+  $("panQrLog").textContent="校验中…";
+  try{
+    const r=await jpost(web?"/v/api/ext/pan/ali/webtoken":panApi(PAN_CUR)+"cookie",web?{token:ck}:{cookie:ck});
+    if(r.code===0){$("panQrLog").textContent="保存成功 ✓ "+((r.data||{}).nickname||"");toast(PAN_META[PAN_CUR].name+" 凭据已保存");$("panQrCookie").value="";panLoadStatus();setTimeout(closePanQr,900);}
+    else $("panQrLog").textContent="失败（code="+r.code+"）："+(r.msg||"凭据无效");
+  }catch(e){$("panQrLog").textContent="失败："+(e&&e.message||e);}
+}
+async function panLogout(k){
+  // 两张阿里卡共用服务端 key=ali；但 PAN_ROUTE 里没有 "ali" 这个键，
+  // 走 panApi("ali") 会得到 "" ⇒ 打到夸克的 /pan/logout。这里显式拼基址。
+  const base=(k==="aliWeb"||k==="aliOpen")?"/v/api/ext/pan/ali/":panApi(k);
+  if(!confirm("确认退出 "+PAN_META[k].name+" 登录？退出后该网盘线路会提示未授权。"))return;
+  try{const r=await jpost(base+"logout",{});toast(r.code===0?"已退出 "+PAN_META[k].name:"退出失败："+(r.msg||""));}catch(e){toast("退出失败","fail");}
+  panLoadStatus();
+}
+async function panLoadCache(){
+  const rows=$("panCacheRows"),hint=$("panCacheHint"),pill=$("panCachePill");
+  if(!rows)return;
+  try{
+    const r=await jget("/v/api/ext/pan/cache");const d=r.data||{};
+    const caches=d.caches||{};const names={quark:"夸克",uc:"UC",ali:"阿里云盘"};
+    const keys=Object.keys(caches);
+    if(!keys.length){rows.innerHTML='<tr><td colspan="4" class="muted">当前网盘模块未提供缓存账本</td></tr>';}
+    else{
+      rows.innerHTML=keys.map(k=>{const c=caches[k]||{};
+        if(c.error)return '<tr><td>'+esc(names[k]||k)+'</td><td colspan="3" class="muted">读取失败：'+esc(c.error)+'</td></tr>';
+        return '<tr><td>'+esc(names[k]||k)+'</td><td>'+(Number(c.count)||0)+'</td><td>'+panFmtSize(c.size)+'</td><td>'+panFmtAge(c.oldest_age)+'</td></tr>';
+      }).join("");
+    }
+    const total=keys.reduce((a,k)=>a+(Number((caches[k]||{}).count)||0),0);
+    if(pill){pill.textContent=total+" 条";pill.className="pill "+(total?"warn":"off");}
+    if(hint)hint.textContent="自动清理："+(d.cleanup_enabled?"开启":"关闭")+" · 保留 "+(d.ttl_hours||"-")+" 小时 · 每 "+(d.interval_hours||"-")+" 小时检查一次";
+  }catch(e){
+    if(rows)rows.innerHTML='<tr><td colspan="4" class="muted">读取失败：'+esc(String((e&&e.message)||e))+'</td></tr>';
+  }
+}
+async function panCleanCache(){
+  if(!confirm("清理过期转存缓存？只删除我们缓存的转存文件，不影响网盘里你自己的文件。"))return;
+  try{const r=await jpost("/v/api/ext/pan/cache/clean",{});
+    toast(r.code===0?"缓存清理已执行":"清理失败："+(r.msg||""));
+  }catch(e){toast("清理失败","fail");}
+  panLoadCache();
+}
+
 /* ---------- PanSou 盘搜（二级线路墙网盘高清来源） ---------- */
+let PS_HAS_URL=false;
+function renderPansouUrlState(){
+  const inp=$("psUrl"),clear=$("psClearUrl"),state=$("psUrlState");
+  if(!inp)return;
+  inp.value="";inp.placeholder=PS_HAS_URL?"已配置服务地址；输入新地址以替换（留空保持）":"输入新服务地址；留空保持未配置";
+  if(clear)clear.disabled=!PS_HAS_URL;
+  if(state)state.textContent=(PS_HAS_URL?"PanSou 地址已配置":"PanSou 地址未配置")+"；地址与凭据不回显。";
+}
 async function loadPansou(){
   const card=$("pansouCard");
   if(!card)return;
@@ -1964,7 +2224,7 @@ async function loadPansou(){
     if(d.supported===false){card.style.display="none";return;}
     card.style.display="";
     $("psEnabled").checked=!!d.enabled;
-    $("psUrl").value=d.url||"http://127.0.0.1:8080";
+    PS_HAS_URL=!!d.has_url;renderPansouUrlState();
     const types=(d.cloud_types||"quark,uc,aliyun").split(",").map(x=>x.trim()).filter(Boolean);
     $$(".ps-cloud").forEach(cb=>{cb.checked=types.includes(cb.value);});
     // 网盘登录态提示：三家全未登录时高亮，引导去下方扫码登录
@@ -1981,20 +2241,29 @@ async function savePansou(){
   try{
     const cloud=$$(".ps-cloud").filter(cb=>cb.checked).map(cb=>cb.value);
     if(!cloud.length){msg.textContent="至少选择一种可原画网盘";msg.style.color="var(--err)";return;}
-    const r=await jpost("/v/api/ext/pansou/config",{
-      enabled:$("psEnabled").checked,
-      url:$("psUrl").value.trim(),
-      cloud_types:cloud.join(",")
-    });
-    if(r.code===0){msg.textContent="已保存";msg.style.color="var(--ok)";toast("PanSou 配置已保存");}
+    const url=$("psUrl").value.trim(),body={enabled:$("psEnabled").checked,cloud_types:cloud.join(",")};
+    if(url)body.url=url;
+    const r=await jpost("/v/api/ext/pansou/config",body);
+    if(r.code===0){const d=r.data||{};if(typeof d.has_url==="boolean")PS_HAS_URL=d.has_url;else if(url)PS_HAS_URL=true;
+      renderPansouUrlState();msg.textContent=url?"已保存新地址与配置":"已保存，原地址保持不变";msg.style.color="var(--ok)";toast("PanSou 配置已保存");}
     else{msg.textContent=r.msg||"保存失败";msg.style.color="var(--err)";}
+  }catch(e){msg.textContent="请求失败："+e;msg.style.color="var(--err)";}
+}
+async function clearPansouUrl(){
+  if(!confirm("确定清空 PanSou 服务地址？清空前请确认不再需要该线路。"))return;
+  const msg=$("psMsg");
+  try{
+    const r=await jpost("/v/api/ext/pansou/config",{clear_url:true});
+    if(r.code===0){PS_HAS_URL=false;renderPansouUrlState();msg.textContent="PanSou 地址已清空";msg.style.color="var(--ok)";}
+    else{msg.textContent=r.msg||"清空失败";msg.style.color="var(--err)";}
   }catch(e){msg.textContent="请求失败："+e;msg.style.color="var(--err)";}
 }
 async function testPansou(){
   const msg=$("psMsg");
   try{
     msg.textContent="测试中…";msg.style.color="var(--muted,#6b7280)";
-    const r=await jpost("/v/api/ext/pansou/test",{url:$("psUrl").value.trim()});
+    const url=$("psUrl").value.trim(),body={};if(url)body.url=url;
+    const r=await jpost("/v/api/ext/pansou/test",body);
     const d=r.data||{};
     if(r.code===0&&d.ok){msg.textContent="连接成功（搜索 total="+d.total+"）";msg.style.color="var(--ok)";}
     else{msg.textContent=r.msg||"连接失败";msg.style.color="var(--err)";}
@@ -2004,11 +2273,12 @@ async function testPansou(){
 
 /* ---------- 资源站取源代理（搜索/分类/测速，视频流仍直连） ---------- */
 function initSrcProxy(){
-  const p=(CFG&&CFG.source_proxy)||"";
+  const configured=!!(CFG&&CFG.has_source_proxy);
   const en=$("srcProxyEnable"),inp=$("srcProxyUrl"),sb=$("srcProxySaveBtn"),cb=$("srcProxyClearBtn"),msg=$("srcProxyMsg");
   if(!en)return;
-  inp.value=p;en.checked=!!p;inp.disabled=!en.checked;sb.disabled=!en.checked;cb.disabled=!p;
-  msg.textContent=p?"取源请求按下方模式决定是否经代理，视频流仍直连":"当前未设代理（全部直连）";
+  inp.value="";inp.placeholder=configured?"已配置代理；输入新地址以替换":"输入新代理地址";
+  en.checked=configured;inp.disabled=!en.checked;sb.disabled=!en.checked;cb.disabled=!configured;
+  msg.textContent=configured?"取源请求按下方模式决定是否经代理；地址与凭据不回显，视频流仍直连":"当前未设代理（全部直连）";
   msg.style.color="";renderSrcProxyMode();
 }
 const SRC_MODE_HINT={
@@ -2023,10 +2293,12 @@ function renderSrcProxyMode(){
   if(hint)hint.textContent=SRC_MODE_HINT[mode]||SRC_MODE_HINT.auto;
 }
 async function setSrcProxyMode(mode){
-  const proxy=$("srcProxyUrl").value.trim();
-  if(mode!=="off"&&proxy&&proxy!==((CFG&&CFG.source_proxy)||""))await saveSrcProxy(false);
-  const r=await jpost("/v/api/ext/source-proxy",{proxy:(CFG&&CFG.source_proxy)||"",mode});
-  if(r.code===0){CFG.source_proxy_mode=(r.data&&r.data.mode)||mode;renderSrcProxyMode();
+  const inp=$("srcProxyUrl"),proxy=inp.value.trim(),body={mode};
+  if(proxy)body.proxy=proxy;
+  const r=await jpost("/v/api/ext/source-proxy",body);
+  if(r.code===0){const d=r.data||{};CFG.source_proxy_mode=d.mode||mode;
+    if(typeof d.has_proxy==="boolean")CFG.has_source_proxy=d.has_proxy;else if(proxy)CFG.has_source_proxy=true;
+    if(proxy)inp.value="";renderSrcProxyMode();
     toast({auto:"已切换为智能模式",on:"已切换为始终走代理",off:"已切换为全部直连"}[mode]);
   }else toast(r.msg||"切换失败","fail");
 }
@@ -2042,8 +2314,9 @@ async function saveSrcProxy(test){
     const mode=(CFG&&CFG.source_proxy_mode)||"auto";
     const r=await jpost("/v/api/ext/source-proxy",{proxy,mode});
     if(r.code!==0){msg.textContent="未保存："+(r.msg||"格式错误");msg.style.color="var(--err)";return;}
-    CFG.source_proxy=proxy;CFG.source_proxy_mode=(r.data&&r.data.mode)||mode;renderSrcProxyMode();
     const d=r.data||{};
+    CFG.has_source_proxy=d.has_proxy!==false;CFG.source_proxy_mode=d.mode||mode;
+    inp.value="";$("srcProxyEnable").checked=true;renderSrcProxyMode();
     if(test){msg.textContent=d.test_ok?("✓ 已保存，经代理测速成功（"+(d.test_msg||"")+"）")
       :("已保存，但经代理测速失败："+(d.test_msg||"可稍后在资源站页测速"));
       msg.style.color=d.test_ok?"var(--ok)":"var(--warn)";
@@ -2053,8 +2326,8 @@ async function saveSrcProxy(test){
 }
 async function clearSrcProxy(){
   if(!confirm("清空资源站代理地址并全部直连？"))return;
-  const r=await jpost("/v/api/ext/source-proxy",{proxy:"",mode:"off"});
-  if(r.code===0){CFG.source_proxy="";CFG.source_proxy_mode="off";
+  const r=await jpost("/v/api/ext/source-proxy",{clear:true,mode:"off"});
+  if(r.code===0){CFG.has_source_proxy=false;CFG.source_proxy_mode="off";
     $("srcProxyUrl").value="";$("srcProxyEnable").checked=false;
     $("srcProxyUrl").disabled=true;$("srcProxySaveBtn").disabled=true;$("srcProxyClearBtn").disabled=true;
     renderSrcProxyMode();$("srcProxyMsg").textContent="已清空，当前直连";toast("已清空代理");
@@ -2062,9 +2335,17 @@ async function clearSrcProxy(){
 }
 
 /* ---------- 初始化 ---------- */
+function scrubStatusSecrets(cfg){
+  if(!cfg)return cfg;
+  ["tmdb_api_key","subscription_proxy","source_proxy","update_proxy"].forEach(k=>{delete cfg[k];});
+  (cfg.sources||[]).forEach(src=>{
+    ["api","ext"].forEach(k=>{delete src[k];});
+  });
+  return cfg;
+}
 async function loadStatus(){
   STATUS=await jget("/v/api/ext/status");
-  CFG=STATUS.config;
+  CFG=scrubStatusSecrets(STATUS.config||{});
   PRIO=STATUS.source_priority||{};
   if($("takeoverEnabled")&&!$("takeoverEnabled").disabled)
     $("takeoverEnabled").checked=STATUS.takeover_active!==false;

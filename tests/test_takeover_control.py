@@ -77,5 +77,45 @@ class TakeoverControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(run.call_args.kwargs["timeout"], 10)
 
 
+class WhoamiLoginBridgeTests(unittest.IsolatedAsyncioTestCase):
+    """管理页登录桥只读登录态；鉴权强度不得被 weakening。"""
+
+    def _get(self) -> Request:
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+        return Request({"type": "http", "method": "GET",
+                        "path": "/v/api/ext/whoami",
+                        "headers": [], "query_string": b""}, receive)
+
+    async def test_whoami_anonymous_is_unknown_and_leaks_no_token(self):
+        with patch.object(appmod.fnusers, "resolve",
+                          return_value={"known": False}):
+            resp = await appmod.ext_whoami(self._get())
+        data = resp["data"]
+        self.assertFalse(data["known"])
+        self.assertFalse(data["is_admin"])
+        self.assertNotIn("token", data)
+        self.assertIn("kind", data)  # 保留原客户端自检语义
+
+    async def test_whoami_admin_reflects_official_account(self):
+        with patch.object(appmod.fnusers, "resolve",
+                          return_value={"known": True, "is_admin": True,
+                                        "name": "jan", "token": "SECRET"}):
+            resp = await appmod.ext_whoami(self._get())
+        data = resp["data"]
+        self.assertTrue(data["known"])
+        self.assertTrue(data["is_admin"])
+        self.assertEqual(data["name"], "jan")
+        self.assertNotIn("SECRET", json.dumps(resp))
+
+    async def test_ext_write_guard_still_rejects_anonymous(self):
+        with patch.object(appmod.fnusers, "resolve",
+                          return_value={"known": False}):
+            self.assertFalse(appmod._admin_write_allowed(self._get()))
+        with patch.object(appmod.fnusers, "resolve",
+                          return_value={"known": True, "is_admin": False}):
+            self.assertFalse(appmod._admin_write_allowed(self._get()))
+
+
 if __name__ == "__main__":
     unittest.main()

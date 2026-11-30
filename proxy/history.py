@@ -13,11 +13,17 @@ from __future__ import annotations
 
 import contextvars
 import json
+import os
 import threading
 import time
 from pathlib import Path
 
-_STATE = Path(__file__).resolve().parent.parent / "state" / "history.json"
+# b7：状态目录可注入（与 store.py 同口径）。原先硬编码 state/，跑测试会写真实
+# 历史文件，gate 的 test_wrote_install_state 因此必然红。
+_STATE = Path(
+    os.environ.get("FNM_STATE_DIR")
+    or (Path(__file__).resolve().parent.parent / "state")
+) / "history.json"
 _LOCK = threading.RLock()
 _FLUSH_INTERVAL = 3.0
 _MAX = 500
