@@ -3,6 +3,7 @@
 L1 细分类 / L2 资源 / L3 线路墙：细分类复用海量库 (scope,cat) 路由/翻页/权限机制，
 仅粒度变细；归一保守同义词；扩展授权源绝不进聚合。
 """
+import json
 import os
 import sys
 import unittest
@@ -137,3 +138,39 @@ class EthicsSwitchTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UserGetDataVirtualLibTests(unittest.TestCase):
+    """Web 首页对每个库调 user/getData({key: 库guid})；虚拟库必须本地回 code0，
+    否则官方 -6 → Web「网络异常」。真实库/未知 key 仍透传官方。"""
+
+    def _call(self, body):
+        import asyncio
+        from starlette.requests import Request
+
+        async def run():
+            scope = {"type": "http", "method": "POST",
+                     "path": "/v/api/v1/user/getData", "headers": [],
+                     "query_string": b""}
+            req = Request(scope)
+            req._body = json.dumps(body).encode()
+            return await appmod.user_get_data(req)
+        return asyncio.run(run())
+
+    def test_virtual_key_and_guid_answered_locally(self):
+        for body in ({"key": appmod.CHART_LIB_GUIDS["movie"], "lan": "zh-CN"},
+                     {"guid": appmod.CHART_LIB_GUIDS["movie"]},
+                     {"key": appmod.fine_lib_guid("国产剧")},
+                     {"key": appmod.CATALOG_LIB_GUIDS["movie"]}):
+            resp = self._call(body)
+            self.assertEqual(json.loads(resp.body)["code"], 0, body)
+
+    def test_unknown_key_forwards_to_official(self):
+        from unittest import mock
+        sentinel = object()
+
+        async def fake_fwd(request):
+            return sentinel
+        with mock.patch.object(appmod, "forward_upstream", fake_fwd):
+            self.assertIs(self._call({"key": "some-real-local-guid"}), sentinel)
+            self.assertIs(self._call({}), sentinel)

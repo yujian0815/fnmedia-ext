@@ -4163,6 +4163,23 @@ async def _json_from_upstream(upstream: Response) -> dict | None:
 
 
 
+@app.post("/v/api/v1/user/getData")
+async def user_get_data(request: Request):
+    """虚拟库的 per-lib 用户数据：官方后端不认识我们的虚拟库 guid，透传会回
+    code=-6 → Web 首页弹「网络异常」。虚拟库一律本地回 code0 空数据；
+    真实本地库仍透传官方。"""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    # Web 用 {key: <库guid>, lan} 取 per-lib 用户数据（App 用 {guid}）；
+    # 两种形状都要识别虚拟库，否则官方回 -6 → Web 首页「网络异常」。
+    guid = str((body or {}).get("guid") or (body or {}).get("key") or "")
+    if guid and _vkey_for_guid(guid):
+        return JSONResponse({"code": 0, "msg": "", "data": {}})
+    return await forward_upstream(request)
+
+
 @app.get("/v/api/v1/mediadb/list")
 async def mediadb_list(request: Request):
     upstream = await forward_upstream(request)
@@ -5671,7 +5688,7 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
         briefs = await catalog.get_window(ccat, offset, page_size)
         rows = _catalog_filter([_catalog_card(b, ccat) for b in briefs], body)
         rows = clientmod.normalize_cards(rows, client)
-        if offset == 0 and not _fine and not _all:
+        if offset == 0 and not _fine and not _all and client.label != "Web":
             # 库根第一页顶部嵌套视频分类目录；分类路由未就绪（冷启动重建中）
             # 时自然为空，资源列表照常展示，绝不让库根/分类变空。
             _fc_cards = _fine_category_cards(ccat, client, _fguid, mdb_name)
@@ -5715,7 +5732,7 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
     out_rows = all_rows[start:end]
     out_rows = clientmod.normalize_cards(out_rows, client)
     _hot_fc = _fine_category_cards(cat, client, _hg, mdb_name) \
-        if start == 0 else []
+        if start == 0 and client.label != "Web" else []
     if _hot_fc:
         out_rows = _hot_fc + out_rows
     # 浏览海报墙不启动搜源/播放预热；仅显式详情或播放请求按需 join 本片任务。
