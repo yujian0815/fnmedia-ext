@@ -565,12 +565,15 @@ def _is_fongmi_native_class(cls: str) -> bool:
 
 
 def classify_subscription(sites: list[dict], spider: str = "",
-                          base: str = "") -> dict:
+                          base: str = "", native_apis=None) -> dict:
     """把一份订阅的原始 sites 一次分成五类。
+
+    native_apis：原生引擎已适配的 csp_ 类名集合（如 csp_Dm84）。这类源不带
+    Guard 后缀，过去落进普通 csp 组只报告；命中后归 guard 组交原生导入处理。
 
     返回：
       cms    : 苹果CMS 归一化结果（name/api/transport...）
-      guard  : csp_*Guard 加固源原始 site（交 guard 模块，redroid 跑固定 guard.jar）
+      guard  : csp_*Guard 加固源与原生引擎已适配源（交 guard 原生导入）
       csp    : 普通 csp_ 爬虫（非 Guard，纯 dex），{key,name,cls,ext,jar,...}，
                由安卓运行时按各自 jar 加载
       drpy   : 远程 drpyS（type=3、api 为 http 的 drpy2 js），{name,api,ext}，
@@ -599,6 +602,7 @@ def classify_subscription(sites: list[dict], spider: str = "",
             skip_seen.add(tag)
             skipped.append({"name": name, "reason": reason})
 
+    _native_apis = {str(a).strip().lower() for a in (native_apis or ()) if a}
     for s in sites:
         if not isinstance(s, dict):
             continue
@@ -617,8 +621,8 @@ def classify_subscription(sites: list[dict], spider: str = "",
                 t4_sites.append(normalized)
             continue
 
-        # 1) 加固爬虫 csp_*Guard
-        if is_guard_site(s):
+        # 1) 加固爬虫 csp_*Guard，以及原生引擎已适配的 csp_ 源（无 Guard 后缀）
+        if is_guard_site(s) or (t == "3" and api.lower() in _native_apis):
             gk = api.lower()
             if gk in seen_guard:
                 continue

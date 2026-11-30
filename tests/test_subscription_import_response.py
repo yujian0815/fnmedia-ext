@@ -51,3 +51,25 @@ class SubscriptionImportResponseTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GuardNativeClassifyTests(unittest.TestCase):
+    def test_native_api_routed_to_guard_group(self):
+        import tvbox
+        sites = [{"key": "dm84", "name": "Dm84动漫", "type": 3, "api": "csp_Dm84", "ext": ""}]
+        groups = tvbox.classify_subscription(sites, native_apis={"csp_Dm84"})
+        self.assertEqual(len(groups["guard"]), 1)
+        self.assertEqual(groups["csp"], [])
+
+    def test_without_native_apis_stays_csp(self):
+        import tvbox
+        sites = [{"key": "dm84", "name": "Dm84动漫", "type": 3, "api": "csp_Dm84", "ext": ""}]
+        groups = tvbox.classify_subscription(sites)
+        self.assertEqual(groups["guard"], [])
+        self.assertEqual(len(groups["csp"]), 1)
+
+    def test_guard_suffix_still_guard(self):
+        import tvbox
+        sites = [{"key": "x", "name": "某加固", "type": 3, "api": "csp_XYZGuard", "ext": ""}]
+        groups = tvbox.classify_subscription(sites)
+        self.assertEqual(len(groups["guard"]), 1)

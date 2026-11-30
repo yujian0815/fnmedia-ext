@@ -16371,7 +16371,10 @@ async def ext_import_subscription(request: Request):
     except Exception:
         _log.info("merge ad rules failed", exc_info=True)
 
-    groups = tvboxmod.classify_subscription(raw_sites, _spider, _base)
+    groups = tvboxmod.classify_subscription(
+        raw_sites, _spider, _base,
+        native_apis={s.get("guard_api") for s in providers.DEFAULT_SOURCES
+                     if s.get("guard_native") and s.get("guard_api")})
     t4_report = config.import_t4_sources(groups.get("t4", []))
     cms_cands = groups["cms"]
     guard_sites = groups["guard"]
