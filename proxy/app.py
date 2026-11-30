@@ -4244,6 +4244,20 @@ async def mediadb_list(request: Request):
                     "category": catalogmod.catalog_mdb(cat),
                     "view_type": 0, "poster_type": 0, "refresh_disabled": True,
                 })
+        # 2.5) Web 端：分类以虚拟库形式进首页（Web 海报墙不解析 Directory 目录卡，
+        # beta.18 实证插卡致首页「网络异常」）；库条目形状 Web 已验证可渲染。
+        if _client_of(request).label == "Web" and catalog_enabled():
+            for fc in catalogmod.catalog.fine_categories():
+                ps = [inj._poster(p) for p in
+                      catalog.cached_page_posters(fc["key"], 4)]
+                inserts.append({
+                    "guid": fine_lib_guid(fc["key"]),
+                    "title": fc["title"],
+                    "poster": ps[0] if ps else "",
+                    "posters": ps,
+                    "category": catalogmod.catalog_mdb(fc["cat"]),
+                    "view_type": 0, "poster_type": 0, "refresh_disabled": True,
+                })
         # 3) 单源独立媒体库（用户在管理页为某个源勾选“作为独立媒体库”）
         for s in standalone_sources_active():
             scope = s["id"]
@@ -5693,8 +5707,9 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
             # 时自然为空，资源列表照常展示，绝不让库根/分类变空。
             _fc_cards = _fine_category_cards(ccat, client, _fguid, mdb_name)
             if _fc_cards:
-                rows = _fc_cards + rows
-                total += len(_fc_cards)
+                # 一级目录纯分类：分类就绪后不再平铺未分类资源尾段。
+                rows = _fc_cards
+                total = len(_fc_cards)
         if offset == 0:
             warm_catalog_briefs(briefs[:18])
         return JSONResponse({"code": 0, "msg": "", "data": {
@@ -5734,14 +5749,15 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
     _hot_fc = _fine_category_cards(cat, client, _hg, mdb_name) \
         if start == 0 and client.label != "Web" else []
     if _hot_fc:
-        out_rows = _hot_fc + out_rows
+        # 一级目录只陈列分类目录（含全部资源入口），不再平铺未分类榜单尾段。
+        out_rows = _hot_fc
     # 浏览海报墙不启动搜源/播放预热；仅显式详情或播放请求按需 join 本片任务。
     _payload = {"code": 0, "msg": "", "data": {
         "mdb_name": mdb_name,
         "mdb_category": mdb_cat,
         "top_dir": "",
         "dir": "",
-        "total": len(all_rows) + (len(_hot_fc) if start == 0 else 0),
+        "total": len(_hot_fc) if _hot_fc else len(all_rows),
         "list": out_rows,
         "jump_list": None,
     }}

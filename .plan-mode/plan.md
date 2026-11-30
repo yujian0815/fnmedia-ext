@@ -1,29 +1,30 @@
-# Web 首页「网络异常」根因定位与修复（beta.17 后）
+# Web 视频分类 + 一级目录纯分类化（beta.19）
 
 ## 目标
-Web 打开飞牛影视不再报「网络异常，请检查后重试」；App 已正常（beta.17 真机确认）。不破坏 App/播放基线。
+- Web 端能看到视频分类（当前只有 App 有）；App/Web 的一级目录（库根）只陈列分类目录，不再平铺未分类原资源。
+- 不 reintroduce Web 首页「网络异常」：Web 只使用已验证可解析的响应形状（mediadb 库条目 + search_item 资源卡），**不向 Web 列表插 Directory 卡**（beta.18 实证 Directory 卡致 Web 首页报错）。
 
-## 已知证据
-- journal 16:29:38 Web home：mediadb/list 200(14ms) + 8×item/list 200(4–19ms)，无 HTTP 非 200 → 错误来自 **HTTP 200 但 body code≠0** 或 Web 端解析异常。
-- Web UA 探针：home code0/17 库；8 虚拟库根与独立库根均 code0（含福利/红果/黄果）；root(空 guid) code5000 属官方 invalid sign（Web 不会发空 guid）。
-- 差异面：Web 与 App 走同一响应但 normalize_cards(client) 不同；beta.14 起库根含 Directory 分类卡（Web 海报墙库可能不接受 can_play=0 目录卡）。
+## 设计（形状安全）
+- **Web**：分类以「虚拟媒体库」形式出现在首页 mediadb/list（库条目形状已被 Web 正常渲染 beta.13–18）：每个细分类一个库（name=分类名，category=粗类），另加 4 个「全部资源」库（hot-all/catalog-all）；Web 首页不再列 4 个粗类根库。点分类库 → item/list 资源（search_item 形状，已验证）。
+- **App**：mediadb/list 不变（8 粗库）；库根 item/list 只回分类目录卡 + 「全部资源」卡（Directory 形状 App 已验证），**删除其后平铺的资源/榜单尾段**；榜单内容移入「全部资源」入口（__all__ 路径已有）。
+- 冷启动防空调：`catalog._fine_meta` 持久化快照 `state/fine_meta.json`（refresh 完成后落盘、启动加载），分类库/卡冷开即有，避免 beta.17 式空壳。
 
 ## 有序步骤
-1. 加**临时 Web-only body-code trace**：middleware 对 client=Web 且 path 前缀 /v/api/v1/ 的 JSON 响应记录 path+code+total（不记敏感 body）；仅读响应字节后原样回放。部署后请用户刷新一次 Web 首页取证。
-   - 命令：`journalctl -u fnmedia-ext.service --since "-3min" --no-pager -o cat | grep "webtrace"`
-2. 依 trace 定位 code≠0/形状异常的具体路由与 guid；只修该分支（候选：normalize_cards Web 形状、Directory 卡字段、mediadb inject 顺序/隐藏库、forward 头保留）。
-3. 移除临时 trace；补回归（Web UA 该路由 code0 + 卡片键集断言）。
-4. focused → 全量基线 44F+5E 零新增 → 公开 strip+编译 → 热修部署(.work/backups) → beta 自动发布(notes=修复bug) → 贴路径+sha256。
+1. `proxy/vlibs.py`：细分类库键 `K_FINE` + `fine_guid/fine_key_of_guid`；`proxy/catalog.py`：`_fine_meta` 快照落盘/加载（refresh_routes 末尾写、构造时读）。
+2. `proxy/app.py` mediadb/list 注入：Web → 细分类库 + 4 全部资源库（替换粗根）；App → 现状。item/list：fine 库 guid 走 `_catalog_browse(_fine=True)`（已有）；App 粗根删除平铺尾段（8045/8085 两处只留分类卡；hot 根 __all__ 分支保留榜单）。
+3. 回归 `tests/test_catalog_fine_categories.py`：Web mediadb/list 含细分类库且无粗根、App 不变；App 粗根 rows 全 Directory；Web fine 库 item/list code0 且首卡 type∈{Movie,TV}；冷启动快照加载非空。
+4. focused → 全量基线 44F+5E 零新增 → 公开 strip+编译 → 热修部署(.work/backups) → 真机探针（Web UA home/lib、App UA 库根）→ beta.19 自动发布(notes=修复bug) → 贴路径+sha256。
    - 命令：`PYTHON=/vol2/@appcenter/fnmedia-ext/repo/.venv/bin/python bash tools/test-workspace.sh -m unittest discover -s tests -p 'test_*.py' 2>&1 | grep -E "^Ran |^FAILED|^OK"`
-5. 真机复验 Web 首页 + 库内分类 + 自动下一集；更新 docs/KNOWN_ISSUES.md。
+5. 请用户各刷新一次 Web/App 确认分类可见且首页无报错；更新 docs/KNOWN_ISSUES.md（L17）。
 
 ## 验收检查
-- `systemctl is-active fnmedia-ext.service`=active；workspace 与部署 app.py sha256 同值。
-- trace 中 Web home 全链路 code=0；用户刷新无 toast。
-- 全量 `Ran 1370 … failures=44, errors=5`（零新增）；公开 strip 残留扫描通过+py_compile OK。
+- Web home code0 且库列表含分类名（如「动作片」）；点入资源列表 code0 海报卡；无「网络异常」。
+- App 库根 rows 全为目录卡（无未分类资源尾段）；「全部资源」入内仍有榜单/全量分页。
+- 重启后 45s 内分类库/卡非空（快照生效）；全量 `failures=44, errors=5` 零新增；公开编译 OK。
+- workspace 与部署 app.py sha256 同值；服务 active。
 
 ## 风险
-- trace 只读响应字节须保证流式响应不被破坏（仅对 JSON 小响应启用，其余跳过）。
-- 不 weakening 鉴权/不删他会话 WIP；普通 CMS v0.2.42 秒播基线不动。
-- 冷启动路由重建窗口（~40s）探针须 sleep≥45s；手工探针 FNM_STATE_DIR 隔离。
-- 若 trace 显示错误来自官方转发路由（sign/头），修 forward 头保留而非改官方契约。
+- Web 首页库数量增多（~40–90）：按粗类分组命名「电影·动作片」缓解；若用户嫌多后续加管理台开关。
+- 细分类库 guid 必须稳定（md5(finekey)）且被 _vkey_for_guid/getData/权限 ACL 识别，否则 Web getData -6 复发。
+- 冷启动快照过期分类（源下线）→ 库点入空列表：browse 空时回 code0+空 list（Web 可接受），不报错。
+- 不动播放链路/鉴权/他会话 WIP；普通 CMS v0.2.42 秒播基线不动。

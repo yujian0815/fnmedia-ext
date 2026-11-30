@@ -174,3 +174,105 @@ class UserGetDataVirtualLibTests(unittest.TestCase):
         with mock.patch.object(appmod, "forward_upstream", fake_fwd):
             self.assertIs(self._call({"key": "some-real-local-guid"}), sentinel)
             self.assertIs(self._call({}), sentinel)
+
+
+class WebFineLibsAndPureRootTests(unittest.TestCase):
+    """Web 分类以虚拟库进首页（不插 Directory 卡）；App 库根纯分类目录。"""
+
+    def setUp(self):
+        self.cat = catalogmod.catalog
+        self._saved_routes = dict(self.cat._routes)
+        self._saved_meta = dict(self.cat._fine_meta)
+        self.cat._fine_meta = {"动作片": {"title": "动作片", "cat": "movie",
+                                        "sources": 1}}
+        self.cat._routes[self.cat._scope_key(catalogmod.AGG_SCOPE, "动作片")] = [
+            {"source_id": "s1", "type_id": 1, "type_name": "动作片",
+             "pagecount": 10}]
+
+    def tearDown(self):
+        self.cat._routes.clear()
+        self.cat._routes.update(self._saved_routes)
+        self.cat._fine_meta.clear()
+        self.cat._fine_meta.update(self._saved_meta)
+
+    def _req(self, ua):
+        from starlette.requests import Request
+        scope = {"type": "http", "method": "GET", "path": "/v/api/v1/mediadb/list",
+                 "headers": [(b"user-agent", ua.encode())], "query_string": b""}
+        return Request(scope)
+
+    def test_web_home_injects_fine_libs(self):
+        import asyncio
+        from starlette.responses import JSONResponse
+
+        async def fake_fwd(request):
+            return JSONResponse({"code": 0, "data": []})
+        with mock.patch.object(appmod, "forward_upstream", fake_fwd), \
+                mock.patch.object(appmod, "any_virtual_lib_enabled", lambda: True), \
+                mock.patch.object(appmod, "catalog_enabled", lambda: True), \
+                mock.patch.object(appmod, "charts_enabled", lambda: False), \
+                mock.patch.object(appmod, "standalone_sources_active", lambda: []), \
+                mock.patch.object(appmod, "_t4_sources", lambda: []):
+            resp = asyncio.run(appmod.mediadb_list(
+                self._req("Mozilla/5.0 (Windows NT 10.0) Chrome/158.0.0.0")))
+        dbs = json.loads(resp.body)["data"]
+        guid = appmod.fine_lib_guid("动作片")
+        hit = [d for d in dbs if d.get("guid") == guid]
+        self.assertEqual(len(hit), 1)
+        self.assertEqual(hit[0]["title"], "动作片")
+
+    def test_fine_meta_snapshot_roundtrip(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {"FNM_STATE_DIR": td}):
+                self.cat._save_fine_meta()
+                saved_meta = dict(self.cat._fine_meta)
+                saved_routes = dict(self.cat._routes)
+                self.cat._fine_meta.clear()
+                self.cat._routes.clear()
+                self.cat._load_fine_meta()
+                self.assertEqual(self.cat._fine_meta, saved_meta)
+                self.assertEqual(
+                    self.cat._routes.get(self.cat._scope_key(
+                        catalogmod.AGG_SCOPE, "动作片")),
+                    saved_routes[self.cat._scope_key(
+                        catalogmod.AGG_SCOPE, "动作片")])
+
+    def test_app_root_pure_categories_web_keeps_resources(self):
+        import asyncio
+        cards = [{"guid": "cat-a", "title": "动作片", "type": "Directory"},
+                 {"guid": "cat-b", "title": "喜剧片", "type": "Directory"}]
+        brief = {"guid": "res-1", "title": "资源一", "year": 2020,
+                 "type_name": "电影", "vod_pic": ""}
+
+        async def fake_window(cat, offset, size):
+            return [brief]
+
+        async def run(ua):
+            from starlette.requests import Request
+            scope = {"type": "http", "method": "POST",
+                     "path": "/v/api/v1/item/list",
+                     "headers": [(b"user-agent", ua.encode())],
+                     "query_string": b""}
+            req = Request(scope)
+            req._body = json.dumps({
+                "parent_guid": appmod.CATALOG_LIB_GUIDS["movie"],
+                "ancestor_guid": appmod.CATALOG_LIB_GUIDS["movie"],
+                "page": 1, "page_size": 6}).encode()
+            return await appmod.item_list(req)
+
+        with mock.patch.object(appmod, "_fine_category_cards",
+                               lambda *a, **k: list(cards)), \
+                mock.patch.object(catalogmod.catalog, "get_window",
+                                  fake_window), \
+                mock.patch.object(catalogmod.catalog, "total", lambda c: 100), \
+                mock.patch.object(catalogmod.catalog, "available",
+                                  lambda c: True), \
+                mock.patch.object(appmod, "catalog_enabled", lambda: True):
+            app_resp = asyncio.run(run("fnOS/1.0 Android/14"))
+            web_resp = asyncio.run(run("Mozilla/5.0 Chrome/158.0.0.0"))
+        app_rows = json.loads(app_resp.body)["data"]["list"]
+        web_rows = json.loads(web_resp.body)["data"]["list"]
+        self.assertEqual([r["guid"] for r in app_rows], ["cat-a", "cat-b"])
+        self.assertEqual([r["guid"] for r in web_rows],
+                         ["fnmedia-line-folder:res-1"])

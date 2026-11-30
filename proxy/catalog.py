@@ -245,6 +245,7 @@ class Catalog:
         self._classes_sa: dict[str, list[dict]] = {}
         # 细分类键 -> {title, cat, sources}（一级分类目录元数据，refresh 时重建）
         self._fine_meta: dict[str, dict] = {}
+        self._load_fine_meta()
         # "scope:cat" -> [ {source_id, type_id, type_name, pagecount?} ]（首选在最前）
         # scope 为 AGG_SCOPE（跨源聚合）或某个 source_id（单源独立媒体库）。
         self._routes: dict[str, list[dict]] = {}
@@ -521,6 +522,7 @@ class Catalog:
                 m["sources"] = len(m["sources"])
             with self._lock:
                 self._fine_meta = fine_meta
+                self._save_fine_meta()
                 # 清理已不再需要的作用域缓冲
                 valid_keys = set(new_routes.keys())
                 self._routes = new_routes
@@ -756,6 +758,49 @@ class Catalog:
 
             asyncio.create_task(work())
         return await fut
+
+    def _fine_meta_path(self) -> str:
+        import os
+        d = os.environ.get("FNM_STATE_DIR") or os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "state")
+        return os.path.join(d, "fine_meta.json")
+
+    def _save_fine_meta(self) -> None:
+        """分类元数据快照：重启冷开即有分类库/目录卡，避免空壳回退平铺。"""
+        import json as _json
+        import os as _os
+        import tempfile as _tf
+        try:
+            path = self._fine_meta_path()
+            _os.makedirs(_os.path.dirname(path), exist_ok=True)
+            fd, tmp = _tf.mkstemp(dir=_os.path.dirname(path), suffix=".tmp")
+            with _os.fdopen(fd, "w", encoding="utf-8") as f:
+                _json.dump({"meta": self._fine_meta,
+                            "routes": {k: v for k, v in self._routes.items()
+                                       if k.startswith(AGG_SCOPE + ":")}},
+                           f, ensure_ascii=False)
+            _os.replace(tmp, path)
+        except Exception:
+            pass
+
+    def _load_fine_meta(self) -> None:
+        import json as _json
+        try:
+            with open(self._fine_meta_path(), encoding="utf-8") as f:
+                data = _json.load(f)
+            if isinstance(data, dict) and data:
+                meta = data.get("meta")
+                if isinstance(meta, dict) and meta:
+                    self._fine_meta = {k: v for k, v in meta.items()
+                                       if isinstance(v, dict)}
+                    routes = data.get("routes") or {}
+                    for k, v in routes.items():
+                        if isinstance(v, list) and v:
+                            self._routes.setdefault(k, v)
+                elif all(isinstance(v, dict) for v in data.values()):
+                    self._fine_meta = dict(data)  # 旧格式兼容
+        except Exception:
+            pass
 
     def cached_page_posters(self, cat: str, n: int = 8,
                             scope: str = AGG_SCOPE) -> list[str]:

@@ -79,8 +79,10 @@ def key_of_guid(guid: str) -> str | None:
     # 细分类目录继承海量库的隐藏/权限闸门（按粗类键），不新开权限面。
     if str(guid).startswith("fnmedia-cat-lib:"):
         import catalog as _cat
-        return make_key(K_CATALOG, _cat.catalog.fine_coarse(
-            str(guid)[len("fnmedia-cat-lib:"):]))
+        _fk = str(guid)[len("fnmedia-cat-lib:"):]
+        if _fk.startswith("__all__:"):
+            return make_key(K_CATALOG, _fk.split(":", 1)[1])
+        return make_key(K_CATALOG, _cat.catalog.fine_coarse(_fk))
     if guid == _GUARD_NATIVE_GUID:
         return K_GUARD_NATIVE
     return None
