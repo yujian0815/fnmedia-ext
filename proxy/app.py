@@ -4058,12 +4058,17 @@ def _fine_category_cards(coarse: str, client, ancestor_guid: str = "",
             title=fc["title"], parent_guid=ag, parent_title=an,
             tv_title=an, can_play=0, play_error="")
         row["poster"] = ps[0] if ps else ""
-        row["posters"] = ps
         row["ancestor_guid"] = ag
         row["ancestor_name"] = an
         row["ancestor_category"] = catalogmod.catalog_mdb(coarse)
         row["play_item_guid"] = ""
-        row["video_guid"] = ""
+        # 与 Web 已验证可解析的资源目录卡逐字段对齐（beta.20 实证差异字段
+        # 致 Web 首页「网络异常」）：status 用「在线」、补 runtime/video_guid、
+        # parent_guid 留空（导航靠 ancestor_guid）、不带 posters 额外键。
+        row["status"] = "在线"
+        row["runtime"] = 0
+        row["video_guid"] = video_guid(fine_lib_guid(fc["key"]))
+        row["parent_guid"] = ""
         row["path"] = ""
         # 不用 _vod_directory_card：它会把 guid 改写成 line-folder（分类 guid 丢失）。
         cards.append(row)

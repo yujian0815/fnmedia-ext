@@ -211,6 +211,13 @@ class WebFineLibsAndPureRootTests(unittest.TestCase):
         self.assertTrue(all(c["type"] == "Directory" for c in cards))
         self.assertTrue(all(c["guid"] == appmod.fine_lib_guid("动作片")
                             for c in cards if c["title"] == "动作片"))
+        # 与 Web 已验证可解析的资源目录卡逐字段对齐（否则 Web 首页网络异常）
+        for c in cards:
+            self.assertEqual(c["status"], "在线")
+            self.assertEqual(c["runtime"], 0)
+            self.assertTrue(c["video_guid"])
+            self.assertEqual(c["parent_guid"], "")
+            self.assertNotIn("posters", c)
 
     def test_fine_meta_snapshot_roundtrip(self):
         import tempfile
