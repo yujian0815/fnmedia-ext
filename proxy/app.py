@@ -5246,8 +5246,13 @@ def _wall_cooldown_left(parent: str) -> int:
 async def _wall_tiered_wait(refresh, t0: float, read_count, entered: int | None = None,
                             parent: str = "", gen: int | None = None,
                             caller: str = "route",
-                            count: bool = True) -> tuple[bool, str]:
+                            count: bool = True,
+                            elapsed: float = 0.0) -> tuple[bool, str]:
     """W2：单次响应内分档等待绑定，返回"仍有源在跑"（partial 判据）。
+
+    全局预算（L23）：`elapsed` 为本墙请求此前已耗时间（如 ensure_folder_bound
+    的 join）。分档/硬顶按"4 秒总预算"从请求起点记账，避免 ensure 与分档串行
+    双花（最坏 4+4=8s）；档1/档2/提前退/软计数语义不变。
 
     档 1：最多 2s；期间凑满 `_FOLDER_WALL_FULL_LINES` 条立即返回（一次出多条）。
     档 2：不足则同一请求内宽限到 4s 硬顶；到点无论几条都返回，绝不另起后台两段式。
@@ -5265,7 +5270,8 @@ async def _wall_tiered_wait(refresh, t0: float, read_count, entered: int | None 
     # 时间只按"实际等掉的切片"累计，不读 monotonic：FakeClock 夹具每次读数前进
     # 0.5s，按读数算预算会在几轮轮询内把 4s 假耗尽，producer 还没跑完就返回 0 条
     # （收敛用例 6 轮全 refreshing）。切片求和与真实睡眠一一对应，两种时钟下同义。
-    _spent = 0.0
+    # L23：请求起点已耗时间（ensure join 等）计入总预算，档1/档2 只花剩余份额。
+    _spent = max(0.0, min(float(elapsed), float(_hard)))
 
     # 计数只在 `_exit` 一处（QA 11:02 根因 / 言 11:03 定案）：入口再 bump 一次
     # 会让同一请求 +2（入口 gen 与退出 gen 不等时幂等表挡不住），"连续 3 次"
@@ -5476,7 +5482,8 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
             # (guid, source_hash, bind_gen) 幂等：路由与 `_job` 谁先进都只算一次。
             _wall_pending, _wall_exit = await _wall_tiered_wait(
                 refresh, _wall_t0, _wall_read_lines, _wall_real, parent,
-                _wall_gen_now, caller="route", count=not _force)
+                _wall_gen_now, caller="route", count=not _force,
+                elapsed=_clock.monotonic() - _wall_t0)
             refreshed = store.get_title_by_guid(parent)
             if refreshed:
                 brief = refreshed

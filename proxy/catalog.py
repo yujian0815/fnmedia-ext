@@ -847,13 +847,16 @@ class Catalog:
         return _os.path.join(d, "catalog_dense.json")
 
     def _save_dense(self) -> None:
-        """密集缓冲快照（每类前44条）：冷重启首窗秒回，不必等跨源翻页。"""
+        """密集缓冲快照（每类前200条）：冷重启首窗/深页秒回，不必等跨源翻页。
+
+        L23：深度 44→200（约前9页）。扫描本就翻到该深度（_extend_dense），
+        快照只是把已抓到的行落盘，不新增任何上游请求；有界、非无界预热。"""
         import json as _json
         import os as _os
         import tempfile as _tf
         try:
             with self._lock:
-                snap = {k: v[:44] for k, v in list(self._dense.items())[:80] if v}
+                snap = {k: v[:200] for k, v in list(self._dense.items())[:120] if v}
                 cur = dict(self._scanned_page)
             path = self._dense_path()
             _os.makedirs(_os.path.dirname(path), exist_ok=True)
