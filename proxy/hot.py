@@ -10,6 +10,28 @@
 from __future__ import annotations
 
 import asyncio
+
+
+# 审核修复（L24）：后台任务强引用保活。裸 create_task 的任务只被事件循环弱引用，
+# GC 可在途中回收 → 单飞 producer 被取消时 fut 永不完成、请求挂死；长驻 loop
+# 被回收则预热/海报静默停摆。统一走强引用集合 + 完成回调（异常落日志，不再静默）。
+_BG_TASKS: set = set()
+
+
+def _bg_done(t) -> None:
+    _BG_TASKS.discard(t)
+    if not t.cancelled():
+        exc = t.exception()
+        if exc is not None:
+            import logging
+            logging.getLogger("fnmedia").warning("bg task failed: %r", exc)
+
+
+def _bg_task(coro):
+    t = asyncio.get_running_loop().create_task(coro)
+    _BG_TASKS.add(t)
+    t.add_done_callback(_bg_done)
+    return t
 import json
 import re
 import threading
@@ -333,7 +355,7 @@ class HotCache:
             except Exception:
                 pass
 
-        loop.create_task(_run())
+        _bg_task(_run())
         return True
 
     def _persist(self, data: dict[str, Any]):

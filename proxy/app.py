@@ -827,7 +827,7 @@ def _schedule_full_fallback(guid: str) -> None:
         finally:
             _CHART_FULL_FALLBACK.discard(guid)
 
-    asyncio.create_task(_job())
+    _bg_task(_job())
 
 
 def start_resolve_chart(guid: str, *, prefetch: bool = False,
@@ -922,7 +922,7 @@ def start_resolve_chart(guid: str, *, prefetch: bool = False,
             if _rel:
                 _chart_prefetch_sem().release()
 
-    asyncio.create_task(work())
+    _bg_task(work())
     return fut
 
 
@@ -2168,7 +2168,7 @@ def _start_folder_bind(guid: str, *, force: bool = False) -> asyncio.Future:
             if not fut.done():
                 fut.set_result(None)
 
-    asyncio.create_task(_work())
+    _bg_task(_work())
     return fut
 
 
@@ -2293,7 +2293,7 @@ def start_fill_lines(og: str) -> None:
             finally:
                 _LINE_FILL_INFLIGHT -= 1
 
-    asyncio.create_task(work())
+    _bg_task(work())
 
 
 async def _fill_lines_work(og: str, cur: dict) -> None:
@@ -2708,6 +2708,27 @@ app = FastAPI(lifespan=lifespan)
 
 import logging
 _log = logging.getLogger("fnmedia")
+
+
+# 审核修复（L24）：后台任务强引用保活。裸 create_task 的任务只被事件循环弱引用，
+# GC 可在途中回收 → 单飞 producer 被取消时 fut 永不完成、请求挂死；长驻 loop
+# 被回收则预热/海报静默停摆。统一走强引用集合 + 完成回调（异常落日志，不再静默）。
+_BG_TASKS: set = set()
+
+
+def _bg_done(t) -> None:
+    _BG_TASKS.discard(t)
+    if not t.cancelled():
+        exc = t.exception()
+        if exc is not None:
+            _log.warning("bg task failed: %r", exc)
+
+
+def _bg_task(coro):
+    t = asyncio.get_running_loop().create_task(coro)
+    _BG_TASKS.add(t)
+    t.add_done_callback(_bg_done)
+    return t
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 # 关闭 httpx/httpcore 每条请求一行的 INFO 噪音（建库/资源站轮询会刷爆日志）；
 # 保留我们自己在 uvicorn/fnmedia logger 中打印的访问日志。
@@ -2896,7 +2917,7 @@ def src_client(req: Request) -> httpx.AsyncClient:
         st.src_proxy_url = px
         if old is not None:
             try:
-                asyncio.create_task(old.aclose())
+                _bg_task(old.aclose())
             except Exception:
                 pass
     return st.src
@@ -4256,7 +4277,7 @@ async def mediadb_list(request: Request):
             # 就隐藏整张卡片。路由未就绪时仍显示库，后台重建后补内容/海报。
             if not catalog.standalone_available(scope) and \
                     catalog.routes_stale() and not catalog._refreshing:
-                asyncio.create_task(catalog.refresh_routes(config.enabled_sources()))
+                _bg_task(catalog.refresh_routes(config.enabled_sources()))
             ps: list[str] = []
             # 同样只用缓存海报，不联网；后台预热会逐步填充海报
             try:
@@ -5667,7 +5688,7 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
         lib_name = standalone_lib_name(src)
         if not catalog.standalone_available(sscope):
             if catalog.routes_stale() and not catalog._refreshing:
-                asyncio.create_task(
+                _bg_task(
                     catalog.refresh_routes(config.enabled_sources()))
             return JSONResponse({"code": 0, "msg": "", "data": {
                 "mdb_name": lib_name, "mdb_category": "Mix", "top_dir": "",
@@ -5704,7 +5725,9 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
 
     # —— 海量分类片库：按资源站分类深翻，前端无限滚动逐页请求 ——
     # App/TV 目录导航可能只带 parent_guid：两者任一命中库 guid 即进入本分支。
-    _fguid = aguid or parent
+    # L24：parent 优先于 ancestor——官方目录浏览下钻时 ancestor_guid 仍是库根，
+    # 若按 ancestor 判定会把「进入细分类」误判成库根，再回 27 张分类卡（无限套娃）。
+    _fguid = parent or aguid
     ccat = CATALOG_GUID_CAT.get(_fguid)
     _fine = fine_lib_key(_fguid) if ccat is None else None
     _all = False
@@ -5727,7 +5750,7 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
 
         # 路由表过期则后台重建（不阻塞）
         if catalog.routes_stale() and not catalog._refreshing:
-            asyncio.create_task(catalog.refresh_routes(config.enabled_sources()))
+            _bg_task(catalog.refresh_routes(config.enabled_sources()))
         page = int(body.get("page") or body.get("p") or body.get("page_index")
                    or body.get("pn") or 1)
         page = max(1, page)
@@ -5755,7 +5778,7 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
             "dir": "", "total": total, "list": rows,
             "jump_list": None}})
 
-    _hg = aguid or parent
+    _hg = parent or aguid  # L24：parent 优先，防下钻时 ancestor 库根覆盖细分类
     _hot_all = fine_lib_key(_hg) or ""
     cat = CHART_GUID_CAT.get(_hg)
     if cat is None and _hot_all.startswith("__all__:"):
@@ -5777,7 +5800,7 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
     interval = max(1800, int(config.get().get("hot_refresh_interval", 6 * 3600)))
     try:
         if chart_cache.stale(interval) and not chart_cache._refreshing:
-            asyncio.create_task(chart_cache.refresh(force=True))
+            _bg_task(chart_cache.refresh(force=True))
     except Exception:
         pass
     all_rows = _chart_rows_all(body, cat)
@@ -9649,7 +9672,7 @@ async def _ensure_relay_job(target: dict, request: Request = None) -> dict:
         if resume:
             _log.info("iOS resume relay start=%ss path=%s", resume, os.path.basename(path))
         try:
-            asyncio.create_task(_relay_probe_meta(j, target))
+            _bg_task(_relay_probe_meta(j, target))
         except Exception:  # noqa: BLE001
             pass
         _relay_publish_total(j)
@@ -13165,7 +13188,7 @@ async def _get_playlist_cached(mg: str, picked: dict, request: Request,
             finally:
                 _PLAYLIST_FUT.pop(key, None)
 
-        asyncio.create_task(produce())
+        _bg_task(produce())
     return await fut
 
 
@@ -13232,7 +13255,7 @@ def _warm_playlist(mg: str, picked: dict, request: Request) -> None:
         return
     if key in _PLAYLIST_FUT:
         return  # 已在途
-    asyncio.create_task(_get_playlist_cached(mg, picked, request))
+    _bg_task(_get_playlist_cached(mg, picked, request))
 
 
 def _ios_prepare_playlist(mg: str, target: dict, request: Request) -> bool:
@@ -15883,7 +15906,7 @@ async def ext_junk_keywords(request: Request):
 def _schedule_routes_refresh():
     try:
         if not catalog._refreshing:
-            asyncio.create_task(catalog.refresh_routes(config.enabled_sources()))
+            _bg_task(catalog.refresh_routes(config.enabled_sources()))
     except Exception:
         pass
 

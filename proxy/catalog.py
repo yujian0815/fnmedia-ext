@@ -12,6 +12,28 @@
 from __future__ import annotations
 
 import asyncio
+
+
+# 审核修复（L24）：后台任务强引用保活。裸 create_task 的任务只被事件循环弱引用，
+# GC 可在途中回收 → 单飞 producer 被取消时 fut 永不完成、请求挂死；长驻 loop
+# 被回收则预热/海报静默停摆。统一走强引用集合 + 完成回调（异常落日志，不再静默）。
+_BG_TASKS: set = set()
+
+
+def _bg_done(t) -> None:
+    _BG_TASKS.discard(t)
+    if not t.cancelled():
+        exc = t.exception()
+        if exc is not None:
+            import logging
+            logging.getLogger("fnmedia").warning("bg task failed: %r", exc)
+
+
+def _bg_task(coro):
+    t = asyncio.get_running_loop().create_task(coro)
+    _BG_TASKS.add(t)
+    t.add_done_callback(_bg_done)
+    return t
 import json
 import threading
 import time
@@ -539,7 +561,7 @@ class Catalog:
                 # 分类目录/库在重建完成前整段消失（beta.17 式空壳）。
                 self._save_fine_meta()
                 try:
-                    asyncio.get_event_loop().create_task(self._prewarm_fine())
+                    _bg_task(self._prewarm_fine())
                 except Exception:
                     pass
                 for d in (self._seen_guids, self._dense, self._scanned_page):
@@ -551,7 +573,7 @@ class Catalog:
                            if any(self.available(c, sid) for c in
                                   (CATS + ([ADULT_CAT] if _adult_on() else [])))]
             for sid in warm_scopes:
-                asyncio.create_task(self.warm_standalone(sid))
+                _bg_task(self.warm_standalone(sid))
         finally:
             self._refreshing = False
         return self.status()
@@ -752,7 +774,7 @@ class Catalog:
         if len(dense) < offset + limit:
             await self._extend_dense(scope, cat, offset + limit)
         try:
-            asyncio.get_event_loop().create_task(
+            _bg_task(
                 asyncio.to_thread(self._save_identity))
         except Exception:
             pass
@@ -793,7 +815,7 @@ class Catalog:
                     with self._lock:
                         self._inflight.pop(key, None)
 
-            asyncio.create_task(work())
+            _bg_task(work())
         return await fut
 
     def _fine_meta_path(self) -> str:
