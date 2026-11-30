@@ -375,6 +375,7 @@ def episode_item(ep: dict, b: dict | None = None) -> dict:
         season_number=ep.get("season", 1),
         episode_number=ep.get("episode_number", ep.get("index", 0) + 1),
         can_play=1, play_item_guid=eg, play_error="",
+        duration=int(float(ep.get("duration") or 0)),
         media_guid=ep_media_guid(eg), video_guid=ep_video_guid(eg),
         audio_guid="", subtitle_guid="")
     # 仅 T4 真实剧集附加系列 metadata（含 posters/backdrops/简介）；普通 CMS 集卡保持精简

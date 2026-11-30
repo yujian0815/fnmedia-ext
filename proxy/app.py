@@ -7022,6 +7022,10 @@ def _vod_play_info(guid: str, client, request: Request = None) -> JSONResponse |
         if not ep:
             return _vod_play_info_from_snapshot(
                 og, line, index, client, request, fixed_season)
+        # 真实片长（已缓存清单 EXTINF 和）覆盖 ts+60 兜底，恢复 Web 连播判定。
+        _rd = _cached_playlist_duration(og, line, index)
+        if _rd > 0:
+            ep["duration"] = _rd
         # 飞牛 Web 只在 play/info 为 Episode 形状（type=Episode、parent 指向季、
         # 带 season/episode 序号）时渲染「选集」入口；TV/detail 形状会被当成独立影片而
         # 不显示选集。故 Web 多集内容复用 episode_play_info 的原生形状（与播放历史入口
@@ -12711,6 +12715,23 @@ _NOT_HLS = object()
 
 def _playlist_cache_key(picked: dict) -> str:
     return f'{picked.get("online_guid","")}|{picked.get("line","")}|{int(picked.get("index",0) or 0)}'
+
+
+def _cached_playlist_duration(og: str, line: str, index: int) -> float:
+    """已缓存清单的 EXTINF 总和=真实片长。在线片 brief 无 runtime 时，
+    _ensure_resume_duration 会把 duration 抬到 ts+60（恒>ts）→ Web 判「未播完」
+    →不自动下一集。用真实片长覆盖该兜底，恢复连播判定。仅读缓存，不抓上游。"""
+    hit = _PLAYLIST_CACHE.get(f"{og}|{line}|{int(index or 0)}")
+    if not hit or not hit[1]:
+        return 0.0
+    total = 0.0
+    for ln in hit[1].splitlines():
+        if ln.startswith("#EXTINF:"):
+            try:
+                total += float(ln.split(":", 1)[1].split(",", 1)[0])
+            except (ValueError, IndexError):
+                pass
+    return total
 
 
 def _custom_hls_skip_ranges(picked: dict) -> list[tuple[float, float]] | None:

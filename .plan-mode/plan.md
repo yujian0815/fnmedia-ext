@@ -1,36 +1,31 @@
-# beta.4 冻结与发布计划（QA 侧执行）
+# 红果播放闭环收尾（App 出画 / Web 自动连播）与 beta 发布
 
 ## 目标
-在 **11:30 硬截止**前，把 beta.4 冻结件（修洗线 P0 + 早返回可观测）跑完五项验收，按"冻结→gate→部署→唯一 restart→三次冷开"出包；任一项不达即当日不出包，如实报数字，不调阈值。
+红果指定线路：App/TV 点播放出画（不转圈）、Web 秒播且播完自动下一集。beta.12 已部署（hash dd727971）修复 App 占位回归与 Web 集数缺失；剩余为真机复验与（若 Web 仍不连播）时长/ended 契约补强。
 
-## 前置状态（今晚已核，明早重取）
-- 产品树 `/vol1/1000/Ai工作区/fnmedia-ext`：`app.py 32e94c1b…`/21884、`store.py b797a926…`、p0 测试 `5612c671…`/695 行/15 例、`VERSION 55c19604…`、`CHANGELOG 95c97b79…`、`tests/*.py=122`、`state/` 18 文件（`folders.json=44136fa3…`）。
-- 台账 `a2381c43…`（58 checks / 58 ids），三副本：产品树 `.plan-mode/`、memory `.plan-mode/`、memory `.botharness/fnm-gate/`；**09:55 后只由 QA 一人写**。
-- 回执脚本 `memory/.botharness/fnm-gate/freeze-0955.sh`（`52e8c3d2…`）已干跑：14 行插入、`pre_equal=0`、`cp_rc=0,0`、守卫与篡改拦停均验。
+## 前置状态（已实测）
+- App 转圈根因=beta.10/11 把红果归入 `_is_slow_line`→main 回占位，原生播放器不解→已恢复普通 CMS 同步真清单；瞬时上游故障回 503+Retry-After:2。
+- Web 连播：play/info 补 `number_of_episodes`（`_brief_line_episodes` 别名匹配，实测 78）。
+- 残清单（无 ENDLIST）缓存 2s（`_playlist_cache_put`），冠军 SWR 加 ENDLIST 守卫。
+- 全量 1364=44F+5E（beta.9 在途基线）零新增；公开 strip 通过；beta.12 sha 91c69b62…。
 
-## 有序步骤（时间钉死）
-1. **09:55 冻结回执**：跑 freeze-0955.sh → 写 `measured.phase2` → `final_sha` → `pre_cp_sha` 复查 → `cp` 三份 → 出唯一回执（首段 `R=`/`source=`）。
-2. **10:00 基线**：重取 `state/` 18 文件逐文件 sha、六件锚点、`tests/*.py` 计数，记入 B1 首行。
-3. **10:20–10:45 B1–B10**：五类 red-first 各一行 `FAIL:` 原文 + 所跑冻结件 sha；空快照真值表；C3 可达性；B10 农场同源锁。
-4. **10:55 墙子集 53×3**、**11:00 农场全量**：`1215/36/0/skipped=0`，仓库 `state` 零写入（文件级清单 sha 跑前=跑后）。
-5. **11:10 `make_freeze`**：`files_count=110`、`ADDED=2`（p0 + title_noise_2a）、`REMOVED=0`、`CHANGED=5`；现算比对预计算 `9788969c…`；`FROZEN_FILES=27` 不符即停。
-6. **预演③ → gate → 部署 `--no-restart`**：冻结副本自带 `deploy-local.sh` 与预演②同结果；gate `rc=2` 绝不当通过；部署后 verify。
-7. **唯一 restart → 三次冷开**：脚本化取响应头 `X-Fnmedia-Folder-Early-Ms` 与 journal `path=full early=1 early_ms=… bind_gen=…`，判 `≤1400`、逐字相等、同代、唯一性、`dt≤1400`；`bind_ms` 只记不判。
-8. **发布**：贴包路径 + sha + 发版说明（只写"修洗线 P0 + 早返回可观测"，503/墙速不写"已修"）。
+## 有序步骤
+1. 真机复验取证：读 journal 确认 App main=200 真清单（无 x-fnmedia-placeholder）、Web 边界 `main?index=N+1` 200、play/record 落库。
+   - `journalctl -u fnmedia-ext.service --since "-30min" --no-pager -o cat | grep -E "main.m3u8|/seg\?|play/record|placeholder" | tail -60`
+2. 若 Web 仍不自动下一集：查 Web 连播触发契约（item.duration 真实值 / ended 事件 / single_child_guid），对照普通 CMS 多集剧的 play/info 形状差异；只补红果缺失字段，不改普通 CMS 基线。
+   - 探针：POST /v/api/v1/play/info {item_guid=line-item} 对比 duration/number_of_episodes/item 字段。
+3. 任何代码改动：focused → 全量对比 44F+5E 零新增 → 公开 strip+编译 → 热修部署（.work/backups）→ beta 自动发布（VERSION/CHANGELOG/notes=修复bug/publish-public.sh --release --prerelease）→ 贴包路径+sha256。
+   - `PYTHON=/vol2/@appcenter/fnmedia-ext/repo/.venv/bin/python bash tools/test-workspace.sh -m unittest discover -s tests -p 'test_*.py' 2>&1 | grep -E "^Ran |^FAILED|^OK"`
+4. 更新 docs/KNOWN_ISSUES.md L15 真机证据；监控 job 收尾。
 
-## 验收检查（可原样执行）
-1. 回执契约：`R=/vol1/1000/Ai工作区/fnmedia-ext M=<memory> PARENT_SHA=a2381c43… bash .botharness/fnm-gate/freeze-0955.sh` → 期望 `preflight=ok`、`equal=1`、`cp_rc=0,0`、`copy_newer_than_source=1`、三份 sha 同值、三 `dev:ino` 互异、`checks=58 ids_uniq=58`。
-2. 全量：农场内 `FNM_STATE_DIR=$(mktemp -d) PYTHONPATH=proxy:tests python -m unittest discover -s tests -t tests` → 期望 `Ran 1215`、`failures=36`、`errors=0`。
-3. 墙子集×3：`-p 'test_folder_wall_*.py'` → 期望 `Ran 53`/`OK`，耗时波动不超 ±1s。
-4. 仓库零写入：`find state -type f | sort` + 逐文件 sha 跑前/跑后 `diff` 为空。
-5. 冻结件：`python tools/make_freeze.py` 后 `grep files_count MANIFEST.json` = 110，`sha256sum` 与预计算 `9788969c…` 比对，`FROZEN_FILES` 差集 = ADDED 2 / CHANGED 5 / REMOVED 0。
-6. gate：`bash tools/run-gate.sh` → 期望 `rc=0`，`[gate] full:` 行 `failures=36`、`skipped=1`（无 `.git` 环境差异），`lock_busy` 上限 5 分钟。
-7. 冷开：探针三次 → 至少一次满足"头存在且 ≤1400 + 同请求 `path=full early=1 early_ms=` 逐字相等 + `bind_gen=` 同代 + 该轮仅一条 + `dt≤1400`"。
+## 验收检查（精确命令）
+- `systemctl is-active fnmedia-ext.service`=active；`sha256sum proxy/app.py /vol2/@appcenter/fnmedia-ext/repo/proxy/app.py` 两值同。
+- 全量 `Ran 1364 … FAILED (failures=44, errors=5, skipped=6)`（零新增）。
+- 公开：`python tools/public_strip.py <copy>` 残留扫描通过 + `python -m py_compile <copy>/proxy/app.py`。
+- 真机：App 出画；Web 播完自动下一集（用户确认）。
 
-## 风险与止损
-- **台账分叉**（今晚已六次）：任何人写 → 09:55 三 sha 不等 → 停 B1、报三路径 sha+`stat`，不许用 mtime 兜。
-- **农场写穿仓库**（`cp -a --link` 曾丢 `store.py`）：农场一律实体拷贝，跑前查 `stat -c '%i %h'`，`nlink>1` 拒跑。
-- **state 污染**：三件（`douban_cache/history/xiaoya_media`）一出现即写脏 → 跑前留档、跑后按 `SHA256SUMS` 复原并逐行比对；`folders.json` 保持 `{}`。
-- **长消息截断**：密排列只认 `end` + 接收方重算 `bytes`（canonical `bytes=362`），任一不过按"未读到"处理、不补数。
-- **11:10 未冻结 / gate 未过 / 冷开不达**：当日不出包；冻结件留档，回滚锚现取（不套 beta.2 的 `9e9a4d66`）。
-- **流程欠账**（写入发布记录，不追个人责）：今晚树内测试文件被改过 20:26:49→20:27:36；`.plan-mode/` 副本覆盖过一次旧 gate 记录 `6483c135…`（未跟踪、不可恢复）。
+## 风险
+- 上游红果 resolver 瞬时 5xx/渐进残清单属容器侧，插件只能缓解（503 重试+2s 残清单保鲜），不伪造成功。
+- 普通 CMS v0.2.42 秒播/抓流失败 502 基线不得改；红果例外仅限 `_is_hongguo_line`（resolver 技术路径识别，不硬编码展示名）。
+- 工作区含他会话在途 WIP：不删不改他人文件；发布沿用统一包门禁；构建/临时一律 .work；验收 FNM_STATE_DIR 隔离。
+- 探针须 POST play/info（GET 是官方透传 501）；restart 后 store 重建须先 wall bind 再探 main，否则 404 假象。
