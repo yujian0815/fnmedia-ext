@@ -4953,7 +4953,8 @@ def _vod_folder_detail(guid: str, client) -> JSONResponse | None:
     # 目录卡，浏览与选线行为不变。
     if getattr(client, "is_tv", False):
         og = _parse_line_folder_guid(guid)
-        brief = store.get_title_by_guid(og) if og else None
+        brief = (store.get_title_by_guid(og) if og else None) \
+            or (_play_brief(og) if og else None)
         if brief and inj.is_tv(brief):
             try:
                 ep_guid = episode_guid(og, "", _vod_resume_index(brief))
@@ -4982,7 +4983,7 @@ def _vod_folder_play_info(guid: str, client) -> JSONResponse | None:
     # 原生 play/info，后续 stream/list、play/play 全部走集 guid 的既有链路；
     # 手机端与网页端保持原有 Directory 返回不变。
     if getattr(client, "is_tv", False):
-        brief = store.get_title_by_guid(og) or {}
+        brief = store.get_title_by_guid(og) or _play_brief(og) or {}
         if inj.is_tv(brief):
             ep_guid = ""
             try:
@@ -5021,7 +5022,7 @@ def _vod_line_detail(guid: str, client) -> JSONResponse | None:
     if not parsed:
         return None
     og, line, index = parsed
-    brief = store.get_title_by_guid(og)
+    brief = store.get_title_by_guid(og) or _play_brief(og)
     if not brief:
         return None
     if _is_pansou_line_name(line):
@@ -5041,7 +5042,7 @@ def _vod_line_season_detail(guid: str, client) -> JSONResponse | None:
     if not parsed:
         return None
     og, line, season_no = parsed
-    brief = store.get_title_by_guid(og)
+    brief = store.get_title_by_guid(og) or _play_brief(og)
     if not brief or not inj.is_tv(brief):
         return None
     rows = inj.season_list(brief)
@@ -6142,7 +6143,7 @@ async def item_detail(guid: str, request: Request):
     season = store.get_season(guid)
     if season:
         tv = season["online_guid"]
-        brief = store.get_title_by_guid(tv)
+        brief = store.get_title_by_guid(tv) or _play_brief(tv)
         data = inj.season_item(brief, dict(season, guid=guid))
         return JSONResponse({"code": 0, "msg": "",
                              "data": clientmod.normalize_detail(data, client)})
@@ -6679,8 +6680,11 @@ async def _stream_list_impl(guid: str, request: Request):
             return JSONResponse({"code": 0, "msg": "",
                                  "data": _instant_stream_payload(media_guid(guid))})
         if not brief:
+            brief = _play_brief(guid)
+        if not brief:
             return await forward_upstream(request)
-        sl = inj.stream_list(brief)
+        sl = inj.stream_list(brief if brief.get("guid") else
+                             {**brief, "guid": guid})
         if inj.is_tv(brief):
             # 标题播放键实际播放智能续播集，线路菜单也以该集为准
             egs = store.tv_episode_guids(guid, regular_only=True)
@@ -13158,6 +13162,36 @@ async def _get_playlist_cached(mg: str, picked: dict, request: Request,
     return await fut
 
 
+# 红果 resolver 渐进清单补全 job：首请求常只回 1 片无 ENDLIST（实测 11s 残清单、
+# 16s 才补全），Web 播放器拿残清单即报「播放出错」。后台轮询至全清单落冠军缓存，
+# Web 侧先回直播式占位，hls.js 周期重拉 main 时无缝转正（盘搜 Web 同机制已真机验证）。
+_HG_FULL_JOBS: dict[str, asyncio.Task] = {}
+
+
+def _hg_full_job(mg: str, picked: dict, request: Request) -> None:
+    key = _playlist_cache_key(picked)
+    if key in _HG_FULL_JOBS:
+        return
+
+    async def _do():
+        try:
+            for _ in range(40):
+                await asyncio.sleep(0.7)
+                body, _b = await _build_playlist_body(mg, picked, request)
+                if body and body is not _NOT_HLS \
+                        and "#EXT-X-ENDLIST" in body:
+                    _playlist_cache_put(key, body, True)
+                    return
+        except Exception:
+            pass
+        finally:
+            _HG_FULL_JOBS.pop(key, None)
+    try:
+        _HG_FULL_JOBS[key] = asyncio.create_task(_do())
+    except RuntimeError:
+        pass
+
+
 # 冠军清单过期后的后台重建任务（单飞，与首请求路径的 _PLAYLIST_FUT 分开）
 _PLAYLIST_REBUILD: dict[str, asyncio.Task] = {}
 
@@ -14261,6 +14295,13 @@ async def _hls_main_impl(mg: str, request: Request):
         _sk = sourcehealth.source_key_of(_p.get("line"), _p)
         if _sk:
             sourcehealth.record(_sk, True)
+        if (_client_of(request).label == "Web"
+                and "#EXT-X-ENDLIST" not in (body or "")
+                and _is_hongguo_line(_p)):
+            # Web 不容忍渐进残清单：先回直播式占位（播放器周期重拉不报错），
+            # 后台 job 补全后下一次 main 命中全清单转正。App 路径维持现状。
+            _hg_full_job(mg, _p, request)
+            return _placeholder_playlist_response(mg, request=request)
         return _m3u8_resp(body, request, {"Cache-Control": "no-cache"})
 
     # 起播策略（复刻 v0.2.17 的秒播语义）：

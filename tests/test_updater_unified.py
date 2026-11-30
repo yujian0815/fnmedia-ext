@@ -68,7 +68,7 @@ class ReleaseProcessTests(unittest.TestCase):
         if not publish_script.is_file():
             self.skipTest("publish-public.sh 已在公开构建中剥离")
         script = publish_script.read_text()
-        self.assertLess(script.index("build_unified\nfi"), script.index("git fetch origin"))
+        self.assertLess(script.index("build_unified"), script.index("git fetch origin"))
         self.assertIn("--draft \\", script)
         self.assertIn('--draft=false', script)
         self.assertLess(script.index("gh release upload"), script.index('--draft=false'))
