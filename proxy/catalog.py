@@ -522,10 +522,12 @@ class Catalog:
                 m["sources"] = len(m["sources"])
             with self._lock:
                 self._fine_meta = fine_meta
-                self._save_fine_meta()
                 # 清理已不再需要的作用域缓冲
                 valid_keys = set(new_routes.keys())
                 self._routes = new_routes
+                # 快照必须在路由提交之后落盘，否则冷启动加载到的 routes 为空，
+                # 分类目录/库在重建完成前整段消失（beta.17 式空壳）。
+                self._save_fine_meta()
                 for d in (self._seen_guids, self._dense, self._scanned_page):
                     for k in list(d.keys()):
                         if k not in valid_keys:

@@ -201,25 +201,16 @@ class WebFineLibsAndPureRootTests(unittest.TestCase):
                  "headers": [(b"user-agent", ua.encode())], "query_string": b""}
         return Request(scope)
 
-    def test_web_home_injects_fine_libs(self):
-        import asyncio
-        from starlette.responses import JSONResponse
-
-        async def fake_fwd(request):
-            return JSONResponse({"code": 0, "data": []})
-        with mock.patch.object(appmod, "forward_upstream", fake_fwd), \
-                mock.patch.object(appmod, "any_virtual_lib_enabled", lambda: True), \
-                mock.patch.object(appmod, "catalog_enabled", lambda: True), \
-                mock.patch.object(appmod, "charts_enabled", lambda: False), \
-                mock.patch.object(appmod, "standalone_sources_active", lambda: []), \
-                mock.patch.object(appmod, "_t4_sources", lambda: []):
-            resp = asyncio.run(appmod.mediadb_list(
-                self._req("Mozilla/5.0 (Windows NT 10.0) Chrome/158.0.0.0")))
-        dbs = json.loads(resp.body)["data"]
-        guid = appmod.fine_lib_guid("动作片")
-        hit = [d for d in dbs if d.get("guid") == guid]
-        self.assertEqual(len(hit), 1)
-        self.assertEqual(hit[0]["title"], "动作片")
+    def test_web_lib_root_shows_category_cards_inside(self):
+        # 分类在库内二级目录（与 App 同形状），不进侧边栏一级库列表。
+        cards = appmod._fine_category_cards(
+            "movie", appmod._client_of(self._req(
+                "Mozilla/5.0 (Windows NT 10.0) Chrome/158.0.0.0")),
+            appmod.CHART_LIB_GUIDS["movie"], "热门电影")
+        self.assertTrue(cards)
+        self.assertTrue(all(c["type"] == "Directory" for c in cards))
+        self.assertTrue(all(c["guid"] == appmod.fine_lib_guid("动作片")
+                            for c in cards if c["title"] == "动作片"))
 
     def test_fine_meta_snapshot_roundtrip(self):
         import tempfile
@@ -238,7 +229,7 @@ class WebFineLibsAndPureRootTests(unittest.TestCase):
                     saved_routes[self.cat._scope_key(
                         catalogmod.AGG_SCOPE, "动作片")])
 
-    def test_app_root_pure_categories_web_keeps_resources(self):
+    def test_root_pure_categories_both_clients(self):
         import asyncio
         cards = [{"guid": "cat-a", "title": "动作片", "type": "Directory"},
                  {"guid": "cat-b", "title": "喜剧片", "type": "Directory"}]
@@ -274,5 +265,5 @@ class WebFineLibsAndPureRootTests(unittest.TestCase):
         app_rows = json.loads(app_resp.body)["data"]["list"]
         web_rows = json.loads(web_resp.body)["data"]["list"]
         self.assertEqual([r["guid"] for r in app_rows], ["cat-a", "cat-b"])
-        self.assertEqual([r["guid"] for r in web_rows],
-                         ["fnmedia-line-folder:res-1"])
+        # 用户要求：分类在库内二级目录，Web 与 App 同形状；一级不再平铺资源。
+        self.assertEqual([r["guid"] for r in web_rows], ["cat-a", "cat-b"])
