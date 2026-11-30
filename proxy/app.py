@@ -5984,15 +5984,22 @@ async def item_detail(guid: str, request: Request):
         _is_all = _fk.startswith("__all__:")
         _cc = _fk[len("__all__:"):] if _is_all else _fk
         _n = catalog.total(_cc)
+        # Web folder 页按 item.type 判定页面形状：MediaDB 会被当库根路由回退
+        # 首页（点分类跳首页的真因）。目录入口与资源目录卡同形状 Directory。
+        _coarse = _cc if _is_all else catalogmod.catalog.fine_coarse(_fk)
+        _libg = CATALOG_LIB_GUIDS.get(_coarse, "")
         data = inj._base_item(
-            guid=guid, type="MediaDB",
+            guid=guid, type="Directory",
             title="全部资源" if _is_all else catalogmod.catalog.fine_title(_fk),
-            can_play=1, number_of_episodes=_n, local_number_of_episodes=_n,
-            ancestor_guid="", ancestor_name="", ancestor_category="",
+            can_play=0, number_of_episodes=_n, local_number_of_episodes=_n,
+            ancestor_guid=_libg, ancestor_name=catalogmod.catalog_title(_coarse),
+            ancestor_category=catalogmod.catalog_mdb(_coarse),
+            parent_guid=_libg, parent_title=catalogmod.catalog_title(_coarse),
             poster="", logic_type=0)
         data["play_item_guid"] = ""
         data["play_error"] = ""
-        return JSONResponse({"code": 0, "msg": "", "data": data})
+        return JSONResponse({"code": 0, "msg": "",
+                             "data": clientmod.normalize_detail(data, client)})
     # 海量库根节点
     if guid in CATALOG_GUID_CAT:
         ccat = CATALOG_GUID_CAT[guid]

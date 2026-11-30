@@ -349,3 +349,22 @@ class CatalogDenseSpeedTests(unittest.TestCase):
                 fresh = catalogmod.Catalog()
                 self.assertEqual(len(fresh._dense), 1)
                 self.assertEqual(len(fresh.fine_categories()), 1)
+
+    def test_fine_item_detail_is_directory_for_web_folder_page(self):
+        import asyncio
+        from starlette.requests import Request
+        self.cat._fine_meta = {"动作片": {"title": "动作片", "cat": "movie",
+                                        "sources": 1}}
+        g = appmod.fine_lib_guid("动作片")
+
+        async def run(ua):
+            scope = {"type": "http", "method": "GET", "path": f"/v/api/v1/item/{g}",
+                     "headers": [(b"user-agent", ua.encode())], "query_string": b""}
+            return await appmod.item_detail(g, Request(scope))
+        for ua in ("Mozilla/5.0 (Windows NT 10.0) Chrome/158.0.0.0",
+                   "fnOS/1.0 Android/14"):
+            resp = asyncio.run(run(ua))
+            d = json.loads(resp.body)["data"]
+            self.assertEqual(d["type"], "Directory")
+            self.assertEqual(d["parent_guid"], appmod.CATALOG_LIB_GUIDS["movie"])
+            self.assertEqual(d["can_play"], 0)
