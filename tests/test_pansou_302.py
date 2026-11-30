@@ -172,3 +172,37 @@ class PansouMediaMapPersistenceTests(unittest.TestCase):
                 self.assertEqual(appmod._PANSOU_MEDIA_MAP.get(mg),
                                  ("og-persist", 0))
         appmod._PANSOU_MEDIA_MAP.clear()
+
+
+class HongguoMainSelfHealTests(unittest.IsolatedAsyncioTestCase):
+    """红果 resolver 上游偶发持续数十秒 5xx：main 抓流失败必须走占位自愈（200），
+    否则自动下一集/中途恢复被硬 502 锁死（真机 10:48 两集 index=1 均 502）。"""
+
+    def test_hongguo_line_is_slow_self_heal_class(self):
+        self.assertTrue(appmod._is_slow_line(
+            {"line": "红果短剧(Web容器)",
+             "url": "http://127.0.0.1:18821/s/hongguo_web/play/x.m3u8"}))
+        self.assertTrue(appmod._is_slow_line(
+            {"line": "其它名字", "url": "http://127.0.0.1:18821/s/hongguo_web/p.m3u8"}))
+        self.assertFalse(appmod._is_slow_line(
+            {"line": "baofeng::m3u8", "url": "https://bfzyapi.com/x.m3u8"}))
+
+    async def test_main_fetch_fail_returns_placeholder_not_502(self):
+        from urllib.parse import urlencode
+        from starlette.requests import Request
+        mg = "hg-main-selfheal-0001"
+        target = {"line": "红果短剧(Web容器)", "index": 0, "online_guid": "og-hg",
+                  "url": "http://127.0.0.1:18821/s/hongguo_web/play/x.m3u8",
+                  "m3u8": True}
+        req = Request({"type": "http", "method": "GET",
+                       "path": f"/v/media/online/{mg}/main.m3u8",
+                       "query_string": urlencode(
+                           {"line": target["line"], "index": 0}).encode(),
+                       "headers": [(b"user-agent", b"Mozilla/5.0")]})
+        with patch.object(appmod.store, "resolve_media_guid", return_value=target), \
+                patch.object(appmod, "_pick_episode", return_value=target), \
+                patch.object(appmod, "_get_playlist_cached",
+                             new=AsyncMock(return_value=None)):
+            resp = await appmod.hls_main(mg, req)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.headers.get("x-fnmedia-placeholder"), "1")

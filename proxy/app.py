@@ -12598,8 +12598,15 @@ def _is_slow_line(p: dict) -> bool:
         return True
     if p.get("xsrc"):
         return True
+    # 红果容器 resolver：上游红果 web 接口偶发持续数十秒的 5xx（分集数据异常），
+    # 普通 CMS 的「抓流失败即 502」会把自动下一集/中途恢复直接锁死；归入慢源
+    # 占位自愈通道，播放器 2s 轮询 main，上游恢复即转正（实测 10:48 两集 index=1
+    # 均 502 后约 20s 自愈）。
+    if "hongguo_web" in str(p.get("url") or "") \
+            or "hongguo_web" in str(p.get("api") or ""):
+        return True
     ln = str(p.get("line") or "")
-    return ln.startswith(("guard-", "spider-", "drpy-"))
+    return ln.startswith(("guard-", "spider-", "drpy-")) or ln.startswith("红果")
 
 # 紧凑分片注册表：夸克/UC 转码 HLS 的签名分片 URL 极长（~600 字符，base64 后近千），
 # 一部 90 分钟的片子上千分片会撑出 1MB+ 的清单，且每个分片 URL 超长，经外网网关

@@ -144,6 +144,20 @@ def classify(name: str) -> str | None:
     return None
 
 
+def classify_standalone(name: str) -> str | None:
+    """独立库扩展分类：红果等短剧源的类目（短剧/真人剧/漫剧/AI剧/榜单）不在
+    常规四类关键词里，聚合建库按设计排除；但其独立媒体库必须能建路由，否则
+    媒体库不显示、安全更新因建库等待必失败。红线/成人/中性噪音仍一律排除。"""
+    n = (name or "").strip()
+    if not n or is_redline(n) or _is_adult_category(n):
+        return None
+    if "漫" in n:
+        return "anime"
+    if any(k in n for k in ("短剧", "真人", "榜", "AI")):
+        return "tv"
+    return None
+
+
 def classify_source_class(name: str, adult_allowed: bool) -> str | None:
     """按源的扩展授权决定分类归属。
 
@@ -198,6 +212,8 @@ class Catalog:
         self._lock = threading.RLock()
         # source_id -> [ {type_id, type_name, type_pid, cat} ]
         self._classes: dict[str, list[dict]] = {}
+        # 独立库扩展类（仅单源作用域使用，绝不进聚合）：常规四类全空的源才填。
+        self._classes_sa: dict[str, list[dict]] = {}
         # "scope:cat" -> [ {source_id, type_id, type_name, pagecount?} ]（首选在最前）
         # scope 为 AGG_SCOPE（跨源聚合）或某个 source_id（单源独立媒体库）。
         self._routes: dict[str, list[dict]] = {}
@@ -279,6 +295,7 @@ class Catalog:
         下次浏览海量库时重新探测分类并深翻。"""
         with self._lock:
             self._classes.clear()
+            self._classes_sa.clear()
             self._routes.clear()
             self._updated = 0.0
             self._page_cache.clear()
@@ -409,7 +426,8 @@ class Catalog:
                         seed.extend(self._fallbacks.get((scope, cat), []))
                         for r in seed:
                             by_id[r["type_id"]] = r
-                        for cl in self._classes.get(scope, []):
+                        for cl in (self._classes.get(scope, [])
+                                   + self._classes_sa.get(scope, [])):
                             if cl.get("cat") == cat and cl["type_id"] not in by_id:
                                 by_id[cl["type_id"]] = {
                                     "source_id": scope,
@@ -474,8 +492,27 @@ class Catalog:
                              "type_pid": pid, "cat": cat})
             except Exception:
                 continue
+        sa: list[dict] = []
+        if not norm:
+            # 常规四类全空（红果短剧源特征）：独立库扩展类兜底建路由。
+            for x in cls:
+                try:
+                    tid = x.get("type_id")
+                    pid = str(x.get("type_pid") or "0")
+                    name = str(x.get("type_name") or "")
+                    cat = classify_standalone(name)
+                    if tid is None or cat is None:
+                        continue
+                    is_leaf = pid != "0" or str(tid) not in pids_with_child
+                    if not is_leaf:
+                        continue
+                    sa.append({"type_id": tid, "type_name": name,
+                               "type_pid": pid, "cat": cat})
+                except Exception:
+                    continue
         with self._lock:
             self._classes[source["id"]] = norm
+            self._classes_sa[source["id"]] = sa
 
     def _source_by_id(self, sid: str) -> dict | None:
         try:
