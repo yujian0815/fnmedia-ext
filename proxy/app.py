@@ -4047,20 +4047,7 @@ def _fine_category_cards(coarse: str, client, ancestor_guid: str = "",
     必需字段齐全（缺字段会让客户端解析失败报「网络异常」）。"""
     ag = ancestor_guid or CATALOG_LIB_GUIDS.get(coarse, "")
     an = ancestor_name or catalogmod.catalog_title(coarse)
-    _aps = [inj._poster(p) for p in catalog.cached_page_posters(coarse, 4)]
-    _allrow = inj._base_item(
-        guid=fine_lib_guid("__all__:" + coarse), type="Directory",
-        title="全部资源", parent_guid=ag, parent_title=an, tv_title=an,
-        can_play=0, play_error="")
-    _allrow["poster"] = _aps[0] if _aps else ""
-    _allrow["posters"] = _aps
-    _allrow["ancestor_guid"] = ag
-    _allrow["ancestor_name"] = an
-    _allrow["ancestor_category"] = catalogmod.catalog_mdb(coarse)
-    _allrow["play_item_guid"] = ""
-    _allrow["video_guid"] = ""
-    _allrow["path"] = ""
-    cards = [clientmod.normalize_cards([_allrow], client)[0]]
+    cards = []
     for fc in catalogmod.catalog.fine_categories():
         if fc["cat"] != coarse:
             continue
@@ -5668,14 +5655,7 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
             return JSONResponse({"code": 0, "msg": "", "data": {
                 "mdb_name": mdb_name, "mdb_category": mdb_cat, "top_dir": "",
                 "dir": "", "total": 0, "list": [], "jump_list": None}})
-        if not _fine and not _all:
-            # 库根只陈列视频分类目录（含「全部资源」入口），不平铺未分类资源；
-            # 点分类/全部才进入资源列表→线路墙。
-            _cards = _fine_category_cards(ccat, client, _fguid, mdb_name)
-            return JSONResponse({"code": 0, "msg": "", "data": {
-                "mdb_name": mdb_name, "mdb_category": mdb_cat, "top_dir": "",
-                "dir": "", "total": len(_cards), "list": _cards,
-                "jump_list": None}})
+
         # 路由表过期则后台重建（不阻塞）
         if catalog.routes_stale() and not catalog._refreshing:
             asyncio.create_task(catalog.refresh_routes(config.enabled_sources()))
@@ -5691,6 +5671,13 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
         briefs = await catalog.get_window(ccat, offset, page_size)
         rows = _catalog_filter([_catalog_card(b, ccat) for b in briefs], body)
         rows = clientmod.normalize_cards(rows, client)
+        if offset == 0 and not _fine and not _all:
+            # 库根第一页顶部嵌套视频分类目录；分类路由未就绪（冷启动重建中）
+            # 时自然为空，资源列表照常展示，绝不让库根/分类变空。
+            _fc_cards = _fine_category_cards(ccat, client, _fguid, mdb_name)
+            if _fc_cards:
+                rows = _fc_cards + rows
+                total += len(_fc_cards)
         if offset == 0:
             warm_catalog_briefs(briefs[:18])
         return JSONResponse({"code": 0, "msg": "", "data": {
@@ -5716,13 +5703,6 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
             "mdb_name": mdb_name, "mdb_category": mdb_cat, "top_dir": "",
             "dir": "", "total": 0, "list": [], "jump_list": None,
         }})
-    if not _hot_all.startswith("__all__:"):
-        # 热门库根只陈列视频分类目录（含「全部资源」=榜单），不平铺未分类条目。
-        _cards = _fine_category_cards(cat, client, _hg, mdb_name)
-        return JSONResponse({"code": 0, "msg": "", "data": {
-            "mdb_name": mdb_name, "mdb_category": mdb_cat, "top_dir": "",
-            "dir": "", "total": len(_cards), "list": _cards,
-            "jump_list": None}})
     # 榜单只读、秒开；缓存过期时后台补刷（stale-while-revalidate），不阻塞本次响应。
     interval = max(1800, int(config.get().get("hot_refresh_interval", 6 * 3600)))
     try:
@@ -5734,7 +5714,10 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
     page_size, start, end = _page_args(body, len(all_rows))
     out_rows = all_rows[start:end]
     out_rows = clientmod.normalize_cards(out_rows, client)
-    _hot_fc = []
+    _hot_fc = _fine_category_cards(cat, client, _hg, mdb_name) \
+        if start == 0 else []
+    if _hot_fc:
+        out_rows = _hot_fc + out_rows
     # 浏览海报墙不启动搜源/播放预热；仅显式详情或播放请求按需 join 本片任务。
     _payload = {"code": 0, "msg": "", "data": {
         "mdb_name": mdb_name,

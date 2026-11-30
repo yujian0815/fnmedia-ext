@@ -1,31 +1,27 @@
-# 红果播放闭环收尾（App 出画 / Web 自动连播）与 beta 发布
+# 在线媒体库分类目录收尾与真机验收（beta.16 后）
 
 ## 目标
-红果指定线路：App/TV 点播放出画（不转圈）、Web 秒播且播完自动下一集。beta.12 已部署（hash dd727971）修复 App 占位回归与 Web 集数缺失；剩余为真机复验与（若 Web 仍不连播）时长/ended 契约补强。
-
-## 前置状态（已实测）
-- App 转圈根因=beta.10/11 把红果归入 `_is_slow_line`→main 回占位，原生播放器不解→已恢复普通 CMS 同步真清单；瞬时上游故障回 503+Retry-After:2。
-- Web 连播：play/info 补 `number_of_episodes`（`_brief_line_episodes` 别名匹配，实测 78）。
-- 残清单（无 ENDLIST）缓存 2s（`_playlist_cache_put`），冠军 SWR 加 ENDLIST 守卫。
-- 全量 1364=44F+5E（beta.9 在途基线）零新增；公开 strip 通过；beta.12 sha 91c69b62…。
+库→分类→资源→线路墙 四级目录在 App/Web 真机可用：库根只陈列分类目录+「全部资源」；分类内有影片；伦理片开关默认关。beta.16 已发布（sha 13d02870…），剩余为真机验收与条件性补修。
 
 ## 有序步骤
-1. 真机复验取证：读 journal 确认 App main=200 真清单（无 x-fnmedia-placeholder）、Web 边界 `main?index=N+1` 200、play/record 落库。
-   - `journalctl -u fnmedia-ext.service --since "-30min" --no-pager -o cat | grep -E "main.m3u8|/seg\?|play/record|placeholder" | tail -60`
-2. 若 Web 仍不自动下一集：查 Web 连播触发契约（item.duration 真实值 / ended 事件 / single_child_guid），对照普通 CMS 多集剧的 play/info 形状差异；只补红果缺失字段，不改普通 CMS 基线。
-   - 探针：POST /v/api/v1/play/info {item_guid=line-item} 对比 duration/number_of_episodes/item 字段。
-3. 任何代码改动：focused → 全量对比 44F+5E 零新增 → 公开 strip+编译 → 热修部署（.work/backups）→ beta 自动发布（VERSION/CHANGELOG/notes=修复bug/publish-public.sh --release --prerelease）→ 贴包路径+sha256。
-   - `PYTHON=/vol2/@appcenter/fnmedia-ext/repo/.venv/bin/python bash tools/test-workspace.sh -m unittest discover -s tests -p 'test_*.py' 2>&1 | grep -E "^Ran |^FAILED|^OK"`
-4. 更新 docs/KNOWN_ISSUES.md L15 真机证据；监控 job 收尾。
+1. 真机取证：读 journal 自 beta.16 部署（16:04）起的 App/Web item/list、mediadb/list、play/info 请求与状态；确认库根目录卡、分类有资源、无 -6/5000/网络异常。
+   - 命令：`journalctl -u fnmedia-ext.service --since "16:04" --no-pager -o cat | grep -E "item/list|mediadb|play/info" | grep -vE "\-> 200" | tail -20`
+2. 若 App 仍「分类无影片」：抓该次 item/list 的 body（parent/ancestor/page）与响应 code/total，定位缺失分支只补该分支；不重构。
+   - 验收：同 body 重放 code 0 且 rows>0；focused 相关模块 OK。
+3. 若 Web 播完不自动下一集：抓边界 main?index=N+1 与 play/info 响应；对照已验证字段（type=Episode、number_of_episodes、真实 duration）只补缺者。
+   - 验收：边界请求 200 且下一集 play/info code 0；回归 tests.test_vod_line_folders + tests.test_playback_baseline_242 OK。
+4. 任何代码改动后：focused → 全量对比基线 44F+5E 零新增 → 公开 strip 残留扫描+编译 → 热修部署（.work/backups 备份）→ beta 自动发布（VERSION/CHANGELOG/notes=修复bug/publish-public.sh --release --prerelease）→ 贴包路径+sha256。
+   - 命令：`PYTHON=/vol2/@appcenter/fnmedia-ext/repo/.venv/bin/python bash tools/test-workspace.sh -m unittest discover -s tests -p 'test_*.py' 2>&1 | grep -E "^Ran |^FAILED|^OK"`
+5. 更新 docs/KNOWN_ISSUES.md 真机证据；监控 job 收尾。
 
 ## 验收检查（精确命令）
-- `systemctl is-active fnmedia-ext.service`=active；`sha256sum proxy/app.py /vol2/@appcenter/fnmedia-ext/repo/proxy/app.py` 两值同。
-- 全量 `Ran 1364 … FAILED (failures=44, errors=5, skipped=6)`（零新增）。
+- `systemctl is-active fnmedia-ext.service` = active；`sha256sum proxy/app.py /vol2/@appcenter/fnmedia-ext/repo/proxy/app.py` 同值。
+- 全量 `Ran 1370 … FAILED (failures=44, errors=5, skipped=6)`（零新增）。
 - 公开：`python tools/public_strip.py <copy>` 残留扫描通过 + `python -m py_compile <copy>/proxy/app.py`。
-- 真机：App 出画；Web 播完自动下一集（用户确认）。
+- 真机：App 库根=分类目录卡；分类 rows>0；「全部」rows>0；Web 边界自动下一集。
 
 ## 风险
-- 上游红果 resolver 瞬时 5xx/渐进残清单属容器侧，插件只能缓解（503 重试+2s 残清单保鲜），不伪造成功。
-- 普通 CMS v0.2.42 秒播/抓流失败 502 基线不得改；红果例外仅限 `_is_hongguo_line`（resolver 技术路径识别，不硬编码展示名）。
-- 工作区含他会话在途 WIP：不删不改他人文件；发布沿用统一包门禁；构建/临时一律 .work；验收 FNM_STATE_DIR 隔离。
-- 探针须 POST play/info（GET 是官方透传 501）；restart 后 store 重建须先 wall bind 再探 main，否则 404 假象。
+- 探针须 sleep≥45s 等 catalog refresh（restart 后路由重建约 40s），否则误判空。
+- 手工探针一律 FNM_STATE_DIR 隔离或只读 unix-socket，不写安装位 state/。
+- 不删他会话 WIP；普通 CMS v0.2.42 秒播基线不动；硬红线不受伦理开关影响。
+- 构建/临时全在 .work；beta 说明只写「修复bug」。
