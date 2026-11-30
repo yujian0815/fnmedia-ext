@@ -497,7 +497,10 @@ class Catalog:
                             continue
                         ccat = "movie"
                     fk = fine_key(cl.get("type_name"))
-                    if not fk:
+                    # 父级大类名（电影/连续剧/综艺/动漫）不是子分类，跳过，
+                    # 否则库内会出现「电影」套「电影」的自指目录卡。
+                    if not fk or fk in ("电影", "电影片", "连续剧",
+                                        "电视剧", "综艺", "动漫"):
                         continue
                     meta = fine_meta.setdefault(
                         fk, {"title": cl["type_name"], "cat": ccat,

@@ -4039,24 +4039,34 @@ def _chart_rows_all(body: dict, cat: str) -> list[dict]:
     return [r for _, r in indexed]
 
 
-def _fine_category_cards(coarse: str, client) -> list[dict]:
+def _fine_category_cards(coarse: str, client, ancestor_guid: str = "",
+                         ancestor_name: str = "") -> list[dict]:
     """库内嵌套的视频分类目录卡：热门/海量四库第一页顶部展示本大类的细分类
     （动作片/国产剧/短剧…），点入才是资源列表→线路墙。不单独占用媒体库 L1，
-    避免一级列表膨胀成上百张卡。"""
+    避免一级列表膨胀成上百张卡。卡片走与资源目录卡同一构造器，保证 Web/App
+    必需字段齐全（缺字段会让客户端解析失败报「网络异常」）。"""
+    ag = ancestor_guid or CATALOG_LIB_GUIDS.get(coarse, "")
+    an = ancestor_name or catalogmod.catalog_title(coarse)
     cards = []
     for fc in catalogmod.catalog.fine_categories():
         if fc["cat"] != coarse:
             continue
         ps = [inj._poster(p)
               for p in catalog.cached_page_posters(fc["key"], 4)]
-        cards.append({
-            "guid": fine_lib_guid(fc["key"]), "type": "Directory",
-            "title": fc["title"], "poster": ps[0] if ps else "",
-            "posters": ps, "can_play": 0, "play_error": "",
-            "ancestor_guid": CATALOG_LIB_GUIDS.get(coarse, ""),
-            "ancestor_name": catalogmod.catalog_title(coarse),
-            "ancestor_category": catalogmod.catalog_mdb(coarse),
-        })
+        row = inj._base_item(
+            guid=fine_lib_guid(fc["key"]), type="Directory",
+            title=fc["title"], parent_guid=ag, parent_title=an,
+            tv_title=an, can_play=0, play_error="")
+        row["poster"] = ps[0] if ps else ""
+        row["posters"] = ps
+        row["ancestor_guid"] = ag
+        row["ancestor_name"] = an
+        row["ancestor_category"] = catalogmod.catalog_mdb(coarse)
+        row["play_item_guid"] = ""
+        row["video_guid"] = ""
+        row["path"] = ""
+        # 不用 _vod_directory_card：它会把 guid 改写成 line-folder（分类 guid 丢失）。
+        cards.append(row)
     return clientmod.normalize_cards(cards, client)
 
 
@@ -5654,7 +5664,7 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
         rows = clientmod.normalize_cards(rows, client)
         if offset == 0 and not _fine:
             # 海量四库内部嵌套视频分类目录（第一页顶部），点入分类才是资源。
-            _fc_cards = _fine_category_cards(ccat, client)
+            _fc_cards = _fine_category_cards(ccat, client, aguid, mdb_name)
             if _fc_cards:
                 rows = _fc_cards + rows
                 total += len(_fc_cards)
@@ -5690,7 +5700,8 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
     page_size, start, end = _page_args(body, len(all_rows))
     out_rows = all_rows[start:end]
     out_rows = clientmod.normalize_cards(out_rows, client)
-    _hot_fc = _fine_category_cards(cat, client) if start == 0 else []
+    _hot_fc = _fine_category_cards(cat, client, aguid, mdb_name) \
+        if start == 0 else []
     if _hot_fc:
         # 热门四库内部同样嵌套视频分类目录（第一页顶部），榜单内容保留其后。
         out_rows = _hot_fc + out_rows
