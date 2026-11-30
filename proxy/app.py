@@ -245,6 +245,18 @@ CATALOG_LIB_GUIDS: dict[str, str] = {
     "variety": "cfff30730cffca2d1357e0c2b52fc2f5",
 }
 CATALOG_GUID_CAT = {g: c for c, g in CATALOG_LIB_GUIDS.items()}
+# 一级细分类目录 guid 前缀：guid = 前缀 + 归一化细分类键（如 短剧/国产剧）。
+# 浏览/卡片/权限闸门全部复用海量库机制，仅 L1 粒度变细。
+CATALOG_FINE_PREFIX = "fnmedia-cat-lib:"
+
+
+def fine_lib_guid(key: str) -> str:
+    return CATALOG_FINE_PREFIX + key
+
+
+def fine_lib_key(guid: str) -> str | None:
+    g = str(guid or "")
+    return g[len(CATALOG_FINE_PREFIX):] if g.startswith(CATALOG_FINE_PREFIX) else None
 
 # —— 单源独立媒体库：每个启用 standalone 的源生成一张库卡片 ——
 _STANDALONE_PREFIX = "fnmedia-standalone:"
@@ -4027,14 +4039,38 @@ def _chart_rows_all(body: dict, cat: str) -> list[dict]:
     return [r for _, r in indexed]
 
 
+def _fine_category_cards(coarse: str, client) -> list[dict]:
+    """库内嵌套的视频分类目录卡：热门/海量四库第一页顶部展示本大类的细分类
+    （动作片/国产剧/短剧…），点入才是资源列表→线路墙。不单独占用媒体库 L1，
+    避免一级列表膨胀成上百张卡。"""
+    cards = []
+    for fc in catalogmod.catalog.fine_categories():
+        if fc["cat"] != coarse:
+            continue
+        ps = [inj._poster(p)
+              for p in catalog.cached_page_posters(fc["key"], 4)]
+        cards.append({
+            "guid": fine_lib_guid(fc["key"]), "type": "Directory",
+            "title": fc["title"], "poster": ps[0] if ps else "",
+            "posters": ps, "can_play": 0, "play_error": "",
+            "ancestor_guid": CATALOG_LIB_GUIDS.get(coarse, ""),
+            "ancestor_name": catalogmod.catalog_title(coarse),
+            "ancestor_category": catalogmod.catalog_mdb(coarse),
+        })
+    return clientmod.normalize_cards(cards, client)
+
+
 def _catalog_card(brief: dict, cat: str) -> dict:
     row = inj.search_item(brief)
     title = (brief.get("title") or "").strip()
     remarks = (brief.get("remarks") or "").strip()
     row["title"] = title + (f" ·{remarks}" if remarks else "")
-    row["ancestor_guid"] = CATALOG_LIB_GUIDS[cat]
-    row["ancestor_name"] = catalogmod.catalog_title(cat)
-    row["ancestor_category"] = catalogmod.catalog_mdb(cat)
+    row["ancestor_guid"] = CATALOG_LIB_GUIDS.get(cat) or fine_lib_guid(cat)
+    row["ancestor_name"] = (catalogmod.catalog_title(cat)
+                            if cat in CATALOG_LIB_GUIDS
+                            else catalogmod.catalog.fine_title(cat))
+    row["ancestor_category"] = catalogmod.catalog_mdb(
+        cat if cat in CATALOG_LIB_GUIDS else catalogmod.catalog.fine_coarse(cat))
     row["video_guid"] = video_guid(brief["guid"])
     return _vod_directory_card(row)
 
@@ -4129,6 +4165,8 @@ async def mediadb_list(request: Request):
     payload = await _json_from_upstream(upstream)
     dbs = payload.get("data") if payload else None
     vlib_guids = (set(CHART_LIB_GUIDS.values()) | set(CATALOG_LIB_GUIDS.values())
+                  | {fine_lib_guid(fc["key"])
+                     for fc in catalogmod.catalog.fine_categories()}
                   | {standalone_lib_guid(s["id"]) for s in config.all_sources()}
                   | {T4_LIB_GUID})
     # 始终由插件重建虚拟库列表：需要按账号授权 / 手动隐藏 / 自定义顺序过滤，不能直接
@@ -5587,9 +5625,14 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
 
     # —— 海量分类片库：按资源站分类深翻，前端无限滚动逐页请求 ——
     ccat = CATALOG_GUID_CAT.get(aguid)
+    _fine = fine_lib_key(aguid) if ccat is None else None
+    if _fine:
+        ccat = _fine
     if ccat is not None:
-        mdb_name = catalogmod.catalog_title(ccat)
-        mdb_cat = catalogmod.catalog_mdb(ccat)
+        mdb_name = (catalogmod.catalog.fine_title(ccat) if _fine
+                    else catalogmod.catalog_title(ccat))
+        mdb_cat = catalogmod.catalog_mdb(
+            catalogmod.catalog.fine_coarse(ccat) if _fine else ccat)
         if not catalog_enabled() or not catalog.available(ccat):
             return JSONResponse({"code": 0, "msg": "", "data": {
                 "mdb_name": mdb_name, "mdb_category": mdb_cat, "top_dir": "",
@@ -5609,6 +5652,12 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
         briefs = await catalog.get_window(ccat, offset, page_size)
         rows = _catalog_filter([_catalog_card(b, ccat) for b in briefs], body)
         rows = clientmod.normalize_cards(rows, client)
+        if offset == 0 and not _fine:
+            # 海量四库内部嵌套视频分类目录（第一页顶部），点入分类才是资源。
+            _fc_cards = _fine_category_cards(ccat, client)
+            if _fc_cards:
+                rows = _fc_cards + rows
+                total += len(_fc_cards)
         if offset == 0:
             warm_catalog_briefs(briefs[:18])
         return JSONResponse({"code": 0, "msg": "", "data": {
@@ -5641,13 +5690,17 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
     page_size, start, end = _page_args(body, len(all_rows))
     out_rows = all_rows[start:end]
     out_rows = clientmod.normalize_cards(out_rows, client)
+    _hot_fc = _fine_category_cards(cat, client) if start == 0 else []
+    if _hot_fc:
+        # 热门四库内部同样嵌套视频分类目录（第一页顶部），榜单内容保留其后。
+        out_rows = _hot_fc + out_rows
     # 浏览海报墙不启动搜源/播放预热；仅显式详情或播放请求按需 join 本片任务。
     _payload = {"code": 0, "msg": "", "data": {
         "mdb_name": mdb_name,
         "mdb_category": mdb_cat,
         "top_dir": "",
         "dir": "",
-        "total": len(all_rows),
+        "total": len(all_rows) + (len(_hot_fc) if start == 0 else 0),
         "list": out_rows,
         "jump_list": None,
     }}
@@ -15439,6 +15492,7 @@ async def ext_set_config(request: Request):
         "titles_cache_max_entries", "titles_cache_max_mb",
         "titles_flush_debounce",
         "catalog_library_enabled",
+        "catalog_ethics_enabled",
         "t4_library_enabled",
         "prefer_quality_source",
         "auto_best_source",
@@ -15570,7 +15624,8 @@ async def ext_set_config(request: Request):
             linepredict.set_persist(patch["prewarm_mode"] == "persist")
         except Exception:
             pass
-    if sources_changed:
+    if sources_changed or "catalog_ethics_enabled" in patch:
+        # 伦理片开关切换需重建细分类路由（开=纳入伦理片，关=移除）。
         _schedule_routes_refresh()
     return {"code": 0, "msg": "saved"}
 

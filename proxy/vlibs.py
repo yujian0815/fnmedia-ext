@@ -76,6 +76,11 @@ def key_of_guid(guid: str) -> str | None:
     for cat, g in CATALOG_LIB_GUIDS.items():
         if g == guid:
             return make_key(K_CATALOG, cat)
+    # 细分类目录继承海量库的隐藏/权限闸门（按粗类键），不新开权限面。
+    if str(guid).startswith("fnmedia-cat-lib:"):
+        import catalog as _cat
+        return make_key(K_CATALOG, _cat.catalog.fine_coarse(
+            str(guid)[len("fnmedia-cat-lib:"):]))
     if guid == _GUARD_NATIVE_GUID:
         return K_GUARD_NATIVE
     return None

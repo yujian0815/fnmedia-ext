@@ -51,6 +51,26 @@ CATALOG_CATEGORIES = [
 AGG_SCOPE = "__agg__"
 CATS = [c for c, _, _ in CATALOG_CATEGORIES]
 
+# 跨源细分类归一（保守同义词表）：不同资源站对同一子分类叫法不同，
+# 不归一会在一级目录碎成上百张卡。只合并明确同义者，其余保留原名。
+_FINE_SYNONYMS = {
+    "微短剧": "短剧", "网剧": "短剧",
+    "国产电视剧": "国产剧", "内地剧": "国产剧",
+    "美剧": "欧美剧", "美国剧": "欧美剧", "欧美电视剧": "欧美剧",
+    "韩剧": "韩国剧", "韩国电视剧": "韩国剧",
+    "日剧": "日本剧", "日本电视剧": "日本剧",
+    "港剧": "香港剧", "台剧": "台湾剧",
+    "记录片": "纪录片",
+}
+
+
+def fine_key(name: str) -> str:
+    """源自带叶子分类名 → 归一化细分类键（空名返回空串）。"""
+    n = (name or "").strip()
+    if not n:
+        return ""
+    return _FINE_SYNONYMS.get(n, n)
+
 # 名称关键字（匹配 type_name 子串）。顺序：动漫/综艺优先于“电影/剧”判定。
 _ANIME_KW = ("动漫", "动画", "番剧", "卡通")
 _VARIETY_KW = ("综艺", "真人秀", "脱口秀", "娱乐")
@@ -96,6 +116,15 @@ try:
     import features
 except Exception:  # 兜底：独立运行/剥离异常时按公开（关闭）处理
     features = None
+
+
+def _ethics_on() -> bool:
+    """伦理片一级分类展示开关（管理台显式开启才可见；默认关）。硬红线不受其影响。"""
+    try:
+        from config import config
+        return bool(config.get().get("catalog_ethics_enabled", False))
+    except Exception:
+        return False
 
 
 def _adult_on() -> bool:
@@ -214,6 +243,8 @@ class Catalog:
         self._classes: dict[str, list[dict]] = {}
         # 独立库扩展类（仅单源作用域使用，绝不进聚合）：常规四类全空的源才填。
         self._classes_sa: dict[str, list[dict]] = {}
+        # 细分类键 -> {title, cat, sources}（一级分类目录元数据，refresh 时重建）
+        self._fine_meta: dict[str, dict] = {}
         # "scope:cat" -> [ {source_id, type_id, type_name, pagecount?} ]（首选在最前）
         # scope 为 AGG_SCOPE（跨源聚合）或某个 source_id（单源独立媒体库）。
         self._routes: dict[str, list[dict]] = {}
@@ -296,6 +327,7 @@ class Catalog:
         with self._lock:
             self._classes.clear()
             self._classes_sa.clear()
+            self._fine_meta.clear()
             self._routes.clear()
             self._updated = 0.0
             self._page_cache.clear()
@@ -447,7 +479,45 @@ class Catalog:
                 for cat, rs in routes_for_scope(sid).items():
                     if rs:
                         new_routes[self._scope_key(sid, cat)] = rs
+            # 一级细分类目录：源自带叶子分类跨源归一聚合（复用已加载 _classes，
+            # 不新增探测）。pagecount 沿用 coarse 探测结果（同 type_id），其余
+            # MAX_PAGES 兜底；取页/翻页/缓存全部复用现有 (scope,cat) 机制。
+            fine: dict[str, list[dict]] = {}
+            fine_meta: dict[str, dict] = {}
+            pc_by_tid = {(sid, str(r["type_id"])): int(r.get("pagecount") or 0)
+                         for (c2, sid), r in probed.items()}
+            for sid, classes in self._classes.items():
+                if (self._source_by_id(sid) or {}).get("adult"):
+                    continue  # 扩展授权源只进独立库，绝不进聚合细分类
+                for cl in classes:
+                    ccat = cl.get("cat")
+                    if ccat not in CATS:
+                        # 伦理片仅在管理台开关打开时进一级目录（归电影大类展示）。
+                        if ccat != "ethics" or not _ethics_on():
+                            continue
+                        ccat = "movie"
+                    fk = fine_key(cl.get("type_name"))
+                    if not fk:
+                        continue
+                    meta = fine_meta.setdefault(
+                        fk, {"title": cl["type_name"], "cat": ccat,
+                             "sources": set()})
+                    meta["sources"].add(sid)
+                    rs = fine.setdefault(fk, [])
+                    tid = str(cl["type_id"])
+                    if any(r["source_id"] == sid and str(r["type_id"]) == tid
+                           for r in rs):
+                        continue
+                    rs.append({"source_id": sid, "type_id": cl["type_id"],
+                               "type_name": cl["type_name"],
+                               "pagecount": pc_by_tid.get((sid, tid), MAX_PAGES)})
+            for fk, rs in fine.items():
+                rs.sort(key=lambda r: -(r.get("pagecount") or 0))
+                new_routes[self._scope_key(AGG_SCOPE, fk)] = rs
+            for m in fine_meta.values():
+                m["sources"] = len(m["sources"])
             with self._lock:
+                self._fine_meta = fine_meta
                 # 清理已不再需要的作用域缓冲
                 valid_keys = set(new_routes.keys())
                 self._routes = new_routes
@@ -483,11 +553,17 @@ class Catalog:
                 pid = str(x.get("type_pid") or "0")
                 name = str(x.get("type_name") or "")
                 cat = classify_source_class(name, adult_allowed)
-                if tid is None or cat is None:
-                    continue
                 is_leaf = pid != "0" or str(tid) not in pids_with_child
-                if not is_leaf:
+                if tid is None or not is_leaf:
                     continue
+                if cat is None:
+                    # 伦理片：默认不入库；管理台开关打开后才进一级细分类目录。
+                    # 硬红线（未成年/非自愿）任何开关都不放行。
+                    if "伦理" in name and _is_adult_category(name) \
+                            and not is_redline(name):
+                        cat = "ethics"
+                    else:
+                        continue
                 norm.append({"type_id": tid, "type_name": name,
                              "type_pid": pid, "cat": cat})
             except Exception:
@@ -542,6 +618,27 @@ class Catalog:
     def available(self, cat: str, scope: str = AGG_SCOPE) -> bool:
         with self._lock:
             return bool(self._routes.get(self._scope_key(scope, cat)))
+
+    def fine_categories(self) -> list[dict]:
+        """一级细分类目录（跨源归一）：key/title/粗类/源数/估算总量，按粗类序+总量降序。"""
+        with self._lock:
+            out = []
+            for fk, m in self._fine_meta.items():
+                if not self._routes.get(self._scope_key(AGG_SCOPE, fk)):
+                    continue
+                out.append({"key": fk, "title": m["title"], "cat": m["cat"],
+                            "sources": m["sources"], "total": self.total(fk)})
+            order = {c: i for i, c in enumerate(CATS)}
+            out.sort(key=lambda d: (order.get(d["cat"], 9), -d["total"]))
+            return out
+
+    def fine_title(self, key: str) -> str:
+        with self._lock:
+            return (self._fine_meta.get(key) or {}).get("title") or key
+
+    def fine_coarse(self, key: str) -> str:
+        with self._lock:
+            return (self._fine_meta.get(key) or {}).get("cat") or "movie"
 
     def find_brief_by_guid(self, guid: str) -> dict | None:
         """纯本地、零网络：在已缓存的密集列表/分页里按 guid 反查目录片 brief。
@@ -685,8 +782,10 @@ class Catalog:
         from config import config as _cfg
         # 聚合兜底：旧路由缓存、配置变更或异常源数据都不能把扩展来源/
         # 成人分类带进海量四库。独立源仍按自身授权和分类规则处理。
+        _eth = (cat == "伦理片" and _ethics_on())
         if scope == AGG_SCOPE and (
-                source.get("adult") or _is_adult_category(route.get("type_name"))):
+                source.get("adult")
+                or (_is_adult_category(route.get("type_name")) and not _eth)):
             return []
         briefs = []
         for v in vods:
@@ -696,7 +795,11 @@ class Catalog:
                 continue
             if not t or not t.title:
                 continue
-            if scope == AGG_SCOPE and _is_adult_category(t.type_name):
+            # 硬红线：任何开关/任何库都不收录（标题/备注命中即丢弃）。
+            if is_redline(t.title, t.remarks):
+                continue
+            if scope == AGG_SCOPE and _is_adult_category(t.type_name) \
+                    and not _eth:
                 continue
             playable = [e for line in t.sources.values() for e in line
                         if e.direct or e.resolve]

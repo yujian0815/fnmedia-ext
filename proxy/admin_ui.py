@@ -442,6 +442,11 @@ pre.log{max-height:240px;overflow:auto;background:#211f1b;color:#e9e4dc;border-r
           <span>在飞牛影视媒体库显示海量四库
             <span class="sub">海量电影 · 海量剧集 · 海量动漫 · 海量综艺（独立开关，不影响热门四库）</span></span>
         </label>
+        <label class="switch-row">
+          <input type="checkbox" id="catEthics"/>
+          <span>在一级目录显示伦理片分类
+            <span class="sub">默认关闭；打开后一级分类目录才出现「伦理片」。涉未成年/非自愿内容永久屏蔽，不受此开关影响</span></span>
+        </label>
         <div class="btn-row">
           <button class="primary small" onclick="saveCatCfg()">保存海量设置</button>
         </div>
@@ -1495,6 +1500,7 @@ function renderLibrary(){
   if(!STATUS)return;
   $("hotEnabled").checked=CFG.hot_library_enabled!==false;
   if($("catEnabled"))$("catEnabled").checked=CFG.catalog_library_enabled!==false;
+  if($("catEthics"))$("catEthics").checked=CFG.catalog_ethics_enabled===true;
   if($("t4Enabled"))$("t4Enabled").checked=CFG.t4_library_enabled!==false;
   const t4=LIBS.find(x=>x.kind==="t4");
   if($("t4Libs"))$("t4Libs").innerHTML=t4?`<div class="lib"><div class="ic">${icon("puzzle")}</div><div><div class="t">${esc(t4.title)}</div><div class="c">${t4.count||0} 个插件</div></div></div>`:'<div class="hint">未配置 T4 源</div>';
@@ -1525,7 +1531,8 @@ async function saveHotCfg(){
   if(r.code===0){Object.assign(CFG,body);toast("热门设置已保存");await loadLibs();renderLibrary();}else toast(r.msg||"保存失败","fail");
 }
 async function saveCatCfg(){
-  const body={catalog_library_enabled:$("catEnabled").checked};
+  const body={catalog_library_enabled:$("catEnabled").checked,
+    catalog_ethics_enabled:!!($("catEthics")&&$("catEthics").checked)};
   const r=await jpost("/v/api/ext/config",body);
   if(r.code===0){Object.assign(CFG,body);toast("海量四库设置已保存");await loadLibs();renderLibrary();}
   else toast(r.msg||"保存失败","fail");

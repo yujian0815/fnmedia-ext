@@ -1,0 +1,139 @@
+"""一级细分类目录（源自带叶子分类跨源归一）回归。
+
+L1 细分类 / L2 资源 / L3 线路墙：细分类复用海量库 (scope,cat) 路由/翻页/权限机制，
+仅粒度变细；归一保守同义词；扩展授权源绝不进聚合。
+"""
+import os
+import sys
+import unittest
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "proxy"))
+
+import catalog as catalogmod  # noqa: E402
+import vlibs  # noqa: E402
+import app as appmod  # noqa: E402
+
+
+class FineKeyTests(unittest.TestCase):
+    def test_synonyms_conservative(self):
+        self.assertEqual(catalogmod.fine_key("微短剧"), "短剧")
+        self.assertEqual(catalogmod.fine_key("网剧"), "短剧")
+        self.assertEqual(catalogmod.fine_key("国产电视剧"), "国产剧")
+        self.assertEqual(catalogmod.fine_key("美剧"), "欧美剧")
+        self.assertEqual(catalogmod.fine_key("韩剧"), "韩国剧")
+        # 非明确同义保留原名，空名返回空串
+        self.assertEqual(catalogmod.fine_key("动画片"), "动画片")
+        self.assertEqual(catalogmod.fine_key("  "), "")
+        self.assertEqual(catalogmod.fine_key(None), "")
+
+
+class FineCategoriesTests(unittest.TestCase):
+    def setUp(self):
+        self.cat = catalogmod.catalog
+        self._saved_routes = dict(self.cat._routes)
+        self._saved_meta = dict(self.cat._fine_meta)
+
+    def tearDown(self):
+        self.cat._routes.clear()
+        self.cat._routes.update(self._saved_routes)
+        self.cat._fine_meta.clear()
+        self.cat._fine_meta.update(self._saved_meta)
+
+    def test_fine_categories_sorted_and_browse_guid(self):
+        key = catalogmod.AGG_SCOPE
+        self.cat._routes[self.cat._scope_key(key, "短剧")] = [
+            {"source_id": "s1", "type_id": 1, "type_name": "短剧",
+             "pagecount": 100}]
+        self.cat._routes[self.cat._scope_key(key, "国产剧")] = [
+            {"source_id": "s1", "type_id": 2, "type_name": "国产剧",
+             "pagecount": 50}]
+        self.cat._fine_meta = {
+            "短剧": {"title": "短剧", "cat": "tv", "sources": 1},
+            "国产剧": {"title": "国产剧", "cat": "tv", "sources": 1},
+        }
+        cats = self.cat.fine_categories()
+        self.assertEqual([c["key"] for c in cats], ["短剧", "国产剧"])
+        self.assertTrue(self.cat.available("短剧"))
+        self.assertEqual(self.cat.fine_coarse("短剧"), "tv")
+        g = appmod.fine_lib_guid("短剧")
+        self.assertEqual(appmod.fine_lib_key(g), "短剧")
+        self.assertIsNone(appmod.fine_lib_key("e91dd7347a49dbd874fb8a0e78ad7ad7"))
+        # 权限闸门继承海量库粗类键，不新开权限面
+        self.assertEqual(vlibs.key_of_guid(g),
+                         vlibs.make_key(vlibs.K_CATALOG, "tv"))
+
+    def test_catalog_card_ancestor_for_fine_key(self):
+        self.cat._fine_meta = {"短剧": {"title": "短剧", "cat": "tv",
+                                       "sources": 1}}
+        brief = {"guid": "og-x", "title": "某剧", "remarks": "",
+                 "poster": "", "year": "2026", "type_name": "短剧"}
+        row = appmod._catalog_card(brief, "短剧")
+        self.assertEqual(row["ancestor_guid"], appmod.fine_lib_guid("短剧"))
+        self.assertEqual(row["ancestor_name"], "短剧")
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+class EthicsSwitchTests(unittest.TestCase):
+    """伦理片一级分类：默认关；管理台开关打开才可见；硬红线任何开关恒丢。"""
+
+    def _vods(self, title="某伦理片", type_name="伦理片", remarks=""):
+        return [{"vod_id": "g1", "vod_name": title, "type_name": type_name,
+                 "vod_remarks": remarks}]
+
+    def _mapped(self, title="某伦理片", type_name="伦理片", remarks=""):
+        from types import SimpleNamespace
+        return SimpleNamespace(
+            provider="s1", vod_id="g1", online_id="g1",
+            guid="g1", title=title, type_name=type_name, remarks=remarks,
+            poster="", year="2026", score=0, actor="", director="", area="",
+            overview="",
+            sources={"l": [SimpleNamespace(direct=True, resolve=False)]})
+
+    def test_ethics_hidden_by_default_and_visible_when_on(self):
+        cat = catalogmod.catalog
+        src = {"id": "s1", "adult": False}
+        route = {"source_id": "s1", "type_id": 9, "type_name": "伦理片"}
+        with mock.patch.object(catalogmod, "_ethics_on",
+                                        return_value=False), \
+                mock.patch.object(
+                    catalogmod.providers, "_map_vod",
+                    return_value=self._mapped()):
+            self.assertEqual(cat._briefs_from_vods(
+                self._vods(), src, route, catalogmod.AGG_SCOPE, "伦理片"), [])
+        with mock.patch.object(catalogmod, "_ethics_on",
+                                        return_value=True), \
+                mock.patch.object(
+                    catalogmod.providers, "_map_vod",
+                    return_value=self._mapped()):
+            rows = cat._briefs_from_vods(
+                self._vods(), src, route, catalogmod.AGG_SCOPE, "伦理片")
+            self.assertEqual(len(rows), 1)
+
+    def test_redline_dropped_even_when_ethics_on(self):
+        cat = catalogmod.catalog
+        src = {"id": "s1", "adult": False}
+        route = {"source_id": "s1", "type_id": 9, "type_name": "伦理片"}
+        with mock.patch.object(catalogmod, "_ethics_on",
+                                        return_value=True), \
+                mock.patch.object(
+                    catalogmod.providers, "_map_vod",
+                    return_value=self._mapped(title="换脸伦理片")):
+            self.assertEqual(cat._briefs_from_vods(
+                self._vods(title="换脸伦理片"), src, route,
+                catalogmod.AGG_SCOPE, "伦理片"), [])
+
+    def test_config_default_off_and_admin_toggle(self):
+        import config as configmod
+        self.assertIs(configmod.DEFAULTS.get("catalog_ethics_enabled"), False)
+        import admin_ui
+        html = admin_ui.ADMIN_HTML
+        self.assertIn('id="catEthics"', html)
+        self.assertIn("catalog_ethics_enabled", html)
+
+
+if __name__ == "__main__":
+    unittest.main()
