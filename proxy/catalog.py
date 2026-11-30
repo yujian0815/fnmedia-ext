@@ -895,6 +895,26 @@ class Catalog:
         cats = [f["key"] for f in self.fine_categories()] + list(CATS)
         await asyncio.gather(*[one(c) for c in cats], return_exceptions=True)
 
+        async def one_lib(scope):
+            async with sem:
+                try:
+                    await self.standalone_window(scope, 0, 22)
+                except Exception:
+                    pass
+        # 独立库（红果 Web 容器等）首屏冷翻 5s+：启动后台预热，用户开库即秒回。
+        await asyncio.gather(*[one_lib(sc) for sc in self.standalone_scopes()],
+                             return_exceptions=True)
+
+    def standalone_brief(self, guid: str) -> dict | None:
+        """仅独立库窗口缓存里的 brief（纯本地）：用于判定该片属独立源，
+        线路墙不必为凑 CMS 线数白等分档预算。"""
+        with self._lock:
+            for _ts, briefs, _tot in list(self._standalone_cache.values()):
+                for b in briefs:
+                    if b.get("guid") == guid:
+                        return b
+        return None
+
     def cached_page_posters(self, cat: str, n: int = 8,
                             scope: str = AGG_SCOPE) -> list[str]:
         """纯本地、零网络：从已缓存的首页/密集列表取海报，供媒体库卡片秒回。"""

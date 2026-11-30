@@ -5339,6 +5339,10 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
     # 手动刷新只 bypass 缓存并 join/启动新代；保留 LKG，失败时不得清空可用线路。
     _force = str(body.get("refresh") or body.get("force") or "") in ("1", "true", "yes")
     brief = store.get_title_by_guid(parent)
+    if not brief and not _force:
+        # 独立库（红果 Web 容器等）/已缓存 brief 纯本地命中：跳过 CMS 全网搜索
+        # （冷开 4s 预算的主要来源），墙直接带源线路出卡。
+        brief = catalog.find_brief_by_guid(parent)
     if not brief:
         brief = await ensure_folder_bound(parent, force=_force)
         if not brief:
@@ -5368,6 +5372,33 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
             headers=_folder_response_headers(parent, 0))
     index = _vod_resume_index(brief)
     lines = store.target_lines({"online_guid": parent, "index": index})
+    # 独立源片（红果 Web 容器等）只有一条源线，永远凑不满 CMS 补线阈值：
+    # 缓存命中即视为完整墙，跳过为凑线数白等的分档预算（冷开 4~10s 来源）。
+    _wall_local_complete = catalog.standalone_brief(parent) is not None
+    if not lines and (brief or {}).get("lines"):
+        # 独立库（红果 Web 容器等）brief 只在 catalog 缓存、未入 store：
+        # 直接用 brief 线路出墙，避免为 CMS 里根本不存在的片名白等满分档预算
+        # （冷开 3~7s 的来源）。播放仍按线路名走该源解析，不依赖 store 登记。
+        for _ln, _eps in (brief.get("lines") or {}).items():
+            if str(_ln).startswith("xiaoya::"):
+                continue
+            _eps = _eps if isinstance(_eps, list) else []
+            if index >= len(_eps):
+                continue
+            _e = _eps[index] or {}
+            _url = _e.get("url") or ""
+            if not _url:
+                continue
+            lines.append({
+                "line": _ln, "url": _url,
+                "m3u8": bool(re.search(r"\.m3u8(\?|$)", _url, re.I)),
+                "redirect": bool(_e.get("redirect")),
+                "resolve": bool(_e.get("resolve")),
+                "xsrc": bool(_e.get("xsrc")),
+            })
+        if lines:
+            _FOLDER_SOURCE_SEEN[parent] = _FOLDER_SOURCE_HASH
+            _wall_local_complete = True
     # 已绑定影片正常秒回；仅源版本过期或显式刷新时，在 4 秒总预算内 join 本片补全。
     # 注意：下列变量在 try 内赋值，但日志在 try 外使用；任何 try 内异常都会让它们
     # 未绑定（DP 10:45 抓到的 500）。先给默认值，异常路径只能"退化"不能 500。
@@ -5404,6 +5435,7 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
         # `_force`（用户下拉/点刷新）永不被计数挡住——那是用户唯一的自救手段；
         # 自动路径才受"计满 3 次"约束。_force 那轮也不计数（不算自动重试额度）。
         needs_full = bool((_force or not _wall_soft_full)
+                          and not _wall_local_complete
                           and (source_stale or _wall_inflight
                                or (_wall_real < int(_FOLDER_WALL_FULL_LINES)
                                    and _wall_cool_ok)))
@@ -5651,6 +5683,13 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
         rows = clientmod.normalize_cards(rows, client)
         if offset == 0:
             warm_catalog_briefs(briefs[:18])
+            # 独立库首屏浏览即后台预绑前 8 部（单飞复用）：用户点剧时墙已带
+            # 全线路秒回，不再前台吃 3~7s 分档等待。
+            for b in briefs[:8]:
+                try:
+                    _start_folder_bind(b["guid"])
+                except Exception:
+                    pass
         return JSONResponse({"code": 0, "msg": "", "data": {
             "mdb_name": lib_name, "mdb_category": "Mix", "top_dir": "",
             "dir": "", "total": total, "list": rows, "jump_list": None}})

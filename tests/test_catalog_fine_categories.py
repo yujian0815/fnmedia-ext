@@ -368,3 +368,14 @@ class CatalogDenseSpeedTests(unittest.TestCase):
             self.assertEqual(d["type"], "Directory")
             self.assertEqual(d["parent_guid"], appmod.CATALOG_LIB_GUIDS["movie"])
             self.assertEqual(d["can_play"], 0)
+
+    def test_standalone_brief_local_only(self):
+        sk = ("custom_x", 0, 22)
+        self.cat._standalone_cache[sk] = (
+            __import__("time").time(), [{"guid": "hg-1", "title": "温夜潮湿"}], 1)
+        try:
+            self.assertEqual(self.cat.standalone_brief("hg-1")["title"],
+                             "温夜潮湿")
+            self.assertIsNone(self.cat.standalone_brief("not-there"))
+        finally:
+            self.cat._standalone_cache.pop(sk, None)
