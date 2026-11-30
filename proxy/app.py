@@ -16432,10 +16432,23 @@ async def ext_import_subscription(request: Request):
         return {"skipped_runtime": True, "added": 0, "updated": 0,
                 "enabled_count": 0, "items": report_items}
 
-    guard_report = _unsupported_android_report(guard_sites)
+    guard_report = None
+    if guard_sites:
+        if features.GUARD:
+            try:
+                guard_report = await providers.guard_native_import_sites(guard_sites, config)
+            except Exception as exc:  # noqa: BLE001
+                _log.warning("guard native subscription import failed: %s", exc)
+                guard_report = _unsupported_android_report(guard_sites)
+        else:
+            guard_report = _unsupported_android_report(guard_sites)
     csp_report = _unsupported_android_report(csp_items)
-    runtime = ({"feature": False, "ready": False, "reason": "主线已移除安卓运行时"}
-               if guard_sites or csp_items else None)
+    if guard_report and not guard_report.get("skipped_runtime"):
+        runtime = {"feature": True, "ready": True, "engine": "guard-native",
+                   "enabled_count": guard_report.get("enabled_count", 0)}
+    else:
+        runtime = ({"feature": False, "ready": False, "reason": "主线已移除安卓运行时"}
+                   if guard_sites or csp_items else None)
     drpy_report = None
 
     if cms_added or t4_report["added"] or (drpy_report and drpy_report.get("added")):
@@ -16444,9 +16457,11 @@ async def ext_import_subscription(request: Request):
 
     sub_url = str(body.get("url") or "").strip()
     if sub_url:
-        import subscriptions as _subs
-        _subs.register(sub_url, name=str(body.get("name") or ""),
-                       refresh_days=body.get("refresh_days", 1))
+        # 注意：_subs 在本函数里是订阅数量（int），不能被模块别名覆盖，
+        # 否则响应里的 "subscriptions" 会变成模块对象 → 序列化 500。
+        import subscriptions as _submod
+        _submod.register(sub_url, name=str(body.get("name") or ""),
+                         refresh_days=body.get("refresh_days", 1))
 
     return {"code": 0, "msg": "", "data": {
         "scanned": len(raw_sites),

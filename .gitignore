@@ -62,7 +62,11 @@ dist/
 /proxy/assets/catvod/
 /proxy/assets/drpy/
 /proxy/assets/guard/
-/proxy/assets/guard-engine/
+# Guard 原生引擎：第三方 jar 不入库；自研 Java 源/构建脚本入库以便审计与复现
+/proxy/assets/guard-engine/lib/
+/proxy/assets/guard-engine/fty-spider.jar
+/proxy/assets/guard-engine/build/
+/proxy/assets/guard-engine/__pycache__/
 # 用户导入的 TVBox 加固源配置（私有，含第三方 ext/凭证，绝不入库）
 /proxy/assets/guard/imported.json
 /spider-runner/

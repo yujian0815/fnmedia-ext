@@ -332,7 +332,7 @@ pre.log{max-height:240px;overflow:auto;background:#211f1b;color:#e9e4dc;border-r
         <div>
           <div class="eyebrow">当前能力</div>
           <h2>统一无安卓运行</h2>
-          <p>在线内容注入飞牛原生搜索与媒体库，保留既有播放与多线路策略；Guard 与普通 csp_ 不再导入</p>
+          <p>在线内容注入飞牛原生搜索与媒体库，保留既有播放与多线路策略；Guard 原生适配层源随订阅启用，普通 csp_ 不再导入</p>
         </div>
         <div class="capability-list">
           <div class="capability-item"><strong>苹果 CMS / T4</strong><span>标准接口片源</span></div>
@@ -579,12 +579,12 @@ pre.log{max-height:240px;overflow:auto;background:#211f1b;color:#e9e4dc;border-r
     <!-- ============ 导入 TVBox 订阅（独立页） ============ -->
     <section class="page" id="page-importsub">
       <h2 class="page-title">订阅与 JS 源</h2>
-      <p class="page-desc">导入 TVBox / 影视仓 / OK影视 订阅，统一管理远程 DRPY JavaScript 源；支持苹果 CMS、T4 与 DRPY，Guard/普通 csp_ 仅报告不导入。</p>
+      <p class="page-desc">导入 TVBox / 影视仓 / OK影视 订阅，统一管理远程 DRPY JavaScript 源；支持苹果 CMS、T4 与 DRPY；Guard 源在原生引擎已安装且有适配层时随订阅启用，普通 csp_ 仅报告不导入。</p>
       <div class="card">
         <div class="card-title">TVBox / 影视仓 / OK影视 订阅</div>
         <p class="card-sub">自动识别并分类：标准苹果CMS影视站（type 0/1）、T4 选片源
           能直接播放的<strong>自动启用</strong>；DRPY 脚本暂未就绪的源导入后默认关闭，可稍后重试；
-          Guard/普通 csp_ 等安卓依赖源仅列出识别结果、不导入；网盘/直播/无法识别的源跳过并说明原因。</p>
+          Guard 源命中原生适配层（引擎已安装）时随订阅启用并携带 ext；无适配层或需登录态配置的 Guard 源与普通 csp_ 仅列出识别结果、不导入；网盘/直播/无法识别的源跳过并说明原因。</p>
         <div class="row"><input type="text" id="subUrl" placeholder="配置订阅 URL（支持 base64 与多订阅聚合）" style="flex:2"/>
           <button class="primary small" onclick="importSubscription('url')">按 URL 导入</button>
         </div>
