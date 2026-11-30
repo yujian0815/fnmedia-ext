@@ -677,6 +677,13 @@ class Catalog:
                 for b in briefs:
                     if b.get("guid") == guid:
                         return b
+            # 独立媒体库（红果 Web 容器等）窗口缓存：其 brief 带 lines/集列表，
+            # 不扫这里会让 _play_brief 只剩 folders 快照（lines 空）→
+            # play/info 合成 Episode 跳过 → 5000、选集/连播断链。
+            for _ts, briefs, _tot in list(self._standalone_cache.values()):
+                for b in briefs:
+                    if b.get("guid") == guid:
+                        return b
         return None
 
     def pagecount(self, cat: str, scope: str = AGG_SCOPE) -> int:
