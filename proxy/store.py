@@ -423,7 +423,7 @@ class Store:
             "t4": bool(one.get("t4")),
             "episode_key": one.get("episode_key", ""),
             "total": self.episode_count(ep["online_guid"]) if ep.get("t4") else
-            len(self._direct_eps(self._titles[ep["online_guid"]], ep["default_line"])),
+            len(self._direct_eps(self._titles[ep["online_guid"]], ln)),
             "season_guid": ep["season_guid"], "season": ep.get("season", 1),
             "episode_number": ep.get("episode_number", ep["index"] + 1), "kind": "episode",
         }
@@ -464,7 +464,9 @@ class Store:
         meta = self._season_index.get(sg)
         if meta is not None:
             return dict(meta)
-        for g, brief in self._titles.items():
+        with self._lock:
+            titles_snap = list(self._titles.items())
+        for g, brief in titles_snap:
             if brief.get("locator", {}).get("kind") != "t4" and season_guid(g) == sg:
                 return {"online_guid": g, "season": 1,
                         "episode_guids": self.tv_episode_guids(g)}

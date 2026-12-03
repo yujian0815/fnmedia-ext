@@ -39,6 +39,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+from collections import OrderedDict
 
 import httpx
 
@@ -233,29 +234,27 @@ def classify_source_class(name: str, adult_allowed: bool) -> str | None:
     return ADULT_CAT
 
 
+def _cms_listing_url(source: dict) -> str:
+    api = source["api"]
+    base, separator, query = api.partition("?")
+    if base.endswith("/at/json"):
+        base = base.removesuffix("/at/json")
+    return base + separator + query
+
+
 async def _fetch_class_list(client: httpx.AsyncClient, source: dict) -> list[dict]:
-    base = source["api"].split("/at/json")[0].split("?")[0]
-    r = await client.get(base, params={"ac": "list"},
-                         headers={"User-Agent": "Mozilla/5.0"}, timeout=HTTP_TIMEOUT)
-    r.raise_for_status()
-    j = r.json()
-    cls = j.get("class") if isinstance(j, dict) else None
-    return cls if isinstance(cls, list) else []
+    data = await providers.cms_feed(client, _cms_listing_url(source), {"ac": "list"}, HTTP_TIMEOUT)
+    classes = (data or {}).get("class")
+    return classes if isinstance(classes, list) else []
 
 
 async def _fetch_category_page(client: httpx.AsyncClient, source: dict,
                                type_id, page: int,
                                timeout: float = HTTP_TIMEOUT) -> tuple[list, int]:
-    """返回 (本页 vod 列表, 该分类总页数)。"""
-    base = source["api"].split("/at/json")[0].split("?")[0]
-    # 注意：分类深翻不能带 h 参数（部分源加 h 后返回空/pagecount=0）。
-    r = await client.get(base, params={"ac": "detail", "t": type_id, "pg": page},
-                         headers={"User-Agent": "Mozilla/5.0"}, timeout=timeout)
-    r.raise_for_status()
-    j = r.json()
-    if not isinstance(j, dict) or j.get("code") not in (1, "1"):
-        return [], 0
-    return (j.get("list") or []), int(j.get("pagecount") or 0)
+    """Fetch a lightweight list page and its advertised page count."""
+    data = await providers.cms_feed(
+        client, _cms_listing_url(source), {"ac": "detail", "t": type_id, "pg": page}, timeout)
+    return (data.get("list") or [], int(data.get("pagecount") or 0)) if data else ([], 0)
 
 
 class Catalog:
@@ -286,7 +285,7 @@ class Catalog:
         # 避免客户端重复打开同一媒体库时每次都跨四类重新深翻（实测 1~5s），
         # 同时与 folder 冷片搜索争抢事件循环/连接池。短 TTL 兼顾“最近更新”新鲜度。
         self._standalone_cache: dict[tuple, tuple[float, list, int]] = {}
-        self._identity: dict[str, dict] = {}
+        self._identity: "OrderedDict[str, dict]" = OrderedDict()
         self._identity_dirty = False
         self._identity_saved = 0.0
         # 快照加载必须在全部缓冲字典初始化之后：此前放在 __init__ 前段，
@@ -300,10 +299,11 @@ class Catalog:
             j = json.loads(IDENTITY_STATE.read_text())
             rows = j.get("items") if isinstance(j, dict) else None
             if isinstance(rows, dict):
-                self._identity = {str(k): dict(v) for k, v in rows.items()
-                                  if isinstance(v, dict) and v.get("guid")}
+                self._identity = OrderedDict(
+                    (str(k), dict(v)) for k, v in rows.items()
+                    if isinstance(v, dict) and v.get("guid"))
         except Exception:
-            self._identity = {}
+            self._identity = OrderedDict()
 
     def _register_identity(self, briefs: list[dict]) -> None:
         """仅记录展示层身份，绝不保存/回放线路数据。"""
@@ -315,10 +315,11 @@ class Catalog:
                     continue
                 slim = {k: b.get(k, "") for k in _IDENTITY_KEYS}
                 self._identity[b["guid"]] = slim
+                self._identity.move_to_end(b["guid"])
             self._identity_dirty = True
-            if len(self._identity) > 30000:
-                for old in list(self._identity)[:2000]:
-                    self._identity.pop(old, None)
+            # LRU 有界：超容量淘汰最久未用（读时 touch，见 identity_of_guid）
+            while len(self._identity) > 30000:
+                self._identity.popitem(last=False)
 
     def _save_identity(self, force: bool = False) -> None:
         with self._lock:
@@ -329,12 +330,25 @@ class Catalog:
             rows = dict(self._identity)
             self._identity_dirty = False
             self._identity_saved = time.monotonic()
+        import os as _os
+        import tempfile as _tf
         try:
             IDENTITY_STATE.parent.mkdir(parents=True, exist_ok=True)
-            tmp = IDENTITY_STATE.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"items": rows}, ensure_ascii=False,
-                                      separators=(",", ":")))
-            tmp.replace(IDENTITY_STATE)
+            fd, tmp = _tf.mkstemp(dir=str(IDENTITY_STATE.parent),
+                                  prefix=".catalog_identity.", suffix=".tmp")
+            try:
+                with _os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump({"items": rows}, f, ensure_ascii=False,
+                              separators=(",", ":"))
+                    f.flush()
+                    _os.fsync(f.fileno())
+                _os.replace(tmp, str(IDENTITY_STATE))
+            except BaseException:
+                try:
+                    _os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
         except Exception:
             with self._lock:
                 self._identity_dirty = True
@@ -345,7 +359,10 @@ class Catalog:
             return None
         with self._lock:
             row = self._identity.get(guid)
-            return dict(row) if row else None
+            if row is None:
+                return None
+            self._identity.move_to_end(guid)  # LRU touch-on-read
+            return dict(row)
 
     def reset(self) -> None:
         """清空海量库分类路由/分页/聚合缓冲（管理页一键清缓存）。
@@ -557,18 +574,18 @@ class Catalog:
                 # 清理已不再需要的作用域缓冲
                 valid_keys = set(new_routes.keys())
                 self._routes = new_routes
-                # 快照必须在路由提交之后落盘，否则冷启动加载到的 routes 为空，
-                # 分类目录/库在重建完成前整段消失（beta.17 式空壳）。
-                self._save_fine_meta()
-                try:
-                    _bg_task(self._prewarm_fine())
-                except Exception:
-                    pass
                 for d in (self._seen_guids, self._dense, self._scanned_page):
                     for k in list(d.keys()):
                         if k not in valid_keys:
                             d.pop(k, None)
                 self._updated = time.time()
+            # 快照必须在路由提交之后落盘（否则冷启动 routes 为空→beta.17 式空壳），
+            # 但磁盘 IO 移到锁外：_save_fine_meta 内部自取锁内快照，不阻塞事件循环。
+            self._save_fine_meta()
+            try:
+                _bg_task(self._prewarm_fine())
+            except Exception:
+                pass
             warm_scopes = [sid for sid in self.standalone_scopes()
                            if any(self.available(c, sid) for c in
                                   (CATS + ([ADULT_CAT] if _adult_on() else [])))]
@@ -579,10 +596,12 @@ class Catalog:
         return self.status()
 
     async def _load_source_classes(self, client: httpx.AsyncClient, source: dict):
+        failed = False
         try:
             cls = await _fetch_class_list(client, source)
         except Exception:
             cls = []
+            failed = True
         # 只取叶子子类：苹果CMS 的父类（电影片/连续剧…）不聚合子类、只有零星条目，
         # 真正可深翻的是动作片/国产剧这类子分类。
         parent_ids = {str(x.get("type_id")) for x in cls}
@@ -630,8 +649,15 @@ class Catalog:
                 except Exception:
                     continue
         with self._lock:
-            self._classes[source["id"]] = norm
-            self._classes_sa[source["id"]] = sa
+            sid = source["id"]
+            # 单次列表抖动（异常/空返回）不得抹掉既有分类：保留旧快照，等下一轮
+            # 成功刷新再覆盖。否则 sa-only 独立库源一次超时→_classes_sa=[]→
+            # routes/dense 被清→6h 空库（AGG 空刷新守卫不覆盖 sid 键）。
+            if (failed or not cls) and (self._classes.get(sid)
+                                        or self._classes_sa.get(sid)):
+                return
+            self._classes[sid] = norm
+            self._classes_sa[sid] = sa
 
     def _source_by_id(self, sid: str) -> dict | None:
         try:
@@ -738,24 +764,30 @@ class Catalog:
             pages = await asyncio.gather(
                 *[self.get_page(cat, p, scope) for p in batch],
                 return_exceptions=True)
-            added = 0
+            hole_pg = 0
             for p, rows in zip(batch, pages):
                 if isinstance(rows, Exception):
                     rows = []
+                if not rows:
+                    # 批内空页/异常页：scanned 只推进到连续成功末页，且不再收
+                    # 其后页的行——否则空洞被 scanned 标记跳过→永久缺页。
+                    hole_pg = p
+                    break
                 for b in rows:
                     gid = b.get("guid")
                     if gid in seen:
                         continue
-                    seen.add(gid); dense.append(b); added += 1
-                if rows:
-                    self._scanned_page[sk] = p
-            if added:
-                empty_streak = 0
-            else:
-                # 连续多批空（超时/末页）才停止，容忍慢源的偶发抖动
+                    seen.add(gid); dense.append(b)
+                self._scanned_page[sk] = p
+            if hole_pg:
+                # 从空洞页重试（空页短缓存 EMPTY_TTL，重试多为缓存命中）；
+                # 连续 3 批空才停止，容忍慢源偶发抖动。
                 empty_streak += 1
                 if empty_streak >= 3:
                     break
+                pg = hole_pg
+                continue
+            empty_streak = 0
             pg = batch[-1] + 1
         self._dense_count[sk] = len(dense)
         try:
@@ -825,20 +857,32 @@ class Catalog:
         return os.path.join(d, "fine_meta.json")
 
     def _save_fine_meta(self) -> None:
-        """分类元数据快照：重启冷开即有分类库/目录卡，避免空壳回退平铺。"""
+        """分类元数据快照：重启冷开即有分类库/目录卡，避免空壳回退平铺。
+        锁内取快照、锁外写盘：磁盘 IO 不阻塞事件循环/其它锁持有者。"""
         import json as _json
         import os as _os
         import tempfile as _tf
         try:
+            with self._lock:
+                meta = {k: dict(v) for k, v in self._fine_meta.items()}
+                routes = {k: list(v) for k, v in self._routes.items()
+                          if k.startswith(AGG_SCOPE + ":")}
             path = self._fine_meta_path()
             _os.makedirs(_os.path.dirname(path), exist_ok=True)
             fd, tmp = _tf.mkstemp(dir=_os.path.dirname(path), suffix=".tmp")
-            with _os.fdopen(fd, "w", encoding="utf-8") as f:
-                _json.dump({"meta": self._fine_meta,
-                            "routes": {k: v for k, v in self._routes.items()
-                                       if k.startswith(AGG_SCOPE + ":")}},
-                           f, ensure_ascii=False)
-            _os.replace(tmp, path)
+            try:
+                with _os.fdopen(fd, "w", encoding="utf-8") as f:
+                    _json.dump({"meta": meta, "routes": routes},
+                               f, ensure_ascii=False)
+                    f.flush()
+                    _os.fsync(f.fileno())
+                _os.replace(tmp, path)
+            except BaseException:
+                try:
+                    _os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
         except Exception:
             pass
 
@@ -883,9 +927,34 @@ class Catalog:
             path = self._dense_path()
             _os.makedirs(_os.path.dirname(path), exist_ok=True)
             fd, tmp = _tf.mkstemp(dir=_os.path.dirname(path), suffix=".tmp")
-            with _os.fdopen(fd, "w", encoding="utf-8") as f:
-                _json.dump({"dense": snap, "scanned": cur}, f, ensure_ascii=False)
-            _os.replace(tmp, path)
+            try:
+                with _os.fdopen(fd, "w", encoding="utf-8") as f:
+                    _json.dump({"dense": snap, "scanned": cur}, f,
+                               ensure_ascii=False)
+                    f.flush()
+                    _os.fsync(f.fileno())
+                _os.replace(tmp, path)
+            except BaseException:
+                try:
+                    _os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+        except Exception:
+            pass
+
+    def flush(self) -> None:
+        """幂等落盘（shutdown 调用）：立即写 identity/dense/fine_meta 快照，吞异常。"""
+        try:
+            self._save_identity(force=True)
+        except Exception:
+            pass
+        try:
+            self._save_dense()
+        except Exception:
+            pass
+        try:
+            self._save_fine_meta()
         except Exception:
             pass
 
@@ -923,7 +992,7 @@ class Catalog:
         async def one_lib(scope):
             async with sem:
                 try:
-                    await self.standalone_window(scope, 0, 22)
+                    await self.standalone_window(scope, 0, 22, with_details=False)
                 except Exception:
                     pass
         # 独立库（红果 Web 容器等）首屏冷翻 5s+：启动后台预热，用户开库即秒回。
@@ -989,7 +1058,8 @@ class Catalog:
                 continue
             playable = [e for line in t.sources.values() for e in line
                         if e.direct or e.resolve]
-            if not playable:
+            if not playable and (scope == AGG_SCOPE or not v.get("vod_id")
+                                 or v.get("vod_play_url")):
                 continue
             # 硬红线（任何模式都不放行）：涉未成年/非自愿，标题或备注命中即丢。
             if is_redline(t.title, t.remarks):
@@ -1069,7 +1139,8 @@ class Catalog:
             for attempt, tmo in enumerate((16.0, 10.0, 8.0)):
                 briefs = await once(tmo)
                 if briefs:
-                    return store.remember_merged(briefs)
+                    store.remember_merged([b for b in briefs if b.get("lines")])
+                    return briefs
             return []
 
         # 跨源聚合：并发竞速（旧实现串行回退，首个源超时 12s 才换源，导致 TV 端
@@ -1091,7 +1162,8 @@ class Catalog:
                     briefs = self._briefs_from_vods(
                         vods, source, route, scope, cat)
                     if briefs:
-                        return store.remember_merged(briefs)
+                        store.remember_merged([b for b in briefs if b.get("lines")])
+                        return briefs
             finally:
                 for t in tasks:
                     if not t.done():
@@ -1136,9 +1208,59 @@ class Catalog:
             pg += 1
         return out[offset:offset + limit]
 
+    async def _standalone_details(self, scope: str, window: list[dict]) -> list[dict]:
+        """Fetch missing CMS detail only for the requested window."""
+        from store import store
+
+        source = self._source_by_id(scope)
+        if not source or all(b.get("lines") for b in window):
+            return [b for b in window if b.get("lines")]
+
+        ready = {b["guid"]: b for b in window if b.get("lines")}
+        missing = []
+        for brief in window:
+            if brief["guid"] in ready:
+                continue
+            cached = store.get_title_by_guid(brief["guid"])
+            if cached and cached.get("lines") and cached.get("online_id") == brief.get("online_id"):
+                ready[brief["guid"]] = cached
+            else:
+                missing.append(brief)
+
+        if missing:
+            limit = asyncio.Semaphore(6)
+            async with netutil.async_client(timeout=3.0) as client:
+                async def load(brief):
+                    try:
+                        vod_id = brief["online_id"].split(":", 1)[1]
+                        async with limit:
+                            detail = await providers.cms_detail(client, source, vod_id, 3.0)
+                        if not detail or not detail.get("vod_play_url"):
+                            return
+                        cat = brief["catalog_cat"]
+                        row = {"source_id": scope, "type_name": detail.get("type_name", "")}
+                        loaded = self._briefs_from_vods([detail], source, row, scope, cat)
+                        if loaded and loaded[0]["guid"] == brief["guid"]:
+                            ready[brief["guid"]] = {
+                                **brief, "lines": loaded[0]["lines"],
+                            }
+                    except (KeyError, IndexError, ValueError, RuntimeError, TimeoutError, httpx.HTTPError):
+                        return
+
+                try:
+                    async with asyncio.timeout(3.0):
+                        await asyncio.gather(*(load(brief) for brief in missing))
+                except TimeoutError:
+                    pass
+
+        loaded = [ready[b["guid"]] for b in missing if b["guid"] in ready]
+        if loaded:
+            store.remember_merged(loaded)
+        return [ready[b["guid"]] for b in window if b["guid"] in ready]
+
     # --------------------------------------- 单源独立库：跨四类交错窗口
     async def standalone_window(self, scope: str, offset: int,
-                                limit: int) -> tuple[list[dict], int]:
+                                limit: int, *, with_details: bool = True) -> tuple[list[dict], int]:
         """单源独立库：把该源的电影/剧/动漫/综艺按轮次交错成一条“最近更新”流。
 
         返回 (brief 列表, 估算 total)。四类各取 offset..offset+limit 的窗，
@@ -1150,8 +1272,9 @@ class Catalog:
         now = time.time()
         with self._lock:
             hit = self._standalone_cache.get(key)
-            if hit and now - hit[0] < STANDALONE_WINDOW_TTL:
-                return list(hit[1]), hit[2]
+        if hit and now - hit[0] < STANDALONE_WINDOW_TTL:
+            window = list(hit[1])
+            return (await self._standalone_details(scope, window) if with_details else window), hit[2]
         src = self._source_by_id(scope)
         pool = CATS + [ADULT_CAT] if (_adult_on() and src and src.get("adult")) else CATS
         cats = [c for c in pool if self.available(c, scope)]
@@ -1188,7 +1311,7 @@ class Catalog:
             if len(self._standalone_cache) > 256:
                 for _k in list(self._standalone_cache)[:128]:
                     self._standalone_cache.pop(_k, None)
-        return window, total
+        return (await self._standalone_details(scope, window) if with_details else window), total
 
     def standalone_available(self, scope: str) -> bool:
         src = self._source_by_id(scope)
@@ -1197,3 +1320,11 @@ class Catalog:
 
 
 catalog = Catalog()
+
+
+def flush() -> None:
+    """模块级幂等 flush（app.py lifespan 调 getattr(catalog, 'flush', ...)）。"""
+    try:
+        catalog.flush()
+    except Exception:
+        pass

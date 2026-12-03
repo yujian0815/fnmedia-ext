@@ -923,7 +923,12 @@ const FEAT_DDUO=false,FEAT_ADULT=false;
 function toast(m,kind){const t=$("toast");t.textContent=m;t.className="show "+(kind==="fail"?"fail":"ok");
   clearTimeout(window._tt);window._tt=setTimeout(()=>t.className="",2200);}
 function esc(s){return String(s==null?"":s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));}
-async function jget(p){const r=await fetch(p);if(!r.ok)throw new Error(p+" "+r.status);return r.json();}
+async function jget(p){const r=await fetch(p);
+  if(r.status===403){const j=await r.json().catch(()=>null);
+    if(j&&String(j.msg||"").includes("管理员")){
+      return await new Promise(res=>adminNeedLogin(()=>jget(p).then(res)));
+    }}
+  if(!r.ok)throw new Error(p+" "+r.status);return r.json();}
 let _adminRetry=null,_adminPoll=null;
 function openMediaLogin(){window.open("/v/","fnmedia_login");}
 function adminNeedLogin(retry){

@@ -17,8 +17,11 @@ import hashlib
 import json
 import os
 import re
+import secrets
+import shlex
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -55,30 +58,93 @@ _STATE: dict = {
     "installed_path": "",  # 已落盘待/正在安装的 fpk
     "updated_version": "",
     "finished_at": 0.0,
+    "apply_result_path": "",
+    "install_started": 0.0,
+    "work_dir": "",
+    "update_unit": "",
 }
 
 _ROOT = Path(__file__).resolve().parent.parent
 _STATE_FILE = Path("/tmp/fnmedia-update/state.json")
 _APPLY_RESULT_FILE = Path("/tmp/fnmedia-update/apply-result")
+_BASE_DIR = Path("/tmp/fnmedia-update")
+_SAFE_UPDATE_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
+# installing 看门狗：脚本启动后超过该秒数仍无结果且瞬态单元已不在 → 判失败。
+_INSTALL_WATCHDOG_SEC = 600
+
+
+def _check_update_name(name: str, kind: str) -> str:
+    """version/asset 名白名单校验：杜绝把任意字符串带进 bash/路径。"""
+    name = str(name or "")
+    if not _SAFE_UPDATE_NAME.fullmatch(name):
+        raise ValueError(f"非法{kind}名（仅允许 A-Za-z0-9._-）：{name!r}")
+    return name
+
+
+def _ensure_base_dir() -> Path:
+    """安全创建/校验持久进度目录：本进程属主、0700、拒绝符号链接。"""
+    if _BASE_DIR.is_symlink():
+        raise RuntimeError(f"{_BASE_DIR} 是符号链接，拒绝使用")
+    _BASE_DIR.mkdir(parents=True, exist_ok=True)
+    st = _BASE_DIR.lstat()
+    if st.st_uid != os.geteuid():
+        raise RuntimeError(f"{_BASE_DIR} 属主非本进程，拒绝使用")
+    os.chmod(_BASE_DIR, 0o700)
+    return _BASE_DIR
+
+
+def _new_work_dir() -> Path:
+    """每次更新一个私有随机工作目录（0700、属主校验），防校验-执行竞态替换。"""
+    base = _ensure_base_dir()
+    work = Path(tempfile.mkdtemp(prefix="run-", dir=str(base)))
+    st = work.lstat()
+    if work.is_symlink() or st.st_uid != os.geteuid():
+        raise RuntimeError("更新工作目录属主/类型异常，已中止")
+    os.chmod(work, 0o700)
+    return work
+
+
+def _unit_active(unit: str) -> bool:
+    if not unit or not shutil.which("systemctl"):
+        return False
+    try:
+        r = subprocess.run(["systemctl", "is-active", "--quiet", unit],
+                           timeout=5)
+        return r.returncode == 0
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _persist() -> None:
     """把进度落盘：安装会重启服务，重启后管理页仍能读到“已完成/失败”。"""
     try:
-        _STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_base_dir()
         snap = {k: _STATE.get(k) for k in (
             "last_check", "last_error", "info", "status", "progress",
-            "installed_path", "updated_version", "finished_at")}
-        tmp = _STATE_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(snap, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(_STATE_FILE)
+            "installed_path", "updated_version", "finished_at",
+            "apply_result_path", "install_started", "work_dir", "update_unit")}
+        fd, tmp = tempfile.mkstemp(dir=str(_STATE_FILE.parent),
+                                   prefix=".state.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(snap, fh, ensure_ascii=False)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, str(_STATE_FILE))
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
     except Exception:  # noqa: BLE001
         pass
 
 
 def _apply_result_text() -> str:
     try:
-        return _APPLY_RESULT_FILE.read_text(encoding="utf-8").strip()
+        p = _STATE.get("apply_result_path") or str(_APPLY_RESULT_FILE)
+        return Path(p).read_text(encoding="utf-8").strip()
     except Exception:
         return ""
 
@@ -107,7 +173,18 @@ def _restore() -> None:
                     snap.update(status="error", progress=f"更新失败：{err}",
                                 last_error=err, finished_at=time.time())
                 else:
-                    snap["progress"] = "正在应用更新，等待脚本结果确认…"
+                    # 看门狗：脚本无结果时校验瞬态单元是否仍活跃 + 是否超时，
+                    # 避免 installing 永久卡死（脚本被杀 / systemd-run 失败）。
+                    started = float(snap.get("install_started") or 0)
+                    elapsed = time.time() - started if started else 0.0
+                    active = _unit_active(snap.get("update_unit") or "")
+                    if started and not active and elapsed > _INSTALL_WATCHDOG_SEC:
+                        snap.update(status="error",
+                                    progress="更新脚本无结果且已超时，判定失败",
+                                    last_error="安装看门狗超时（脚本未产出结果）",
+                                    finished_at=time.time())
+                    else:
+                        snap["progress"] = "正在应用更新，等待脚本结果确认…"
             _STATE.update(snap)
     except Exception:  # noqa: BLE001
         pass
@@ -476,23 +553,26 @@ def _live_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
-def _write_upgrade_script(pkg: Path, target_version: str) -> Path:
-    """生成独立热替换脚本。由 systemd-run 瞬态单元以 root 执行。"""
+def _write_upgrade_script(pkg: Path, target_version: str, work: Path) -> Path:
+    """生成独立热替换脚本。由 systemd-run 瞬态单元以 root 执行。
+    所有路径经 shlex.quote；version 先过白名单；工作目录为私有随机目录。"""
+    _check_update_name(target_version, "version")
     root = _live_root()
-    work = Path("/tmp/fnmedia-update")
     script = work / "apply-update.sh"
     marker = work / "apply-result"
     extract = work / ("extract-" + target_version.replace(".", "_"))
-    pkg_q = str(pkg)
-    extract_q = str(extract)
-    root_q = str(root)
-    marker_q = str(marker)
+    work_q = shlex.quote(str(work))
+    pkg_q = shlex.quote(str(pkg))
+    extract_q = shlex.quote(str(extract))
+    root_q = shlex.quote(str(root))
+    marker_q = shlex.quote(str(marker))
     body = f"""#!/usr/bin/env bash
 # fnmedia-ext 自更新热替换（瞬态系统单元执行，与 fpk upgrade 生命周期等价）。
 set -uo pipefail
-exec >/tmp/fnmedia-update/apply.log 2>&1
+WORK={work_q}
+exec >"$WORK/apply.log" 2>&1
 echo "[upd] start $(date -Is) target={target_version}"
-PKG={pkg_q!r}; EXTRACT={extract_q!r}; ROOT={root_q!r}; MARK={marker_q!r}
+PKG={pkg_q}; EXTRACT={extract_q}; ROOT={root_q}; MARK={marker_q}
 fail(){{ echo "[upd] FAIL: $*"; echo "FAIL $*" > "$MARK"; exit 1; }}
 rm -rf "$EXTRACT"; mkdir -p "$EXTRACT"
 # fpk 外层为 tar.gz，内层 app.tgz 内是 repo/
@@ -504,8 +584,8 @@ NEWVER="$(cat "$EXTRACT/repo/VERSION" 2>/dev/null | tr -d '[:space:]')"
 echo "[upd] new version=$NEWVER"
 # 备份运行态：state + 用户自行导入/产生的本地资产（guard 源、spider jar、
 # 本地配置等）。这些不随安装包分发，但热替换必须原样保留。
-BK=/tmp/fnmedia-update/state-backup.tar.gz
-rm -f "$BK" /tmp/fnmedia-update/localjson-backup.tar.gz
+BK="$WORK/state-backup.tar.gz"
+rm -f "$BK" "$WORK/localjson-backup.tar.gz"
 TARARGS=()
 [ -d "$ROOT/state" ] && TARARGS+=(state)
 [ -d "$ROOT/proxy/assets/guard" ] && TARARGS+=(proxy/assets/guard)
@@ -541,7 +621,7 @@ else
 fi
 # 恢复运行态（state / 本地资产 / local.json）
 [ -f "$BK" ] && tar xzf "$BK" -C "$ROOT" || true
-[ -f /tmp/fnmedia-update/localjson-backup.tar.gz ] && tar xzf /tmp/fnmedia-update/localjson-backup.tar.gz -C "$ROOT" || true
+[ -f "$WORK/localjson-backup.tar.gz" ] && tar xzf "$WORK/localjson-backup.tar.gz" -C "$ROOT" || true
 # 仅清理字节码缓存（不碰任何数据文件）
 find "$ROOT/proxy" -name '__pycache__' -type d -prune -exec rm -rf {{}} + 2>/dev/null || true
 echo "[upd] code replaced; installed VERSION=$(cat "$ROOT/VERSION" 2>/dev/null)"

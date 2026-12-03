@@ -131,7 +131,8 @@ SEG_SWITCH_RATIO = 0.55
 SEG_SLOW_MIN = 3
 # 两次静默切线的最小间隔（每集），防频繁切换
 _SWITCH_COOLDOWN = 25.0
-_LAST_SWITCH: dict[str, float] = {}
+_LAST_SWITCH_MAX = 3000
+_LAST_SWITCH: "OrderedDict[str, float]" = OrderedDict()
 
 
 def _seg_key(og: str, index: int, line: str) -> str:
@@ -200,6 +201,10 @@ def pick_faster_line(og: str, index: int, cur_line: str) -> str | None:
         for k in list(_SEG.keys()):
             if now - _SEG[k][0] > _SEG_TTL:
                 _SEG.pop(k, None)
+        # 冷却记忆同样有界：过期项无用，随手清理（防长会话无界增长）
+        for k in list(_LAST_SWITCH.keys()):
+            if now - _LAST_SWITCH[k] > _SWITCH_COOLDOWN:
+                _LAST_SWITCH.pop(k, None)
         pref = f"{og}|{int(index or 0)}|"
         cur = _SEG.get(_seg_key(og, index, cur_line))
         if not cur:
@@ -224,6 +229,9 @@ def pick_faster_line(og: str, index: int, cur_line: str) -> str | None:
                 best_line, best_med = line, m
         if best_line:
             _LAST_SWITCH[cool_key] = now
+            _LAST_SWITCH.move_to_end(cool_key)
+            while len(_LAST_SWITCH) > _LAST_SWITCH_MAX:
+                _LAST_SWITCH.popitem(last=False)
         return best_line
 
 

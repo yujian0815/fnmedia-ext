@@ -588,7 +588,7 @@ def classify_subscription(sites: list[dict], spider: str = "",
     seen_t4: set[str] = set()
     skipped: list[dict] = []
     seen_cms: set[str] = set()
-    seen_guard: set[str] = set()
+    seen_guard: set[tuple[str, str, str]] = set()
     seen_csp: set[str] = set()
     seen_drpy: set[str] = set()
     count: dict[str, int] = {}
@@ -623,7 +623,7 @@ def classify_subscription(sites: list[dict], spider: str = "",
 
         # 1) 加固爬虫 csp_*Guard，以及原生引擎已适配的 csp_ 源（无 Guard 后缀）
         if is_guard_site(s) or (t == "3" and api.lower() in _native_apis):
-            gk = api.lower()
+            gk = (api.lower(), str(s.get("key") or ""), str(s.get("ext") or ""))
             if gk in seen_guard:
                 continue
             seen_guard.add(gk)

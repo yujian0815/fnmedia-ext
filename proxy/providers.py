@@ -8,6 +8,7 @@ provider 只负责"搜索→条目→播放 URL 列表"，不做转码。
 """
 from __future__ import annotations
 
+import asyncio
 import os as _os
 import re
 import time
@@ -16,6 +17,7 @@ from dataclasses import dataclass, field
 
 import httpx
 
+import cmscompat
 import features
 import netutil
 
@@ -180,19 +182,23 @@ def parse_cms_xml(text: str) -> dict | None:
 
     XML 用 <video> 元素、子标签名（id/name/pic/year/...、<dl><dd flag>），
     JSON 用 vod_ 前缀字段；这里统一映射，后续 _map_vod 无需区分格式。"""
-    if not text or not text.lstrip().startswith("<"):
+    if not text or not text.lstrip().startswith("<") or "<!doctype" in text.lower():
         return None
     try:
         import xml.etree.ElementTree as ET
         root = ET.fromstring(text)
     except Exception:
         return None
+    classes = [
+        {"type_id": ty.get("id"), "type_name": _xml_text(ty), "type_pid": ty.get("pid", "0")}
+        for ty in root.findall(".//class/ty") if ty.get("id") and _xml_text(ty)
+    ]
     # 根可能是 <rss>，列表在其下 <list>；也兼容直接 <list>
     list_node = root.find(".//list")
     if list_node is None:
         list_node = root if root.tag.lower() == "list" else None
     if list_node is None:
-        return {"code": 1, "list": []}
+        return {"code": 1, "list": [], "class": classes} if classes else None
 
     def child(video, name):
         el = video.find(name)
@@ -208,11 +214,15 @@ def parse_cms_xml(text: str) -> dict | None:
             if not play:
                 continue
             froms.append(flag)
-            groups.append(play)
+            groups.append("#".join(
+                re.sub(r"(https?://[^$]+)\$[\w.-]+$", r"\1", entry)
+                for entry in play.split("#")
+            ))
         vod = {
             "vod_id": child(video, "id"),
             "vod_name": child(video, "name"),
             "type_name": child(video, "type"),
+            "type_id": child(video, "tid"),
             "vod_year": child(video, "year"),
             "vod_area": child(video, "lang") or child(video, "area"),
             "vod_time": child(video, "last"),
@@ -228,11 +238,60 @@ def parse_cms_xml(text: str) -> dict | None:
             "vod_play_url": "$$$".join(groups),
         }
         out.append(vod)
-    return {"code": 1, "list": out}
+    return {"code": 1, "list": out, "class": classes,
+            "pagecount": list_node.get("pagecount"), "page": list_node.get("page"),
+            "total": list_node.get("recordcount")}
 
 
-def _is_xml_api(api: str) -> bool:
-    return "/at/xml" in (api or "").lower()
+def _cms_response(response) -> dict | None:
+    try:
+        raw = response.json()
+    except (AttributeError, ValueError):
+        text = cmscompat.decode_body(response).lstrip("\ufeff")
+        return parse_cms_xml(text) or cmscompat.normalize_text(text)
+    if isinstance(raw, dict) and raw.get("code") in (1, "1"):
+        rows = raw.get("list")
+        if isinstance(rows, list) and all(
+                isinstance(row, dict) and row.get("vod_id") is not None and "vod_name" in row
+                for row in rows):
+            return raw
+        if rows is None and isinstance(raw.get("class"), list):
+            return raw
+    result = cmscompat.norm_payload(raw)
+    classes = cmscompat.find_classes(raw)
+    if classes:
+        return {**(result or {"code": 1, "list": []}), "class": classes}
+    return result
+
+
+async def cms_feed(client: httpx.AsyncClient, url: str, params: dict,
+                   timeout: float) -> dict | None:
+    """Try the normal request first and a bounded alternate CMS action second."""
+    headers = {"User-Agent": "Mozilla/5.0"}
+    query = httpx.URL(url).params
+
+    async with asyncio.timeout(timeout):
+        response = await client.get(url, params=query.merge(params) if query else params,
+                                    headers=headers, timeout=timeout)
+        if response.status_code == 405:
+            response = await client.post(url, data=params, headers=headers, timeout=timeout)
+        if response.status_code != 200:
+            raise RuntimeError(f"http_{response.status_code}")
+        result = _cms_response(response)
+        if result is not None or params.get("ac") != "detail":
+            return result
+        alternate = {**params, "ac": "videolist"}
+        response = await client.get(
+            url, params=query.merge(alternate) if query else alternate,
+            headers=headers, timeout=timeout)
+        return _cms_response(response) if response.status_code == 200 else None
+
+
+async def cms_detail(client: httpx.AsyncClient, source: dict, vod_id: str,
+                     timeout: float) -> dict | None:
+    result = await cms_feed(client, source["api"], {"ac": "detail", "ids": vod_id}, timeout)
+    return next((row for row in (result or {}).get("list", [])
+                 if isinstance(row, dict) and str(row.get("vod_id")) == vod_id), None)
 
 
 def _map_vod(v: dict, source: dict) -> OnlineTitle | None:
@@ -275,18 +334,7 @@ async def search_source(client: httpx.AsyncClient, source: dict,
             return []
     params = {"ac": "detail", "wd": keyword}
     try:
-        r = await client.get(source["api"], params=params,
-                             headers={"User-Agent": "Mozilla/5.0"},
-                             timeout=HTTP_TIMEOUT)
-        if r.status_code != 200:
-            if _raise:
-                raise RuntimeError(f"http_{r.status_code}")
-            return []
-        if _is_xml_api(source["api"]):
-            # 苹果 CMS at/xml：RSS XML 响应，先转成与 at/json 等价的 dict
-            j = parse_cms_xml(r.text)
-        else:
-            j = r.json()
+        j = await cms_feed(client, source["api"], params, HTTP_TIMEOUT)
     except Exception:
         if _raise:
             raise
@@ -414,20 +462,13 @@ async def probe_source(api: str, keyword: str = "庆余年",
                 "sample": "", "error": "地址需以 http(s):// 开头"}
     try:
         async with netutil.async_client(timeout=timeout) as client:
-            r = await client.get(
-                api, params={"ac": "detail", "wd": keyword},
-                headers={"User-Agent": "Mozilla/5.0"})
-            ms = int((time.monotonic() - t0) * 1000)
-            if r.status_code != 200:
-                return {"ok": False, "status": r.status_code,
-                        "elapsed_ms": ms, "count": 0, "sample": "",
-                        "error": f"HTTP {r.status_code}"}
-            # 同时支持 at/json 与 at/xml（XML 先转等价 dict）
-            j = parse_cms_xml(r.text) if _is_xml_api(api) else r.json()
+            j = await cms_feed(client, api, {"ac": "detail", "wd": keyword}, timeout)
+        ms = int((time.monotonic() - t0) * 1000)
     except Exception as exc:
-        return {"ok": False, "status": 0,
+        status = int(str(exc)[5:]) if re.fullmatch(r"http_\d{3}", str(exc)) else 0
+        return {"ok": False, "status": status,
                 "elapsed_ms": int((time.monotonic() - t0) * 1000),
-                "count": 0, "sample": "", "error": type(exc).__name__}
+                "count": 0, "sample": "", "error": f"HTTP {status}" if status else type(exc).__name__}
     if not isinstance(j, dict) or j.get("code") not in (1, "1"):
         return {"ok": False, "status": 200, "elapsed_ms": ms, "count": 0,
                 "sample": "", "error": "非苹果CMS JSON（code≠1）"}
@@ -445,10 +486,7 @@ async def probe_source(api: str, keyword: str = "庆余年",
         # 接口合法但该词无结果，再试分类列表确认源活着
         try:
             async with netutil.async_client(timeout=timeout) as client:
-                r2 = await client.get(
-                    api, params={"ac": "list", "pg": 1},
-                    headers={"User-Agent": "Mozilla/5.0"})
-                j2 = parse_cms_xml(r2.text) if _is_xml_api(api) else r2.json()
+                j2 = await cms_feed(client, api, {"ac": "list", "pg": 1}, timeout)
             if isinstance(j2, dict) and j2.get("code") in (1, "1"):
                 return {"ok": True, "status": 200, "elapsed_ms": ms,
                         "count": 0, "sample": "",

@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import os
 import re
+import tempfile
 import threading
 from pathlib import Path
 
@@ -13,6 +16,26 @@ from providers import DEFAULT_SOURCES
 
 _STATE = Path(__file__).resolve().parent.parent / "state" / "config.json"
 _LOCK = threading.RLock()
+_log = logging.getLogger("fnmedia.config")
+
+
+def _atomic_write_json(path: Path, obj) -> None:
+    """tmp+fsync+os.replace 原子写；唯一 tmp 名防并发/校验-执行竞态。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent),
+                               prefix="." + path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(obj, fh, ensure_ascii=False, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, str(path))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 # 噪音关键词：标题或备注命中则不注入（电影解说、预告、花絮、AI 漫剧等）
 JUNK_KEYWORDS = [
@@ -219,8 +242,18 @@ class Config:
         with _LOCK:
             try:
                 j = json.loads(_STATE.read_text())
-            except Exception:
+            except FileNotFoundError:
                 j = {}
+            except Exception as exc:
+                # 损坏不静默清空：保留 .bak 供恢复 + 告警日志，再回退默认配置。
+                j = {}
+                try:
+                    bak = _STATE.with_suffix(".json.corrupt.bak")
+                    bak.write_bytes(_STATE.read_bytes())
+                    _log.warning("config.json 损坏(%s)，已备份到 %s 并回退默认配置",
+                                 exc, bak)
+                except Exception:
+                    _log.warning("config.json 损坏(%s)，回退默认配置（备份失败）", exc)
             cfg = json.loads(json.dumps(DEFAULTS))  # deep copy
             cfg.update(j)
             for k in list(cfg.keys()):
@@ -285,7 +318,7 @@ class Config:
                 j.update({k: cfg[k] for k in
                           ("hot_limit", "hot_per_source", "hot_pages_per_source")})
                 try:
-                    _STATE.write_text(json.dumps(j, ensure_ascii=False, indent=2))
+                    _atomic_write_json(_STATE, j)
                 except Exception:
                     pass
             if not cfg.get("admin_token"):
@@ -322,7 +355,7 @@ class Config:
             # 最后一道防线：即使调用方绕过 load/_persist 直接改内存，也绝不让
             # 已移除的安卓源重新进入搜索、 catalog 路由或播放候选。
             return [dict(s) for s in self._cfg["sources"]
-                    if s.get("enabled") and not _is_android_source(s)]
+                    if s.get("enabled") and not s.get("runtime_unavailable") and not _is_android_source(s)]
 
     def all_sources(self):
         self.maybe_reload()
@@ -339,10 +372,7 @@ class Config:
 
     def _persist(self, cfg: dict):
         _normalize_no_android(cfg)
-        _STATE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = _STATE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2))
-        tmp.replace(_STATE)
+        _atomic_write_json(_STATE, cfg)
         self._cfg = cfg
         self._mtime = _STATE.stat().st_mtime
 

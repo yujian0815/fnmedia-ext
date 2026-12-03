@@ -15,8 +15,11 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 
 STATE = Path(__file__).resolve().parent.parent / "state" / "chart_bindings.json"
@@ -32,7 +35,7 @@ class ChartBindStore:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         # guid -> {"ts": float, "brief": dict}
-        self._data: dict[str, dict] = {}
+        self._data: "OrderedDict[str, dict]" = OrderedDict()
         self._dirty = False
         self._flush_at = 0.0
         self._flusher: threading.Timer | None = None
@@ -52,15 +55,29 @@ class ChartBindStore:
             except Exception:
                 self._data = {}
 
-    def _persist_locked(self) -> None:
+    def _snapshot_locked(self) -> dict:
+        """锁内取快照（调用方已持锁）。"""
+        return {"updated_at": time.time(), "bindings": dict(self._data)}
+
+    def _write_payload(self, payload: dict) -> None:
+        """锁外原子写盘：唯一 tmp+fsync+replace；吞异常。"""
         try:
             STATE.parent.mkdir(parents=True, exist_ok=True)
-            tmp = STATE.with_suffix(".tmp")
-            payload = {"updated_at": time.time(), "bindings": self._data}
-            tmp.write_text(
-                json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
-                encoding="utf-8")
-            tmp.replace(STATE)
+            fd, tmp = tempfile.mkstemp(dir=str(STATE.parent),
+                                       prefix=".chart_bindings.", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh, ensure_ascii=False,
+                              separators=(",", ":"))
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, str(STATE))
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
         except Exception:
             pass
 
@@ -75,10 +92,11 @@ class ChartBindStore:
         def _fire():
             with self._lock:
                 self._flusher = None
-                if not self._dirty:
-                    return
-                self._persist_locked()
+                payload = self._snapshot_locked() if self._dirty else None
                 self._dirty = False
+            # 锁外写盘：磁盘 IO 不阻塞其它持锁者
+            if payload is not None:
+                self._write_payload(payload)
             # 顺延期间又变脏：再起一轮
             with self._lock:
                 if self._dirty:
@@ -91,9 +109,11 @@ class ChartBindStore:
 
     def flush(self) -> None:
         with self._lock:
-            if self._dirty:
-                self._persist_locked()
-                self._dirty = False
+            if not self._dirty:
+                return
+            payload = self._snapshot_locked()
+            self._dirty = False
+        self._write_payload(payload)
 
     # ---------- 读写 ----------
     def remember(self, guid: str, brief: dict) -> None:
@@ -101,17 +121,20 @@ class ChartBindStore:
             return
         with self._lock:
             self._data[guid] = {"ts": time.time(), "brief": brief}
-            # 超容量丢最旧（dict 保序）
-            if len(self._data) > _MAX_ENTRIES:
-                for old in list(self._data)[:len(self._data) - _MAX_ENTRIES]:
-                    self._data.pop(old, None)
+            self._data.move_to_end(guid)
+            # LRU 超容量丢最久未用（读时 touch，见 get）
+            while len(self._data) > _MAX_ENTRIES:
+                self._data.popitem(last=False)
             self._schedule_flush_locked()
 
     def get(self, guid: str) -> dict | None:
         """返回绑定 brief；不存在返回 None。是否过期由 is_fresh 区分。"""
         with self._lock:
             rec = self._data.get(guid)
-            return dict(rec["brief"]) if rec else None
+            if rec is None:
+                return None
+            self._data.move_to_end(guid)  # LRU touch-on-read
+            return dict(rec["brief"])
 
     def is_fresh(self, guid: str) -> bool:
         with self._lock:
@@ -136,8 +159,6 @@ class ChartBindStore:
     def clear(self) -> None:
         with self._lock:
             self._data.clear()
-            self._dirty = True
-            self._persist_locked()
             self._dirty = False
         try:
             STATE.unlink(missing_ok=True)

@@ -2654,6 +2654,24 @@ async def lifespan(app: FastAPI):
             await asyncio.to_thread(sourcehealth.flush)
         except Exception:
             pass
+        # 退出前落盘：限频/debounce 写盘多为 daemon Timer，进程退出即杀，
+        # 未 flush 的进度/榜单绑定/目录快照/网盘映射会丢（审计 P2）。
+        # 各 flush 幂等、独立吞异常，合计不阻塞退出超过 ~2s。
+        def _shutdown_flush() -> None:
+            for _name, _fn in (
+                    ("history", lambda: history.flush()),
+                    ("chartbind", lambda: chartbind.bind_store.flush()),
+                    ("store", lambda: store.flush(wait=False)),
+                    ("catalog", lambda: getattr(catalog, "flush", lambda: None)()),
+                    ("pansou", _pansou_flush_media_map)):
+                try:
+                    _fn()
+                except Exception as _exc:
+                    _log.warning("shutdown flush %s failed: %r", _name, _exc)
+        try:
+            await asyncio.wait_for(asyncio.to_thread(_shutdown_flush), timeout=2.0)
+        except Exception:
+            pass
         try:
             app.state.stop_update.set()
             app.state.update_task.cancel()
@@ -4795,6 +4813,18 @@ def _pansou_register_media(og: str, index: int = 0) -> None:
         pass
 
 
+def _history_og_by_media(mg: str) -> str:
+    """Recover an exact media identity from the current user's history."""
+    if not mg:
+        return ""
+    for rec in history.all():
+        if mg in (rec.get("media_guid"), rec.get("video_guid")):
+            snap = rec.get("snapshot")
+            if isinstance(snap, dict) and snap.get("guid"):
+                return str(snap["guid"])
+    return ""
+
+
 def _fixed_media_target(mg: str, request: Request | None = None,
                         line: str | None = None,
                         index: int | None = None) -> dict | None:
@@ -4842,6 +4872,7 @@ def _fixed_media_target(mg: str, request: Request | None = None,
                         _rog = _rt.get("online_guid")
                         if _ridx is None:
                             _ridx = _rt.get("index")
+                _rog = _rog or _history_og_by_media(mg)
                 if _rog:
                     parsed = (_rog, XIAOYA_LINE, max(0, int(_ridx or 0)))
                 else:
@@ -4905,6 +4936,8 @@ def _fixed_line_rejected(mg: str, request: Request, target: dict | None,
             except (TypeError, ValueError):
                 return True
         return False
+    if _is_xiaoya_line_name(wanted_line) and not auto:
+        return True
     if _parse_line_item_parts(mg) or _parse_line_season_guid(mg):
         return True
     if wanted_line or raw_index is not None:
@@ -4913,7 +4946,15 @@ def _fixed_line_rejected(mg: str, request: Request, target: dict | None,
     return False
 
 
-def _fixed_line_error_response() -> JSONResponse:
+def _fixed_line_error_response(line: str = "") -> JSONResponse:
+    # 小雅线走到这里＝所有身份重建路都断（title 被榜单淘汰、历史里也没有这条），
+    # 给确定原因而不是笼统 410：客户端能显示"小雅无此片"，不是静默干等。
+    if _is_xiaoya_line_name(str(line or "")):
+        return JSONResponse({
+            "code": -1, "reason": "not_found",
+            "msg": "小雅无此片或缺少该分集，请换线路或重新打开线路列表",
+            "data": {"reason": "not_found"},
+        }, status_code=404)
     return JSONResponse({
         "code": -1, "msg": "固定线路已失效或缺少该分集，请重新打开线路列表", "data": None,
     }, status_code=410)
@@ -6338,15 +6379,15 @@ async def episode_list_route(guid: str, request: Request):
                 number_of_seasons=1, can_play=1, poster="",
                 media_guid=ep_media_guid(eg), video_guid=ep_video_guid(eg),
                 audio_guid="", subtitle_guid=""))
+            rows[-1]["_fnm_ep_idx"] = i
     if fixed_line:
         line_season = _line_season_guid(tv, fixed_line, season_number or 1)
-        for row in rows:
+        for _i, row in enumerate(rows):
             ep_g = row.get("guid")
             if ep_g:
-                try:
-                    ep_index = int(row.get("episode_number") or 1) - 1
-                except (TypeError, ValueError):
-                    ep_index = 0
+                # 集 index 必须与 media_guid/选集枚举序一致：episode_number-1
+                # 在非常规集号（特别篇/跳号）或多季过滤后会错位播错集。
+                ep_index = row.pop("_fnm_ep_idx", _i)
                 if _is_xiaoya_line_name(fixed_line):
                     row["guid"] = _line_item_guid(
                         tv, fixed_line, ep_index, int(season_number or 1))
@@ -6608,7 +6649,7 @@ async def _stream_list_impl(guid: str, request: Request):
     # TVBox 固定线路卡：按 guid 中携带的影片/线路/集序号返回流容器。
     fixed = _fixed_media_target(guid, request)
     if _fixed_line_rejected(guid, request, fixed):
-        return _fixed_line_error_response()
+        return _fixed_line_error_response(request.query_params.get("line", ""))
     if fixed is not None:
         brief = _play_brief(fixed["online_guid"])
         ep_guids = store.tv_episode_guids(fixed["online_guid"], regular_only=True) \
@@ -7674,7 +7715,7 @@ async def stream_post(request: Request):
     target = _fixed_media_target(
         mg, request, body.get("line"), body.get("index")) or store.resolve_media_guid(mg)
     if _fixed_line_rejected(mg, request, target, body.get("line"), body.get("index")):
-        return _fixed_line_error_response()
+        return _fixed_line_error_response(body.get("line") or request.query_params.get("line", ""))
     if not target and chart_guid_by_media(mg):
         # 网页播放器会在进入播放页前连续请求 stream；这里必须瞬时返回，不能等待搜源，
         # 否则三个请求串起来仍会把用户留在海报墙。真实匹配推迟到播放器请求 preset。
@@ -7827,7 +7868,7 @@ async def media_range(mg: str, request: Request):
     """
     target = _fixed_media_target(mg, request) or store.resolve_media_guid(mg)
     if _fixed_line_rejected(mg, request, target):
-        return _fixed_line_error_response()
+        return _fixed_line_error_response(request.query_params.get("line", ""))
     chart_g = "" if target else chart_guid_by_media(mg)
     if not target and chart_g:
         # 无论匹配中、快源未命中还是已确认无源，都【绝不返回 503】（会弹“播放出错”）：
@@ -8504,6 +8545,12 @@ def _relay_input_wait() -> float:
         return 8.0
 
 
+_XIAOYA_UNVERIFIED_REASONS = frozenset({
+    "probe_unavailable", "not_found", "bind_timeout",
+    "search_or_detail_error", "invalid_file_or_episode", "disabled",
+})
+
+
 def _relay_sentinel_kind(target: dict) -> str:
     """识别手动占位线路：这类 target 的 url 只是占位符，绝不能交给 ffmpeg。"""
     tgt = target or {}
@@ -8511,6 +8558,13 @@ def _relay_sentinel_kind(target: dict) -> str:
     if tgt.get("_pansou_manual") or url.startswith("pansou://"):
         return "pansou"
     if tgt.get("_xiaoya_manual") or url.startswith("xiaoya://"):
+        comp = tgt.get("_xiaoya_compat") or {}
+        if (url.startswith(("http://", "https://", "xiaoya-native:"))
+                and tgt.get("_xiaoya_path")
+                and comp.get("mode") in {"direct", "audio", "video"}
+                and comp.get("reason") not in _XIAOYA_UNVERIFIED_REASONS
+                and tgt.get("_xiaoya_error") not in _XIAOYA_UNVERIFIED_REASONS):
+            return ""
         return "xiaoya"
     return ""
 
@@ -8530,9 +8584,16 @@ async def _relay_resolve_manual(mg: str, target: dict) -> dict:
     if not kind:
         return target
     if kind == "xiaoya":
+        _comp = (target or {}).get("_xiaoya_compat") or {}
+        _reason = str(_comp.get("reason")
+                      or (target or {}).get("_xiaoya_error")
+                      or "invalid_file_or_episode")
+        if _reason not in _XIAOYA_UNVERIFIED_REASONS:
+            _reason = "invalid_file_or_episode"
+        _log.info("relay xiaoya unverified reason=%s line=%s", _reason,
+                  str((target or {}).get("line") or ""))
         raise _RelayManualPending(
-            kind, "invalid_file_or_episode",
-            {"status": 404, "reason": "invalid_file_or_episode"})
+            kind, _reason, {"status": 404, "reason": _reason})
     _mg = str(mg or "")
     budget = _relay_input_wait()
     deadline = _clock.monotonic() + budget
@@ -9456,7 +9517,9 @@ async def _ensure_relay_job(target: dict, request: Request = None) -> dict:
     sentinel = _relay_sentinel_kind(target)
     if target.get("_xiaoya_manual"):
         target, _meta, _compat = await _xiaoya_prepare(target, request)
-        sentinel = sentinel or _relay_sentinel_kind(target)
+        # prepare 之后必须重判：旧 sentinel 是占位期的结论，留着会把已解析的
+        # target 永久钉成 pending（今天 App 小雅转码线必 404 的第二道闸）。
+        sentinel = _relay_sentinel_kind(target)
         if sentinel:
             # 兜底：任何调用方都别把占位地址交给 ffmpeg（占位是菜单/二维码用的）。
             raise _RelayManualPending(sentinel, "pending")
@@ -10391,7 +10454,7 @@ async def play_play(request: Request):
     base_target = _fixed_media_target(
         mg, request, body.get("line"), body.get("index")) or store.resolve_media_guid(mg)
     if _fixed_line_rejected(mg, request, base_target, body.get("line"), body.get("index")):
-        return _fixed_line_error_response()
+        return _fixed_line_error_response(body.get("line") or request.query_params.get("line", ""))
     if not base_target and chart_guid_by_media(mg):
         # 未绑定榜单片：play/play 也立即返回占位 HLS，播放器先进入加载页；
         # preset/main 请求时再等待后台匹配，避免 play/info+stream+play 串行等待。
@@ -10634,11 +10697,14 @@ async def direct_proxy(mg: str, request: Request):
     # 跟随 302 播放、pan/play 自带 Range）；转码 HLS → 回 preset 走 HLS 管道。
     _fx_pan = _fixed_media_target(mg, request)
     if _fx_pan and _fx_pan.get("_pansou_manual"):
-        _pt = await _await_pansou_target(mg, request)
+        _retry = int(request.query_params.get("retry", 0) or 0)
+        # 重试跳缩短单跳等待：6 跳×30s=180s 重定向链远超播放器耐心（审计 P2）；
+        # 首跳 30s、后续每跳 8s，总预算 ≤70s，且每跳都远小于 Lavf 30s 超时。
+        _pt = await _await_pansou_target(
+            mg, request, timeout=30.0 if _retry == 0 else 8.0)
         if _pt is None:
             # 慢转存：直连播放器(wrapper=MP4)不跟 HLS 占位，改为带 retry 参数重定向
             # 回 /direct 继续等，就绪即 302 原画；dead/need_login 或超重试上限才回占位。
-            _retry = int(request.query_params.get("retry", 0) or 0)
             _st = _pansou_manual_state(mg)
             if _retry < 5 and _st not in ("dead", "need_login"):
                 _q = urllib.parse.urlencode({
@@ -11979,10 +12045,20 @@ async def _probe_latency(cand: dict, request: Request,
         key = _playlist_cache_key(cand)
         cached = _PLAYLIST_CACHE.get(key)
         if cached:
+            # 健康探测不吃过期缓存：冠军宽限期内仅完整清单可复用，否则
+            # 过期分片 URL 403 会被误判死线并留下孤儿冠军键。
+            _c_age = time.time() - cached[0]
+            _c_ok = (_c_age < _PLAYLIST_TTL) or (
+                key in _CHAMPION_KEYS and _c_age < _PLAYLIST_STALE
+                and "#EXT-X-ENDLIST" in (cached[1] or ""))
+            if not _c_ok:
+                cached = None
+        if cached:
             body = cached[1]
             if body is not _NOT_HLS and \
                     not await _verify_rewritten_first_seg(body, request, cand):
                 _PLAYLIST_CACHE.pop(key, None)
+                _CHAMPION_KEYS.discard(key)
                 return None
             if measure_seg and body is not _NOT_HLS:
                 seg_lat = await _latency_from_playlist(body, cand, request)
@@ -12600,7 +12676,7 @@ async def startup_prewarm_hot() -> None:
             async def _warm_standalone(sid):
                 try:
                     if catalog.standalone_available(sid):
-                        await catalog.standalone_window(sid, 0, 72)
+                        await catalog.standalone_window(sid, 0, 72, with_details=False)
                 except Exception:
                     pass
             try:
@@ -12818,6 +12894,14 @@ def _playlist_cache_put(key: str, body: str, champion: bool = False) -> None:
         _PLAYLIST_CACHE[key] = (time.time(), body)
         if champion:
             _CHAMPION_KEYS.add(key)
+            if len(_CHAMPION_KEYS) > 200:
+                # 冠军键兜底有界：缓存未超 600 时也要清过期冠军。
+                _now = time.time()
+                for k in list(_CHAMPION_KEYS):
+                    ent = _PLAYLIST_CACHE.get(k)
+                    if ent is None or (_now - ent[0]) > _PLAYLIST_STALE:
+                        _PLAYLIST_CACHE.pop(k, None)
+                        _CHAMPION_KEYS.discard(k)
     else:
         _PLAYLIST_CACHE[key] = (time.time() - _PLAYLIST_TTL
                                 + _PLAYLIST_PARTIAL_TTL, body)
@@ -13172,11 +13256,18 @@ async def _get_playlist_cached(mg: str, picked: dict, request: Request,
                 if body is not None and body is not _NOT_HLS:
                     _playlist_cache_put(key, body, champion)
                     if len(_PLAYLIST_CACHE) > 600:
-                        # 淘汰最旧条目，但保护冠军清单（它们支撑首屏秒播）
+                        # 先全量清过期冠军（与插入序无关，否则排在尾部的过期
+                        # 冠军永远轮不到淘汰→_CHAMPION_KEYS 无界增长），
+                        # 再按插入序淘汰普通条目到 450。
+                        _now = time.time()
+                        for k in list(_CHAMPION_KEYS):
+                            ent = _PLAYLIST_CACHE.get(k)
+                            if ent is None or (_now - ent[0]) > _PLAYLIST_STALE:
+                                _PLAYLIST_CACHE.pop(k, None)
+                                _CHAMPION_KEYS.discard(k)
                         for k in list(_PLAYLIST_CACHE):
                             if k not in _CHAMPION_KEYS:
                                 _PLAYLIST_CACHE.pop(k, None)
-                                _CHAMPION_KEYS.discard(k)
                             if len(_PLAYLIST_CACHE) <= 450:
                                 break
                 if not fut.done():
@@ -13202,6 +13293,10 @@ def _hg_full_job(mg: str, picked: dict, request: Request) -> None:
     key = _playlist_cache_key(picked)
     if key in _HG_FULL_JOBS:
         return
+    # 有界并发：每个 job 最长 40×0.7s≈28s 轮询上游，无上限时批量点开红果
+    # 会叠出几十条并发 resolver 请求（审计 P2）。
+    if len(_HG_FULL_JOBS) >= 8:
+        return
 
     async def _do():
         try:
@@ -13212,8 +13307,8 @@ def _hg_full_job(mg: str, picked: dict, request: Request) -> None:
                         and "#EXT-X-ENDLIST" in body:
                     _playlist_cache_put(key, body, True)
                     return
-        except Exception:
-            pass
+        except Exception as _exc:
+            _log.info("hg full job %s failed: %r", mg, _exc)
         finally:
             _HG_FULL_JOBS.pop(key, None)
     try:
@@ -13232,9 +13327,12 @@ def _refresh_playlist(key: str, mg: str, picked: dict, request: Request) -> None
     async def _do():
         try:
             body, _base = await _build_playlist_body(mg, picked, request)
+            # 重建只接受完整清单：残清单落缓存会把冠军降级（partial 写侧
+            # discard 冠军键），反而让秒播退化为 2s 残清单轮询。保留旧冠军。
             if body is not None and body is not _NOT_HLS \
-                    and _playlist_has_segment(body):
-                _playlist_cache_put(key, body)
+                    and _playlist_has_segment(body) \
+                    and "#EXT-X-ENDLIST" in body:
+                _playlist_cache_put(key, body, True)
         except Exception:
             pass
         finally:
@@ -14624,10 +14722,14 @@ async def hls_seg(mg: str, request: Request):
         # 响应头必须在首字节前确定：iOS 先嗅探首块，PNG 则收齐剥壳后按新实体
         # 返回；普通 TS 保留上游 Range/ETag/Content-Length 并继续流式发送。
         ait = r.aiter_raw(64 * 1024)
+        # 首块可能不足 8 字节（小分片/网络碎块）：攒够魔数长度再判，
+        # 否则 PNG 伪装流漏判按 TS 透传→花屏（审计 P2）。
+        first = b""
         try:
-            first = await ait.__anext__()
+            while len(first) < 8:
+                first += await ait.__anext__()
         except StopAsyncIteration:
-            first = b""
+            pass
         if first[:8] == b"\x89PNG\r\n\x1a\n":
             chunks = [first]
             async for rest in ait:
@@ -14824,7 +14926,9 @@ async def hls_compact(mg: str, request: Request):
             pass
     drop = {"content-security-policy"}
     response_status = r.status_code
-    if unwrapped and _client_of(request).kind == clientmod.IOS:
+    if unwrapped:
+        # 剥壳后是全新实体：上游 206 的 Content-Range/ETag 描述的是剥壳前
+        # 字节，保留会让任何客户端（不止 iOS）按错误分母拖动/校验（审计 P2）。
         drop.update({"etag", "content-range", "accept-ranges"})
         response_status = 200
     h = _segment_response_headers(request, r.headers, drop)
@@ -15300,7 +15404,7 @@ async def ext_takeover_disable(request: Request):
 
 _STATUS_SECRET_KEYS = {
     "admin_token", "subscription_proxy", "source_proxy", "update_proxy",
-    "tmdb_api_key", "pansou_url",
+    "tmdb_api_key", "pansou_url", "lib_acl",
 }
 _STATUS_SOURCE_KEYS = {
     "id", "name", "kind", "enabled", "searchable", "standalone",
@@ -15344,13 +15448,18 @@ def _admin_write_allowed(request: Request) -> bool:
         return False
 
 
+# 敏感 GET 簇（审计 P1）：账号/ACL、管理员私人网盘目录、源配置导出、运行态
+# 诊断、更新/红果 registry 探针等只允许管理员读；播放器只用 whoami/skip-marks。
 @app.middleware("http")
 async def _require_admin_for_ext_writes(request: Request, call_next):
-    if request.url.path.startswith("/v/api/ext/") \
-            and request.method.upper() not in ("GET", "HEAD", "OPTIONS") \
-            and not _admin_write_allowed(request):
-        return JSONResponse({"code": 403, "msg": "需要已登录的管理员账号"},
-                            status_code=403)
+    _path = request.url.path
+    _method = request.method.upper()
+    if _path.startswith("/v/api/ext/"):
+        # 仅写操作需要管理员；GET/HEAD/OPTIONS 全量放行，播放/中转/探针不能被拦。
+        _need_admin = _method not in ("GET", "HEAD", "OPTIONS")
+        if _need_admin and not _admin_write_allowed(request):
+            return JSONResponse({"code": 403, "msg": "需要已登录的管理员账号"},
+                                status_code=403)
     return await call_next(request)
 
 
@@ -16328,8 +16437,8 @@ async def ext_import_subscription(request: Request):
     一份订阅一次解析，按当前主线支持的运行时分流：
       - 标准苹果CMS（type 0/1）与 T4：按既有流程登记/探测；
       - 远程 DRPY JS：由本地 Node 运行时执行，不依赖安卓；
-      - csp_*Guard 与普通 csp_ jar：主线已无安卓运行时，只返回识别报告，
-        不写库、不启用、不下载 jar，也不探测或启动安卓运行时。
+      - 已有原生适配器的 csp 站点：按订阅站点分别登记，通过探测后启用；
+      - 其它 csp 与订阅自带 JAR：只报告，不启动未知运行时。
     """
     import tvbox as tvboxmod
     body = await request.json()
@@ -16439,7 +16548,12 @@ async def ext_import_subscription(request: Request):
     if guard_sites:
         if features.GUARD:
             try:
-                guard_report = await providers.guard_native_import_sites(guard_sites, config)
+                # Subscription sites reuse packaged adapters; remote JARs are not loaded.
+                subscription = str(body.get("url") or body.get("builtin") or "").strip()
+                if not subscription:
+                    subscription = hashlib.sha256(str(body.get("text") or "").encode()).hexdigest()
+                guard_report = await providers.guard_native_import_sites(
+                    guard_sites, config, subscription=subscription)
             except Exception as exc:  # noqa: BLE001
                 _log.warning("guard native subscription import failed: %s", exc)
                 guard_report = _unsupported_android_report(guard_sites)

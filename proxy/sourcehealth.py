@@ -17,9 +17,9 @@ import os
 import threading
 import time
 
-_STATE_PATH = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "state", "source_health.json")
+_STATE_ROOT = os.environ.get("FNM_STATE_DIR") or os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "state")
+_STATE_PATH = os.path.join(_STATE_ROOT, "source_health.json")
 _LOCK = threading.RLock()
 
 # 连续失败达到阈值进入“死亡冷却”：该窗口内该源降权/可被跳过。
