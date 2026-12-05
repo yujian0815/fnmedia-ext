@@ -56,8 +56,10 @@ DEFAULTS = {
     # 线路并切到首个可用线路；坏线短时记忆，起播自动跳过（关闭则保持纯手动选线）
     "line_autofail": True,
     # 完全自动选最快线：起播时并行竞速探测前若干条候选线路，选首字节延迟最低的线；
-    # 最快线短时记忆，同一集后续/重放稳定用它（手动在播放器切线仍被尊重）
-    "line_fastest": True,
+    # 最快线短时记忆，同一集后续/重放稳定用它（手动在播放器切线仍被尊重）。
+    # 二级线路墙已改为用户固定点选线路，默认关闭竞速，避免覆盖用户选中的线路；
+    # 需要自动择优时可在管理台重新开启。
+    "line_fastest": False,
     # 自动选最快线时最多参与竞速的候选线路数（控制起播开销）
     "line_fastest_max": 6,
     # 竞速超时预算（秒）：单条候选线探活上限。固化 0.2.42 最优基准=4.0s，
@@ -220,7 +222,27 @@ def _normalize_no_android(cfg: dict) -> None:
     cfg["guard_native_enabled"] = False
     cfg["guard_zone_enabled"] = False
     cfg["guard_playback_fallback"] = False
+    import providers as _prov
     for source in cfg.get("sources") or []:
+        # 自研 Guard 原生源与安卓运行时无关：按引擎/适配层/订阅 jar 的真实状态
+        # 标注，避免继承旧版“主线已移除安卓运行时”的历史标记而被排除搜索。
+        if source.get("guard_native"):
+            # 公开构建会剥离 Guard 私有实现；旧状态里若仍带原生源，直接停用，
+            # 不能因为缺少校验函数而让配置加载失败。
+            checker = getattr(_prov, "guard_native_source_status", None)
+            if checker is None:
+                source["enabled"] = False
+                source["runtime_unavailable"] = True
+                source["runtime_reason"] = "当前构建不含 Guard 原生引擎"
+                continue
+            ready, reason = checker(source)
+            if ready:
+                source.pop("runtime_unavailable", None)
+                source.pop("runtime_reason", None)
+            else:
+                source["runtime_unavailable"] = True
+                source["runtime_reason"] = reason
+            continue
         if _is_android_source(source):
             source["enabled"] = False
             source["runtime_unavailable"] = True
@@ -235,6 +257,7 @@ class Config:
         self._drpy_live: dict = {}
         self._mtime = 0
         self.load()
+
 
 
 

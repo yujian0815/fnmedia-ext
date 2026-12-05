@@ -88,7 +88,8 @@ def github_mirror_candidates(url: str) -> list[str]:
     return out
 
 
-def fetch_first(urls, *, want_zip: bool = False, timeout: float | None = None):
+def fetch_first(urls, *, want_zip: bool = False, timeout: float | None = None,
+                connect: float = 10.0):
     """用订阅代理按顺序尝试一组 URL。返回 (bytes, 命中URL)；全失败返回 (None, 错误)。
 
     want_zip=True 时额外校验 zip(jar/apk) 魔数 PK。
@@ -96,7 +97,8 @@ def fetch_first(urls, *, want_zip: bool = False, timeout: float | None = None):
     last = ""
     for u in urls:
         try:
-            kw = {} if timeout is None else {"timeout": httpx.Timeout(timeout, connect=10.0)}
+            kw = ({} if timeout is None
+                  else {"timeout": httpx.Timeout(timeout, connect=min(connect, timeout))})
             kw.update(_proxy_kwargs(subscription_proxy()))
             with httpx.Client(trust_env=False, verify=False, follow_redirects=True,
                               **kw) as cli:

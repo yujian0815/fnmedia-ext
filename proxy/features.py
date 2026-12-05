@@ -30,10 +30,11 @@ ADULT = False
 CATVOD = False
 DRPY = False
 GUARD = False
+PYSPIDER = False
 
 # 无论何种构建都恒为真的安全红线开关（仅用于语义清晰，不参与剥离）
 REDLINE = True
 
 
 def names() -> tuple[str, ...]:
-    return ("DDUO", "ADULT", "CATVOD", "DRPY", "GUARD")
+    return ("DDUO", "ADULT", "CATVOD", "DRPY", "GUARD", "PYSPIDER")

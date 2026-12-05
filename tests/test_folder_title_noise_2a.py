@@ -62,9 +62,9 @@ class FolderTitleNoiseTests(unittest.TestCase):
         self.assertEqual(
             app._folder_title_rank("一道划痕，满城风雨", "",
                                    {"title": "一道划痕，满城风雨"}), 0)
-        # 语言/年份后缀仍按旧口径给 1，不因变体比较降到 0。
+        # 语言后缀归一后与正片同名，rank 从旧口径的 1 收紧为 0（更精确）。
         self.assertEqual(
-            app._folder_title_rank("美人余", "", {"title": "美人余粤语"}), 1)
+            app._folder_title_rank("美人余", "", {"title": "美人余粤语"}), 0)
         self.assertEqual(
             app._folder_title_rank("一道划痕，满城风雨", "",
                                    {"title": "另一部片"}), 99)

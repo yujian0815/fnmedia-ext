@@ -11,17 +11,33 @@ PIL 只在首张合成时跑一次。通用能力（不含任何私有源信息�
 """
 from __future__ import annotations
 
+import asyncio
+import atexit
+import functools
+import hashlib
 import io
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 try:
     from PIL import Image, ImageDraw, ImageFont
 except Exception:  # noqa: BLE001
     Image = None  # type: ignore
 
-_CACHE: dict[str, bytes] = {}
+_CACHE: dict[tuple, bytes] = {}
 _CACHE_MAX = 400
 _LOCK = threading.Lock()
+# 海报装饰（解码/裁切/绘制/重编码）是 CPU 阻塞任务。绝不能占用 asyncio 默认
+# 线程池：那个池同时承担 httpx 的 DNS/连接工作，整面海报墙并发烧角标时会反把
+# 回源请求拖成排队，表现为“海报越刷越慢”。这里用独立小池，最多 2 路并行。
+_DECOR_EXECUTOR = ThreadPoolExecutor(max_workers=2,
+                                     thread_name_prefix="poster-decor")
+atexit.register(_DECOR_EXECUTOR.shutdown, wait=False)
+
+
+def _digest(data: bytes) -> bytes:
+    """内容摘要作缓存键：避免内置 hash 的 64 位碰撞把 A 海报当 B 返回。"""
+    return hashlib.blake2b(data, digest_size=8).digest()
 
 # 健康等级 -> (圆点色, 中文)
 _HEALTH_COLOR = {
@@ -64,9 +80,46 @@ def available() -> bool:
     return Image is not None
 
 
-# 横幅（backdrop）裁切结果缓存：key=图片字节哈希，value=16:9 JPEG。
-_LANDSCAPE_CACHE: dict[int, bytes] = {}
+# 横幅（backdrop）裁切结果缓存：key=(比例, 图片内容摘要)，value 为 JPEG。
+_LANDSCAPE_CACHE: dict[tuple, bytes] = {}
 _LANDSCAPE_CACHE_MAX = 400
+
+
+def _cache_put(cache: dict, key, data: bytes, max_items: int) -> None:
+    with _LOCK:
+        if len(cache) >= max_items:
+            for k in list(cache)[:max_items // 4]:
+                cache.pop(k, None)
+        cache[key] = data
+
+
+def _center_crop(im, ratio: float):
+    """中心裁切到目标宽高比；已符合或参数非法时原样返回。"""
+    try:
+        ratio = float(ratio)
+    except (TypeError, ValueError):
+        return im
+    if ratio <= 0:
+        return im
+    w, h = im.size
+    if not w or not h:
+        return im
+    target_h = int(round(w / ratio))
+    if target_h < h:
+        top = (h - target_h) // 2
+        return im.crop((0, top, w, top + target_h))
+    if target_h > h:
+        target_w = int(round(h * ratio))
+        if target_w < w:
+            left = (w - target_w) // 2
+            return im.crop((left, 0, left + target_w, h))
+    return im
+
+
+def _encode_jpeg(im) -> bytes:
+    out = io.BytesIO()
+    im.save(out, format="JPEG", quality=88)
+    return out.getvalue()
 
 
 def landscape(poster_bytes: bytes, ratio: float = 16 / 9) -> bytes | None:
@@ -79,7 +132,11 @@ def landscape(poster_bytes: bytes, ratio: float = 16 / 9) -> bytes | None:
     """
     if Image is None or not poster_bytes:
         return None
-    cache_key = hash(poster_bytes) ^ int(ratio * 100)
+    try:
+        ratio = float(ratio)
+    except (TypeError, ValueError):
+        ratio = 16 / 9
+    cache_key = (round(ratio, 4), _digest(poster_bytes))
     with _LOCK:
         hit = _LANDSCAPE_CACHE.get(cache_key)
         if hit is not None:
@@ -88,37 +145,33 @@ def landscape(poster_bytes: bytes, ratio: float = 16 / 9) -> bytes | None:
         im = Image.open(io.BytesIO(poster_bytes)).convert("RGB")
     except Exception:  # noqa: BLE001
         return None
-    w, h = im.size
-    target_h = int(round(w / ratio))
-    if target_h < h:
-        # 竖图/过高：按宽度定高，垂直居中裁掉上下
-        top = (h - target_h) // 2
-        im = im.crop((0, top, w, top + target_h))
-    elif target_h > h:
-        # 过窄：按高度定宽，水平居中裁掉两侧
-        target_w = int(round(h * ratio))
-        if target_w < w:
-            left = (w - target_w) // 2
-            im = im.crop((left, 0, left + target_w, h))
-    out = io.BytesIO()
-    im.save(out, format="JPEG", quality=88)
-    data = out.getvalue()
-    with _LOCK:
-        if len(_LANDSCAPE_CACHE) >= _LANDSCAPE_CACHE_MAX:
-            for k in list(_LANDSCAPE_CACHE)[:_LANDSCAPE_CACHE_MAX // 4]:
-                _LANDSCAPE_CACHE.pop(k, None)
-        _LANDSCAPE_CACHE[cache_key] = data
+    data = _encode_jpeg(_center_crop(im, ratio))
+    _cache_put(_LANDSCAPE_CACHE, cache_key, data, _LANDSCAPE_CACHE_MAX)
     return data
 
 
-def badge(poster_bytes: bytes, pan_label: str = "",
-          health_grade: int | None = None) -> bytes | None:
-    """在海报上合成角标，返回 JPEG 字节；无法处理时返回 None（调用方回退原图）。"""
+def decorate(poster_bytes: bytes, pan_label: str = "",
+             health_grade: int | None = None,
+             crop: float | None = None) -> bytes | None:
+    """一次解码完成「中心裁切 + 角标合成 + 编码」，返回 JPEG 字节。
+
+    crop 为 None 时保持原比例；给出比例（如 16/9）时先裁切再画角标，保证右下
+    健康点落在最终画面内——旧实现先烧角标再由 landscape() 裁切，横裁会把点切掉。
+    无角标且无裁切时直接返回原字节，避免无意义的重编码。
+    """
     if Image is None or not poster_bytes:
         return None
-    if not pan_label and health_grade is None:
+    if not pan_label and health_grade is None and crop is None:
         return poster_bytes
-    cache_key = f"{hash(poster_bytes)}|{pan_label}|{health_grade}"
+    crop_key = None
+    if crop is not None:
+        try:
+            crop = float(crop)
+        except (TypeError, ValueError):
+            crop = None
+        else:
+            crop_key = round(crop, 4)
+    cache_key = (_digest(poster_bytes), pan_label, health_grade, crop_key)
     with _LOCK:
         hit = _CACHE.get(cache_key)
         if hit is not None:
@@ -127,6 +180,8 @@ def badge(poster_bytes: bytes, pan_label: str = "",
         im = Image.open(io.BytesIO(poster_bytes)).convert("RGB")
     except Exception:  # noqa: BLE001
         return None
+    if crop_key is not None:
+        im = _center_crop(im, crop_key)
     w, h = im.size
     draw = ImageDraw.Draw(im, "RGBA")
     scale = max(1.0, w / 300.0)  # 以 300px 宽海报为基准缩放角标
@@ -162,12 +217,21 @@ def badge(poster_bytes: bytes, pan_label: str = "",
                      fill=color + (235,), outline=(0, 0, 0, 160),
                      width=max(1, int(2 * scale)))
 
-    out = io.BytesIO()
-    im.save(out, format="JPEG", quality=88)
-    data = out.getvalue()
-    with _LOCK:
-        if len(_CACHE) >= _CACHE_MAX:
-            for k in list(_CACHE)[:_CACHE_MAX // 4]:
-                _CACHE.pop(k, None)
-        _CACHE[cache_key] = data
+    data = _encode_jpeg(im)
+    _cache_put(_CACHE, cache_key, data, _CACHE_MAX)
     return data
+
+
+def badge(poster_bytes: bytes, pan_label: str = "",
+          health_grade: int | None = None) -> bytes | None:
+    """只烧角标、不改比例（兼容旧调用）。"""
+    return decorate(poster_bytes, pan_label, health_grade, None)
+
+
+async def decorate_async(poster_bytes: bytes, pan_label: str = "",
+                         health_grade: int | None = None,
+                         crop: float | None = None) -> bytes | None:
+    """在独立有界线程池执行 decorate，不占 asyncio 默认池（httpx 回源在用）。"""
+    loop = asyncio.get_running_loop()
+    fn = functools.partial(decorate, poster_bytes, pan_label, health_grade, crop)
+    return await loop.run_in_executor(_DECOR_EXECUTOR, fn)

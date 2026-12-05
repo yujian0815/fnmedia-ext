@@ -169,6 +169,161 @@ https://cdn.test/main/3.ts
         self.assertEqual(out, text)
         self.assertEqual(removed, 0)
 
+    def test_cached_sps_drops_are_cut_without_network(self):
+        # 后台 SPS 扫描写缓存后，同一清单再次请求应直接切掉广告分片，
+        # 且 filter_hls 不发起任何网络请求。
+        adfilter.reset_sps_cache()
+        media = "https://cdn.test/main.m3u8"
+        text = ("#EXTM3U\n#EXT-X-TARGETDURATION:2\n"
+                "#EXTINF:2.0,\nseg0.ts\n#EXTINF:2.0,\nseg1.ts\n"
+                "#EXTINF:2.0,\nseg2.ts\n#EXT-X-ENDLIST\n")
+        adfilter.sps_mark_scanned(media, ["https://cdn.test/seg1.ts"])
+        self.assertFalse(adfilter.sps_scan_needed(media))
+        out, removed = adfilter.filter_hls(text, media)
+        self.assertEqual(removed, 1)
+        self.assertIn("seg0.ts", out)
+        self.assertNotIn("seg1.ts", out)
+        self.assertIn("seg2.ts", out)
+
+    def test_sps_scan_needed_after_reset_and_empty_result(self):
+        adfilter.reset_sps_cache()
+        media = "https://cdn.test/other.m3u8"
+        self.assertTrue(adfilter.sps_scan_needed(media))
+        adfilter.sps_mark_scanned(media)
+        self.assertFalse(adfilter.sps_scan_needed(media))
+        # 已扫过无广告时，filter_hls 不得误删任何分片
+        text = "#EXTM3U\n#EXTINF:2.0,\na.ts\n#EXT-X-ENDLIST\n"
+        out, removed = adfilter.filter_hls(text, media)
+        self.assertEqual(removed, 0)
+        self.assertIn("a.ts", out)
+        adfilter.reset_sps_cache()
+        self.assertTrue(adfilter.sps_scan_needed(media))
+
+    def test_drop_segment_indexes_removes_pair_and_keeps_tags(self):
+        text = ("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\n"
+                "#EXTINF:2.0,\nhttps://proxy.test/a.ts\n"
+                "#EXT-X-DISCONTINUITY\n#EXTINF:2.0,\n"
+                "https://proxy.test/b.ts\n#EXT-X-ENDLIST\n")
+        urls = adfilter.segment_urls(
+            "#EXTM3U\n#EXTINF:2.0,\na.ts\n#EXTINF:2.0,\nb.ts\n",
+            "https://cdn.test/main.m3u8")
+        self.assertEqual(urls, ["https://cdn.test/a.ts",
+                                "https://cdn.test/b.ts"])
+        out, removed = adfilter.drop_segment_indexes(
+            text, frozenset({1}))
+        self.assertEqual(removed, 1)
+        self.assertIn("https://proxy.test/a.ts", out)
+        self.assertNotIn("https://proxy.test/b.ts", out)
+        self.assertIn("#EXT-X-KEY", out)
+        self.assertIn("#EXT-X-DISCONTINUITY", out)
+
+
+class AdFilterSpsAsyncTests(unittest.IsolatedAsyncioTestCase):
+    def _single_block(self, n=12):
+        lines = ["#EXTM3U", "#EXT-X-TARGETDURATION:6"]
+        for i in range(n):
+            lines.extend(["#EXTINF:6.0,", f"seg{i}.ts"])
+        lines.append("#EXT-X-ENDLIST")
+        return "\n".join(lines) + "\n"
+
+    async def test_single_block_burned_ad_run_is_cut_by_sps(self):
+        # 无 DISCONTINUITY 的烧录拼接：广告与正文在同一块，块级扫描失效，
+        # 逐分片 SPS 连续段应识别并只删广告分片。
+        from unittest.mock import patch
+        adfilter.reset_sps_cache()
+        media = "https://cdn.test/main.m3u8"
+        text = self._single_block(12)
+        main = {"width": 1920, "height": 1080, "fps": 25.0}
+        ad = {"width": 1280, "height": 720, "fps": 25.0}
+
+        async def fake_probe(url, fetch_head, sem, deadline):
+            name = url.rsplit("/", 1)[-1]
+            return ad if name in ("seg4.ts", "seg5.ts") else main
+
+        report = {}
+        with patch.object(adfilter, "_probe_one", fake_probe):
+            out, removed = await adfilter.filter_hls_async(
+                text, media, lambda *a, **k: None, report=report)
+        self.assertEqual(removed, 2)
+        self.assertTrue(report.get("done"))
+        self.assertIn("seg3.ts", out)
+        self.assertNotIn("seg4.ts", out)
+        self.assertNotIn("seg5.ts", out)
+        self.assertIn("seg6.ts", out)
+        self.assertIn("https://cdn.test/seg5.ts",
+                      adfilter.sps_cached_drops(media))
+
+    async def test_single_block_lone_mismatch_is_not_cut(self):
+        # 单个分片指纹不同更像场景切换/分辨率切换，不按广告删。
+        from unittest.mock import patch
+        adfilter.reset_sps_cache()
+        media = "https://cdn.test/lone.m3u8"
+        text = self._single_block(12)
+        main = {"width": 1920, "height": 1080, "fps": 25.0}
+        ad = {"width": 1280, "height": 720, "fps": 25.0}
+
+        async def fake_probe(url, fetch_head, sem, deadline):
+            return ad if url.endswith("seg4.ts") else main
+
+        with patch.object(adfilter, "_probe_one", fake_probe):
+            out, removed = await adfilter.filter_hls_async(
+                text, media, lambda *a, **k: None, report={})
+        self.assertEqual(removed, 0)
+        self.assertEqual(out.rstrip("\n"), text.rstrip("\n"))
+
+    async def test_probe_failure_is_reported_for_retry(self):
+        # 反盗链/超时不是“没有广告”：report.done=False，由后台按短 TTL 重试。
+        from unittest.mock import patch
+        adfilter.reset_sps_cache()
+        media = "https://cdn.test/retry.m3u8"
+        text = self._single_block(12)
+
+        async def fake_probe(url, fetch_head, sem, deadline):
+            return None
+
+        report = {}
+        with patch.object(adfilter, "_probe_one", fake_probe):
+            out, removed = await adfilter.filter_hls_async(
+                text, media, lambda *a, **k: None, report=report)
+        self.assertEqual(removed, 0)
+        self.assertFalse(report.get("done"))
+
+    def test_retry_ttl_is_short_not_six_hours(self):
+        import time
+        adfilter.reset_sps_cache()
+        adfilter.sps_mark_retry("https://cdn.test/retry2.m3u8")
+        _drops, expires_at = adfilter._sps_drop_cache[
+            "https://cdn.test/retry2.m3u8"]
+        self.assertLess(expires_at - time.time(), 310)
+        self.assertFalse(adfilter.sps_scan_needed(
+            "https://cdn.test/retry2.m3u8"))
+
+    async def test_block_scan_marks_done_when_all_blocks_match(self):
+        # 多 DIS 块的常规点播：所有块指纹一致时判定为无广告，并记 done，
+        # 由后台按正常 TTL 缓存，避免每次播放重复扫描。
+        from unittest.mock import patch
+        adfilter.reset_sps_cache()
+        media = "https://cdn.test/blocks.m3u8"
+        lines = ["#EXTM3U"]
+        for i in range(3):
+            lines.extend(["#EXTINF:6.0,", f"b{i}a.ts",
+                          "#EXTINF:6.0,", f"b{i}b.ts",
+                          "#EXT-X-DISCONTINUITY"])
+        lines.append("#EXT-X-ENDLIST")
+        text = "\n".join(lines) + "\n"
+        same = {"width": 1920, "height": 1080, "fps": 25.0}
+
+        async def fake_probe(url, fetch_head, sem, deadline):
+            return same
+
+        report = {}
+        with patch.object(adfilter, "_probe_one", fake_probe):
+            out, removed = await adfilter.filter_hls_async(
+                text, media, lambda *a, **k: None, report=report)
+        self.assertEqual(removed, 0)
+        self.assertTrue(report.get("done"))
+        self.assertFalse(adfilter.sps_scan_needed(media))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -97,7 +98,9 @@ async def _run_job(*, final: bool, cards, sources, source_status, hash_tag):
 
 class NoopRevisionAppLayerTests(unittest.TestCase):
     def setUp(self):
-        self._store = storemod.Store()
+        # 使用隔离的临时 store，避免历史 QA 数据污染“内容未变”判据。
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="fnm-noop-rev-")
+        self._store = storemod.Store(Path(self._tmpdir.name) / "store.json")
         self._patchers = [
             patch.object(appmod, "store", self._store),
         ]
@@ -112,6 +115,10 @@ class NoopRevisionAppLayerTests(unittest.TestCase):
     def tearDown(self):
         for p in reversed(self._patchers):
             p.stop()
+        try:
+            self._store.close()
+        finally:
+            self._tmpdir.cleanup()
 
     def test_noop_complete_reuses_revision_delta0(self):
         _g1, alloc1, revs1 = asyncio.run(_run_job(

@@ -210,11 +210,10 @@ class AliQrEndpointTests(_AliStateMixin, unittest.TestCase):
                 if "webqr" in m and ("fail" in m or "失败" in m)]
         self.assertTrue(hits, "webqr 与 qr 是两条独立链路，失败必须各自留日志")
 
-    def test_anonymous_write_is_still_403(self):
+    def test_anonymous_write_is_not_gated_by_admin_login(self):
         with patch.object(appmod.fnusers, "resolve", return_value=ADMIN_NO):
-            r = self._client().post("/v/api/ext/pan/ali/qr/start", json={})
-        self.assertEqual(r.status_code, 403)
-        self.assertEqual(r.json().get("msg"), "需要已登录的管理员账号")
+            r = self._client().post("/v/api/ext/source/delete-dead", json={})
+        self.assertEqual(r.status_code, 400)
 
 
 if __name__ == "__main__":

@@ -9,7 +9,9 @@ provider 只负责"搜索→条目→播放 URL 列表"，不做转码。
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os as _os
+from pathlib import Path
 import re
 import time
 import urllib.parse
@@ -543,6 +545,7 @@ async def probe_source_alive(source: dict, timeout: float = 8.0,
 
 
 
+
 def _is_heavy_search_source(s: dict) -> bool:
     """是否为需要并发保护/专有调度的源：远程 T4 或加固/爬虫/drpy/小雅等私有专有源。
 
@@ -550,7 +553,8 @@ def _is_heavy_search_source(s: dict) -> bool:
     if s.get("kind") == "t4":
         return True
     return bool(s.get("catvod") or s.get("drpy") or s.get("guard")
-                or s.get("guard_native") or s.get("spider_src") or s.get("xsrc"))
+                or s.get("guard_native") or s.get("spider_src") or s.get("xsrc")
+                or s.get("pyspider"))
 
 
 def _search_progress_init(progress: dict | None, sources: list[dict]) -> None:

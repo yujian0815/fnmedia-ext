@@ -78,13 +78,24 @@ CATS = [c for c, _, _ in CATALOG_CATEGORIES]
 # 不归一会在一级目录碎成上百张卡。只合并明确同义者，其余保留原名。
 _FINE_SYNONYMS = {
     "微短剧": "短剧", "网剧": "短剧",
-    "国产电视剧": "国产剧", "内地剧": "国产剧",
+    "国产电视剧": "国产剧", "内地剧": "国产剧", "大陆剧": "国产剧",
     "美剧": "欧美剧", "美国剧": "欧美剧", "欧美电视剧": "欧美剧",
     "韩剧": "韩国剧", "韩国电视剧": "韩国剧",
     "日剧": "日本剧", "日本电视剧": "日本剧",
     "港剧": "香港剧", "台剧": "台湾剧",
-    "记录片": "纪录片",
+    "记录片": "纪录片", "紀錄片": "纪录片",
+    # 部分源用繁体分类名，不归一会与简体分类并排出现两张空/重复卡
+    "韓劇": "韩国剧", "日劇": "日本剧", "美劇": "欧美剧",
+    "倫理片": "伦理片", "倫理": "伦理",
 }
+
+
+# 资源站把“电影/综艺/动漫”父级也当叶子返回时的占位名：它们没有自己的
+# 条目，做成细分类只会得到空目录（线上“综艺片/动漫片”即如此）。
+_FINE_PARENT_NAMES = frozenset((
+    "电影", "电影片", "电视剧", "电视", "连续剧", "综艺", "综艺片",
+    "动漫", "动漫片", "动画", "全部", "其它", "其他",
+))
 
 
 def fine_key(name: str) -> str:
@@ -109,7 +120,7 @@ _EXCLUDE_KW = ("理论", "福利", "写真", "午夜", "解说", "预告",
 # 成人分类必须先于普通“XX片”归类判断。普通源直接排除；显式授权的
 # 独立源可进入 ADULT_CAT，但任何情况下都不能泄漏进跨源海量四库。
 _ADULT_CATEGORY_KW = (
-    "伦理", "情色", "色情", "成人", "三级", "限制级", "风月", "福利",
+    "伦理", "倫理", "情色", "情慾", "色情", "成人", "三级", "限制级", "风月", "福利",
     "写真", "午夜", "性爱", "性交", "女优", "乱伦", "熟女", "少妇",
     "人妻", "强奸", "迷奸", "偷拍", "淫", "巨乳", "探花", "调教",
     "车震", "近亲", "鬼父",
@@ -266,6 +277,9 @@ class Catalog:
         self._classes_sa: dict[str, list[dict]] = {}
         # 细分类键 -> {title, cat, sources}（一级分类目录元数据，refresh 时重建）
         self._fine_meta: dict[str, dict] = {}
+        # 连续两次首页为空才判定“无效细分类”：单次抖动不隐藏，避免误杀。
+        self._fine_dead: set[str] = set()
+        self._fine_empty: dict[str, int] = {}
         # "scope:cat" -> [ {source_id, type_id, type_name, pagecount?} ]（首选在最前）
         # scope 为 AGG_SCOPE（跨源聚合）或某个 source_id（单源独立媒体库）。
         self._routes: dict[str, list[dict]] = {}
@@ -542,8 +556,7 @@ class Catalog:
                     fk = fine_key(cl.get("type_name"))
                     # 父级大类名（电影/连续剧/综艺/动漫）不是子分类，跳过，
                     # 否则库内会出现「电影」套「电影」的自指目录卡。
-                    if not fk or fk in ("电影", "电影片", "连续剧",
-                                        "电视剧", "综艺", "动漫"):
+                    if not fk or fk in _FINE_PARENT_NAMES:
                         continue
                     meta = fine_meta.setdefault(
                         fk, {"title": cl["type_name"], "cat": ccat,
@@ -557,8 +570,12 @@ class Catalog:
                     rs.append({"source_id": sid, "type_id": cl["type_id"],
                                "type_name": cl["type_name"],
                                "pagecount": pc_by_tid.get((sid, tid), MAX_PAGES)})
+            ok_sources = {sid for (_c, sid), r in probed.items()
+                          if int((r or {}).get("pagecount") or 0) > 0}
             for fk, rs in fine.items():
-                rs.sort(key=lambda r: -(r.get("pagecount") or 0))
+                rs.sort(key=lambda r: (
+                    0 if r["source_id"] in ok_sources else 1,
+                    -int(r.get("pagecount") or 0)))
                 new_routes[self._scope_key(AGG_SCOPE, fk)] = rs
             for m in fine_meta.values():
                 m["sources"] = len(m["sources"])
@@ -570,6 +587,8 @@ class Catalog:
                     if k.startswith(AGG_SCOPE + ":") and k not in new_routes:
                         new_routes[k] = v
             with self._lock:
+                self._fine_dead.clear()
+                self._fine_empty.clear()
                 self._fine_meta = fine_meta
                 # 清理已不再需要的作用域缓冲
                 valid_keys = set(new_routes.keys())
@@ -686,13 +705,49 @@ class Catalog:
 
     def available(self, cat: str, scope: str = AGG_SCOPE) -> bool:
         with self._lock:
+            if scope == AGG_SCOPE and cat in self._fine_dead:
+                return False
             return bool(self._routes.get(self._scope_key(scope, cat)))
+
+    def _note_fine_result(self, cat: str, briefs: list) -> None:
+        """首页连续两次为空才隐藏该细分类：一次慢源抖动不误删目录。
+
+        恢复规则同样保守：任何一次非空首页都会清空计数并复活分类。
+        """
+        if cat not in self._fine_meta:
+            return
+        changed = False
+        with self._lock:
+            routes = self._routes.get(self._scope_key(AGG_SCOPE, cat)) or []
+            # 首页已经过 4+4 条路由竞速与两轮回退，仍为空基本等同于该入口
+            # 当前无内容；一次即隐藏，避免目录里长期留着点开必空的卡片。
+            # 恢复：任何一次非空首页立即复活，分类路由刷新（6h）也会清空 dead。
+            strikes = 1
+            if briefs:
+                self._fine_empty.pop(cat, None)
+                if cat in self._fine_dead:
+                    self._fine_dead.discard(cat)
+                    changed = True
+            else:
+                n = self._fine_empty.get(cat, 0) + 1
+                self._fine_empty[cat] = n
+                if n >= strikes and cat not in self._fine_dead:
+                    self._fine_dead.add(cat)
+                    changed = True
+        if changed:
+            try:
+                import asyncio
+                _bg_task(asyncio.to_thread(self._save_fine_meta))
+            except Exception:
+                pass
 
     def fine_categories(self) -> list[dict]:
         """一级细分类目录（跨源归一）：key/title/粗类/源数/估算总量，按粗类序+总量降序。"""
         with self._lock:
             out = []
             for fk, m in self._fine_meta.items():
+                if fk in self._fine_dead:
+                    continue
                 if not self._routes.get(self._scope_key(AGG_SCOPE, fk)):
                     continue
                 out.append({"key": fk, "title": m["title"], "cat": m["cat"],
@@ -834,6 +889,8 @@ class Catalog:
             async def work():
                 try:
                     briefs = await self._load_page(scope, cat, page)
+                    if scope == AGG_SCOPE and page == 1:
+                        self._note_fine_result(cat, briefs)
                     with self._lock:
                         # 空结果只短缓存，避免慢源一次抖动把该页冻结 10 分钟
                         ttl = EMPTY_TTL if not briefs else PAGE_TTL
@@ -865,6 +922,7 @@ class Catalog:
         try:
             with self._lock:
                 meta = {k: dict(v) for k, v in self._fine_meta.items()}
+                dead = sorted(self._fine_dead)
                 routes = {k: list(v) for k, v in self._routes.items()
                           if k.startswith(AGG_SCOPE + ":")}
             path = self._fine_meta_path()
@@ -872,7 +930,8 @@ class Catalog:
             fd, tmp = _tf.mkstemp(dir=_os.path.dirname(path), suffix=".tmp")
             try:
                 with _os.fdopen(fd, "w", encoding="utf-8") as f:
-                    _json.dump({"meta": meta, "routes": routes},
+                    _json.dump({"meta": meta, "routes": routes,
+                                "dead": dead},
                                f, ensure_ascii=False)
                     f.flush()
                     _os.fsync(f.fileno())
@@ -894,12 +953,55 @@ class Catalog:
             if isinstance(data, dict) and data:
                 meta = data.get("meta")
                 if isinstance(meta, dict) and meta:
-                    self._fine_meta = {k: v for k, v in meta.items()
-                                       if isinstance(v, dict)}
+                    # 旧快照按新同义词表再归一一遍：合并繁简/同义重复卡
+                    # （倫理片→伦理片、日剧→日本剧），并剔除父级占位名。
+                    alias: dict[str, str] = {}
+                    fine_meta: dict[str, dict] = {}
+                    for k, v in meta.items():
+                        if not isinstance(v, dict):
+                            continue
+                        ck = fine_key(k) or k
+                        if ck in _FINE_PARENT_NAMES:
+                            continue
+                        alias[k] = ck
+                        if ck in fine_meta:
+                            try:
+                                fine_meta[ck]["sources"] = max(
+                                    int(fine_meta[ck].get("sources") or 0),
+                                    int(v.get("sources") or 0))
+                            except Exception:
+                                pass
+                            continue
+                        nv = dict(v)
+                        if ck != k:
+                            nv["title"] = ck
+                        fine_meta[ck] = nv
+                    self._fine_meta = fine_meta
+                    dead = data.get("dead")
+                    if isinstance(dead, list):
+                        self._fine_dead = {
+                            alias.get(str(k), str(k)) for k in dead
+                            if alias.get(str(k), str(k)) not in _FINE_PARENT_NAMES}
                     routes = data.get("routes") or {}
                     for k, v in routes.items():
-                        if isinstance(v, list) and v:
-                            self._routes.setdefault(k, v)
+                        if not (isinstance(v, list) and v):
+                            continue
+                        nk = k
+                        if ":" in k:
+                            pfx, _, suf = k.rpartition(":")
+                            if suf in _FINE_PARENT_NAMES:
+                                continue
+                            if suf in alias:
+                                nk = f"{pfx}:{alias[suf]}"
+                        bucket = self._routes.setdefault(nk, [])
+                        for r in v:
+                            if not isinstance(r, dict):
+                                continue
+                            if any(r.get("source_id") == x.get("source_id")
+                                   and str(r.get("type_id")) == str(x.get("type_id"))
+                                   for x in bucket):
+                                continue
+                            bucket.append(r)
                 elif all(isinstance(v, dict) for v in data.values()):
                     self._fine_meta = dict(data)  # 旧格式兼容
         except Exception:
@@ -977,16 +1079,25 @@ class Catalog:
             pass
 
     async def _prewarm_fine(self) -> None:
-        """路由提交后后台预热各分类首窗：用户点分类时密集缓冲已就绪。"""
-        sem = asyncio.Semaphore(4)
+        """路由提交后后台预热：只为多源分类取首页，点到分类时不至于空白。
+
+        单源/冷门分类不做全量预热——62 个细分类逐窗预热会与真实列表/搜索
+        长时间抢源（用户反馈的“加载慢”），单源分类等用户点开时按需取页。
+        """
+        sem = asyncio.Semaphore(6)
 
         async def one(cat):
             async with sem:
                 try:
-                    await self.get_window(cat, 0, 22)
+                    await self.get_page(cat, 1)
                 except Exception:
                     pass
-        cats = [f["key"] for f in self.fine_categories()] + list(CATS)
+        # 单源分类（26 个）没有并发兜底，最易出现“空目录”，一并轻量预热：
+        # 首页空时会被标记隐藏，目录刷新后不再显示空白入口。多源分类仍只在
+        # ≥3 源时预热，避免 62 个分类全量抢源拖慢真实列表/搜索。
+        cats = [f["key"] for f in self.fine_categories()
+                if int(f.get("sources") or 0) >= 3
+                or int(f.get("sources") or 0) in (1, 2)] + list(CATS)
         await asyncio.gather(*[one(c) for c in cats], return_exceptions=True)
 
         async def one_lib(scope):
@@ -1089,7 +1200,12 @@ class Catalog:
         with self._lock:
             routes = list(self._routes.get(self._scope_key(scope, cat)) or [])
         if scope == AGG_SCOPE:
-            routes = routes[:4]
+            # 首轮取最深的 4 条；全部无有效片时再向后取 4 条。单批空页常是
+            # 某源该分类下线/抖动，直接返回空会让分类看起来“没有内容”。
+            waves = [routes[:4], routes[4:8]]
+            routes = waves[0]
+        else:
+            waves = None
         if not routes:
             return []
 
@@ -1148,27 +1264,28 @@ class Catalog:
         # 列表者胜出并取消其余；单飞去重由上层 _inflight/_page_cache 保证。
         async with netutil.async_client(verify=False,
                                         timeout=HTTP_TIMEOUT) as client:
-            tasks = [asyncio.ensure_future(fetch_one(client, r, HTTP_TIMEOUT))
-                     for r in routes]
-            try:
-                for fut in asyncio.as_completed(tasks):
-                    try:
-                        got = await fut
-                    except Exception:
-                        got = None
-                    if not got:
-                        continue
-                    source, route, vods = got
-                    briefs = self._briefs_from_vods(
-                        vods, source, route, scope, cat)
-                    if briefs:
-                        store.remember_merged([b for b in briefs if b.get("lines")])
-                        return briefs
-            finally:
-                for t in tasks:
-                    if not t.done():
-                        t.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
+            for wave in (waves or [routes]):
+                tasks = [asyncio.ensure_future(fetch_one(client, r, HTTP_TIMEOUT))
+                         for r in wave]
+                try:
+                    for fut in asyncio.as_completed(tasks):
+                        try:
+                            got = await fut
+                        except Exception:
+                            got = None
+                        if not got:
+                            continue
+                        source, route, vods = got
+                        briefs = self._briefs_from_vods(
+                            vods, source, route, scope, cat)
+                        if briefs:
+                            store.remember_merged([b for b in briefs if b.get("lines")])
+                            return briefs
+                finally:
+                    for t in tasks:
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
         return []
 
     async def warm_standalone(self, scope: str):

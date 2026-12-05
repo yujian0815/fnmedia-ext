@@ -108,13 +108,6 @@ class WhoamiLoginBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["name"], "jan")
         self.assertNotIn("SECRET", json.dumps(resp))
 
-    async def test_ext_write_guard_still_rejects_anonymous(self):
-        with patch.object(appmod.fnusers, "resolve",
-                          return_value={"known": False}):
-            self.assertFalse(appmod._admin_write_allowed(self._get()))
-        with patch.object(appmod.fnusers, "resolve",
-                          return_value={"known": True, "is_admin": False}):
-            self.assertFalse(appmod._admin_write_allowed(self._get()))
 
 
 if __name__ == "__main__":

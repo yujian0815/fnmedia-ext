@@ -23,6 +23,9 @@ import client as clientmod
 MAX_EVENTS_PER_DEVICE = 60
 MAX_DEVICES = 32
 SESSION_TTL = 600
+# 当前播放会话按“线路”留一整段日志：切换线路/影片才重置，不随设备事件环形缓冲丢弃。
+MAX_SESSION_EVENTS = 400
+MAX_SESSION_ERRORS = 40
 
 _LOCK = Lock()
 _DEVICES: "OrderedDict[str, dict]" = OrderedDict()
@@ -45,11 +48,11 @@ def reset() -> None:
 
 def record(ua: str, ip: str, method: str, path: str, query: str,
            status: int, origin: str, title: str = "", stage: str = "",
-           note: str = "") -> None:
+           note: str = "", line: str = "") -> None:
     """记录一条播放链路请求。
 
     origin: local=本插件构造；upstream=透传官方；mixed=先查官方再合并；redirect=302。
-    title/stage/note: 尽量由播放路由补充（片名、环节、错误简述）。
+    title/stage/note/line: 尽量由播放路由补充（片名、环节、错误简述、当前线路）。
     """
     global _SEQ
     cl = clientmod.parse_user_agent(ua)
@@ -79,35 +82,69 @@ def record(ua: str, ip: str, method: str, path: str, query: str,
               "p": (path + ("?" + query if query else ""))[:160],
               "status": status, "origin": origin,
               "stage": stage, "title": title[:80], "note": note[:120],
-              "err": is_err}
+              "line": line[:120], "err": is_err}
         _SEQ += 1
         dev["events"].append(ev)
-        # 维护“当前播放会话”：出现播放/分片类请求即更新；记录片名与最后活跃时间。
+        # 维护“当前播放会话”：按片名 + 线路识别。同一部片切换线路也要开新会话，
+        # 否则两段互不连续的播放日志会混在一起，无法判断是哪条线路出的问题。
         is_play_stage = stage in ("play", "media", "hls", "seg", "direct")
-        if title and is_play_stage:
+        if is_play_stage and (title or line):
             sess = dev.get("session") or {}
-            # 切换到不同片名：开新会话，清掉上一部的错误标记
-            if sess.get("title") and sess["title"] != title:
+            reset = False
+            if sess.get("title") and title and sess["title"] != title:
+                reset = True
+            if sess.get("line") and line and sess["line"] != line:
+                reset = True
+            if reset:
                 sess = {}
-            sess["title"] = title
+            if sess.get("log") is None:
+                sess["log"] = deque(maxlen=MAX_SESSION_EVENTS)
+            if sess.get("errors") is None:
+                sess["errors"] = deque(maxlen=MAX_SESSION_ERRORS)
+            sess.setdefault("started", round(now, 3))
+            sess["title"] = title or sess.get("title", "")
+            sess["line"] = line or sess.get("line", "")
             sess["stage"] = stage
             sess["status"] = status
             sess["at"] = round(now, 3)
             sess["path"] = path
+            sess["log"].append({
+                "t": round(now, 3), "status": status, "stage": stage,
+                "origin": origin, "line": line[:120],
+                "p": path[:160], "note": note[:120], "err": is_err,
+            })
             if is_err:
+                sess["errors"].append({
+                    "t": round(now, 3), "status": status, "stage": stage,
+                    "origin": origin, "line": line[:120],
+                    "p": path[:160], "note": note[:120], "err": True,
+                })
                 sess["error"] = f"{status} {note or path}"[:120]
             else:
-                # 成功的起播/清单/分片，说明上一次错误已恢复
+                # 成功的起播/清单/分片，说明上一次错误已恢复；错误历史仍留在 log/errors。
                 sess.pop("error", None)
             dev["session"] = sess
         elif is_play_stage:
-            # 无片名（如未绑定 mg）：仅刷新活跃时间，不覆盖已有会话的片名/错误
+            # 无片名/线路（如未绑定 mg）：仅刷新活跃时间，不覆盖已有会话的片名/错误，
+            # 但把这条请求补进当前会话的整段日志。
             sess = dev.get("session")
             if sess is not None:
                 sess["at"] = round(now, 3)
                 sess["status"] = status
+                if sess.get("log") is not None:
+                    sess["log"].append({
+                        "t": round(now, 3), "status": status, "stage": stage,
+                        "origin": origin, "line": line[:120],
+                        "p": path[:160], "note": note[:120], "err": is_err,
+                    })
                 if is_err:
                     sess["error"] = f"{status} {note or path}"[:120]
+                    if sess.get("errors") is not None:
+                        sess["errors"].append({
+                            "t": round(now, 3), "status": status, "stage": stage,
+                            "origin": origin, "line": line[:120],
+                            "p": path[:160], "note": note[:120], "err": True,
+                        })
                 elif status < 400:
                     sess.pop("error", None)
 
@@ -122,6 +159,13 @@ def snapshot() -> dict:
                 continue
             sess = dev.get("session")
             active = bool(sess and now - sess.get("at", 0) < SESSION_TTL)
+            sess_out = None
+            if active and sess:
+                # deque 不能直接进 JSON；整段日志按时间正序返回，管理台直接顺序展示。
+                sess_out = {k: v for k, v in sess.items()
+                            if k not in ("log", "errors")}
+                sess_out["log"] = list(sess.get("log") or ())[-MAX_SESSION_EVENTS:]
+                sess_out["errors"] = list(sess.get("errors") or ())[-MAX_SESSION_ERRORS:]
             out.append({
                 "id": dev["id"], "kind": dev["kind"], "label": dev["label"],
                 "ip": dev["ip"], "ua": dev["ua"],
@@ -129,7 +173,7 @@ def snapshot() -> dict:
                 "ago": round(now - dev["seen"], 1),
                 "reqs": dev["reqs"], "errors": dev["errors"],
                 "last_status": dev["last_status"], "last_path": dev["last_path"],
-                "active": active, "session": sess if active else None,
+                "active": active, "session": sess_out,
                 "events": list(dev["events"])[-30:][::-1],
             })
     out.sort(key=lambda d: d["seen"], reverse=True)

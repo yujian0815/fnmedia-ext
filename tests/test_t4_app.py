@@ -86,12 +86,7 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         appmod.app.state.ext = self.network
         appmod.app.state.up = self.network
         self.addAsyncCleanup(appmod.t4_media.metadata.close)
-        # These legacy management fixtures exercise source/library behavior as an
-        # already-authenticated administrator.  The dedicated security suite tests
-        # the real fail-closed resolver separately; do not alter viewer identity.
-        item = patch.object(appmod, "_admin_write_allowed", return_value=True)
-        item.start()
-        self.addCleanup(item.stop)
+        # 管理台写操作不再依赖同域登录管理员，无需替换鉴权桩。
         # Do not run lifespan: it starts production workers and config polling.
         self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=appmod.app),
                                         base_url="http://fnmedia.test")

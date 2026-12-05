@@ -70,7 +70,7 @@ class GuardSubscriptionImportTests(unittest.TestCase):
         report = self._run([{"key": "x", "name": "未知加固", "api": "csp_UnknownGuard"}], cfg)
         self.assertEqual(report["added"], 0)
         self.assertEqual(cfg.calls, [])
-        self.assertEqual(report["items"][0]["reason"], "无原生适配层")
+        self.assertEqual(report["items"][0]["reason"], "订阅未声明 Guard jar")
 
     def test_dict_ext_needs_login_skipped(self):
         cfg = _Cfg({"guard-native-dm84": False})
@@ -97,6 +97,29 @@ class GuardSubscriptionImportTests(unittest.TestCase):
             report = self._run([{"key": "dm84", "api": "csp_Dm84"}], cfg)
         self.assertEqual(cfg.calls, [])
         self.assertEqual(report["items"][0]["reason"], "原生探测无内容")
+
+    def test_probe_falls_back_to_category_when_home_empty(self):
+        cfg = _Cfg({"guard-native-dm84": False})
+        calls = []
+
+        async def _empty_home(method, **kwargs):
+            calls.append(method)
+            if method == "home":
+                return {"class": [], "list": []}
+            return {"class": [{"type_id": 1, "type_name": "电影"}], "list": []}
+
+        with mock.patch("guard_native_engine.invoke", side_effect=_empty_home):
+            report = self._run([{"key": "dm84", "api": "csp_Dm84"}], cfg)
+        self.assertEqual(calls, ["home", "category"])
+        self.assertEqual(report["enabled_count"], 1)
+
+    def test_site_cap_zero_probes_every_site(self):
+        cfg = _Cfg({"guard-native-dm84": True})
+        sites = [{"key": f"dm84-{i}", "api": "csp_Dm84"} for i in range(3)]
+        with mock.patch.dict(os.environ, {"FNM_GUARD_IMPORT_MAX": "0"}):
+            report = self._run(sites, cfg)
+        self.assertEqual(len(report["items"]), 3)
+        self.assertTrue(all(item.get("reason") != "超出本次探测上限" for item in report["items"]))
 
     def test_probe_error_not_enabled(self):
         cfg = _Cfg({"guard-native-dm84": False})

@@ -43,7 +43,9 @@ def _days(value) -> int:
         return 1
 
 
-def register(url: str, *, name: str = "", refresh_days=1) -> dict:
+def register(url: str, *, name: str = "", refresh_days=1,
+             lines: list | None = None, kind: str = "") -> dict:
+    """登记/更新一个订阅；lines 为本次解析出的线路快照（管理页展示用）。"""
     url = str(url or "").strip()
     if not url:
         return {}
@@ -52,10 +54,51 @@ def register(url: str, *, name: str = "", refresh_days=1) -> dict:
     rec = {"url": url, "name": name or old.get("name", ""),
            "refresh_days": _days(refresh_days if refresh_days is not None
                                   else old.get("refresh_days", 1)),
-           "last_sync": int(time.time()), "fail_streak": 0, "last_error": ""}
+           "last_sync": int(time.time()), "fail_streak": 0, "last_error": "",
+           "kind": kind or old.get("kind", ""),
+           "lines": lines if isinstance(lines, list) else (old.get("lines") or [])}
     items[url] = rec
     _save(items)
     return rec
+
+
+def get(url: str) -> dict:
+    return _load().get(str(url or "").strip()) or {}
+
+
+def update(url: str, *, name=None, refresh_days=None, url_new=None) -> dict:
+    """修改订阅名称/刷新周期/地址；地址变更时搬移记录键。"""
+    url = str(url or "").strip()
+    items = _load()
+    rec = items.get(url)
+    if rec is None:
+        return {}
+    if name is not None:
+        rec["name"] = str(name)[:80]
+    if refresh_days is not None:
+        rec["refresh_days"] = _days(refresh_days)
+        rec["fail_streak"] = 0
+        rec["last_error"] = ""
+    target = str(url_new or "").strip()
+    if target and target != url:
+        if target in items:
+            raise ValueError("目标订阅地址已存在")
+        items.pop(url, None)
+        rec["url"] = target
+        items[target] = rec
+    items[rec["url"]] = rec
+    _save(items)
+    return rec
+
+
+def remove(url: str) -> dict:
+    """删除订阅记录（不动物理源；调用方按需清理线路）。"""
+    url = str(url or "").strip()
+    items = _load()
+    rec = items.pop(url, None)
+    if rec is not None:
+        _save(items)
+    return rec or {}
 
 
 def set_refresh_days(url: str, days) -> dict:

@@ -24,6 +24,9 @@ class FineKeyTests(unittest.TestCase):
         self.assertEqual(catalogmod.fine_key("国产电视剧"), "国产剧")
         self.assertEqual(catalogmod.fine_key("美剧"), "欧美剧")
         self.assertEqual(catalogmod.fine_key("韩剧"), "韩国剧")
+        self.assertEqual(catalogmod.fine_key("大陆剧"), "国产剧")
+        self.assertEqual(catalogmod.fine_key("倫理片"), "伦理片")
+        self.assertEqual(catalogmod.fine_key("紀錄片"), "纪录片")
         # 非明确同义保留原名，空名返回空串
         self.assertEqual(catalogmod.fine_key("动画片"), "动画片")
         self.assertEqual(catalogmod.fine_key("  "), "")
@@ -218,6 +221,40 @@ class WebFineLibsAndPureRootTests(unittest.TestCase):
             self.assertTrue(c["video_guid"])
             self.assertEqual(c["parent_guid"], "")
             self.assertNotIn("posters", c)
+
+    def test_parent_placeholder_categories_dropped_on_load(self):
+        import tempfile
+        saved_meta = dict(self.cat._fine_meta)
+        saved_routes = dict(self.cat._routes)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                path = os.path.join(td, "fine_meta.json")
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump({
+                        "meta": {"综艺片": {"title": "综艺片", "cat": "variety",
+                                          "sources": 2},
+                                 "动作片": {"title": "动作片", "cat": "movie",
+                                          "sources": 3}},
+                        "routes": {
+                            "__agg__:综艺片": [{"source_id": "s1",
+                                             "type_id": 9,
+                                             "type_name": "综艺片"}],
+                            "__agg__:动作片": [{"source_id": "s1",
+                                             "type_id": 1,
+                                             "type_name": "动作片"}],
+                        },
+                    }, f, ensure_ascii=False)
+                with mock.patch.dict(os.environ, {"FNM_STATE_DIR": td}):
+                    self.cat._fine_meta.clear()
+                    self.cat._routes.clear()
+                    self.cat._load_fine_meta()
+                self.assertNotIn("综艺片", self.cat._fine_meta)
+                self.assertNotIn("__agg__:综艺片", self.cat._routes)
+                self.assertIn("动作片", self.cat._fine_meta)
+                self.assertIn("__agg__:动作片", self.cat._routes)
+        finally:
+            self.cat._fine_meta = saved_meta
+            self.cat._routes = saved_routes
 
     def test_fine_meta_snapshot_roundtrip(self):
         import tempfile

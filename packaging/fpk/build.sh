@@ -64,6 +64,12 @@ rsync -a --delete \
   --exclude='*.apk' \
   "${REPO_ROOT}/" "${STAGE}/app/repo/"
 
+# 引擎属自研闭源运行时，仅允许从远程清单安装；分发包内出现即中止。
+if [ -e "${STAGE}/app/repo/proxy/assets/guard-engine" ]; then
+  echo "[fpk] 禁止把 Guard 引擎打入分发包（仅允许远程拉取）" >&2
+  exit 1
+fi
+
 # Guard 仅保留 Linux x86_64/aarch64 与引擎使用的 ARM64/sdk23 来宾库；分析 CLI 不进包。
 # 仅裁剪暂存副本，厂商原始 lib 与工作树不变。
 if [ -f "${REPO_ROOT}/tools/prune_guard_assets.py" ] && [ -d "${STAGE}/app/repo/proxy/assets/guard-engine/lib" ]; then

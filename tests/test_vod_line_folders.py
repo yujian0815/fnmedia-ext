@@ -497,12 +497,15 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["type"], "Directory")
         self.assertEqual(data["guid"], fg)
 
-    async def test_xiaoya_card_auto_appended_when_available(self):
-        # 对接保存且自检通过（_xiaoya_available True）后，二级墙自动追加小雅卡，
-        # 无需额外开关；卡 guid 为带线路身份的 line-item。
+    async def test_xiaoya_card_auto_appended_when_title_present(self):
+        # 对接保存且自检通过、小雅索引确有同名同年资源时，二级墙自动追加小雅卡；
+        # 卡 guid 为带线路身份的 line-item。
+        appmod._XIAOYA_MAN_EPS.pop("og", None)
         with patch.object(appmod, "_xiaoya_available", return_value=True), \
                 patch.object(appmod, "_pansou_available", return_value=False), \
                 patch.object(appmod, "_start_folder_bind", return_value=None), \
+                patch.object(appmod, "_xiaoya_title_available",
+                             new=AsyncMock(return_value=True)), \
                 patch.object(appmod.store, "get_title_by_guid",
                              return_value=brief()):
             resp = await appmod._vod_line_folder(
@@ -512,6 +515,24 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
               if (appmod._parse_line_item_guid(r["guid"]) or (None, None))[1]
               == appmod.XIAOYA_LINE]
         self.assertEqual(len(xy), 1)
+
+    async def test_xiaoya_card_hidden_when_title_absent(self):
+        # 小雅索引没有该片时不出卡：用户不再看到一张点进去必然 404 的幻影线。
+        appmod._XIAOYA_MAN_EPS.pop("og", None)
+        with patch.object(appmod, "_xiaoya_available", return_value=True), \
+                patch.object(appmod, "_pansou_available", return_value=False), \
+                patch.object(appmod, "_start_folder_bind", return_value=None), \
+                patch.object(appmod, "_xiaoya_title_available",
+                             new=AsyncMock(return_value=False)), \
+                patch.object(appmod.store, "get_title_by_guid",
+                             return_value=brief()):
+            resp = await appmod._vod_line_folder(
+                "og", {}, clientmod.Client(kind="android"))
+        rows = json.loads(resp.body)["data"]["list"]
+        xy = [r for r in rows
+              if (appmod._parse_line_item_guid(r["guid"]) or (None, None))[1]
+              == appmod.XIAOYA_LINE]
+        self.assertEqual(xy, [])
 
     def test_first_level_chart_is_directory(self):
         row = appmod.chart_card({"guid": "og", "cat": "movie", "title": "蜘蛛侠：崭新之日",

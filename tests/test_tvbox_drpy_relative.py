@@ -156,13 +156,16 @@ class LoadSubscriptionRelativeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             js["ext"],
             "https://raw.githubusercontent.com/owner/repo/master/js/douban.js")
-        # .py 保持相对，最终在分类阶段被跳过（不伪装为可用源）
+        # .py 远程蜘蛛同样按订阅 base 绝对化，随后进入 python 组
         py = next(s for s in sites if s["key"] == "py")
-        self.assertEqual(py["api"], "./py/x.py")
+        self.assertEqual(
+            py["api"],
+            "https://raw.githubusercontent.com/owner/repo/master/py/x.py")
 
         groups = tvbox.classify_subscription(sites, base=base)
         self.assertEqual(len(groups["drpy"]), 1)
         self.assertEqual(groups["drpy"][0]["name"], "豆瓣[js]")
+        self.assertEqual([s["key"] for s in groups["python"]], ["py"])
 
 
 if __name__ == "__main__":

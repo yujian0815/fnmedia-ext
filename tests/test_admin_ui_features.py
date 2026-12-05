@@ -18,10 +18,10 @@ class AdminUiFeatureTests(unittest.TestCase):
         ids = re.findall(r'id="([A-Za-z0-9_]+)"', html)
         self.assertEqual({k: v for k, v in Counter(ids).items() if v > 1}, {})
         expected = {"overview", "library", "sources", "importsub", "pan",
-                    "playback", "search", "network", "data", "about"}
+                    "playback", "search", "network", "access", "data", "about"}
         sections = set(re.findall(r'<section class="page[^>]*id="page-([^"]+)"', html))
         self.assertEqual(sections, expected)
-        self.assertEqual(len(sections), 10)
+        self.assertEqual(len(sections), 11)
         nav_pages = set(re.findall(r'data-page="([^"]+)"', html))
         self.assertEqual(nav_pages, expected)
         self.assertNotIn("page-quality", html)
@@ -41,24 +41,49 @@ class AdminUiFeatureTests(unittest.TestCase):
 
         for element, page in (("prioRows", "sources"), ("healthRows", "sources"),
                               ("drpyMgmt", "importsub"), ("nodePill", "importsub"),
+                              ("guardNativeCard", "importsub"), ("gnJars", "importsub"),
                               ("panCard-quark", "pan"), ("jvmPill", "pan"),
+                              ("panLibEnabled", "pan"),
                               ("lineFastest", "playback"), ("adfEnable", "playback"),
                               ("onlineFirst", "search"), ("subProxyUrl", "network"),
                               ("srcProxyUrl", "network"), ("updProxy", "network"),
                               ("onlineBox", "data"), ("cacheGrid", "data"),
-                              ("updCur", "about"), ("panLibEnabled", "library")):
+                              ("updCur", "about"), ("tmdbCard", "library"),
+                              ("aclBox", "access")):
             with self.subTest(element=element, page=page):
                 self.assertIn(f'id="{element}"', section(page))
 
-    def test_long_resource_list_collapse_and_filter(self):
+    def test_library_groups_fall_back_to_kind(self):
+        """/libs 接口历史数据可能只给 kind（chart/catalog），媒体库卡片仍需分组。"""
         html = admin_ui.ADMIN_HTML
-        for token in ('id="srcCollapseBar"', 'id="srcCollapseTxt"', 'id="srcFilter"',
-                      'const PREVIEW=12', 'view=srcs.slice(0,PREVIEW)',
-                      'function toggleSrcCollapse()', 'function toggleBox(',
-                      'id="onlineBox"'):
+        for token in ('function libGroupOf(L)', 'k==="chart"',
+                      'key.indexOf("chart:")===0', 'return "hot"',
+                      'key.indexOf("catalog:")===0', 'return "catalog"',
+                      'libGroupOf(x)==="hot"', 'libGroupOf(x)==="catalog"',
+                      'group:libGroupOf(L)'):
+            with self.subTest(token=token):
+                self.assertIn(token, html)
+
+    def test_long_resource_list_filter_and_paging(self):
+        html = admin_ui.ADMIN_HTML
+        for token in ('id="srcFilter"', 'id="srcStatus"', 'id="srcKind"',
+                      'id="srcPageSize"', 'id="srcPager"', 'id="srcFiltered"',
+                      'function srcFiltered(', 'function srcPageRows(',
+                      'function srcGo(', 'function bulkEnable(',
+                      'function toggleBox(', 'id="onlineBox"',
+                      'id="prioFilter"', 'function togglePrioAll(',
+                      'id="subMgFilter"', 'id="subMgFmt"', 'id="subMgOk"',
+                      'id="subMgToggleAll"', 'function toggleAllSubs(',
+                      'function renderSubMgmt(', 'id="srcCleanBtn"',
+                      'function cleanDeadSources(', 'id="subCheckBtn"',
+                      'id="subPruneBtn"', 'function checkSubs(',
+                      'function pruneDeadSubs('):
             self.assertIn(token, html)
-        self.assertIn('collapsed&&!q&&srcs.length>PREVIEW', html)
         self.assertIn('tr[data-id]', html)
+        # 旧的外部折叠条与固定 12 条预览已被筛选/分页取代。
+        for gone in ('id="srcCollapseBar"', 'function toggleSrcCollapse()',
+                     'const PREVIEW=12', '展开线路与格式'):
+            self.assertNotIn(gone, html)
 
     def test_cms_proxy_cache_t4_management_present(self):
         html = admin_ui.ADMIN_HTML
@@ -134,12 +159,14 @@ class AdminUiFeatureTests(unittest.TestCase):
         donate = about.index('id="donateCard"')
         project = about.index('fnmedia-ext · 飞牛影视在线扩展')
         update = about.index('id="updCard"')
-        metadata = about.index('id="tmdbCard"')
         disclaimer = about.index('免责声明与版权声明')
         self.assertLess(donate, project)
         self.assertLess(project, update)
-        self.assertLess(update, metadata)
-        self.assertLess(metadata, disclaimer)
+        self.assertLess(update, disclaimer)
+        # 影视元数据属于内容展示，已从「关于」移到「媒体库」。
+        self.assertNotIn('id="tmdbCard"', about)
+        library = html[html.index('id="page-library"'):html.index('id="page-sources"')]
+        self.assertEqual(library.count('id="tmdbCard"'), 1)
 
     def test_responsive_design_and_live_playback_chain(self):
         html = admin_ui.ADMIN_HTML
@@ -150,9 +177,15 @@ class AdminUiFeatureTests(unittest.TestCase):
                       '.source-list-card table tbody tr[data-id]{display:grid',
                       'const navItem=$$("#nav [data-page]")'):
             self.assertIn(token, html)
-        # 视觉回归：不使用装饰 emoji、色相渐变或无条件全属性动画。
-        for token in ('🎬', '📊', '🧩', 'linear-gradient', 'transition-all'):
+        # 视觉回归：不使用装饰 emoji、无条件全属性动画。
+        # 渐变（linear-gradient）自「柔光玻璃」设计系统起被允许：主题层与低对比容器
+        # 依赖柔和渐变表达层次，不能再用「禁止渐变」这条旧规则约束。
+        for token in ('🎬', '📊', '🧩', 'transition-all'):
             self.assertNotIn(token, html)
+        # 设计系统与外观切换必须存在（浅色 / 深色 / 跟随系统）。
+        for token in ('html[data-theme="dark"]', 'id="themeBtn"', 'id="themeMenu"',
+                      'prefers-color-scheme: dark', 'data-theme-mode', '--serif'):
+            self.assertIn(token, html)
 
     def test_ali_dual_login_entries_present(self):
         """阿里两套登录各一张卡（2026-11-29 架构定稿：两卡，不搞一卡三入口）。
@@ -181,6 +214,18 @@ class AdminUiFeatureTests(unittest.TestCase):
         # 回归：内嵌网页与旧写死高度不得回来
         self.assertNotIn('<iframe', html)
         self.assertNotIn('height:780px', html)
+
+    def test_live_playback_session_has_line_log(self):
+        html = admin_ui.ADMIN_HTML
+        for token in ('id="liveLineLog"', 'function liveLine(', 'function renderLineLog(',
+                      '当前播放线路日志', 'session.errors', 'session.log',
+                      '当前线路日志（旧→新'):
+            self.assertIn(token, html)
+        # 当前线路与会话整段日志都必须进入复制出的诊断文本。
+        copy_src = html[html.index('async function copyDiagnosis()'):]
+        copy_src = copy_src[:copy_src.index('function startLivePoll()')]
+        self.assertIn('dv.session.line', copy_src)
+        self.assertIn('dv.session.log', copy_src)
 
     def test_272_button_system_covers_real_button_elements(self):
         html = admin_ui.ADMIN_HTML

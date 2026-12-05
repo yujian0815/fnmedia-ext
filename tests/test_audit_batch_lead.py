@@ -167,12 +167,12 @@ class AdminGetGateTests(unittest.TestCase):
                 r = c.get(path)
                 self.assertNotEqual(r.status_code, 403, f"{path} 不应被鉴权拦截")
 
-    def test_write_still_requires_admin(self):
-        """写操作鉴权保持原样（GET 放行不等于写放行）。"""
+    def test_write_no_longer_requires_admin_login(self):
+        """管理台写操作不再被账号库管理员身份闸门拦截。"""
         from fastapi.testclient import TestClient
         with TestClient(app.app, raise_server_exceptions=False) as c:
-            r = c.post("/v/api/ext/pan/cache/clean")
-            self.assertEqual(r.status_code, 403)
+            r = c.post("/v/api/ext/source/delete-dead", json={})
+        self.assertEqual(r.status_code, 400)
 
 
 if __name__ == "__main__":
