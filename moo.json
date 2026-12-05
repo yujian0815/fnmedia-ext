@@ -203,14 +203,26 @@
               "size_mb": 27.5
             }
           }
+        },
+        "1.4.4": {
+          "updated_at": "2026-12-05T19:30:04Z",
+          "changelog": "# fnmedia-ext v1.4.4\n\n正式版：媒体库与线路墙提速 / 网盘健壮性\n\n## 媒体库与线路墙\n- 分类首屏对第 1 张线路卡做有界预绑定；首轮只拿到 provisional 时后台自动补一轮，complete 后不再无意义重扫。\n- 线路墙 Quick-LKG：已有 2 条以上真实线路且源版本过期、后台补全中或仍为 provisional 时，立即返回已有线路墙并在后台继续补全；complete 且已有 3 条以上同样秒回，同时后台 force 刷新。\n- complete 的短墙不再误标 partial；独立库首屏预绑定从 8 部降为 2 部，减少多路全源聚合争抢事件循环。\n- 分类第 2 页在首屏后延迟 1 秒预取；小雅静态索引预检与补线等待并行。\n- 实测：停留 7 秒后首卡线路墙 0.12–0.2 秒，热墙 47–127 毫秒，分类第 2 页约 9 毫秒，媒体库根节点 8–616 毫秒。\n\n## 网盘\n- 百度网盘：修正 /share/init?surl= 形式被误剥首字符；公开分享按分享页是否含 shareid 判定；缺 bdstoken 自动补抓；转存 Referer 使用真实 surl；按（文件名, 大小）去重；分享目录与转存目录分页拉取。\n- 迅雷云盘：账号文件列表按 next_page_token 翻页；转存前按（文件名, 大小）复用，只补缺失项。\n- 百度 / 迅雷 HLS 清单与分片加入本地 /seg 白名单，按域名注入 Cookie 或安卓 UA；裸域与子域均可命中。\n- 管理台与独立网盘页按 provider 区分登录方式与未登录提示；补齐二维码缺失兜底与保存按钮文案。\n\n## 修复与回归\n- 修复独立网盘页内联脚本换行转义导致的整段 SyntaxError。\n- 新增百度 / 迅雷 HLS 改写与鉴权、百度 init surl、分享目录分页、同名不同大小去重、线路墙 Quick-LKG 与预绑定补轮等回归。\n- 全量 1684 项测试：36 项既有 portability 失败、0 errors、6 skipped；公开构建剥离 0 未授权，公开树 import app 115 routes。\n- 未触碰 v0.2.42 秒播、选线、竞速、清单与分片语义。",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.4/fnmedia-ext-1.4.4.fpk",
+              "sha256": "89d04c28571d0b196d171f7cca170cfbb2c1f35bcc5a54cc70a112ca34a12c08",
+              "size": 28845196,
+              "size_mb": 27.51
+            }
+          }
         }
       },
-      "version": "1.4.3",
-      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.3/fnmedia-ext-1.4.3.fpk",
-      "sha256": "f8ff4f39d58ab8e91cc4484db3fa2760e9db4844e12eae0b52374331067d9da5",
-      "size": 27.5,
-      "updated_at": "2026-12-05T16:21:14Z",
-      "changelog": "## 1.4.3 — 2026-12-06\n\n### 网盘线路与四盘登录\n- 新增百度网盘 Cookie 登录（BDUSS/STOKEN）与迅雷云盘设备扫码登录，接入分享解析、子目录递归、转存、任务轮询与原画直链；管理台「网盘登录」新增两张卡。\n- Seedhub 四盘详情在原生 detail 为空时由 HTML 兜底，按夸克 / UC / 百度 / 迅雷生成线路；UC 改用 v2 分享详情、按 stoken 分组转存并递归子目录。\n- 夸克 / UC 已用生产登录态实测《你是电影》原画播放（Range 206，631MB / 4.39GB MKV）；百度 / 迅雷需登录后实测转存与播放。\n\n### 解析引擎\n- 移除 Guard 引擎内置测试源，所有 Guard 源必须来自订阅或手动导入 jar；新增 ≤64MB jar 上传、类名/ext 填写、ZIP/SHA-256 校验与内容寻址存储。\n- Guard 补齐 SQLite/AlertDialog/Signature/WebView JS 桥/CookieManager 等宿主垫片，订阅 jar 的初始化、登录与播放路径更完整；Seedhub 路径型 vid 不再抛 JSONException。\n- DRPY 规则下载支持 ghproxy 包裹地址，按 raw / jsDelivr / 镜像顺序回退；样本订阅的虎牙、斗鱼、儿童 3 个 JS 源已导入启用。\n- Python 蜘蛛源增加 Crypto/RSA/pyquery/requests 垫片，远程脚本经隔离子进程探测后登记。\n\n### 管理台\n- 资源站、Guard、DRPY、Python、T4、红果重归位；Guard/Python/DRPY 源显示来源、订阅地址与 jar 绑定，可隐藏/恢复/删除。\n- 全局使用自绘对话框替代原生 alert/confirm/prompt；换页、标题、卡片入场与导航动效统一，全部支持减少动效。\n- 换页移除原生 View Transitions：管理页整页快照实测阻塞合成约 4s，改为直接切换后切页耗时降到 30ms 级，保留标题/卡片动画。\n\n### 修复\n- 在线历史删除不再因 store 淘汰/重启/升级失效。\n- 红果伪 .m3u8（实为 MP4）按 Range 探测分流，避免 503 与更新门禁回滚。\n- 小雅长片 HLS 分片补 DISCONTINUITY，修复 Web 播放几秒后永久 loading。\n- 修复服务重启后首次播放偶发 Auth Failed、海报角标裁切丢失、搜索串行等待与线路墙固定线被竞速覆盖等问题。\n\n### 验收\n- 全量回归 1667 项：36 项为公开测试在私有源码树的既有 portability 失败（与基线一致，零新增），6 项跳过；v0.2.42 播放基线通过。\n- 公开源码剥离未授权 needle 0，公开副本 compileall 与 app 导入（115 路由）通过。\n- 未改变 v0.2.42 秒播、选线、竞速、清单与分片语义。",
+      "version": "1.4.4",
+      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.4/fnmedia-ext-1.4.4.fpk",
+      "sha256": "89d04c28571d0b196d171f7cca170cfbb2c1f35bcc5a54cc70a112ca34a12c08",
+      "size": 27.51,
+      "updated_at": "2026-12-05T19:30:04Z",
+      "changelog": "# fnmedia-ext v1.4.4\n\n正式版：媒体库与线路墙提速 / 网盘健壮性\n\n## 媒体库与线路墙\n- 分类首屏对第 1 张线路卡做有界预绑定；首轮只拿到 provisional 时后台自动补一轮，complete 后不再无意义重扫。\n- 线路墙 Quick-LKG：已有 2 条以上真实线路且源版本过期、后台补全中或仍为 provisional 时，立即返回已有线路墙并在后台继续补全；complete 且已有 3 条以上同样秒回，同时后台 force 刷新。\n- complete 的短墙不再误标 partial；独立库首屏预绑定从 8 部降为 2 部，减少多路全源聚合争抢事件循环。\n- 分类第 2 页在首屏后延迟 1 秒预取；小雅静态索引预检与补线等待并行。\n- 实测：停留 7 秒后首卡线路墙 0.12–0.2 秒，热墙 47–127 毫秒，分类第 2 页约 9 毫秒，媒体库根节点 8–616 毫秒。\n\n## 网盘\n- 百度网盘：修正 /share/init?surl= 形式被误剥首字符；公开分享按分享页是否含 shareid 判定；缺 bdstoken 自动补抓；转存 Referer 使用真实 surl；按（文件名, 大小）去重；分享目录与转存目录分页拉取。\n- 迅雷云盘：账号文件列表按 next_page_token 翻页；转存前按（文件名, 大小）复用，只补缺失项。\n- 百度 / 迅雷 HLS 清单与分片加入本地 /seg 白名单，按域名注入 Cookie 或安卓 UA；裸域与子域均可命中。\n- 管理台与独立网盘页按 provider 区分登录方式与未登录提示；补齐二维码缺失兜底与保存按钮文案。\n\n## 修复与回归\n- 修复独立网盘页内联脚本换行转义导致的整段 SyntaxError。\n- 新增百度 / 迅雷 HLS 改写与鉴权、百度 init surl、分享目录分页、同名不同大小去重、线路墙 Quick-LKG 与预绑定补轮等回归。\n- 全量 1684 项测试：36 项既有 portability 失败、0 errors、6 skipped；公开构建剥离 0 未授权，公开树 import app 115 routes。\n- 未触碰 v0.2.42 秒播、选线、竞速、清单与分片语义。",
       "readme_url": "README.md"
     }
   }
