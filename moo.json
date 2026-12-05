@@ -215,14 +215,26 @@
               "size_mb": 27.51
             }
           }
+        },
+        "1.4.5": {
+          "updated_at": "2026-12-05T19:55:14Z",
+          "changelog": "# fnmedia-ext v1.4.5\n\n## Guard 登录\n- 每个 Guard 资源站可保存自己的网页登录页 URL，重开登录弹窗自动回填；支持清除，仅 Guard 原生源可写。\n- 保存 Cookie 时按过期时间、domain、path、secure 过滤，播放请求只带仍然有效的登录态。\n- 拒绝非法 Cookie 名值（CR/LF/分号），Cookie 文件权限 0600。\n- 未取得有效 Cookie 时保留原有登录态，不再清空；管理台反馈准确。\n- 同一站点重复打开复用现有 Chromium 会话，避免会话累积。\n\n## 验证\n- 新增 6 项 Guard 登录 Cookie / 登录页 URL 回归。\n- 全量测试、公开源码剥离与 v0.2.42 播放基准回归。\n- 未触碰 v0.2.42 秒播 / 选线 / 竞速 / 清单 / 分片语义。",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.5/fnmedia-ext-1.4.5.fpk",
+              "sha256": "3b54eaad44e8b2cfdc0361d8d1ebb6e620b3fc7c2e30eda68b3ac1935a325e9c",
+              "size": 28849197,
+              "size_mb": 27.51
+            }
+          }
         }
       },
-      "version": "1.4.4",
-      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.4/fnmedia-ext-1.4.4.fpk",
-      "sha256": "89d04c28571d0b196d171f7cca170cfbb2c1f35bcc5a54cc70a112ca34a12c08",
+      "version": "1.4.5",
+      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.5/fnmedia-ext-1.4.5.fpk",
+      "sha256": "3b54eaad44e8b2cfdc0361d8d1ebb6e620b3fc7c2e30eda68b3ac1935a325e9c",
       "size": 27.51,
-      "updated_at": "2026-12-05T19:30:04Z",
-      "changelog": "# fnmedia-ext v1.4.4\n\n正式版：媒体库与线路墙提速 / 网盘健壮性\n\n## 媒体库与线路墙\n- 分类首屏对第 1 张线路卡做有界预绑定；首轮只拿到 provisional 时后台自动补一轮，complete 后不再无意义重扫。\n- 线路墙 Quick-LKG：已有 2 条以上真实线路且源版本过期、后台补全中或仍为 provisional 时，立即返回已有线路墙并在后台继续补全；complete 且已有 3 条以上同样秒回，同时后台 force 刷新。\n- complete 的短墙不再误标 partial；独立库首屏预绑定从 8 部降为 2 部，减少多路全源聚合争抢事件循环。\n- 分类第 2 页在首屏后延迟 1 秒预取；小雅静态索引预检与补线等待并行。\n- 实测：停留 7 秒后首卡线路墙 0.12–0.2 秒，热墙 47–127 毫秒，分类第 2 页约 9 毫秒，媒体库根节点 8–616 毫秒。\n\n## 网盘\n- 百度网盘：修正 /share/init?surl= 形式被误剥首字符；公开分享按分享页是否含 shareid 判定；缺 bdstoken 自动补抓；转存 Referer 使用真实 surl；按（文件名, 大小）去重；分享目录与转存目录分页拉取。\n- 迅雷云盘：账号文件列表按 next_page_token 翻页；转存前按（文件名, 大小）复用，只补缺失项。\n- 百度 / 迅雷 HLS 清单与分片加入本地 /seg 白名单，按域名注入 Cookie 或安卓 UA；裸域与子域均可命中。\n- 管理台与独立网盘页按 provider 区分登录方式与未登录提示；补齐二维码缺失兜底与保存按钮文案。\n\n## 修复与回归\n- 修复独立网盘页内联脚本换行转义导致的整段 SyntaxError。\n- 新增百度 / 迅雷 HLS 改写与鉴权、百度 init surl、分享目录分页、同名不同大小去重、线路墙 Quick-LKG 与预绑定补轮等回归。\n- 全量 1684 项测试：36 项既有 portability 失败、0 errors、6 skipped；公开构建剥离 0 未授权，公开树 import app 115 routes。\n- 未触碰 v0.2.42 秒播、选线、竞速、清单与分片语义。",
+      "updated_at": "2026-12-05T19:55:14Z",
+      "changelog": "# fnmedia-ext v1.4.5\n\n## Guard 登录\n- 每个 Guard 资源站可保存自己的网页登录页 URL，重开登录弹窗自动回填；支持清除，仅 Guard 原生源可写。\n- 保存 Cookie 时按过期时间、domain、path、secure 过滤，播放请求只带仍然有效的登录态。\n- 拒绝非法 Cookie 名值（CR/LF/分号），Cookie 文件权限 0600。\n- 未取得有效 Cookie 时保留原有登录态，不再清空；管理台反馈准确。\n- 同一站点重复打开复用现有 Chromium 会话，避免会话累积。\n\n## 验证\n- 新增 6 项 Guard 登录 Cookie / 登录页 URL 回归。\n- 全量测试、公开源码剥离与 v0.2.42 播放基准回归。\n- 未触碰 v0.2.42 秒播 / 选线 / 竞速 / 清单 / 分片语义。",
       "readme_url": "README.md"
     }
   }
