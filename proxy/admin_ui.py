@@ -2065,6 +2065,7 @@ html.ui-smooth{scroll-behavior:auto}
       <input type="text" id="gnLoginUrl" style="flex:2;min-width:220px" placeholder="登录页 URL，如 https://site.com/login" aria-label="Guard 登录页 URL"/>
       <input type="text" id="gnLoginProfile" readonly style="max-width:180px" aria-label="Guard 登录 profile"/>
       <button class="primary small" id="gnLoginOpenBtn" onclick="gnLoginOpen()">打开登录页</button>
+      <button class="small ghost" onclick="gnLoginSaveUrl()">保存登录页</button>
     </div>
     <div class="row" style="margin-top:6px">
       <input type="text" id="gnLoginText" style="flex:1;min-width:180px" autocomplete="off" spellcheck="false" placeholder="在此输入账号 / 密码 / 验证码，按 Enter 发送" aria-label="Guard 登录输入" onkeydown="if(event.key==='Enter'){event.preventDefault();gnLoginType();}"/>

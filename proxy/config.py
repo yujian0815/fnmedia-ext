@@ -556,6 +556,33 @@ class Config:
             self._persist(cfg)
             return True, sid
 
+    def set_guard_login_url(self, sid: str, url: str | None) -> tuple[bool, str]:
+        """Persist one Guard source's web login URL (empty clears it).
+
+        The URL is shown in the per-site login dialog; it is not a credential.
+        Only native Guard sources may carry it, so a stale normal source can
+        never leak a login page into an unrelated playback request.
+        """
+        value = str(url or "").strip()
+        if len(value) > 2048:
+            return False, "登录页 URL 过长（上限 2048 字符）"
+        if value and (not re.match(r"(?i)^https?://", value)
+                      or any(ch.isspace() for ch in value)):
+            return False, "登录页需为 http(s):// 开头的有效 URL"
+        with _LOCK:
+            cfg = self.get()
+            target = next((s for s in cfg["sources"] if s["id"] == sid), None)
+            if not target:
+                return False, "源不存在"
+            if not target.get("guard_native"):
+                return False, "仅 Guard 资源站支持保存登录页"
+            if value:
+                target["guard_login_url"] = value
+            else:
+                target.pop("guard_login_url", None)
+            self._persist(cfg)
+            return True, "ok"
+
     def set_standalone(self, sid: str, on: bool) -> tuple[bool, str]:
         with _LOCK:
             cfg = self.get()

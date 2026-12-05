@@ -16042,7 +16042,7 @@ _STATUS_SOURCE_KEYS = {
     "guard", "guard_native", "drpy", "spider_src", "pyspider",
     # Guard 登录入口绑定：站点类名与独立登录 profile 都不是秘密，
     # 管理台据此把“登录”放到对应资源站行内。
-    "guard_api", "guard_login_profile", "guard_plain",
+    "guard_api", "guard_login_profile", "guard_login_url", "guard_plain",
     # 来源追溯（非秘密）：是否内置、由哪类订阅派生、jar 文件名与规则形态。
     "builtin", "remote_drpy", "guard_subscription", "guard_jar_name", "shape",
     # 不可用状态与具体原因（不含路径/密钥），管理台据此精确提示。
