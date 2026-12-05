@@ -5591,6 +5591,17 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
         if lines:
             _FOLDER_SOURCE_SEEN[parent] = _FOLDER_SOURCE_HASH
             _wall_local_complete = True
+    # 小雅静态索引预检与补线等待并行：原先在墙组好后串行跑一次 1s 预检，
+    # 冷墙实测多花 0.7s（cc0df3e2：bind 3.636s → 响应 4.348s）。补线期间
+    # 索引查询本身不依赖线路结果，先起任务，出墙时直接取结果即可。
+    _xiaoya_pre = None
+    _xiaoya_ready = bool(brief) and _xiaoya_available() \
+        and not _xiaoya_negative_active(parent)
+    if _xiaoya_ready:
+        try:
+            _xiaoya_pre = asyncio.create_task(_xiaoya_title_available(brief))
+        except Exception:  # noqa: BLE001
+            _xiaoya_pre = None
     # 已绑定影片正常秒回；仅源版本过期或显式刷新时，在 4 秒总预算内 join 本片补全。
     # 注意：下列变量在 try 内赋值，但日志在 try 外使用；任何 try 内异常都会让它们
     # 未绑定（DP 10:45 抓到的 500）。先给默认值，异常路径只能"退化"不能 500。
@@ -5598,6 +5609,8 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
     _wall_cool_ok = False
     _wall_real = len(lines)
     _wall_waited = False
+    _wall_quick = False
+    _wall_phase = ""
     try:
         _folder_sources_changed()
         source_stale = _FOLDER_SOURCE_SEEN.get(parent) != _FOLDER_SOURCE_HASH
@@ -5626,12 +5639,43 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
                           int(float(_FOLDER_WALL_SOFT_PARK_TTL)), parent)
         # `_force`（用户下拉/点刷新）永不被计数挡住——那是用户唯一的自救手段；
         # 自动路径才受"计满 3 次"约束。_force 那轮也不计数（不算自动重试额度）。
-        needs_full = bool((_force or not _wall_soft_full)
+        # 已有 2 条以上真实线路、但本代还没 complete：先秒回 LKG，让用户立刻看墙，
+        # 后台继续补全；客户端凭 partial=true 自动补拉。线路墙是展示层，播放仍按
+        # 固定手动选线，不改变 242 的选线/竞速/清单语义。
+        _wall_phase = ""
+        try:
+            _wall_phase = str((store.folder_phase_revision(parent) or ("", 0))[0] or "")
+        except Exception:  # noqa: BLE001
+            _wall_phase = ""
+        # 只要不是用户强制刷新、已有 2 条以上真实线路，且本片还在补全/源版本
+        # 已过期/停在 provisional，就先秒回 LKG；4 条以上也照样秒回（否则后台
+        # 还在跑时热墙也要白等 2.4s）。stale 不能挡：进程重启后所有片都会被判
+        # stale，挡掉等于每次重启后首进都强等 4–7s（2026-12-06 实测 6.9/9.8s）。
+        # complete 同样不能挡：源版本过期但本代已全源收口（哪怕只有 2–3 条）时
+        # 再进等待只会重扫同一批源并白等 2–4s（实测 2607ms/3 行），此时应秒回
+        # LKG 并在后台 force 刷新，新源到齐后由下一次请求自然替换。
+        _wall_quick = bool(not _force and _wall_real >= 2
+                           and (source_stale or _wall_inflight
+                                or _wall_phase == "provisional")
+                           and (_wall_real >= int(_FOLDER_WALL_FULL_LINES)
+                                or _wall_phase == "provisional"
+                                or (_wall_phase == "complete"
+                                    and _wall_real >= 3)))
+        needs_full = bool((not _wall_quick) and (_force or not _wall_soft_full)
                           and not _wall_local_complete
                           and (source_stale or _wall_inflight
                                or (_wall_real < int(_FOLDER_WALL_FULL_LINES)
                                    and _wall_cool_ok)))
-        _wall_reason = ("force" if _force else "stale" if source_stale
+        if _wall_quick and not _wall_inflight and _wall_cool_ok:
+            # 无在途任务时必须真的补全：普通 _start_folder_bind 对已有 title
+            # 会直接返回已 resolved 的旧任务，force 才会重新扇出（仅后台，不阻塞
+            # 本次响应；单飞表保证同片只有一轮）。
+            try:
+                _start_folder_bind(parent, force=True)
+            except Exception:  # noqa: BLE001
+                pass
+        _wall_reason = ("quick" if _wall_quick else
+                        "force" if _force else "stale" if source_stale
                         else "inflight" if _wall_inflight else "short")
         refresh = _start_folder_bind(parent, force=_force) if needs_full else None
         if needs_full:
@@ -5723,10 +5767,14 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
     # 一张必然 404 的幻影卡。已绑定过的片直接出卡；否则做一次 1s 短预检，
     # 不取详情、不探测文件，点击后的 direct 起播仍走原有绑定链路。
     _xiaoya_show = False
-    if _xiaoya_available() and not _xiaoya_negative_active(parent):
+    if _xiaoya_ready:
         _xiaoya_show = bool((_XIAOYA_MAN_EPS.get(parent) or (0, []))[1])
         if not _xiaoya_show:
-            _xiaoya_show = await _xiaoya_title_available(brief)
+            try:
+                _xiaoya_show = bool(await _xiaoya_pre) if _xiaoya_pre is not None \
+                    else await _xiaoya_title_available(brief)
+            except Exception:  # noqa: BLE001
+                _xiaoya_show = False
     if _xiaoya_show:
         _xiaoya_manual_target(parent, index)  # 登记虚拟 media/video guid 反查
         rows.append(_vod_line_card(brief, XIAOYA_LINE, index, parent))
@@ -5779,7 +5827,9 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
     # "还会不会自动补"不进响应体，只进日志（计满那行由 `budget_exhausted`
     # 独家回答，其它行不带同类字段）。
     _short = len(lines) < int(_FOLDER_WALL_FULL_LINES)
-    _wall_partial = bool(_short and (_wall_waited or _wall_stopped)) \
+    _wall_partial = bool(_short and (_wall_waited or _wall_stopped
+                                     or (_wall_quick
+                                         and _wall_phase != "complete"))) \
         or ((str(parent), str(_FOLDER_SOURCE_HASH)) in _FOLDER_NO_MATCH)
     return JSONResponse({"code": 0, "msg": "", "data": {
         "mdb_name": f"{brief.get('title', '')} · {total}条线路",
@@ -5883,9 +5933,10 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
         rows = clientmod.normalize_cards(rows, client)
         if offset == 0:
             warm_catalog_briefs(briefs[:18])
-            # 独立库首屏浏览即后台预绑前 8 部（单飞复用）：用户点剧时墙已带
-            # 全线路秒回，不再前台吃 3~7s 分档等待。
-            for b in briefs[:8]:
+            # 独立库首屏只预绑前 2 部（原先 8 部）：8 路全源聚合并发会把事件
+            # 循环占满，反而拖慢首屏与用户最先点的那张卡（实测预绑定补轮被
+            # 推迟 1.4s）。单飞复用保证点进只 join 同一任务。
+            for b in briefs[:2]:
                 try:
                     _start_folder_bind(b["guid"])
                 except Exception:
@@ -5944,6 +5995,21 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
                 total = len(_fc_cards)
         if offset == 0:
             warm_catalog_briefs(briefs[:18])
+            # 分类页首屏只预绑前 2 张可见线路卡：用户从分类点进影片时墙已
+            # 有 1~2s 的搜索提前量，不必每次冷吃 3~4s。上限刻意压到 2，
+            # 避免像独立库那样一次排队 8 部稀释源站/播放资源。
+            # 只预绑第一张卡：两张并发全源聚合会互相抢事件循环，导致用户
+            # 7s 后点进来仍在等补轮（实测 1.9s）。第二张按点击即时绑定。
+            _warm_visible_folder_binds(briefs, 1)
+            # 下一页在首屏渲染后延迟单页预热：分类 p2 冷开实测 725ms，预取后
+            # 命中 `_page_cache`，滚到第二屏不再等一整轮跨源翻页。延迟 1s
+            # 是为了不与上面 2 张首卡的线路预绑定同时抢源（实测冷片首轮
+            # 只拿到 0 条，聚合缓存稍后才落地）。
+            if int(total) > int(page_size):
+                try:
+                    _bg_task(_prefetch_catalog_page2(ccat))
+                except Exception:  # noqa: BLE001
+                    pass
         return JSONResponse({"code": 0, "msg": "", "data": {
             "mdb_name": mdb_name, "mdb_category": mdb_cat, "top_dir": "",
             "dir": "", "total": total, "list": rows,
@@ -12866,6 +12932,81 @@ def schedule_prewarm_title(og: str, index: int = 0) -> None:
     return None
 
 
+_FOLDER_WARM_RETRIES: set[str] = set()
+
+
+async def _warm_folder_bind_retry(guid: str, fut) -> None:
+    """预绑定首轮常在 1.6s 到点只提交 provisional（实测 2 条），等这轮落地后
+    再 force 补一轮完整聚合；否则非 force 的 _start_folder_bind 会直接返回
+    已有 title，补轮等于空转，用户停留 6s 点进仍要等 4s（实测 4475ms）。
+
+    只对后台预绑定做一次、单飞表 + _FOLDER_WARM_RETRIES 去重；用户点进时由
+    路由 join 同一个任务，不会重复扇出。
+    """
+    try:
+        await asyncio.shield(fut)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        await asyncio.sleep(0.3)
+        cur = store.get_title_by_guid(guid)
+        lines_now = len(((cur or {}).get("lines") or {}))
+        phase_now = ""
+        try:
+            phase_now = str((store.folder_phase_revision(guid) or ("", 0))[0] or "")
+        except Exception:  # noqa: BLE001
+            phase_now = ""
+        # 首轮已经 complete（哪怕只有 3 条）说明全源已收口，再 force 只会重扫
+        # 同一批源、拿回同样 3 条，还会让用户点进时白等这 4s（实测 2607ms 3 行）。
+        if lines_now >= int(_FOLDER_WALL_FULL_LINES) or phase_now == "complete":
+            return
+        again = _start_folder_bind(guid, force=True)
+        if again is not None:
+            await asyncio.shield(again)
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        _FOLDER_WARM_RETRIES.discard(guid)
+
+
+async def _prefetch_catalog_page2(cat: str) -> None:
+    """首屏响应后延迟预取下一页，避开与首屏线路预绑定同时抢源。"""
+    try:
+        await asyncio.sleep(1.0)
+        await catalog.get_page(cat, 2)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _warm_visible_folder_binds(briefs: list, limit: int = 2) -> None:
+    """分类页首屏：只对前几张线路卡做有界预绑定，给点击留搜索提前量。
+
+    预绑定仍走单飞表，用户在预热完成前点进只会 join 同一任务，不会重复扇出；
+    已绑定/空墙 DONE 的卡会被 `_start_folder_bind` 立即短路。
+    """
+    n = 0
+    for b in briefs or ():
+        if n >= max(0, int(limit)):
+            break
+        # 这里必须用目录 brief 的原始 og guid，不能要求已带 folder 前缀：
+        # 分类窗口里的 brief 是资源站原始 guid，folder 前缀是 _vod_directory_card
+        # 渲染时才加的；按前缀过滤会让预绑定永远 0 次（实测）。
+        g = str((b or {}).get("guid") or "")
+        if not g or g.startswith("fnmedia-line-folder:"):
+            continue
+        n += 1
+        try:
+            fut = _start_folder_bind(g)
+            # 冷片首轮 3s 预算经常只拿到 0 条；后台再补一轮，用户停留几秒后
+            # 点进就是热墙。同一 guid 只允许一个补轮，避免刷新页面反复扇出。
+            if (fut is not None and not fut.done()
+                    and g not in _FOLDER_WARM_RETRIES):
+                _FOLDER_WARM_RETRIES.add(g)
+                _bg_task(_warm_folder_bind_retry(g, fut))
+        except Exception:  # noqa: BLE001
+            _FOLDER_WARM_RETRIES.discard(g)
+
+
 def warm_catalog_briefs(briefs: list) -> None:
     """海量(catalog)库首屏：把目录片并入 store，随后与热门库同等对待——后台按片名
     全网补全 CMS 线路 + 本片最快线预热并预建冠军清单，用户点进即秒播。
@@ -15130,6 +15271,8 @@ async def hls_seg(mg: str, request: Request):
             "quark": ("quark.cn",),
             "uc": ("uc.cn",),
             "ali": ("alipan.com", "aliyundrive.com"),
+            "baidu": ("baidu.com", "baidupcs.com"),
+            "xunlei": ("xunlei.com", "xunlei.cn", "thunderurl.com"),
         }.get(_pv)
 
         def _cdn_ok(h: str, suf: str) -> bool:
@@ -15167,7 +15310,8 @@ async def hls_seg(mg: str, request: Request):
                 fwd[name] = request.headers[name]
     is_decrypt = request.query_params.get("dec") == "1"
     _need_pan_cookie = _host.endswith("drive.quark.cn") or _host.endswith(".quark.cn") \
-        or _host.endswith(".uc.cn")
+        or _host.endswith(".uc.cn") or _host.endswith(".baidu.com") \
+        or _host.endswith(".baidupcs.com")
     _stream_transport = not is_decrypt and not _need_pan_cookie
     try:
         # 普通分片从 TCP 响应开始就是流式，不能再经 client.get() 预读整段。

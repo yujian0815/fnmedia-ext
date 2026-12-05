@@ -3580,7 +3580,7 @@ async function loadOnline(){
     <td>${esc(x.provider)}</td><td>${x.episodes}</td></tr>`).join("");
 }
 
-/* ---------- 网盘账号原生卡片（夸克 / UC / 阿里，替代内嵌 iframe） ---------- */
+/* ---------- 网盘账号原生卡片（夸克 / UC / 阿里 / 百度 / 迅雷，替代内嵌 iframe） ---------- */
 const PAN_META={quark:{name:"夸克网盘",tip:"用夸克网盘 App「扫一扫」；若跳到下载页请改用 Cookie 导入"},
                 uc:{name:"UC 网盘",tip:"用 UC 网盘 App 扫码并在手机上确认"},
                 aliWeb:{name:"阿里云盘 · 网页态",tip:"网页态凭据管「转存他人分享 + 取原画直链」：用阿里云盘 App 扫码并在手机上确认"},
@@ -3626,7 +3626,10 @@ function panRenderCards(){
       return;
     }
     const info=logins[k]||{};const ok=!!info.logged_in;
-    const acct=ok?esc(info.nickname||info.uid||"已授权"):"未登录，扫码或用 Cookie 导入";
+    const acct=ok?esc(info.nickname||info.uid||"已授权")
+      :(k==="baidu"?"未登录，请用 Cookie 登录"
+        :(k==="xunlei"?"未登录，扫码或粘贴 refresh_token"
+          :"未登录，扫码或用 Cookie 导入"));
     const ts=info.saved_ts?(" · 登录于 "+new Date(info.saved_ts*1000).toLocaleString()):"";
     const ckOnly=(k==="baidu");
     card.innerHTML='<div class="card-title">'+PAN_META[k].name+' <span class="pill '+(ok?"on":"off")+'">'+(ok?"已登录":"未登录")+'</span></div>'

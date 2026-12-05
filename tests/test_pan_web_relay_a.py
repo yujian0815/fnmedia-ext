@@ -79,6 +79,8 @@ class _ManifestResp:
         self.status_code = status
 
 
+@unittest.skipUnless(getattr(appmod, "_PAN_MODS", {}).get("quark") is not None,
+                     "lite build without pan modules")
 class _PanHarness(unittest.IsolatedAsyncioTestCase):
     """把 `_pan_stream` 的两类上游（m3u8 取清单 / 分片中转）分别打桩。"""
 
@@ -200,6 +202,43 @@ class _PanHarness(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r.headers.get("X-Fnmedia-Relay-Reason"),
                          "needs_cookie")
 
+    @unittest.skipIf(getattr(appmod, "_PAN_MODS", {}).get("baidu") is None,
+                     "lite build without panbaidu")
+    async def test_web_baidu_m3u8_rewritten_to_local_seg(self):
+        self.manifest_text = (
+            "#EXTM3U\n"
+            "#EXT-X-KEY:METHOD=AES-128,URI=\"/key/k1.bin\"\n"
+            "#EXTINF:6.000,\n"
+            "seg_0.ts\n"
+            "#EXTINF:6.000,\n"
+            "https://d.pcs.baidu.com/abs/seg_1.ts\n"
+            "#EXT-X-ENDLIST\n")
+        mod = self._pan_mod("https://d.pcs.baidu.com/m/master.m3u8", m3u8=True)
+        r = await self._play(mod, path="/v/api/ext/pan/baidu/play?fid=FID1")
+        body = r.text
+        self.assertEqual(r.status_code, 200, body[:200])
+        self.assertNotIn("baidu.com", body)
+        self.assertNotIn("baidupcs.com", body)
+        self.assertIn("/seg?u=", body)
+        self.assertRegex(body, r"pan-baidu-[0-9a-f]{16}")
+
+    @unittest.skipIf(getattr(appmod, "_PAN_MODS", {}).get("xunlei") is None,
+                     "lite build without panxunlei")
+    async def test_web_xunlei_m3u8_rewritten_to_local_seg(self):
+        self.manifest_text = (
+            "#EXTM3U\n"
+            "#EXTINF:6.000,\n"
+            "https://vod-hls.xunlei.com/abs/seg_1.ts\n"
+            "#EXT-X-ENDLIST\n")
+        mod = self._pan_mod("https://vod-hls.xunlei.com/m/master.m3u8",
+                            m3u8=True)
+        r = await self._play(mod, path="/v/api/ext/pan/xunlei/play?fid=FID1")
+        body = r.text
+        self.assertEqual(r.status_code, 200, body[:200])
+        self.assertNotIn("xunlei.com", body)
+        self.assertIn("/seg?u=", body)
+        self.assertRegex(body, r"pan-xunlei-[0-9a-f]{16}")
+
     async def test_web_m3u8_manifest_500_is_502_no_relay(self):
         self.manifest_status = 500
         mod = self._pan_mod("https://drive.quark.cn/m/master.m3u8", m3u8=True)
@@ -219,6 +258,27 @@ class _PanHarness(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r.status_code, 502)
         self.assertEqual(r.headers.get("X-Fnmedia-Relay-Reason"),
                          "hls_manifest_failed")
+
+    @unittest.skipIf(getattr(appmod, "_PAN_MODS", {}).get("baidu") is None,
+                     "lite build without panbaidu")
+    async def test_seg_baidu_allows_cdn_and_injects_login_cookie(self):
+        with mock.patch("panbaidu.auth_cookie_or_raise",
+                        return_value="BDUSS=ck", create=True):
+            r, fetched = await self._seg(
+                "pan-baidu-abc", "https://d.pcs.baidu.com/1.ts")
+        self.assertEqual(r.status_code, 206, r.text[:120])
+        self.assertEqual(fetched["headers"].get("Cookie"), "BDUSS=ck")
+
+    @unittest.skipIf(getattr(appmod, "_PAN_MODS", {}).get("xunlei") is None,
+                     "lite build without panxunlei")
+    async def test_seg_xunlei_allows_cdn_and_injects_android_ua(self):
+        with mock.patch("panxunlei.stream_headers",
+                        return_value={"User-Agent": "XL-ANDROID"},
+                        create=True):
+            r, fetched = await self._seg(
+                "pan-xunlei-abc", "https://vod-hls.xunlei.com/1.ts")
+        self.assertEqual(r.status_code, 206, r.text[:120])
+        self.assertEqual(fetched["headers"].get("User-Agent"), "XL-ANDROID")
 
     # ---- /seg 白名单 ---------------------------------------------------
     async def _seg(self, mg, url, cookie="ck=1", fetch=None):
