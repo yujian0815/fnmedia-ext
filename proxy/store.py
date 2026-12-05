@@ -229,20 +229,21 @@ class Store:
     def t4_episode_guid(og: str, key: str) -> str:
         return _h(f"t4ep:{og}:{key}")
 
-    def _index_t4(self, g: str, brief: dict):
+    def _index_t4(self, g: str, brief: dict, ep_index: dict,
+                  media_index: dict, t4_guids: dict):
         rows = self._t4_rows(brief)
-        self._t4_episode_guids[g] = []
+        t4_guids[g] = []
         numbered = any(t4.episode_number(row["key"]) for row in rows)
         positions = {}
         for index, row in enumerate(rows):
             eg = _h(f"t4ep:{g}:{row['key']}")
-            self._t4_episode_guids[g].append(eg)
+            t4_guids[g].append(eg)
             per = row["per"]
             default = next(iter(per))
             season = t4.episode_season(row["key"]) if (
                 t4.episode_number(row["key"]) or not numbered) else 0
             positions[season] = positions.get(season, 0) + 1
-            self._ep_index[eg] = {
+            ep_index[eg] = {
                 "ep_guid": eg, "online_guid": g, "index": index, "season": season,
                 "episode_number": t4.episode_number(row["key"]) or positions[season],
                 "season_guid": season_guid(g, season), "title": brief["title"],
@@ -253,8 +254,8 @@ class Store:
             }
             for line in [""] + list(per):
                 meta = "e:" + json.dumps({"ep": eg, "line": line or default})
-                self._media_index[ep_media_guid(eg, line)] = meta
-                self._media_index[ep_video_guid(eg, line)] = meta
+                media_index[ep_media_guid(eg, line)] = meta
+                media_index[ep_video_guid(eg, line)] = meta
 
     def _ensure_index(self):
         """读索引前调用：仅在脏时重建，合并短时间内的多次写入。
@@ -268,16 +269,20 @@ class Store:
                 self._index_dirty = False
 
     def _rebuild_index(self):
-        """重建 ep / media 反查索引（集身份与线路解耦，media guid 携带线路）。"""
-        self._ep_index = {}
-        self._media_index = {}
-        self._t4_episode_guids = {}
+        """重建 ep / media 反查索引（集身份与线路解耦，media guid 携带线路）。
+
+        先建在局部字典里，最后一次性换入；否则重建期间读到的是半成品索引，
+        会表现为 store 已识别 guid 却解析不到目标（重启后首次播放 410/透传）。
+        """
+        ep_index: dict[str, dict] = {}
+        media_index: dict[str, str] = {}
+        t4_guids: dict[str, list[str]] = {}
         for g, brief in self._titles.items():
             # 标题（电影=整段；剧集默认线路第一集）
-            self._media_index[media_guid(g)] = "t:" + json.dumps({"og": g, "line": ""})
-            self._media_index[video_guid(g)] = "t:" + json.dumps({"og": g, "line": ""})
+            media_index[media_guid(g)] = "t:" + json.dumps({"og": g, "line": ""})
+            media_index[video_guid(g)] = "t:" + json.dumps({"og": g, "line": ""})
             if brief.get("locator", {}).get("kind") == "t4":
-                self._index_t4(g, brief)
+                self._index_t4(g, brief, ep_index, media_index, t4_guids)
                 continue
             default = self.best_line(g)
             if not default:
@@ -299,7 +304,7 @@ class Store:
                                         "redirect": bool(e.get("redirect")),
                                         "xsrc": bool(e.get("xsrc") or e.get("dduo")),
                                         "play_from": e.get("play_from", "")}
-                self._ep_index[eg] = {
+                ep_index[eg] = {
                     "ep_guid": eg, "online_guid": g, "index": i, "season": 1,
                     "season_guid": season_guid(g), "title": brief.get("title", ""),
                     "default_line": default, "lines": list(per_line.keys()),
@@ -308,26 +313,32 @@ class Store:
                 }
                 # 每个有该集的线路都映射一个 media/video guid
                 for ln in per_line:
-                    self._media_index[ep_media_guid(eg, ln)] = \
+                    media_index[ep_media_guid(eg, ln)] = \
                         "e:" + json.dumps({"ep": eg, "line": ln})
-                    self._media_index[ep_video_guid(eg, ln)] = \
+                    media_index[ep_video_guid(eg, ln)] = \
                         "e:" + json.dumps({"ep": eg, "line": ln})
                 # 空线路=默认线路（兼容）
-                self._media_index[ep_media_guid(eg, "")] = \
+                media_index[ep_media_guid(eg, "")] = \
                     "e:" + json.dumps({"ep": eg, "line": default})
-                self._media_index[ep_video_guid(eg, "")] = \
+                media_index[ep_video_guid(eg, "")] = \
                     "e:" + json.dumps({"ep": eg, "line": default})
-        self._season_index = {}
-        self._t4_seasons = {}
-        for g, guids in self._t4_episode_guids.items():
+        season_index: dict[str, dict] = {}
+        t4_seasons: dict[str, list[str]] = {}
+        for g, guids in t4_guids.items():
             for eg in guids:
-                ep = self._ep_index[eg]
+                ep = ep_index[eg]
                 sg = ep["season_guid"]
-                if sg not in self._season_index:
-                    self._t4_seasons.setdefault(g, []).append(sg)
-                self._season_index.setdefault(sg, {
+                if sg not in season_index:
+                    t4_seasons.setdefault(g, []).append(sg)
+                season_index.setdefault(sg, {
                     "online_guid": g, "season": ep["season"], "episode_guids": [],
                 })["episode_guids"].append(eg)
+        with self._lock:
+            self._ep_index = ep_index
+            self._media_index = media_index
+            self._t4_episode_guids = t4_guids
+            self._season_index = season_index
+            self._t4_seasons = t4_seasons
 
     def media_guid_known(self, mg: str) -> bool:
         """只判归属不打散解析：该 guid 是否由本插件生成（用于区分官方 guid）。"""

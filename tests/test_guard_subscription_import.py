@@ -79,6 +79,20 @@ class GuardSubscriptionImportTests(unittest.TestCase):
         self.assertEqual(cfg.calls, [])
         self.assertEqual(report["items"][0]["reason"], "需登录态外部配置")
 
+    def test_benign_dict_ext_serialized_and_passed(self):
+        cfg = _Cfg({"guard-native-dm84": False})
+        ext = {"siteUrl": "https://www.libvio.pw/", "Cloud-drive": "tvfan/Cloud-drive.txt"}
+        report = self._run([{"key": "dm84", "api": "csp_Dm84", "ext": ext}], cfg)
+        self.assertEqual(report["enabled_count"], 1)
+        self.assertEqual(cfg.calls, [("guard-native-dm84",
+                                     '{"siteUrl":"https://www.libvio.pw/","Cloud-drive":"tvfan/Cloud-drive.txt"}')])
+
+    def test_guard_risky_rejects_credential_ext(self):
+        import tvbox
+        guard_is_risky = getattr(tvbox, "guard_is_risky")
+        self.assertTrue(guard_is_risky({"api": "csp_X", "ext": {"cookie": "a=b"}}))
+        self.assertFalse(guard_is_risky({"api": "csp_X", "ext": {"siteUrl": "https://x/"}}))
+
     def test_engine_missing_report_only(self):
         cfg = _Cfg({"guard-native-dm84": False})
         with mock.patch("guard_native_engine.available", return_value=False):
@@ -111,6 +125,21 @@ class GuardSubscriptionImportTests(unittest.TestCase):
         with mock.patch("guard_native_engine.invoke", side_effect=_empty_home):
             report = self._run([{"key": "dm84", "api": "csp_Dm84"}], cfg)
         self.assertEqual(calls, ["home", "category"])
+        self.assertEqual(report["enabled_count"], 1)
+
+    def test_search_only_site_enabled_by_search_fallback(self):
+        cfg = _Cfg({"guard-native-dm84": False})
+        calls = []
+
+        async def _only_search(method, **kwargs):
+            calls.append(method)
+            if method == "search":
+                return {"list": [{"vod_name": "庆余年"}]}
+            return {"class": [], "list": []}
+
+        with mock.patch("guard_native_engine.invoke", side_effect=_only_search):
+            report = self._run([{"key": "dm84", "api": "csp_Dm84"}], cfg)
+        self.assertEqual(calls, ["home", "category", "search"])
         self.assertEqual(report["enabled_count"], 1)
 
     def test_site_cap_zero_probes_every_site(self):

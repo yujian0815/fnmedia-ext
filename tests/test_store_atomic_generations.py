@@ -284,5 +284,39 @@ class StoreAtomicGenerationTests(unittest.TestCase):
         self.assertIsNone(self.store.get_title_by_guid("og"))
 
 
+    def test_rebuild_keeps_old_index_visible_until_swap(self):
+        """重建期间读请求必须仍能解析旧索引，不能看到半成品。"""
+        self.store._titles["og"] = {
+            "guid": "og", "title": "测试片-og", "year": "2026",
+            "type_name": "电视剧", "lines": rows("alpha", 2)}
+        self.store._rebuild_index()
+        eg = storemod.episode_guid("og", "", 0)
+        self.assertIsNotNone(self.store.get_episode(eg))
+        self.assertIsNotNone(self.store.resolve_media_guid(
+            storemod.ep_media_guid(eg, "")))
+        entered, release = threading.Event(), threading.Event()
+        real_best = self.store.best_line
+
+        def blocking_best(guid):
+            entered.set()
+            release.wait(3)
+            return real_best(guid)
+
+        with patch.object(self.store, "best_line", side_effect=blocking_best):
+            worker = threading.Thread(target=self.store._rebuild_index,
+                                      name="rebuild-slow")
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(3))
+                self.assertIsNotNone(self.store.get_episode(eg))
+                self.assertIsNotNone(self.store.resolve_media_guid(
+                    storemod.ep_media_guid(eg, "")))
+            finally:
+                release.set()
+                worker.join(3)
+        self.assertFalse(worker.is_alive())
+        self.assertIsNotNone(self.store.get_episode(eg))
+
+
 if __name__ == "__main__":
     unittest.main()

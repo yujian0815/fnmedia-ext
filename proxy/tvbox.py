@@ -472,11 +472,39 @@ def is_guard_site(site: dict) -> bool:
     return str(site.get("type", 1)) == "3" and bool(_GUARD_API.match(api))
 
 
+_SENSITIVE_EXT_KEYS = {
+    "token", "access_token", "refresh_token", "cookie", "cookies",
+    "authorization", "auth", "password", "passwd", "pass", "secret",
+    "session", "sessionid", "account", "username", "user", "login",
+    "uid", "api_key", "apikey", "vip",
+}
+
+
+def guard_ext_is_sensitive(ext) -> bool:
+    """外部配置里是否含账号/令牌类字段。
+
+    只拦真正的登录态；``siteUrl``、``json``、``Cloud-drive`` 这类普通配置
+    允许以 JSON 文本传给蜘蛛（许多订阅源正是这样声明站点或配置文件的）。
+    """
+    if isinstance(ext, dict):
+        for key, value in ext.items():
+            normalized = str(key or "").strip().lower().replace("-", "_")
+            if (normalized in _SENSITIVE_EXT_KEYS
+                    or normalized.endswith(("_token", "_cookie", "_secret",
+                                            "_password", "_passwd"))):
+                return True
+            if isinstance(value, (dict, list)) and guard_ext_is_sensitive(value):
+                return True
+    elif isinstance(ext, list):
+        return any(guard_ext_is_sensitive(item) for item in ext)
+    return False
+
+
 def guard_is_risky(site: dict) -> bool:
-    """风险加固源：P2P/磁力/云盘/私人，或需要 dict 型外部配置（云盘登录态等）。"""
+    """风险加固源：P2P/磁力/云盘/私人，或需要账号/令牌型外部配置。"""
     if not isinstance(site, dict):
         return False
-    if isinstance(site.get("ext"), dict):
+    if guard_ext_is_sensitive(site.get("ext")):
         return True
     name = str(site.get("name") or "")
     api = str(site.get("api") or "")
@@ -598,7 +626,7 @@ def classify_subscription(sites: list[dict], spider: str = "",
                           base: str = "", native_apis=None) -> dict:
     """把一份订阅的原始 sites 一次分成五类。
 
-    native_apis：原生引擎已适配的 csp_ 类名集合（如 csp_Dm84）。这类源不带
+    native_apis：已导入 jar 提供的 csp_ 类名集合。这类源不带
     Guard 后缀，过去落进普通 csp 组只报告；命中后归 guard 组交原生导入处理。
 
     返回：

@@ -63,30 +63,80 @@ def async_sub_client() -> httpx.AsyncClient:
                              timeout=SUB_TIMEOUT, **_proxy_kwargs(px))
 
 
+_GH_PROXY_PREFIXES = (
+    "https://ghproxy.net/", "http://ghproxy.net/",
+    "https://gh-proxy.com/", "http://gh-proxy.com/",
+    "https://ghfast.top/", "http://ghfast.top/",
+    "https://ghproxy.com/", "http://ghproxy.com/",
+    "https://mirror.ghproxy.com/", "https://ghproxy.cc/",
+)
+
+
+def _unwrap_github_proxy(url: str) -> tuple[str, bool]:
+    """把 ghproxy/ghfast 包裹的 GitHub URL 还原成 raw 直链。
+
+    TVBox 订阅里的 JS 规则常写成
+    https://ghproxy.net/https://raw.githubusercontent.com/...
+    旧候选生成只认 raw 域名，ghproxy.net 超时后直接失败。
+    """
+    for prefix in _GH_PROXY_PREFIXES:
+        if url.startswith(prefix):
+            inner = url[len(prefix):].lstrip("/")
+            if inner.startswith(("http://", "https://")):
+                return inner, True
+            if "/" in inner:
+                return "https://raw.githubusercontent.com/" + inner, True
+    return url, False
+
+
+def _github_parts(url: str) -> tuple[str, str, str, str] | None:
+    """解析 raw / github blob / jsdelivr 形态为 (owner, repo, branch, rest)。"""
+    p = urlparse(url)
+    host = (p.netloc or "").lower()
+    parts = [seg for seg in p.path.split("/") if seg]
+    if host in _GH_HOSTS and len(parts) >= 4:
+        if parts[2] == "refs" and len(parts) >= 6 and parts[3] == "heads":
+            return parts[0], parts[1], parts[4], "/".join(parts[5:])
+        return parts[0], parts[1], parts[2], "/".join(parts[3:])
+    if host in ("github.com", "www.github.com") and len(parts) >= 5 and parts[2] in ("blob", "raw"):
+        return parts[0], parts[1], parts[3], "/".join(parts[4:])
+    if host in ("cdn.jsdelivr.net", "gcore.jsdelivr.net", "fastly.jsdelivr.net") and len(parts) >= 3 and parts[0] == "gh":
+        repo_branch = parts[2].split("@", 1)
+        if len(repo_branch) == 2:
+            return parts[1], repo_branch[0], repo_branch[1], "/".join(parts[3:])
+    return None
+
 def github_mirror_candidates(url: str) -> list[str]:
-    """GitHub 原始/加速域名资源 → [原URL, 各国内镜像候选]；非 GitHub 只返回原 URL。"""
-    out = [url]
+    """GitHub 原始/加速域名资源 → 可用候选；非 GitHub 只返回原 URL。
+
+    顺序按实测可用性排：先还原 raw 直链，再 jsDelivr/gcore（国内通常最快），
+    最后才是 ghproxy/ghfast 等包裹站。包裹站自己是故障点，不能只返回它。
+    """
+    raw_url, wrapped = _unwrap_github_proxy(url)
+    out: list[str] = [raw_url] if wrapped else [url]
     try:
-        p = urlparse(url)
-        host = (p.netloc or "").lower()
-        parts = [seg for seg in p.path.split("/") if seg]
-        if host in _GH_HOSTS and len(parts) >= 4:
-            owner, repo, branch = parts[0], parts[1], parts[2]
-            rest = "/".join(parts[3:])
+        parsed = _github_parts(raw_url)
+        if parsed:
+            owner, repo, branch, rest = parsed
             raw = f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{rest}"
             for c in (
-                f"https://ghproxy.net/{raw}",
+                raw,
+                f"https://cdn.jsdelivr.net/gh/{owner}/{repo}@{branch}/{rest}",
+                f"https://gcore.jsdelivr.net/gh/{owner}/{repo}@{branch}/{rest}",
                 f"https://gh-proxy.com/{raw}",
                 f"https://ghfast.top/{raw}",
+                f"https://ghproxy.net/{raw}",
                 f"https://raw.gitmirror.com/{owner}/{repo}/{branch}/{rest}",
-                f"https://cdn.jsdelivr.net/gh/{owner}/{repo}@{branch}/{rest}",
+                f"https://raw.kkgithub.com/{owner}/{repo}/{branch}/{rest}",
+                f"https://raw.bgithub.xyz/{owner}/{repo}/{branch}/{rest}",
             ):
                 if c not in out:
                     out.append(c)
     except Exception:  # noqa: BLE001
         pass
+    if wrapped and url not in out:
+        out.append(url)
     return out
-
 
 def fetch_first(urls, *, want_zip: bool = False, timeout: float | None = None,
                 connect: float = 10.0):

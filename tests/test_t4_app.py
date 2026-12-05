@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import sys
 import tempfile
@@ -15,6 +16,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
 import app as appmod
 import config as configmod
+guard_native_engine = importlib.import_module("guard_native_engine")
+guard_native_installer = importlib.import_module("guard_native_installer")
 import history as histmod
 import providers
 import store as storemod
@@ -237,6 +240,70 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bob_list[0]["ts"], 480)
         self.assertNotEqual(alice_list[0]["ts"], bob_list[0]["ts"])
         self.assertEqual(self.history.get(eg, user="unknown"), None)
+
+    async def test_delete_orphan_online_history_without_store_brief(self):
+        """store 缓存淘汰后，注入的在线历史仍必须能从继续观看删除。
+
+        在线卡片 item_guid 是 inject.history_item 用 brief["guid"] 自造的 32 位
+        hex，不是 fnmedia-line-item:* 复合 GUID。缓存淘汰/重启后 store 查不到，
+        旧逻辑会把 DELETE 转发给官方主服务，官方没有该 item，卡片永远删不掉。
+        """
+        orphan = "f8c599dadd950b6c1ae87250112a014d"
+        snapshot = {"guid": orphan, "title": "孤儿在线片", "year": "2020",
+                    "type_name": "电影", "poster": "", "lines": {}}
+        self.history.record({"item_guid": orphan, "media_guid": "a" * 32,
+                             "ts": 30, "duration": 3600}, snapshot=snapshot)
+        self.assertIsNone(self.store.get_title_by_guid(orphan))
+        listed = (await self.client.get("/v/api/v1/play/list")).json()["data"]
+        self.assertEqual([row["guid"] for row in listed], [orphan])
+
+        mark = len(self.calls)
+        response = await self.client.request("DELETE", "/v/api/v1/play/record",
+                                             json={"item_guid": orphan})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["data"], True)
+        self.assertIsNone(self.history.get(orphan))
+        self.assertEqual([c for c in self.calls[mark:] if c.method == "DELETE"], [])
+
+        listed = (await self.client.get("/v/api/v1/play/list")).json()["data"]
+        self.assertEqual(listed, [])
+
+    async def test_delete_unknown_guid_still_forwarded_to_official(self):
+        """没有本地历史的未知 GUID（本地媒体库/官方记录）仍按原逻辑转发。"""
+        mark = len(self.calls)
+        response = await self.client.request("DELETE", "/v/api/v1/play/record",
+                                             json={"item_guid": "official-item"})
+        self.assertEqual(response.status_code, 200)
+        forwarded = [c for c in self.calls[mark:]
+                     if c.method == "DELETE" and c.url.host == "localhost"]
+        self.assertEqual(len(forwarded), 1)
+
+    async def test_delete_orphan_history_only_current_account(self):
+        """孤儿在线历史按飞牛账号隔离，删除当前账号不能误删别人的记录。"""
+        orphan = "b" * 32
+        snapshot = {"guid": orphan, "title": "共享在线片", "year": "2024",
+                    "type_name": "电影", "poster": "", "lines": {}}
+        self.history.record({"item_guid": orphan, "ts": 10, "duration": 100},
+                            user="alice", snapshot=snapshot)
+        self.history.record({"item_guid": orphan, "ts": 20, "duration": 100},
+                            user="bob", snapshot=snapshot)
+
+        def resolve_user(request):
+            token = request.headers.get("authorization", "")
+            if token == "alice-token":
+                return {"known": True, "guid": "alice", "name": "Alice", "is_admin": False}
+            if token == "bob-token":
+                return {"known": True, "guid": "bob", "name": "Bob", "is_admin": False}
+            return {"known": False, "guid": "", "name": "", "is_admin": False}
+
+        with patch.object(appmod.fnusers, "resolve", side_effect=resolve_user):
+            response = await self.client.request(
+                "DELETE", "/v/api/v1/play/record", json={"item_guid": orphan},
+                headers={"Authorization": "alice-token"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["data"], True)
+        self.assertIsNone(self.history.get(orphan, user="alice"))
+        self.assertIsNotNone(self.history.get(orphan, user="bob"))
 
     async def test_app_range_header_and_first_middle_last(self):
         self.protected = True
@@ -876,6 +943,107 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                     "item_guid": guid})).json()["data"]
                 self.assertEqual(info["guid"], eg)
                 self.assertEqual(info["ts"], 123)
+
+
+    async def test_hide_and_restore_single_builtin_source(self):
+        target = dict(providers.DEFAULT_SOURCES[0])
+        target.update(builtin=True, enabled=True)
+        others = [s["id"] for s in providers.DEFAULT_SOURCES if s["id"] != target["id"]]
+        self.config.save({"sources": [target], "removed_ids": others})
+        r = await self.client.post("/v/api/ext/source/hide", json={"id": target["id"]})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["code"], 0)
+        self.assertEqual([s["id"] for s in self.config.all_sources()], [])
+        self.assertIn(target["id"], self.config.get()["removed_ids"])
+        r = await self.client.post("/v/api/ext/source/restore",
+                                   json={"id": target["id"]})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertNotIn(target["id"], self.config.get()["removed_ids"])
+        self.assertIn(target["id"], [s["id"] for s in self.config.all_sources()])
+        self.assertNotIn(others[0], [s["id"] for s in self.config.all_sources()])
+
+    async def test_hide_rejects_custom_source(self):
+        self.config.save({"sources": [{"id": "custom_x", "name": "自定义",
+                                       "api": "https://x.example/api.php",
+                                       "enabled": True, "builtin": False}],
+                          "removed_ids": []})
+        r = await self.client.post("/v/api/ext/source/hide", json={"id": "custom_x"})
+        self.assertEqual(r.status_code, 404)
+        self.assertIn("自定义源", r.json()["msg"])
+
+    async def test_guard_status_reports_origin_without_subscription_secret(self):
+        row = {"id": "guard-native-sub-test", "api": "guard-native://sub-test",
+               "name": "测试 Guard 源", "guard_native": True, "guard_api": "csp_Test",
+               "guard_subscription": True, "guard_plain": True, "enabled": True,
+               "guard_subscription_url": "https://user:pw@sub.example/tv.json?token=secret",
+               "guard_subscription_key": "site-secret", "xsrc": True, "builtin": False}
+        self.config.save({"sources": [row],
+                          "removed_ids": ["guard-native-old"]})
+        r = await self.client.get("/v/api/ext/guard-native/status")
+        self.assertEqual(r.status_code, 200, r.text)
+        data = r.json()["data"]
+        got = next(x for x in data["guard_sources"] if x["id"] == row["id"])
+        self.assertEqual(got["subscription_url"], "https://sub.example/tv.json")
+        self.assertTrue(got["subscription_key_set"])
+        self.assertNotIn("secret", r.text)
+        self.assertNotIn("pw@", r.text)
+        self.assertIn("csp_Test", data["supported_apis"])
+        self.assertNotIn("adapters", data)
+        self.assertNotIn("hidden_adapters", data)
+
+    async def test_guard_status_derives_legacy_jar_origin(self):
+        sha = "a" * 64
+        row = {"id": "guard-native-sub-legacy", "name": "老订阅源",
+               "guard_native": True, "guard_api": "csp_Legacy",
+               "guard_subscription": True, "guard_plain": True,
+               "guard_jar": f"/state/guard-engine/subs/{sha}.jar",
+               "enabled": True, "builtin": False}
+        self.config.save({"sources": [row], "removed_ids": []})
+        jar = {"sha256": sha, "name": "老订阅.jar", "exists": True,
+               "path": f"/state/guard-engine/subs/{sha}.jar",
+               "url": "https://user:pw@jar.example/spider.jar?token=secret"}
+        with patch.object(guard_native_installer, "list_subscription_jars",
+                          return_value=[jar]):
+            r = await self.client.get("/v/api/ext/guard-native/status")
+            self.assertEqual(r.status_code, 200, r.text)
+            got = next(x for x in r.json()["data"]["guard_sources"]
+                       if x["id"] == row["id"])
+            self.assertEqual(got["subscription_url"], "https://jar.example/spider.jar")
+            self.assertEqual(got["subscription_url_from"], "jar")
+            self.assertEqual(got["jar_name"], "老订阅.jar")
+            self.assertNotIn("secret", r.text)
+            self.assertNotIn("pw@", r.text)
+            s = await self.client.get("/v/api/ext/status")
+            cfg_row = next(x for x in s.json()["config"]["sources"]
+                           if x["id"] == row["id"])
+            self.assertEqual(cfg_row["subscription_hint"], "https://jar.example/spider.jar")
+            self.assertEqual(cfg_row["subscription_hint_from"], "jar")
+
+    async def test_guard_admin_search_passes_subscription_jar_runtime(self):
+        row = {"id": "guard-native-sub-hs", "name": "花生", "guard_native": True,
+               "guard_api": "csp_Huashu", "guard_subscription": True,
+               "guard_plain": True, "enabled": True, "builtin": False,
+               "guard_jar": "/tmp/sub/huashu.jar"}
+        self.config.save({"sources": [row], "removed_ids": []})
+        seen = {}
+
+        async def fake_invoke(method, **kwargs):
+            seen.update(kwargs)
+            return {"list": []}
+
+        with patch.object(guard_native_engine, "invoke", side_effect=fake_invoke):
+            r = await self.client.get("/v/api/ext/guard-native/search",
+                                      params={"api": "csp_Huashu", "q": "测试"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["code"], 0)
+        self.assertEqual(seen.get("jar"), "/tmp/sub/huashu.jar")
+        self.assertTrue(seen.get("plain"))
+        self.assertEqual(seen.get("key"), "测试")
+
+    async def test_source_restore_accepts_empty_body(self):
+        r = await self.client.post("/v/api/ext/source/restore")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["code"], 0)
 
 
 if __name__ == "__main__":

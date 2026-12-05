@@ -405,7 +405,14 @@ class RelaySeekMetricsTests(unittest.TestCase):
 
         def walk(node):
             if isinstance(node, dict):
-                for v in node.values():
+                # subscription_hint 是管理台展示的来源归属，服务端已去掉 query/userinfo；
+                # 其余字段仍禁止出现 URL。
+                for key, v in node.items():
+                    if key == "subscription_hint":
+                        self.assertIsNone(
+                            re.search(r"[?#]|@", str(v)),
+                            f"subscription_hint 未脱敏：{v}")
+                        continue
                     yield from walk(v)
             elif isinstance(node, list):
                 for v in node:

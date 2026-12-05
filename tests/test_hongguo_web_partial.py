@@ -22,6 +22,9 @@ def _req(ua):
 
 
 class HongguoWebPartialTests(unittest.TestCase):
+    def setUp(self):
+        appmod._HONGGUO_PROBES.clear()
+
     def _run_main(self, ua, body):
         picked = {"line": "红果短剧(Web容器)", "index": 0, "url": "http://127.0.0.1:8080/hongguo_web/a.m3u8"}
 
@@ -83,3 +86,64 @@ class HongguoWebPartialTests(unittest.TestCase):
         self.assertIn("#EXT-X-ENDLIST", hit[1])
         appmod._PLAYLIST_CACHE.pop(key, None)
         appmod._CHAMPION_KEYS.discard(key)
+
+    def test_hongguo_fake_m3u8_is_treated_as_direct_mp4(self):
+        picked = {"line": "红果短剧(Web容器)", "index": 0, "headers": {},
+                  "url": "http://127.0.0.1:8080/s/hongguo_web/play/1/1.m3u8"}
+        async def fake_resolve(target, request):
+            return target
+        async def fake_probe(request, url, headers):
+            return True
+        with mock.patch.object(appmod, "_resolve_if_needed", fake_resolve), \
+                mock.patch.object(appmod, "_hongguo_url_is_direct_mp4", fake_probe):
+            body, base = asyncio.run(
+                appmod._build_playlist_body("m", picked, _req("Mozilla/5.0")))
+        self.assertIs(body, appmod._NOT_HLS)
+        self.assertIsNone(base)
+        self.assertTrue(picked["_direct_mp4"])
+
+    def test_hongguo_guess_wrapper_follows_probe(self):
+        picked = {"line": "红果短剧(Web容器)", "index": 0,
+                  "url": "http://127.0.0.1:8080/s/hongguo_web/play/1/1.m3u8"}
+        self.assertEqual(appmod._guess_wrapper(picked), ("HLS", True))
+        picked["_direct_mp4"] = True
+        self.assertEqual(appmod._guess_wrapper(picked), ("MP4", False))
+
+    def test_apply_hongguo_wrapper_probes_and_caches_on_target(self):
+        picked = {"line": "红果短剧(Web容器)", "index": 0, "headers": {},
+                  "url": "http://127.0.0.1:8080/s/hongguo_web/play/1/1.m3u8"}
+        calls = {"n": 0}
+
+        async def fake_probe(request, url, headers):
+            calls["n"] += 1
+            return True
+
+        other = {"line": "红果短剧(Web容器)", "index": 0, "headers": {},
+                 "url": "http://127.0.0.1:8080/s/hongguo_web/play/1/1.m3u8"}
+
+        async def run():
+            with mock.patch.object(appmod, "_hongguo_url_is_direct_mp4", fake_probe):
+                await appmod._apply_hongguo_wrapper(picked, _req("Mozilla/5.0"))
+                await appmod._apply_hongguo_wrapper(picked, _req("Mozilla/5.0"))
+                await appmod._apply_hongguo_wrapper(other, _req("Mozilla/5.0"))
+
+        asyncio.run(run())
+        self.assertEqual(calls["n"], 1)
+        self.assertTrue(picked["_direct_mp4"])
+        self.assertTrue(other["_direct_mp4"])
+        self.assertEqual(appmod._guess_wrapper(picked), ("MP4", False))
+
+    def test_apply_hongguo_wrapper_keeps_hls_when_upstream_is_hls(self):
+        picked = {"line": "红果短剧(Web容器)", "index": 0, "headers": {},
+                  "url": "http://127.0.0.1:8080/s/hongguo_web/play/1/1.m3u8"}
+
+        async def fake_probe(request, url, headers):
+            return False
+
+        async def run():
+            with mock.patch.object(appmod, "_hongguo_url_is_direct_mp4", fake_probe):
+                await appmod._apply_hongguo_wrapper(picked, _req("Mozilla/5.0"))
+
+        asyncio.run(run())
+        self.assertFalse(picked["_direct_mp4"])
+        self.assertEqual(appmod._guess_wrapper(picked), ("HLS", True))

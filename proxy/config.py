@@ -617,10 +617,31 @@ class Config:
             self._persist(cfg)
             return True, "ok"
 
-    def restore_builtin(self) -> tuple[bool, str]:
+    def hide_source(self, sid: str) -> tuple[bool, str]:
+        """隐藏一个内置源（只写 removed_ids，不物理删除，可随时恢复）。"""
         with _LOCK:
             cfg = self.get()
-            cfg["removed_ids"] = []
+            target = next((s for s in cfg["sources"] if s["id"] == sid), None)
+            if not target:
+                return False, "源不存在"
+            if not target.get("builtin"):
+                return False, "仅内置源支持隐藏；自定义源请直接删除"
+            if sid not in cfg["removed_ids"]:
+                cfg["removed_ids"].append(sid)
+            cfg["sources"] = [s for s in cfg["sources"] if s["id"] != sid]
+            self._persist(cfg)
+            return True, "ok"
+
+    def restore_builtin(self, sid: str = "") -> tuple[bool, str]:
+        """恢复单个被隐藏的内置源；sid 为空时恢复全部内置源。"""
+        with _LOCK:
+            cfg = self.get()
+            if sid:
+                if sid not in cfg.get("removed_ids", []):
+                    return False, "该源未被隐藏"
+                cfg["removed_ids"] = [x for x in cfg["removed_ids"] if x != sid]
+            else:
+                cfg["removed_ids"] = []
             self._persist(cfg)
             self.load()
             return True, "ok"

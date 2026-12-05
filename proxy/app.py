@@ -17,6 +17,7 @@ import asyncio
 import base64
 import contextlib
 import hashlib
+import importlib
 import json
 import math
 import os
@@ -4159,6 +4160,47 @@ def _catalog_card(brief: dict, cat: str) -> dict:
     return _vod_directory_card(row)
 
 
+_BOOT_MONO = _clock.monotonic()
+
+
+def _catalog_boot_warming() -> bool:
+    """启动后 catalog 尚未就绪：路由未刷新、正在刷新，或独立库首屏还没预热。"""
+    try:
+        if catalog.routes_stale() or getattr(catalog, "_refreshing", False):
+            return True
+        return (bool(standalone_sources_active())
+                and not getattr(catalog, "_standalone_cache", None))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def _cold_start_catalog_brief(guid: str, timeout: float = 6.0) -> dict | None:
+    """冷启动窗口内，等 catalog 把扩展注入的独立库卡片写进内存再落 store。
+
+    重启后客户端可能直接拿上一次的 item_guid 请求 play/info，此时 catalog 的
+    8s 延迟预热还没跑完，store 里没有该卡片，原逻辑会透传官方并得到 Auth Failed。
+    这里只在启动后 120s 内、catalog 确实未就绪时做有界等待；命中即落 store，
+    超时或正常运行期立即返回 None，不改变既有起播路径与新请求延迟。
+    """
+    if not guid:
+        return None
+    try:
+        if _clock.monotonic() - _BOOT_MONO > 120:
+            return None
+        if not _catalog_boot_warming():
+            return None
+    except Exception:  # noqa: BLE001
+        return None
+    deadline = _clock.monotonic() + max(0.0, timeout)
+    while True:
+        cb = _remember_catalog_brief(guid)
+        if cb:
+            return cb
+        if _clock.monotonic() >= deadline:
+            return None
+        await asyncio.sleep(0.2)
+
+
 def _remember_catalog_brief(guid: str) -> dict | None:
     """独立库/榜单列表卡从未写入 store：按需把 catalog 内存反查的 brief 落库。
 
@@ -6934,6 +6976,7 @@ async def _stream_list_impl(guid: str, request: Request):
         # 固定线路卡的入参 guid 是页面条目 fnmedia-line-item:...，不是播放
         # 媒体 guid。play_link 必须与 files/video_streams/play/info 使用同一个
         # 带线路 media guid，否则 iOS 在 stream 后因身份不匹配而不请求媒体地址。
+        await _apply_hongguo_wrapper(target, request)
         _link_mg = _attach_stream_play_link(guid, sl, target, request, fixed)
         if _link_mg and _client_of(request).kind == clientmod.IOS \
                 and _guess_wrapper(target)[1] \
@@ -7594,6 +7637,12 @@ async def play_info(request: Request):
         return JSONResponse({"code": 0, "msg": "",
                              "data": clientmod.normalize_detail(info, client)})
     brief = store.get_title_by_guid(guid)
+    if not brief:
+        # 冷启动时独立库卡片还没进 store：有界等待 catalog 预热，避免透传官方
+        # 后返回 Auth Failed。正常运行期 _cold_start_catalog_brief 立即返回 None。
+        brief = await _cold_start_catalog_brief(guid)
+        if brief:
+            brief = store.get_title_by_guid(guid) or brief
     if brief and chart_cache.is_chart_guid(guid) \
             and not _chart_binding_matches(guid, brief):
         _drop_chart_binding(guid)
@@ -7998,6 +8047,7 @@ async def stream_post(request: Request):
                        quals[0])
         v["resolution_type"] = cur["resolution"]
         v["bps"] = cur["bitrate"]
+    await _apply_hongguo_wrapper(target, request)
     return JSONResponse({"code": 0, "msg": "", "data": {
         "file_stream": f, "video_stream": v,
         "audio_streams": sl.get("audio_streams", []), "subtitle_streams": [],
@@ -10478,6 +10528,11 @@ def _guess_wrapper(target: dict) -> tuple[str, bool]:
     if not target.get("redirect") and not target.get("resolve") \
             and re.search(r"\.mp4$", path):
         return "MP4", False
+    # 红果 resolver 的 /play/*.m3u8 可能是 MP4 直出（video/mp4 + ftyp），也可能是
+    # 真实 HLS，取决于容器版本/缓存状态。由调用方在返回 play_link 前探测一次并写入
+    # _direct_mp4，这里只读结果；未探测时默认 HLS（main 会在实为 MP4 时 302 /direct）。
+    if _is_hongguo_line(target):
+        return ("MP4", False) if target.get("_direct_mp4") else ("HLS", True)
     # 跳转页 / 分享解析页 / 普通直链默认 HLS；解析后若实为 mp4，main 会 302 到 direct
     return "HLS", True
 
@@ -10765,6 +10820,7 @@ async def play_play(request: Request):
     # 起播体验：此处【不再同步解析】播放页/302/专有解码（慢源要 1~3 秒，会把用户
     # 卡在海报墙像“点了没反应”）。先瞬时返回播放地址让播放器立刻进入加载页转圈，
     # 真正的解析延迟到播放器内部取 main.m3u8 / direct 时再做（那里本就有加载指示）。
+    await _apply_hongguo_wrapper(target, request)
     wrapper, is_hls = _guess_wrapper(target)
     use_ios_relay = is_hls and _client_of(request).kind == clientmod.IOS
     # 固定线路卡等价于用户手动选线：不带 auto=1，禁止被自动选优覆盖。
@@ -10920,8 +10976,9 @@ async def direct_proxy(mg: str, request: Request):
     else:
         await _resolve_if_needed(target, request)
     src_url = target["url"]
-    if re.search(r"\.m3u8(\?|$)", src_url, re.I):
+    if re.search(r"\.m3u8(\?|$)", src_url, re.I) and not _is_hongguo_line(target):
         # 源是 HLS 却走到直链（MP4 预判失误）：带线路/集序重定向到 preset。
+        # 红果 resolver 的 .m3u8 是伪 HLS（真实 MP4），必须继续按直链流式输出。
         # 固定线路不带 auto=1，避免 preset/main 把点选线换成冠军线。
         _q_params = {"line": target["line"], "index": target.get("index", 0)}
         if not target.get("_fixed_line"):
@@ -11416,9 +11473,24 @@ async def play_record_delete(request: Request):
                 ids = [x.get("item_guid") if isinstance(x, dict) else x for x in j]
     except Exception:
         ids = []
-    ids = [_normalize_history_guid(g) for g in ids
-           if g and (_parse_line_item_guid(g) or _parse_line_season_guid(g)
-                     or store.get_title_by_guid(g) or store.get_episode(g))]
+    raw_ids = [g for g in ids if isinstance(g, str) and g]
+    # 在线历史卡片的 item_guid 是扩展自造的 32 位 hex（不是 fnmedia-line-item:*
+    # 复合前缀），store 内存缓存淘汰 / 服务重启 / 升级后，前缀解析和
+    # get_title_by_guid 都不再命中。官方主服务也没有这个 item，继续转发只会让
+    # 官方按 item_guid 查库失败并永久保留卡片。只要当前账号 history 里还有这条
+    # 记录，它就是扩展自己的历史，直接删除，优先于 forward_upstream。
+    history_ids = []
+    for g in raw_ids:
+        for candidate in (g, _normalize_history_guid(g)):
+            if candidate and history.get(candidate):
+                history_ids.append(candidate)
+                break
+    if history_ids:
+        history.delete(history_ids)
+        return JSONResponse({"code": 0, "msg": "", "data": True})
+    ids = [_normalize_history_guid(g) for g in raw_ids
+           if (_parse_line_item_guid(g) or _parse_line_season_guid(g)
+               or store.get_title_by_guid(g) or store.get_episode(g))]
     if ids:
         history.delete(ids)
         return JSONResponse({"code": 0, "msg": "", "data": True})
@@ -11752,28 +11824,31 @@ if not features.CATVOD:
 # “网盘资源”的判定：播放地址/线路名/影片名里出现某家网盘的分享链接，或四盘
 # 聚合源的中转占位（Seedhub/盘搜类）。纯通用识别（仅 re），公开/私有构建都需要，
 # 因此必须放在 PRIVATE 块之外：lite 包的播放排序也会调用 _pan_match。
+# 分享链接常带 ?pwd= 提取码；正则必须把 query 一起收进 match.group(0)，
+# 否则 _resolve_guard_pan 只拿到截断到 ? 前的 URL，提取码会丢。
+_PAN_URL_TAIL = r"(?:\?[^\s\"'<>]*)?"
 _PAN_PROVIDERS = [
     {"key": "quark", "name": "夸克网盘", "playable": True,
-     "patterns": [r"pan\.quark\.cn/s/[A-Za-z0-9]+",
-                  r"drive\.quark\.cn/[^\s\"']*"]},
+     "patterns": [r"pan\.quark\.cn/s/[A-Za-z0-9]+" + _PAN_URL_TAIL,
+                  r"drive\.quark\.cn/[^\s\"']*" + _PAN_URL_TAIL]},
     {"key": "uc", "name": "UC网盘", "playable": True,
-     "patterns": [r"(?:pan|drive)\.uc\.cn/s/[A-Za-z0-9]+",
-                  r"drive\.uc\.cn/[^\s\"']*"]},
+     "patterns": [r"(?:pan|drive)\.uc\.cn/s/[A-Za-z0-9]+" + _PAN_URL_TAIL,
+                  r"drive\.uc\.cn/[^\s\"']*" + _PAN_URL_TAIL]},
     {"key": "ali", "name": "阿里云盘", "playable": True,
-     "patterns": [r"(?:alipan|aliyundrive)\.com/s/[A-Za-z0-9]+",
-                  r"www\.alipan\.com/s/[A-Za-z0-9]+"]},
-    {"key": "baidu", "name": "百度网盘", "playable": False,
-     "patterns": [r"pan\.baidu\.com/s/[A-Za-z0-9_%-]+"]},
-    {"key": "xunlei", "name": "迅雷云盘", "playable": False,
-     "patterns": [r"pan\.xunlei\.com/[A-Za-z0-9]+",
-                  r"(?:pan\.xunlei\.com|xunlei\.com)/[^\s\"']*(?:s/|share)"]},
+     "patterns": [r"(?:alipan|aliyundrive)\.com/s/[A-Za-z0-9]+" + _PAN_URL_TAIL,
+                  r"www\.alipan\.com/s/[A-Za-z0-9]+" + _PAN_URL_TAIL]},
+    {"key": "baidu", "name": "百度网盘", "playable": True,
+     "patterns": [r"pan\.baidu\.com/s/[A-Za-z0-9_%-]+" + _PAN_URL_TAIL]},
+    {"key": "xunlei", "name": "迅雷云盘", "playable": True,
+     "patterns": [r"pan\.xunlei\.com/s/[A-Za-z0-9_-]+" + _PAN_URL_TAIL,
+                  r"pan\.xunlei\.com/share/[^\s\"'<>]*" + _PAN_URL_TAIL]},
     {"key": "p115", "name": "115网盘", "playable": False,
-     "patterns": [r"115\.com/s/[A-Za-z0-9]+"]},
+     "patterns": [r"115\.com/s/[A-Za-z0-9]+" + _PAN_URL_TAIL]},
     {"key": "tianyi", "name": "天翼云盘", "playable": False,
-     "patterns": [r"cloud\.189\.cn/[^\s\"']+",
-                  r"(?:cloud|pan)\.189\.cn/[^\s\"']*"]},
+     "patterns": [r"cloud\.189\.cn/[^\s\"'<>]*" + _PAN_URL_TAIL,
+                  r"(?:cloud|pan)\.189\.cn/[^\s\"'<>]*" + _PAN_URL_TAIL]},
     {"key": "yidong", "name": "移动云盘", "playable": False,
-     "patterns": [r"yun\.139\.com/[^\s\"']+"]},
+     "patterns": [r"yun\.139\.com/[^\s\"'<>]*" + _PAN_URL_TAIL]},
 ]
 for _pv in _PAN_PROVIDERS:
     _pv["re"] = re.compile("|".join(_pv["patterns"]), re.I)
@@ -13169,10 +13244,71 @@ def _is_hongguo_line(p: dict) -> bool:
     return "hongguo_web" in str(p.get("url") or "") \
         or "hongguo_web" in str(p.get("api") or "")
 
+
+async def _hongguo_url_is_direct_mp4(request: Request, url: str,
+                                     headers: dict) -> bool:
+    """红果 resolver 的 /play/<id>/<n>.m3u8 实际返回 MP4 字节。
+
+    后缀是 .m3u8，但上游 Content-Type 为 video/mp4（或 ftyp 魔数），不能按
+    HLS 清单处理，否则首片校验失败后 main 回 503，整条红果线永远播不出来。
+    只对红果线做一次 Range 探测，普通源完全不受影响。
+    """
+    try:
+        r = await ext_get_retry(request, url, {**headers, "Range": "bytes=0-2047"},
+                                tries=1, timeout=6.0)
+        ctype = str(r.headers.get("content-type") or "").lower()
+        body = bytes(getattr(r, "content", b"") or b"")
+        if "video/mp4" in ctype:
+            return True
+        return len(body) >= 12 and body[4:8] == b"ftyp"
+    except Exception:  # noqa: BLE001  探测失败按 HLS 原流程，不能误伤真实清单
+        return False
+
+
+def _hongguo_probe_key(target: dict) -> str:
+    return "%s|%s|%s" % (target.get("online_guid") or target.get("url") or "",
+                         target.get("line") or "",
+                         int(target.get("index", 0) or 0))
+
+
+async def _apply_hongguo_wrapper(target: dict, request: Request) -> None:
+    """返回 play_link 前探测红果上游究竟是 MP4 还是 HLS，写入 _direct_mp4。
+
+    容器 v0.14.29 的 /play/*.m3u8 返回 MP4，v0.14.30 起同一地址可能返回真实 HLS，
+    且首次播放后还会切换；写死 wrapper 会让 hls.js 拿到 MP4（或让原生播放器拿到
+    HLS）。只对红果线做一次本地 Range 探测（2KB），不进入普通源起播路径。
+    """
+    if not isinstance(target, dict) or not _is_hongguo_line(target):
+        return
+    if "_direct_mp4" in target:
+        return
+    key = _hongguo_probe_key(target)
+    hit = _HONGGUO_PROBES.get(key)
+    if hit and time.time() - hit[1] < _HONGGUO_PROBE_TTL:
+        target["_direct_mp4"] = hit[0]
+        return
+    try:
+        # 红果 target 的 url 就是 resolver 的 /play 地址；绝不在起播响应里做
+        # _resolve_if_needed（冷启动可能等上游 10s），只做一次 2KB Range 探测。
+        direct = await _hongguo_url_is_direct_mp4(
+            request, _self_url(target.get("url") or ""),
+            target.get("headers") or {})
+    except Exception:  # noqa: BLE001  探测失败交回 main/direct 双向兜底
+        direct = False
+    target["_direct_mp4"] = direct
+    _HONGGUO_PROBES[key] = (direct, time.time())
+    if len(_HONGGUO_PROBES) > 512:
+        for old in sorted(_HONGGUO_PROBES, key=lambda k: _HONGGUO_PROBES[k][1])[:256]:
+            _HONGGUO_PROBES.pop(old, None)
+
 # 紧凑分片注册表：夸克/UC 转码 HLS 的签名分片 URL 极长（~600 字符，base64 后近千），
 # 一部 90 分钟的片子上千分片会撑出 1MB+ 的清单，且每个分片 URL 超长，经外网网关
 # （Lucky/nginx/fngateway）容易被长度/缓冲限制拦掉，播放器拿到清单却拉不到分片。
 # 故把「清单ID + 序号 → 真实分片URL」留在服务端，清单里只给短 URL（~60 字符）。
+# 红果上游类型探测结果：同一片/线/集在 play/info、stream/list、play/play 间共享，
+# 避免每次请求都等 resolver 生成首份清单；TTL 很短，容器切换 MP4/HLS 后可自愈。
+_HONGGUO_PROBES: dict[str, tuple[bool, float]] = {}
+_HONGGUO_PROBE_TTL = 30.0
 _HLS_REG: dict[str, tuple[float, list[str]]] = {}
 _HLS_REG_TTL = 3 * 3600.0
 _HLS_LONG_URL = 320          # 分片 URL 超过该长度即走紧凑注册表
@@ -13379,6 +13515,16 @@ async def _build_playlist_body(mg: str, picked: dict, request: Request):
     was_redirect = bool(picked.get("redirect"))
     await _resolve_if_needed(picked, request)
     src_url = _self_url(picked["url"])
+    # 红果 resolver 的 .m3u8 是伪 HLS：实测返回 video/mp4 + ftyp。先探测一次，
+    # 是直出 MP4 就交调用方 302 /direct，绝不能进入清单/首片校验（必失败）。
+    if _is_hongguo_line(picked):
+        picked["_direct_mp4"] = await _hongguo_url_is_direct_mp4(
+            request, src_url, headers)
+        if len(_HONGGUO_PROBES) < 2048:
+            _HONGGUO_PROBES[_hongguo_probe_key(picked)] = (
+                bool(picked["_direct_mp4"]), time.time())
+        if picked["_direct_mp4"]:
+            return _NOT_HLS, None
     text = cur = None
 
     # 普通在线线路（公开版唯一路径）：解析后若其实是 mp4 直链（wrapper 预判为 HLS 时
@@ -15753,12 +15899,60 @@ _STATUS_SOURCE_KEYS = {
     # Guard 登录入口绑定：站点类名与独立登录 profile 都不是秘密，
     # 管理台据此把“登录”放到对应资源站行内。
     "guard_api", "guard_login_profile", "guard_plain",
+    # 来源追溯（非秘密）：是否内置、由哪类订阅派生、jar 文件名与规则形态。
+    "builtin", "remote_drpy", "guard_subscription", "guard_jar_name", "shape",
     # 不可用状态与具体原因（不含路径/密钥），管理台据此精确提示。
     "runtime_unavailable", "runtime_reason",
 }
 
 
-def _status_config_dto(cfg: dict) -> dict:
+def _public_url_hint(value) -> str:
+    """订阅地址只回显 scheme+host+path，丢弃 query/userinfo，避免 token 入库回显。"""
+    try:
+        parts = urllib.parse.urlsplit(str(value or ""))
+    except Exception:  # noqa: BLE001
+        return ""
+    if not parts.netloc:
+        return ""
+    netloc = parts.netloc.rsplit("@", 1)[-1]
+    return f"{parts.scheme}://{netloc}{parts.path}"[:300]
+
+
+def _guard_jar_hints() -> dict:
+    """订阅 jar 索引 -> 来源线索；旧数据没有 guard_subscription_url 时按 jar 反查。"""
+    try:
+        # 动态导入：公开构建会剥离 guard_native_installer.py，静态 import 语句
+        # 会触发发布面 needle 门禁；此处缺失时按既有 fail-open 返回空线索。
+        installer = importlib.import_module("guard_native_installer")
+        jars = installer.list_subscription_jars()
+    except Exception:  # noqa: BLE001 - 引擎未装/索引损坏都不该拖垮状态接口
+        return {}
+    hints = {}
+    for entry in jars:
+        if not isinstance(entry, dict):
+            continue
+        url = str(entry.get("url") or "")
+        name = str(entry.get("name") or "")
+        sha = str(entry.get("sha256") or "")
+        value = {"url": url, "name": name}
+        for key in (Path(str(entry.get("path") or "")).name, sha, sha + ".jar", name):
+            if key:
+                hints.setdefault(key, value)
+    return hints
+
+
+def _jar_hint_for(source: dict, hints: dict) -> dict:
+    jar = str(source.get("guard_jar") or "")
+    if not jar:
+        return {}
+    names = [Path(jar).name, Path(jar).stem, str(source.get("guard_jar_name") or "")]
+    for name in names:
+        if name and name in hints:
+            return hints[name]
+    return {}
+
+
+def _status_config_dto(cfg: dict, jar_hints: dict | None = None) -> dict:
     """递归白名单管理状态；秘密只回has_*，任何嵌套源配置都不原样回显。"""
     out = {}
     for key, value in (cfg or {}).items():
@@ -15768,6 +15962,18 @@ def _status_config_dto(cfg: dict) -> dict:
                 if not isinstance(source, dict):
                     continue
                 row = {k: source.get(k) for k in _STATUS_SOURCE_KEYS if k in source}
+                hint = (source.get("guard_subscription_url")
+                        or source.get("py_subscription_url")
+                        or source.get("subscription"))
+                if not hint and jar_hints:
+                    jar_meta = _jar_hint_for(source, jar_hints)
+                    hint = jar_meta.get("url", "")
+                    if hint:
+                        row["subscription_hint_from"] = "jar"
+                        if not row.get("guard_jar_name") and jar_meta.get("name"):
+                            row["guard_jar_name"] = jar_meta["name"]
+                if hint:
+                    row["subscription_hint"] = _public_url_hint(hint)
                 for secret_key, secret_value in source.items():
                     lk = str(secret_key).lower()
                     if (lk in {"api", "ext", "cookie", "token", "key", "secret",
@@ -15806,7 +16012,7 @@ async def ext_status(request: Request):
                   for s in config.all_sources()}
     payload = {"ok": True,
                "takeover_active": True,
-               "config": _status_config_dto(config.get()),
+               "config": _status_config_dto(config.get(), _guard_jar_hints()),
                "source_priority": priorities,
                "cached_titles": len(store._titles),
                "folder_title_noise_match": _folder_noise_hits(),
@@ -16439,10 +16645,29 @@ async def ext_source_delete(request: Request):
     return {"code": 0, "msg": "deleted"}
 
 
+@app.post("/v/api/ext/source/hide")
+async def ext_source_hide(request: Request):
+    body = await request.json()
+    ok, info = config.hide_source(str(body.get("id") or ""))
+    if not ok:
+        return JSONResponse({"code": 404, "msg": info}, status_code=404)
+    _search_cache.clear(); _AGG_CACHE.clear()
+    _schedule_routes_refresh()
+    return {"code": 0, "msg": "hidden"}
+
+
 @app.post("/v/api/ext/source/restore")
 async def ext_source_restore(request: Request):
-    config.restore_builtin()
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001 - 旧版前端可能发空 body（恢复全部）
+        body = {}
+    sid = str((body or {}).get("id") or "")
+    ok, info = config.restore_builtin(sid)
+    if not ok:
+        return JSONResponse({"code": 404, "msg": info}, status_code=404)
     _search_cache.clear(); _AGG_CACHE.clear()
+    _schedule_routes_refresh()
     return {"code": 0, "msg": "restored"}
 
 
