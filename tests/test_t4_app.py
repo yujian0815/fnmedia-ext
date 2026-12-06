@@ -629,6 +629,24 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             "vod_id": "1", "vod_name": "测试电影", "type_name": "电影",
             "vod_play_from": "A", "vod_play_url": "正片$https://media.test/movie.mp4"},
             self.config.all_sources()[0])
+        # 默认 search_line_wall=false：开发版主线——搜索卡直接可播并带集数聚合。
+        with patch.object(providers, "search_all", return_value=[title]):
+            response = await self.client.get("/v/api/v1/search/list", params={"q": "测试电影"})
+        card = response.json()["data"][0]
+        self.assertEqual(card["type"], "Movie")
+        self.assertEqual(card["number_of_episodes"], 1)
+        # 打开开关才切成「文件夹 → 线路墙」形态。
+        self.config.save({"search_line_wall": True})
+        appmod._search_cache.clear()  # 搜索缓存不随配置失效，切开关后等 TTL 或主动清
+        with patch.object(providers, "search_all", return_value=[title]):
+            response = await self.client.get("/v/api/v1/search/list", params={"q": "测试电影"})
+        card = response.json()["data"][0]
+        self.assertEqual(card["type"], "Directory")
+        response = await self.client.get(f"/v/api/v1/item/{card['guid']}")
+        self.assertEqual(response.json()["data"]["type"], "Directory")
+        # 主线契约：关回默认后卡片直接可播，item/play 全链路照旧。
+        self.config.save({"search_line_wall": False})
+        appmod._search_cache.clear()
         with patch.object(providers, "search_all", return_value=[title]):
             response = await self.client.get("/v/api/v1/search/list", params={"q": "测试电影"})
         guid = response.json()["data"][0]["guid"]

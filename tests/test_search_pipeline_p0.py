@@ -157,8 +157,12 @@ class AggregateTaskTests(unittest.IsolatedAsyncioTestCase):
                     all_joined.set()
                 return result
 
-            with patch.object(appmod, "_ensure_aggregate_task",
-                              side_effect=tracked_ensure):
+            # 20 个调用方逐个入场本身可能占满 2s 首屏预算（全量套件负载高时
+            # 实测偶发 complete=false）；本用例只验证单飞扇出，不验证首屏时延，
+            # 放宽预算避免把调度抖动误判成聚合回归。
+            with patch.object(appmod, "_SEARCH_FIRST_SCREEN_WAIT", 10.0), \
+                    patch.object(appmod, "_ensure_aggregate_task",
+                                 side_effect=tracked_ensure):
                 variants = [
                     "Same Query" if i % 3 == 0 else
                     "  same   query  " if i % 3 == 1 else "SAME QUERY"

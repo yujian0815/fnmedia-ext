@@ -82,6 +82,15 @@ def _cache_cfg() -> tuple[int, int, float]:
             max(0.0, debounce))
 
 
+_HLS_SUFFIX_RE = re.compile(r"\.m3u8(\?|$)", re.I)
+
+
+def is_hls_url(url: str) -> bool:
+    """判断播放地址是否应按 HLS 处理（后缀 .m3u8）。"""
+    u = str(url or "")
+    return bool(_HLS_SUFFIX_RE.search(u))
+
+
 def _h(s: str) -> str:
     return hashlib.md5(s.encode()).hexdigest()
 
@@ -146,6 +155,9 @@ class Store:
         # 打开多个冷片时反复重建会把 0.9s 搜索拖到 2s+）。读索引前经 _ensure_index 按需
         # 重建，把短时间内的多次写入合并为一次。
         self._index_dirty = True
+        # 二级目录线路墙仍引用的 og：titles 缓存裁剪时优先保留，
+        # 否则线路墙快照还在、store 里的 brief 却被淘汰，点线路会解析不到影片。
+        self._pinned: set[str] = set()
         self._load()
 
     def _ensure_writer(self):
@@ -508,7 +520,10 @@ class Store:
         for ln in ordered:
             # 旧 xiaoya provider 的目录 vod_id 只是占位，唯一真实入口是
             # builtin-xiaoya 虚拟手动线；历史快照也不得进入菜单/竞速。
-            if str(ln).startswith("xiaoya::"):
+            # builtin-pansou / builtin-xiaoya 是手切线：不进线路枚举（手动线由
+            # app.py 单独追加到菜单），避免被当成普通线参与竞速或作默认。
+            if str(ln).startswith("xiaoya::") or str(ln).startswith("builtin-pansou::") \
+                    or str(ln).startswith("builtin-xiaoya::"):
                 continue
             eps = self._direct_eps(brief, ln)
             if idx >= len(eps):
@@ -518,7 +533,7 @@ class Store:
                 continue
             seen_url.add(url)
             out.append({"line": ln, "url": url,
-                        "m3u8": bool(re.search(r"\.m3u8(\?|$)", url, re.I)),
+                        "m3u8": is_hls_url(url),
                         "redirect": bool(eps[idx].get("redirect")),
                         "resolve": bool(eps[idx].get("resolve")),
                         "xsrc": bool(eps[idx].get("xsrc") or eps[idx].get("dduo")),
@@ -543,26 +558,44 @@ class Store:
         ceiling = int(max_n * 1.5)
         if len(self._titles) <= ceiling:
             return False
-        keys = [k for k in self._titles.keys() if k not in keep_guards]
+        keys = [k for k in self._titles.keys()
+                if k not in keep_guards and k not in self._pinned]
         drop_n = len(self._titles) - max_n
         for k in keys[:max(0, drop_n)]:
             self._titles.pop(k, None)
             self._orig.pop(k, None)
         return True
 
+    def pin_titles(self, guids) -> None:
+        """标记仍被二级线路墙快照引用的 guid，缓存裁剪时优先保留。"""
+        with self._lock:
+            self._pinned.update(str(g) for g in guids if g)
+
+    def unpin_titles(self, guids) -> None:
+        """释放不再被线路墙引用的 guid。"""
+        with self._lock:
+            for g in guids or ():
+                self._pinned.discard(str(g))
+
     def _snapshot_capped(self) -> tuple[dict, dict]:
         """在锁内按「条数上限 + 字节上限」裁剪出待落盘快照。
         只裁剪落盘内容，不动内存；按插入顺序丢最旧（dict 保序，最近搜索在后）。"""
         max_n, max_bytes, _ = _cache_cfg()
+        pin = self._pinned
         g_items = list(self._titles.items())
         o_items = list(self._orig.items())
-        # 1) 条数上限
+        # 1) 条数上限：仍被线路墙引用的 pinned 优先保留，剩余名额给最近的普通条目
         if len(g_items) > max_n:
-            g_items = g_items[-max_n:]
-            keep = {k for k, _ in g_items}
+            pinned_items = [(k, v) for k, v in g_items if k in pin][-max_n:]
+            room = max_n - len(pinned_items)
+            free_items = ([(k, v) for k, v in g_items if k not in pin][-room:]
+                          if room > 0 else [])
+            keep = {k for k, _ in pinned_items} | {k for k, _ in free_items}
+            g_items = [(k, v) for k, v in g_items if k in keep]
             o_items = [(k, v) for k, v in o_items if k in keep]
         # 2) 字节上限（0=不限制）。逐条算【UTF-8 字节】长度（titles + 对应 orig；
         #    中文在磁盘上 3 字节/字，不能用字符 len 估算），从最旧丢到达标，留 2% 余量。
+        #    丢弃顺序：先普通条目（最旧优先），再 pinned（最旧优先），保证线路墙片尽量留下。
         if max_bytes > 0:
             def _bsize(v) -> int:
                 return len(json.dumps(v, ensure_ascii=False).encode("utf-8"))
@@ -570,12 +603,16 @@ class Store:
             budget = max_bytes * 0.92
             sizes = [_bsize(b) + _bsize(o_map.get(k, "")) for k, b in g_items]
             total = sum(sizes) + 256
-            drop = 0
-            while total > budget and drop < len(g_items):
-                total -= sizes[drop]
-                drop += 1
-            if drop:
-                g_items = g_items[drop:]
+            order = ([i for i, (k, _) in enumerate(g_items) if k not in pin] +
+                     [i for i, (k, _) in enumerate(g_items) if k in pin])
+            drop_set: set[int] = set()
+            for i in order:
+                if total <= budget:
+                    break
+                total -= sizes[i]
+                drop_set.add(i)
+            if drop_set:
+                g_items = [x for i, x in enumerate(g_items) if i not in drop_set]
                 keep = {k for k, _ in g_items}
                 o_items = [(k, v) for k, v in o_items if k in keep]
         return dict(g_items), dict(o_items)
@@ -1167,8 +1204,9 @@ class Store:
         # 直链线路优先于仅可解析的线路
         best, bestn, best_direct = None, -1, False
         for ln, eps in brief.get("lines", {}).items():
-            if str(ln).startswith("xiaoya::"):
-                continue  # 旧目录占位线永不作默认（见 target_lines）
+            if str(ln).startswith("xiaoya::") or str(ln).startswith("builtin-pansou::") \
+                    or str(ln).startswith("builtin-xiaoya::"):
+                continue  # 旧目录占位线与手切线永不作默认（见 target_lines）
             play = self._playable(eps)
             nd = sum(1 for e in play if e.get("direct"))
             if not play:
@@ -1274,7 +1312,7 @@ class Store:
                 "online_guid": guid,
                 # 补 m3u8 标记：_episode_candidates 复用本结果，缺标记会让 .m3u8 直链
                 # 在探测时被当成非 HLS 走 Range 分支、拿到清单文本误判死线（秒播退化根因）。
-                "m3u8": bool(re.search(r"\.m3u8(\?|$)", ep.get("url", ""), re.I)),
+                "m3u8": is_hls_url(ep.get("url", "")),
                 "ep_title": ep["title"], "title": brief.get("title", "")}
 
     def first_playable(self, guid: str) -> Optional[dict]:

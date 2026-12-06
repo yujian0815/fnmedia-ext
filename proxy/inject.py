@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64 as _b64
+import urllib.parse
 
 import providers
 import skip_marks as _skip_marks
@@ -181,12 +182,37 @@ def set_badge_provider(fn) -> None:
     _badge_provider = fn
 
 
+def _cover(b: dict, url: str) -> str:
+    """封面兜底：TMDB 图床在本网络基本不可达，改用豆瓣海报或片名海报。
+
+    独播库一半条目的 vod_pic 指向 image.tmdb.org，回源失败会退成通用占位；
+    这里把这类封面换成本地渲染的片名海报（/v/api/ext/poster/title），
+    保证海报墙每张都有内容。非 TMDB 封面原样返回。
+    """
+    if not url or "image.tmdb.org" not in url:
+        return url
+    title = (_f(b, "title") or b.get("title") or "").strip()
+    if not title:
+        return url
+    try:
+        import douban
+        hit = douban.lookup(b)
+        if hit and hit.get("poster"):
+            return hit["poster"]
+        douban.prefetch(b)   # 异步补豆瓣，下一次加载即可换成真海报
+    except Exception:  # noqa: BLE001
+        pass
+    year = "".join(ch for ch in str(_f(b, "year") or b.get("year") or "") if ch.isdigit())[:4]
+    return "/v/api/ext/poster/title?" + urllib.parse.urlencode({"t": title, "y": year})
+
+
 def _poster_for_brief(b: dict) -> str:
     """海报路径：只保留网盘资源 ☁ 角标。
 
     不再烧录源健康/测速圆点（逐张 Pillow 合成重编码会拖慢海报墙），速度由
     播放时自动竞速/线路预测体现。"""
     cover = _f(b, "poster") or b.get("cover") or ""
+    cover = _cover(b, cover)
     if not cover.startswith("http"):
         return _poster(cover)
     pan = _f(b, "_pan")
@@ -290,6 +316,17 @@ def detail_item(b: dict) -> dict:
                      else _f(b, "poster"))
     _vote = (str(_tm.get("vote_average")) if _tm and _tm.get("vote_average")
              else (_f(b, "score", "0") or "0"))
+    # duration 是客户端进度条的总时长（秒）。此前恒为 0，客户端只能回退到
+    # 默认 60 秒，表现为“进度条只有 1 分钟”；有 TMDB 片长时按分钟折算填充。
+    try:
+        _runtime = int((_tm.get("runtime") if _tm else 0) or 0)
+    except (TypeError, ValueError):
+        _runtime = 0
+    if not _runtime:
+        try:
+            _runtime = int(float(_f(b, "runtime") or 0))
+        except (TypeError, ValueError):
+            _runtime = 0
     return {
         "guid": guid,
         "imdb_id": "",
@@ -299,8 +336,8 @@ def detail_item(b: dict) -> dict:
         "title": title,
         "logos": "",
         "original_title": (_tm.get("original_title") if _tm else "") or "",
-        "backdrops": _poster(_backdrop_url),
-        "posters": _poster(_poster_url),
+        "backdrops": _poster(_cover(b, _backdrop_url)),
+        "posters": _poster(_cover(b, _poster_url)),
         "poster_width": 0,
         "poster_height": 0,
         "vote_average": _vote,
@@ -308,7 +345,7 @@ def detail_item(b: dict) -> dict:
         "content_ratings": "",
         "release_date": (_tm.get("release_date") if _tm and _tm.get("release_date")
                          else year),
-        "runtime": (_tm.get("runtime") if _tm else 0) or 0,
+        "runtime": _runtime,
         "production_countries": [_f(b, "area")] if _f(b, "area") else [],
         "overview": ov,
         "is_favorite": 0,
@@ -329,7 +366,7 @@ def detail_item(b: dict) -> dict:
         "ancestor_name": "🌐在线资源",
         "ancestor_category": typ,
         "play_item_guid": guid,
-        "duration": 0,
+        "duration": _runtime * 60,
         "logic_type": 0,
         "status": "在线",
         "media_stream": {"resolutions": None, "audio_type": None, "color_range_type": None},
@@ -381,6 +418,13 @@ def episode_item(ep: dict, b: dict | None = None) -> dict:
     # 仅 T4 真实剧集附加系列 metadata（含 posters/backdrops/简介）；普通 CMS 集卡保持精简
     if b and b.get("locator", {}).get("kind") == "t4":
         data.update(_series_metadata(b))
+    # 已知真实片长带给 item：播放器靠它换算续播边界，0 会被判成从头播。
+    try:
+        _epd = int(ep.get("duration") or 0)
+    except (TypeError, ValueError):
+        _epd = 0
+    if _epd > 0:
+        data["duration"] = _epd
     return data
 
 
@@ -440,7 +484,8 @@ def episode_list(b: dict, season: int | None = None) -> list[dict]:
             parent_guid=season_guid(guid, sn), parent_title=season_title(sn),
             tv_title=_f(b, "title"), season_number=sn,
             episode_number=e.get("episode_number", i + 1),
-            number_of_seasons=season_count, can_play=1, poster=_poster(_f(b, "poster")),
+            number_of_seasons=season_count, can_play=1,
+            poster=_poster(_cover(b, _f(b, "poster"))),
             media_guid=ep_media_guid(eg), video_guid=ep_video_guid(eg),
             audio_guid="", subtitle_guid=""))
         if metadata is not None:
@@ -491,6 +536,12 @@ def episode_stream_list(ep: dict) -> dict:
     mg = ep_media_guid(eg)
     vg = ep_video_guid(eg)
     title = ep.get("ep_title", "episode")
+    # 真实片长（relay 探测/缓存命中）下发到 video_stream：客户端进度条总量
+    # 与续播定位都依赖它，缺省 0 会让进度条按默认 60s 显示。
+    try:
+        _dur = int(ep.get("duration") or 0)
+    except (TypeError, ValueError):
+        _dur = 0
     # 与单集相同的 file/video 结构，但 guid 绑定到该集
     return {
         "files": [{
@@ -506,7 +557,7 @@ def episode_stream_list(ep: dict) -> dict:
             "height": 1080, "coded_width": 0, "coded_height": 0,
             "display_aspect_ratio": "16:9", "pix_fmt": "yuv420p", "level": "40",
             "color_space": "", "color_transfer": "", "color_primaries": "",
-            "duration": 0, "dv_profile": 0, "refs": 1, "r_frame_rate": "25 fps",
+            "duration": _dur, "dv_profile": 0, "refs": 1, "r_frame_rate": "25 fps",
             "avg_frame_rate": "25 fps", "bits_per_raw_sample": "8", "bps": 0,
             "progressive": 1, "bit_depth": 8, "wrapper": "HLS", "create_time": 0,
             "update_time": 0, "rotation": 0, "ext1": 0, "is_bluray": False,
@@ -573,7 +624,7 @@ def history_item(brief: dict, rec: dict, ep: dict | None = None) -> dict:
     # 已看完（进度≥95%）则从0开始，不占继续观看
     if dur and ts >= dur * 0.95:
         ts = 0
-    cover = _poster(_f(brief, "poster"))
+    cover = _poster(_cover(brief, _f(brief, "poster")))
     # 飞牛「继续观看/播放历史」按横幅排版，实际取图字段在不同端不一致，
     # 三个图片字段统一指向 16:9 横图，保证无论客户端读 poster/posters/backdrops
     # 都拿到横幅；竖幅封面仍保留在详情/海报墙。

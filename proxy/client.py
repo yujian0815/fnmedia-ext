@@ -30,6 +30,7 @@ from datetime import date, datetime
 TV = "tv"            # 电视 / 盒子（Flutter，严格模型）
 ANDROID = "android"  # 安卓手机 / 平板原生
 IOS = "ios"          # iPhone / iPad
+HARMONY = "harmony"  # 鸿蒙（HarmonyOS NEXT）影视客户端 com.trim.media.ohar
 WEB = "web"          # 网页版
 UNKNOWN = "unknown"  # 其它 / 未能识别（按宽松处理，避免误伤）
 
@@ -45,7 +46,7 @@ class Client:
 
     @property
     def label(self) -> str:
-        return {TV: "TV", ANDROID: "Android", IOS: "iOS",
+        return {TV: "TV", ANDROID: "Android", IOS: "iOS", HARMONY: "鸿蒙",
                 WEB: "Web", UNKNOWN: "?"}.get(self.kind, "?")
 
 
@@ -54,6 +55,13 @@ def parse_user_agent(ua: str | None) -> Client:
     绝不为了“严格”而误伤未知客户端。"""
     s = (ua or "").strip()
     low = s.lower()
+
+    # 0) 鸿蒙（HarmonyOS NEXT）影视客户端：bundle 为 com.trim.media.ohar，UA 里
+    # 系统段常是 Unknown，只剩 Flutter 栈，若不前置识别会落到通用 Flutter 分支被
+    # 当成 Android。该端原生播放器不会补全相对 play_link，需要独立画像。
+    if ("com.trim.media.ohar" in low or "openharmony" in low
+            or "harmonyos" in low or re.search(r"\bohar\b", low)):
+        return Client(HARMONY, s, is_mobile=True)
 
     # 1) TV/盒子：com.trim.tv 是 Android TV 可靠标识；FnTV/com.fn.tv 与 tvOS
     # 是 Apple TV 标识，必须先于 Alamofire/iOS 判定，否则整库 JSON 模型不匹配。

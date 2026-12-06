@@ -3,7 +3,8 @@
 
 流程：
   1. 校验 /var/run/trim_media.sock 的监听者 exe 必须是 trim-media
-  2. 在私有暂存目录启动 uvicorn 监听 app:app（仅监听暂存 socket）
+  2. 在私有暂存目录启动 uvicorn 监听 app:app（仅监听暂存 socket），其
+     FNMEDIA_UPSTREAM_SOCK 指向官方 socket（接管时换名到 trim_media_upstream.sock）
   3. 校验暂存 socket 存活后，renameat2(NOREPLACE) 把官方 socket 改名
      为 trim_media_upstream.sock，再把我们的 socket 换名成 trim_media.sock
   4. 健康检查通过后常驻；任何退出/异常都把官方 socket 原子换回
@@ -118,11 +119,14 @@ def main():
         except OSError:
             UPSTREAM.unlink()
 
-    staged = STATE / "listen.sock"
-    staged.unlink(missing_ok=True)
     env = os.environ.copy()
+    env["FNMEDIA_OFFICIAL_SOCK"] = str(UPSTREAM)
+    # uvicorn 上游直接指向官方后端（接管后位于 trim_media_upstream.sock）
     env["FNMEDIA_UPSTREAM_SOCK"] = str(UPSTREAM)
     env["PYTHONUNBUFFERED"] = "1"
+
+    staged = STATE / "listen.sock"
+    staged.unlink(missing_ok=True)
     child = subprocess.Popen(
         [str(PY), "-m", "uvicorn", "app:app", "--app-dir", str(PROXY),
          "--uds", str(staged), "--no-access-log"],

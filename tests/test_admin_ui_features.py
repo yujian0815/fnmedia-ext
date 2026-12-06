@@ -40,7 +40,7 @@ class AdminUiFeatureTests(unittest.TestCase):
             return html[start:end if end >= 0 else len(html)]
 
         for element, page in (("prioRows", "sources"), ("healthRows", "sources"),
-                              ("drpyMgmt", "engine"), ("nodePill", "engine"),
+                              ("engCleanBtn", "engine"), ("nodePill", "engine"),
                               ("guardNativeCard", "engine"), ("gnJars", "engine"),
                               ("engRows", "engine"), ("hongguoCard", "hongguo"),
                               ("panCard-quark", "pan"), ("jvmPill", "pan"),
@@ -202,13 +202,17 @@ class AdminUiFeatureTests(unittest.TestCase):
                          "缺「阿里·开放平台」卡")
         # 旧的一卡三入口形态必须消失
         self.assertNotIn('id="panCard-ali"', html, "旧的一卡三入口还在")
-        # 夸克/UC/阿里网页/阿里开放/百度/迅雷 = 6 张卡 + 1 处模板串 = 7
+        # 夸克/UC/阿里网页/阿里开放/百度/迅雷/115/光鸭 = 8 张卡 + 1 处模板串 = 9
         self.assertEqual(html.count('id="panCard-baidu"'), 1,
                          "缺「百度网盘」卡")
         self.assertEqual(html.count('id="panCard-xunlei"'), 1,
                          "缺「迅雷云盘」卡")
-        self.assertEqual(len(re.findall(r'panCard-', html)), 7,
-                         "卡片数量不对：应为 6 张卡 + 1 处模板串")
+        self.assertEqual(html.count('id="panCard-p115"'), 1,
+                         "缺「115 网盘」卡")
+        self.assertEqual(html.count('id="panCard-guangya"'), 1,
+                         "缺「光鸭云盘」卡")
+        self.assertEqual(len(re.findall(r'panCard-', html)), 9,
+                         "卡片数量不对：应为 8 张卡 + 1 处模板串")
         # 显式路由表：两卡都映射到服务端 ali/ 前缀
         for pat in (r'aliWeb\s*:\s*"ali/"', r'aliOpen\s*:\s*"ali/"'):
             self.assertRegex(html, pat, "PAN_ROUTE 未把两卡都映射到 ali/")

@@ -66,9 +66,14 @@ class CmsCompatibilityTests(unittest.IsolatedAsyncioTestCase):
             return {"vod_id": vod_id, "vod_name": f"Example {vod_id}",
                     "vod_play_from": "cms", "vod_play_url": "Episode$https://media.test/a.m3u8"}
 
+        async def _window(_cat, _off, _per, _scope):
+            return rows
+
         with patch.object(library, "_source_by_id", return_value=SOURCE), \
                 patch.object(library, "available", side_effect=lambda value, _scope: value == cat), \
-                patch.object(library, "_source_cat_window", new=AsyncMock(return_value=rows)), \
+                patch.object(library, "get_window", new=_window), \
+                patch.object(catalog, "_standalone_fixed_total", return_value=0), \
+                patch.object(library, "_standalone_true_total", return_value=6), \
                 patch.object(library, "total", return_value=6), \
                 patch.object(store.store, "get_title_by_guid", side_effect=indexed.get), \
                 patch.object(store.store, "remember_merged",

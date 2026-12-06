@@ -35,17 +35,24 @@ def _bg_task(coro):
     t.add_done_callback(_bg_done)
     return t
 import json
+import logging
+import os
+import re
 import threading
 import time
+import weakref
 from pathlib import Path
 from typing import Any
 from collections import OrderedDict
 
 import httpx
 
+import cmscompat
 import netutil
 import providers
 from store import make_guid
+
+_log = logging.getLogger(__name__)
 
 PAGE_SIZE = 20
 # 每个大类最多可浏览的页数（页数×20=条数）。250 页 ≈ 5000 部。
@@ -55,10 +62,156 @@ PAGE_TTL = 10 * 60
 # 空页（多为慢源抖动超时）只短缓存，避免该页被长时间冻结
 EMPTY_TTL = 15
 # standalone 独立库窗口结果的短缓存：挡住客户端重复打开媒体库的重复深翻
-STANDALONE_WINDOW_TTL = 60
+# 端点实测（1.4.31）：翻页成本与“是否重抓源页”直接相关，5 分钟 TTL 在用户
+# 来回切换媒体库/分类时几乎必然过期，每次都要重新深翻。提到 15 分钟，仍远
+# 小于源站更新粒度，不会让“最近更新”变旧。
+STANDALONE_WINDOW_TTL = 900
+# 独立库首屏（offset=0）长缓存：首屏就是媒体库/海报墙的入口，必须秒开。
+# 6 小时内直接回上次结果，新资源由 _standalone_probe_update 发现新 guid 后
+# 主动清首屏缓存，因此不存在“缓存太旧看不到更新”的问题。
+STANDALONE_FIRST_TTL = 6 * 3600
+# _STANDALONE_HEAL_V1
+# 独立库首屏窗口总预算：慢源（drpy 每页补详情）冷抓常超 8s，超时后用
+# 已完成的分类部分返回，避免客户端 10s 超时后看到空库。
+STANDALONE_WINDOW_TIMEOUT = 28.0
+# 独立库预取：记录用户已请求到的最深偏移 + 在途预取目标，
+# 用户翻到第 N 页时后台把 N+1、N+2 页也抓进缓存，滚动就不用再等冷抓。
+_STANDALONE_USER_MAX: dict[str, int] = {}
+_STANDALONE_PREF: set[tuple] = set()
+# 独立库流更新探测：只重抓各类第 1 页，出现新 guid 才把新条目插到流头部。
+# 这样页面永远先回上次结果（秒开），源站没更新就不动缓存。
+_STANDALONE_PROBE: set[str] = set()
+_STANDALONE_PROBE_GAP = 30 * 60
+# 流状态跨重启保留 7 天：JS/PY 源建库成本高（深翻几十页），不能因为
+# 6 小时过期就整库重抓。真正的新资源由 30 分钟一次的首页探测补进头部。
+STANDALONE_STREAM_TTL = 7 * 24 * 3600
+# 独立库单调追加流：按 scope 维护“电影/剧/动漫轮流”的有序列表，翻页只追加不重排，
+# 保证第 N 页永远接着第 N-1 页，深翻也不会因补位而重复。
+_STANDALONE_STREAM: dict[str, dict] = {}
+# 独立库可稳定提供的深度上限：drpy 类源每页需逐条补详情，深翻成本线性
+# 增长。对外 total 封顶，避免客户端无限下滑到抓不动的深页看到空白。
+# 独立库总量上限：原为 88 → 1200，仍把万级片库截断成十几页。
+# 端点实测（2026-11-27）：源站存量上万，这里放开到 4 类×250 页×20 条=20000，
+# 与 MAX_PAGES 的物理上限对齐；真正到底由源站末页决定，不再人为截断。
+STANDALONE_MAX = 20000
+# —— 聚合媒体库（多张独立库合并成一张库）——
+# 成员各自维护自己的独立库流；聚合库只做「按片名+年份去重」的归并视图，
+# 因此成员的翻页进度互不干扰，删掉聚合库也不影响原独立库。
+_AGG_STREAM: dict[str, dict] = {}
+_AGG_STREAM_TTL = 6 * 3600
+_AGG_CHUNK = 22          # 每成员每轮向后再取的条数（约一屏，减少首屏等待）
+AGG_MAX_ITEMS = 4000     # 单聚合库内存条数上限
+
+
+def _agg_norm_title(title: str) -> str:
+    t = re.sub(r"[\s\-_:：·,，.。!！?？'\"“”‘’()（）\[\]【】]+", "",
+               str(title or ""))
+    t = re.sub(r"第[一二三四五六七八九十百零\d]+季$", "", t)
+    return t.lower()
+
+
+def agg_item_key(brief: dict) -> tuple:
+    """聚合库去重键：规范化片名 + 年份（年份是不同版本的硬边界）。"""
+    return (_agg_norm_title(brief.get("title")), str(brief.get("year") or ""))
 HTTP_TIMEOUT = 12.0
+# drpy(JS) 源列表页通常不带播放地址，建卡前需逐个补详情才能拿到剧集；
+# 每页最多补多少条（独立库首页 22 条，四类交错后 20 条/类足够）。
+DRPY_DETAIL_MAX = 20
+# 带展示口径过滤（catalog_filter）的独立库：同页 48 条里会筛掉年份/
+# 地区不符的条目，补详情的头部窗口要翻倍，过滤后仍能凑满一页 20 条。
+DRPY_DETAIL_MAX_FILTERED = 48
+DRPY_DETAIL_TTL = 1800
+_drpy_detail_cache: dict[tuple[str, str], tuple[float, dict]] = {}
+# 多多（dduo）详情缓存：1.4.31 起独立库翻页不再逐页补详情（一页 24 条 ×
+# 每条 1 次详情，深翻 8 页就是 160 次请求，实测单页 15~34s），改成“只给最终
+# 窗口的 22 条补线路”，命中缓存后重复翻页零请求。
+_dduo_detail_cache: dict[tuple[str, str], tuple[float, dict]] = {}
+# 多多“确认不可播”名单：(源, vod_id) -> 到期时间戳。详情+试解都拿不到可播线路
+# 的条目会记进来，页级建卡时直接跳过，后续翻页/重进媒体库就不必再为这些片
+# 反复请求详情、也不必靠窗口层踢出（踢出会让同一 offset 反复重抓，实测把
+# 深翻拖到 8~9s）。线路不是永久固定，TTL 取 3 天，新上线线路能自动重试。
+_dduo_dead: "dict[tuple[str, str], float]" = {}
+_DDUO_DEAD_TTL = 3 * 86400.0
+
+
+_dduo_probe_ok: "bool | None" = None
+
+
+def _dduo_probe_ready() -> bool:
+    """本机能否真的解码多多线路（依赖 wasmtime + dduo.wasm）。
+
+    不能解码时“无白名单线路”不等于“不可播”，此时绝不能踢条目、更不能记死
+    名单，否则轻量部署（未装 wasmtime）下整库会被判成空库。
+    """
+    global _dduo_probe_ok
+    if _dduo_probe_ok is None:
+        try:
+            import dduo
+            dduo.DduoWasm.get()
+            _dduo_probe_ok = True
+        except Exception:  # noqa: BLE001
+            _dduo_probe_ok = False
+    return bool(_dduo_probe_ok)
+
+
+def _dduo_is_dead(sid: str, vid: str) -> bool:
+    exp = _dduo_dead.get((sid, str(vid)))
+    if not exp:
+        return False
+    if time.time() > exp:
+        _dduo_dead.pop((sid, str(vid)), None)
+        return False
+    return True
+
+
+def _dduo_mark_dead(sid: str, vid: str) -> None:
+    _dduo_dead[(sid, str(vid))] = time.time() + _DDUO_DEAD_TTL
+_DDUO_DETAIL_SEMS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+
+def _dduo_sem() -> asyncio.Semaphore:
+    """多多详情/解码的并发闸（按事件循环隔离）。
+
+    asyncio.Semaphore 在首次 await 时绑定具体 loop；模块级单例在测试或多 loop
+    场景下会报 "bound to a different event loop"。服务线上是单 loop，但单测、
+    预热线程都会各自建 loop，因此按 loop 缓存。
+    """
+    loop = asyncio.get_running_loop()
+    sem = _DDUO_DETAIL_SEMS.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(12)
+        _DDUO_DETAIL_SEMS[loop] = sem
+    return sem
 # 元数据专用轻量身份索引（不含 lines/播放目标，不参与选线或播放绑定）。
-IDENTITY_STATE = Path(__file__).resolve().parent.parent / "state" / "catalog_identity.json"
+IDENTITY_STATE = Path(os.environ.get("FNM_STATE_DIR")
+                    or Path(__file__).resolve().parent.parent / "state") / "catalog_identity.json"
+# 分类路由（源 -> 分类表 -> 路由）落盘：重启/升级后直接复用，避免每次启动都
+# 向所有源重新拉一遍分类表（几十个源 × 分类接口），造成 NAS 无谓负载。
+ROUTES_STATE = Path(os.environ.get("FNM_STATE_DIR")
+                    or Path(__file__).resolve().parent.parent / "state") / "catalog_routes.json"
+# 首屏条目快照：每个「作用域:大类」保留前若干条 brief。升级/重启后先回这份
+# 旧列表（与热门四库读 hot.json/charts.json 一样），再由后台刷新覆盖，避免
+# 升级后整库重建、客户端重新拉全量列表造成页面卡顿。
+PAGES_STATE = Path(os.environ.get("FNM_STATE_DIR")
+                    or Path(__file__).resolve().parent.parent / "state") / "catalog_pages.json"
+
+# 常量在导入时定型；运行时若 FNM_STATE_DIR 变化（测试/预览隔离），
+# 在常量未被 mock.patch 改写的前提下优先用环境变量目录。
+_DEFAULT_STATE = {"catalog_identity.json": Path(IDENTITY_STATE),
+                  "catalog_routes.json": Path(ROUTES_STATE),
+                  "catalog_pages.json": Path(PAGES_STATE)}
+
+
+def _state_file(const):
+    env = os.environ.get("FNM_STATE_DIR")
+    base = _DEFAULT_STATE.get(const.name)
+    if env and base is not None and Path(const) == base:
+        return Path(env) / const.name
+    return Path(const)
+PAGES_SNAP_MAX = 60          # 每类最多保留 3 页首屏条目
+PAGES_SNAP_TTL = 6 * 3600    # 快照过期后仍可先回旧数据，由后台刷新
+BOOT_TS = time.time()        # 进程启动时刻
+BOOT_GRACE = 10 * 60         # 启动宽限期：期内不因路由过期在请求路径重建
 _IDENTITY_KEYS = ("guid", "title", "year", "type_name", "poster", "overview",
                   "catalog_cat", "catalog_scope", "catalog_source")
 
@@ -110,12 +263,19 @@ _ANIME_KW = ("动漫", "动画", "番剧", "卡通")
 _VARIETY_KW = ("综艺", "真人秀", "脱口秀", "娱乐")
 # 电影：电影/影片/各类型“XX片”且非剧非动漫；剧：电视/连续剧/美剧/国产剧…
 _MOVIE_KW = ("电影", "影片", "纪录片", "纪录")
-_TV_KW = ("电视", "连续剧", "剧集", "美剧", "英剧", "韩剧", "日剧", "泰剧",
-          "国产剧", "港台剧", "海外剧", "番剧")
+_TV_KW = ("电视", "连续剧", "剧集", "陆剧", "港剧", "台剧", "美剧", "英剧", "韩剧", "日剧", "泰剧",
+          "国产剧", "港台剧", "海外剧", "番剧",
+          # 「X国剧 / X湾剧 / X港剧」这类写法（量子等站在用）
+          "韩国剧", "日本剧", "台湾剧", "泰国剧", "香港剧", "欧美剧", "大陆剧")
+# 苹果 CMS 的总类名：源同时给出细分类时只是聚合页，不单独建路由
+_GENERIC_PARENT = {"电影片", "连续剧", "综艺片", "动漫片", "电视剧",
+                   "纪录片", "电影", "剧集", "综艺", "动漫"}
 # 明确排除的脏类（理论/福利/资讯/解说/预告/体育/短剧等）
 _EXCLUDE_KW = ("理论", "福利", "写真", "午夜", "解说", "预告",
                "花絮", "资讯", "新闻", "体育", "赛事", "短剧", "漫剧", "AI",
-               "演员", "音乐", "MV")
+               "演员", "音乐", "MV",
+               # 海洋/赞片等站的噪音分类（公告/头条、球赛、演唱会、儿歌）
+               "公告", "头条", "篮球", "足球", "演唱会", "儿歌")
 
 # 成人分类必须先于普通“XX片”归类判断。普通源直接排除；显式授权的
 # 独立源可进入 ADULT_CAT，但任何情况下都不能泄漏进跨源海量四库。
@@ -145,6 +305,9 @@ _NEUTRAL_KW = ("解说", "预告", "花絮", "资讯", "新闻", "体育", "赛�
 
 # 扩展分类使用的内部 cat id（不进入 CATS，故永不进入跨源聚合的四个海量库）
 ADULT_CAT = "adult"
+# 短剧/漫剧/AI剧/热播榜：同样只进「该源独立库」，不进跨源海量四库
+SHORT_CAT = "short"
+_SHORT_KW = ("短剧", "漫剧", "AI剧", "热播榜")
 
 try:
     import features
@@ -163,6 +326,15 @@ def _ethics_on() -> bool:
 
 def _adult_on() -> bool:
     return bool(getattr(features, "ADULT", False))
+
+
+def _standalone_fixed_total() -> int:
+    """单源独立媒体库固定条数（0 = 不限制）。"""
+    try:
+        from config import config
+        return max(0, int((config.get() or {}).get("standalone_fixed_total") or 0))
+    except Exception:  # noqa: BLE001
+        return 0
 
 
 def is_redline(*texts: str) -> bool:
@@ -199,6 +371,8 @@ def classify(name: str) -> str | None:
         return "variety"
     if any(k in n for k in _TV_KW):
         return "tv"
+    # 不按「XX剧」兜底成聚合剧集：红果等独立库的“真人剧”必须留在该源
+    # 独立库（_classes_sa），兜底会让它泄漏进聚合四库。
     if any(k in n for k in _MOVIE_KW):
         return "movie"
     # “动作片/喜剧片/剧情片/科幻片…”这类以“片”结尾的归入电影
@@ -225,6 +399,7 @@ def classify_source_class(name: str, adult_allowed: bool) -> str | None:
     """按源的扩展授权决定分类归属。
 
     - 命中硬红线（涉未成年/非自愿）一律返回 None，任何开关都不放行；
+    - 短剧/漫剧/AI 剧/热播榜归入内部短剧分类，只进该源独立库（不进海量四库）；
     - 常规四类走 classify（其内部脏类/中性噪音仍排除）；
     - 仅当该源显式开启扩展分类(adult_allowed)、且为完整构建时，未归入常规
       四类、又不属于中性噪音/红线的分类，纳入内部扩展分类（只进该源独立库）。
@@ -237,6 +412,11 @@ def classify_source_class(name: str, adult_allowed: bool) -> str | None:
     cat = classify(n)
     if cat:
         return cat
+    # "短剧/漫剧/AI剧/热播榜"被 classify 的脏类关键词排除，但它们既不是红线
+    # 也不是成人内容：此前只有显式开启扩展分类的源才勉强落进 ADULT_CAT，
+    # 普通短剧源会整类丢弃，独立库只剩零星"真人剧"。
+    if any(k in n for k in _SHORT_KW):
+        return SHORT_CAT
     if not adult_allowed or not _adult_on():
         return None
     if any(k in n for k in _NEUTRAL_KW):
@@ -285,14 +465,30 @@ class Catalog:
         self._routes: dict[str, list[dict]] = {}
         self._updated = 0.0
         self._refreshing = False
+        # 建库（分类路由刷新）进度：供管理台概览显示“建到哪一步 / 还需多久”。
+        # 阶段权重决定总体百分比：读取分类 0-18%、探测分类页 18-72%、
+        # 补探慢源 72-90%、写入路由 90-100%。
+        self._refresh_started = 0.0
+        self._refresh_phase = ""
+        self._refresh_done = 0
+        self._refresh_total = 0
+        self._refresh_ok_cats = 0
+        self._refresh_last_end = 0.0
+        self._refresh_last_secs = 0.0
+        self._refresh_error = ""
+        self._refresh_finished = False
         # key = (scope, cat, page)
         self._page_cache: dict[tuple, tuple[float, list[dict]]] = {}
         self._inflight: dict[tuple, asyncio.Future] = {}
+        self._page_bg: set[tuple] = set()
         # "scope:cat" -> 去重缓冲（资源站分页会重复个别 vod）
         self._seen_guids: dict[str, set[str]] = {}
         self._dense: dict[str, list[dict]] = {}
         self._scanned_page: dict[str, int] = {}
         self._dense_count: dict[str, int] = {}
+        # "scope:cat" 已把源站分页翻到底（真实尾页）的标记；
+        # 独立库用它判断“固定条数”是否该收敛为真实条数。
+        self._dense_done: set[str] = set()
         # (sid, cat) -> [备用叶子 route...]（首选分类探测失败时 rescue 得到）
         self._fallbacks: dict[tuple[str, str], list[dict]] = {}
         # standalone 独立库窗口的短时结果缓存：key=(scope, offset, limit)，
@@ -302,15 +498,133 @@ class Catalog:
         self._identity: "OrderedDict[str, dict]" = OrderedDict()
         self._identity_dirty = False
         self._identity_saved = 0.0
+        # 线路墙首屏原始快照（stream/list 复用，避免重复深翻）
+        self._stream_raws: dict | None = None
         # 快照加载必须在全部缓冲字典初始化之后：此前放在 __init__ 前段，
         # setdefault 触发 AttributeError 被静默吞掉，快照从未生效。
         self._load_fine_meta()
         self._load_dense()
         self._load_identity()
+        self._load_routes_state()
+        self._load_pages_state()
+        self._load_standalone_streams()
+
+    def _load_routes_state(self) -> None:
+        """恢复上次的分类表与路由，避免重启/升级后全量重拉源。"""
+        try:
+            raw = json.loads(_state_file(ROUTES_STATE).read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return
+            updated = float(raw.get("updated") or 0)
+            routes = raw.get("routes") or {}
+            classes = raw.get("classes") or {}
+            if not routes or not updated:
+                return
+            # 过期也不再丢弃：先沿用旧路由顶上，routes_stale() 仍为真，
+            # 后台会刷新并合并覆盖。否则升级/重启后整库重新探测分类、重建
+            # 路由，飞牛影视页面会长时间卡在加载中。
+            with self._lock:
+                self._classes = {str(k): v for k, v in classes.items()
+                                 if isinstance(v, list) and v}
+                self._routes = {str(k): v for k, v in routes.items()
+                                if isinstance(v, list) and v}
+                if self._routes:
+                    self._updated = updated
+        except Exception:
+            pass
+
+    def _save_routes_state(self) -> None:
+        try:
+            with self._lock:
+                if not self._routes or not self._updated:
+                    return
+                data = {"updated": float(self._updated),
+                        "classes": self._classes, "routes": self._routes}
+            _state_file(ROUTES_STATE).parent.mkdir(parents=True, exist_ok=True)
+            tmp = _state_file(ROUTES_STATE).with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False,
+                                      separators=(",", ":")), encoding="utf-8")
+            tmp.replace(_state_file(ROUTES_STATE))
+        except Exception:
+            pass
+
+    # -------------------------------------------------- 首屏条目快照
+    def _load_pages_state(self) -> None:
+        """启动即回填每类首屏条目，避免升级/重启后重新深翻源站。"""
+        try:
+            raw = json.loads(_state_file(PAGES_STATE).read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return
+            updated = float(raw.get("updated") or 0)
+            pages = raw.get("pages") or {}
+            if not isinstance(pages, dict) or not updated:
+                return
+            age = max(0.0, time.time() - updated)
+            ttl = max(float(PAGE_TTL), float(PAGES_SNAP_TTL) - age)
+            with self._lock:
+                for sk, rows in pages.items():
+                    if not isinstance(rows, list) or not rows:
+                        continue
+                    sk = str(sk)
+                    # 作用域 id 本身可能含冒号（如 builtin-xiaoya::小雅），
+                    # 只能按已知大类名从尾部匹配，不能 rsplit。
+                    scope = cat = ""
+                    for _c in CATS + [SHORT_CAT, ADULT_CAT]:
+                        if sk.endswith(":" + _c):
+                            scope, cat = sk[:-len(_c) - 1], _c
+                            break
+                    if not scope or not cat:
+                        continue
+                    briefs = [dict(b) for b in rows
+                              if isinstance(b, dict) and b.get("guid")]
+                    if not briefs:
+                        continue
+                    briefs = briefs[:PAGES_SNAP_MAX]
+                    # 首页缓存带长 TTL：请求直接命中旧列表，后台刷新再覆盖。
+                    self._page_cache[(scope, cat, 1)] = (
+                        time.time(), briefs, max(ttl, float(PAGES_SNAP_TTL)))
+                    dense = self._dense.setdefault(sk, [])
+                    seen = self._seen_guids.setdefault(sk, set())
+                    head = [b for b in briefs if b.get("guid") not in seen]
+                    for b in head:
+                        seen.add(b["guid"])
+                    if head:
+                        # 快照放最前，保持与原列表一致的展示顺序
+                        dense[:0] = head
+        except Exception:
+            pass
+
+    def _save_pages_state(self, force: bool = False) -> None:
+        """把每类首屏条目原子落盘；节流写入，避免翻页频繁刷盘。"""
+        with self._lock:
+            if not force and time.monotonic() - self._pages_saved < 20:
+                return
+            pages: dict[str, list[dict]] = {}
+            for (scope, cat, page), (_ts, briefs, _ttl) in list(self._page_cache.items()):
+                if page != 1 or not briefs:
+                    continue
+                sk = self._scope_key(scope, cat)
+                pages[sk] = [dict(b) for b in briefs[:PAGES_SNAP_MAX]]
+            for sk, dense in list(self._dense.items()):
+                if sk in pages or not dense:
+                    continue
+                pages[sk] = [dict(b) for b in dense[:PAGES_SNAP_MAX]]
+            if not pages:
+                return
+            self._pages_saved = time.monotonic()
+        try:
+            _state_file(PAGES_STATE).parent.mkdir(parents=True, exist_ok=True)
+            tmp = _state_file(PAGES_STATE).with_suffix(".tmp")
+            tmp.write_text(json.dumps({"updated": time.time(), "pages": pages},
+                                      ensure_ascii=False, separators=(",", ":")),
+                           encoding="utf-8")
+            tmp.replace(_state_file(PAGES_STATE))
+        except Exception:
+            pass
 
     def _load_identity(self) -> None:
         try:
-            j = json.loads(IDENTITY_STATE.read_text())
+            j = json.loads(_state_file(IDENTITY_STATE).read_text())
             rows = j.get("items") if isinstance(j, dict) else None
             if isinstance(rows, dict):
                 self._identity = OrderedDict(
@@ -347,8 +661,8 @@ class Catalog:
         import os as _os
         import tempfile as _tf
         try:
-            IDENTITY_STATE.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp = _tf.mkstemp(dir=str(IDENTITY_STATE.parent),
+            _state_file(IDENTITY_STATE).parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = _tf.mkstemp(dir=str(_state_file(IDENTITY_STATE).parent),
                                   prefix=".catalog_identity.", suffix=".tmp")
             try:
                 with _os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -356,7 +670,7 @@ class Catalog:
                               separators=(",", ":"))
                     f.flush()
                     _os.fsync(f.fileno())
-                _os.replace(tmp, str(IDENTITY_STATE))
+                _os.replace(tmp, str(_state_file(IDENTITY_STATE)))
             except BaseException:
                 try:
                     _os.unlink(tmp)
@@ -393,14 +707,24 @@ class Catalog:
             self._dense.clear()
             self._scanned_page.clear()
             self._dense_count.clear()
+            self._dense_done.clear()
             self._fallbacks.clear()
             self._standalone_cache.clear()
             self._identity.clear()
             self._identity_dirty = False
             try:
-                IDENTITY_STATE.unlink(missing_ok=True)
+                _state_file(IDENTITY_STATE).unlink(missing_ok=True)
             except Exception:
                 pass
+            try:
+                _state_file(ROUTES_STATE).unlink(missing_ok=True)
+            except Exception:
+                pass
+            try:
+                _state_file(PAGES_STATE).unlink(missing_ok=True)
+            except Exception:
+                pass
+            self._pages_saved = 0.0
 
     @staticmethod
     def _scope_key(scope: str, cat: str) -> str:
@@ -415,17 +739,61 @@ class Catalog:
             return []
 
     # -------------------------------------------------- 分类表 / 路由
+    def has_classes(self, scope: str) -> bool:
+        """该作用域是否已拿到分类表（用于判断独立库路由是否整库缺失）。"""
+        with self._lock:
+            return bool(self._classes.get(scope))
+
+    async def refresh_scope_routes(self, scope: str) -> bool:
+        """只重建单个独立库源的路由（自愈，不动聚合路由）。
+
+        drpy/慢源在服务启动瞬间可能与 sidecar 冷启动竞争失败，导致该源
+        分类表为空、独立库路由整库缺失且永不自愈（用户看到空库）。这里
+        重新拉一次分类表并直接建路由，不依赖探测结果。
+        """
+        src = self._source_by_id(scope)
+        if not src:
+            return False
+        try:
+            async with netutil.async_client(verify=False,
+                                            timeout=HTTP_TIMEOUT) as client:
+                await self._load_source_classes(client, src)
+        except Exception:
+            return False
+        with self._lock:
+            classes = list(self._classes.get(scope) or [])
+            if not classes:
+                return False
+            cats = CATS + [SHORT_CAT] + ([ADULT_CAT] if _adult_on() else [])
+            for cat in cats:
+                pc = providers.dduo_pagecount() if _is_dduo(src) else MAX_PAGES
+                rs = [{"source_id": scope,
+                       "type_id": cl["type_id"],
+                       "type_name": cl["type_name"],
+                       "pagecount": pc}
+                      for cl in classes if cl.get("cat") == cat]
+                if rs:
+                    self._routes[self._scope_key(scope, cat)] = rs
+        self._save_routes_state()
+        return True
+
     async def refresh_routes(self, sources: list[dict]) -> dict[str, Any]:
         # T4 浏览不是 CMS 深翻，绝不预展开云插件
         sources = [s for s in sources if s.get("kind") != "t4"]
         if self._refreshing:
             return self.status()
         self._refreshing = True
+        self._prog_reset(len(sources))
         try:
             async with netutil.async_client(verify=False, timeout=HTTP_TIMEOUT) as client:
-                await asyncio.gather(
-                    *[self._load_source_classes(client, s) for s in sources],
-                    return_exceptions=True)
+                async def _class_one(s):
+                    try:
+                        await self._load_source_classes(client, s)
+                    except Exception:
+                        pass
+                    finally:
+                        self._prog_step()
+                await asyncio.gather(*[_class_one(s) for s in sources])
 
             # 每个源每类先探测一个代表性叶子；首选超时/空时，回退探测该类下
             # 其它叶子，选能连通且页数最多的（部分私有源个别分类响应很慢）。
@@ -461,10 +829,22 @@ class Catalog:
                             "pagecount": int(pc or 0)}
 
                 # 第一轮：每个 (源,类) 只探首选
-                first = await asyncio.gather(
-                    *[probe_one(sid, cat, all_by_cat[(sid, cat)][0])
-                      for sid, cat in order],
-                    return_exceptions=True)
+                self._prog_stage("probe", len(order))
+
+                async def _probe_first(i: int, sid: str, cat: str):
+                    try:
+                        return i, await probe_one(sid, cat, all_by_cat[(sid, cat)][0])
+                    except Exception:
+                        return i, None
+                    finally:
+                        self._prog_step()
+
+                got = await asyncio.gather(
+                    *[_probe_first(i, sid, cat)
+                      for i, (sid, cat) in enumerate(order)])
+                first: list = [None] * len(order)
+                for i, res in got:
+                    first[i] = res
                 missing: list[tuple[str, str]] = []
                 for (sid, cat), res in zip(order, first):
                     if isinstance(res, dict):
@@ -486,20 +866,36 @@ class Catalog:
                         probed[(cat, sid)] = ok[0]
                         # 记录备用叶子，供翻页超时/空页时同类并发竞速回退
                         self._fallbacks[(sid, cat)] = ok[1:7]
-                await asyncio.gather(*[rescue(s, c) for s, c in missing],
-                                     return_exceptions=True)
+                if missing:
+                    self._prog_stage("rescue", len(missing))
+
+                    async def _rescue_counted(sid, cat):
+                        try:
+                            await rescue(sid, cat)
+                        finally:
+                            self._prog_step()
+
+                    await asyncio.gather(*[_rescue_counted(s, c)
+                                           for s, c in missing])
 
             def routes_for_scope(scope: str) -> dict[str, list[dict]]:
                 out: dict[str, list[dict]] = {}
                 # 扩展分类只可能出现在单源作用域（该源显式授权），永不进聚合
-                cats = CATS if (scope == AGG_SCOPE or not _adult_on()) else CATS + [ADULT_CAT]
+                # 单源作用域额外收录「短剧类」（短剧/漫剧/AI 剧/热播榜），
+                # 只在该源自己的独立库里出现，不参与跨源聚合。
+                cats = (CATS if scope == AGG_SCOPE
+                        else CATS + [SHORT_CAT]
+                        + ([ADULT_CAT] if _adult_on() else []))
                 for cat in cats:
                     if scope == AGG_SCOPE:
                         # 扩展源只进自己的独立库。即使它提供普通分类，也绝不
                         # 参与跨源聚合，避免授权范围从独立库扩大到海量四库。
+                        # drpy 源（规则脚本）只在自身独立库出现：分类页需逐条补
+                        # 详情、延迟高，混进海量四库会拖慢聚合页并抢占 sidecar。
                         rs = [probed[(cat, sid)] for (c2, sid) in probed
                               if c2 == cat and not (
-                                  self._source_by_id(sid) or {}).get("adult")]
+                                  self._source_by_id(sid) or {}).get("adult")
+                              and not (self._source_by_id(sid) or {}).get("drpy")]
                         rs.sort(key=lambda r: -(r.get("pagecount") or 0))
                         # 聚合：首选最深的源，并附带其余可深翻源做回退
                         out[cat] = rs
@@ -524,6 +920,14 @@ class Catalog:
                                     "type_name": cl["type_name"],
                                     "pagecount": MAX_PAGES}
                         rs = list(by_id.values())
+                        # 展示口径限定的叶子：例如独播库剧集只走「连续剧」
+                        # 总类，避免陆剧/日韩/台泰四个叶子各翻一遍。
+                        keep_ids = (_scope_filter(self._source_by_id(scope))
+                                    .get("routes") or {}).get(cat)
+                        if keep_ids:
+                            keep = {str(x) for x in keep_ids}
+                            rs = [r for r in rs
+                                  if str(r.get("type_id")) in keep]
                         rs.sort(key=lambda r: -(r.get("pagecount") or 0))
                         out[cat] = rs
                 return out
@@ -597,6 +1001,9 @@ class Catalog:
                     for k in list(d.keys()):
                         if k not in valid_keys:
                             d.pop(k, None)
+                for k in list(self._dense_done):
+                    if k not in valid_keys:
+                        self._dense_done.discard(k)
                 self._updated = time.time()
             # 快照必须在路由提交之后落盘（否则冷启动 routes 为空→beta.17 式空壳），
             # 但磁盘 IO 移到锁外：_save_fine_meta 内部自取锁内快照，不阻塞事件循环。
@@ -606,12 +1013,23 @@ class Catalog:
             except Exception:
                 pass
             warm_scopes = [sid for sid in self.standalone_scopes()
-                           if any(self.available(c, sid) for c in
-                                  (CATS + ([ADULT_CAT] if _adult_on() else [])))]
+                           if any(self.available(c, sid)
+                                  for c in self._standalone_pool(
+                                      self._source_by_id(sid)))]
             for sid in warm_scopes:
                 _bg_task(self.warm_standalone(sid))
         finally:
-            self._refreshing = False
+            with self._lock:
+                self._refreshing = False
+                if self._refresh_started:
+                    _now = time.time()
+                    if self._refresh_finished and not self._refresh_error:
+                        self._refresh_last_secs = max(
+                            0.0, _now - self._refresh_started)
+                        self._refresh_last_end = _now
+                    elif not self._refresh_error:
+                        self._refresh_error = "建库未完成（超时或被取消）"
+                self._refresh_phase = ""
         return self.status()
 
     async def _load_source_classes(self, client: httpx.AsyncClient, source: dict):
@@ -626,6 +1044,14 @@ class Catalog:
         parent_ids = {str(x.get("type_id")) for x in cls}
         pids_with_child = {str(x.get("type_pid") or "0") for x in cls
                            if str(x.get("type_pid") or "0") not in ("", "0")}
+        # XML 回退拿不到 type_id_1 时的兜底：源同时提供细分类时，总类
+        # （电影片/连续剧/综艺片/动漫片）只是聚合页，不单独成路由。
+        _names_by_cat: dict[str, list[str]] = {}
+        for x in cls:
+            _c = classify_source_class(str(x.get("type_name") or ""),
+                                       bool(source.get("adult")))
+            if _c and str(x.get("type_name") or "") not in _GENERIC_PARENT:
+                _names_by_cat.setdefault(_c, []).append(str(x.get("type_name") or ""))
         norm = []
         adult_allowed = bool(source.get("adult"))
         for x in cls:
@@ -637,6 +1063,8 @@ class Catalog:
                 is_leaf = pid != "0" or str(tid) not in pids_with_child
                 if tid is None or not is_leaf:
                     continue
+                if cat == SHORT_CAT:
+                    continue  # 短剧类只走 _classes_sa
                 if cat is None:
                     # 伦理片：默认不入库；管理台开关打开后才进一级细分类目录。
                     # 硬红线（未成年/非自愿）任何开关都不放行。
@@ -650,23 +1078,24 @@ class Catalog:
             except Exception:
                 continue
         sa: list[dict] = []
-        if not norm:
-            # 常规四类全空（红果短剧源特征）：独立库扩展类兜底建路由。
-            for x in cls:
-                try:
-                    tid = x.get("type_id")
-                    pid = str(x.get("type_pid") or "0")
-                    name = str(x.get("type_name") or "")
-                    cat = classify_standalone(name)
-                    if tid is None or cat is None:
-                        continue
-                    is_leaf = pid != "0" or str(tid) not in pids_with_child
-                    if not is_leaf:
-                        continue
-                    sa.append({"type_id": tid, "type_name": name,
-                               "type_pid": pid, "cat": cat})
-                except Exception:
+        # 短剧/漫剧/AI剧/热播榜只属于该源独立库：即便 classify_source_class 因
+        # 短剧关键词给了 SHORT_CAT，也要落到 _classes_sa（不进常规 _classes，
+        # 否则聚合四库会泄漏）。常规四类全空时再按 classify_standalone 兜底。
+        for x in cls:
+            try:
+                tid = x.get("type_id")
+                pid = str(x.get("type_pid") or "0")
+                name = str(x.get("type_name") or "")
+                cat = classify_standalone(name)
+                if tid is None or cat is None:
                     continue
+                is_leaf = pid != "0" or str(tid) not in pids_with_child
+                if not is_leaf:
+                    continue
+                sa.append({"type_id": tid, "type_name": name,
+                           "type_pid": pid, "cat": cat})
+            except Exception:
+                continue
         with self._lock:
             sid = source["id"]
             # 单次列表抖动（异常/空返回）不得抹掉既有分类：保留旧快照，等下一轮
@@ -685,10 +1114,94 @@ class Catalog:
         except Exception:
             return None
 
+    # ---- 建库进度（只读快照，供管理台展示“还需多久”） ----
+    # 单次建库整体受调用侧 wait_for 的 90 秒硬超时约束，ETA 以此为上限。
+    _REFRESH_BUDGET_SEC = 90
+    _STAGES = {"classify": (0, 18, "读取分类"),
+               "probe": (18, 72, "探测分类页"),
+               "rescue": (72, 90, "补探慢源"),
+               "save": (90, 100, "写入路由")}
+
+    def _prog_reset(self, total: int) -> None:
+        with self._lock:
+            now = time.time()
+            self._refresh_started = now
+            self._refresh_phase = "classify"
+            self._refresh_done = 0
+            self._refresh_total = max(1, int(total))
+            self._refresh_ok_cats = 0
+            self._refresh_error = ""
+            self._refresh_finished = False
+
+    def _prog_stage(self, phase: str, total: int) -> None:
+        with self._lock:
+            self._refresh_phase = phase
+            self._refresh_done = 0
+            self._refresh_total = max(1, int(total))
+
+    def _prog_step(self, n: int = 1) -> None:
+        with self._lock:
+            self._refresh_done = min(self._refresh_total,
+                                     self._refresh_done + max(0, int(n)))
+
+    def _prog_done_stage(self, ok_cats: int = 0) -> None:
+        with self._lock:
+            self._refresh_phase = "save"
+            self._refresh_done = self._refresh_total = 1
+            self._refresh_ok_cats = int(ok_cats)
+            self._refresh_finished = True
+
+    def _prog_fail(self, msg: str) -> None:
+        with self._lock:
+            self._refresh_error = str(msg)[:80]
+
+    def refresh_progress(self) -> dict[str, Any]:
+        """建库进度快照：百分比 + 预计剩余秒数（eta=-1 表示暂无法估算）。"""
+        with self._lock:
+            refreshing = bool(self._refreshing)
+            phase = self._refresh_phase if refreshing else ""
+            done, total = self._refresh_done, self._refresh_total
+            started, last_end = self._refresh_started, self._refresh_last_end
+            last_secs = self._refresh_last_secs
+            ok_cats = self._refresh_ok_cats
+            err = self._refresh_error
+        now = time.time()
+        lo, hi, label = self._STAGES.get(phase, (0, 0, ""))
+        if refreshing and not phase:
+            pct = 0
+        elif refreshing:
+            inner = (done / total) if total else 0.0
+            pct = int(max(0, min(99, round(lo + (hi - lo) * inner))))
+        else:
+            pct = 100
+        elapsed = int(max(0, now - started)) if (refreshing and started) else 0
+        eta = -1
+        if refreshing:
+            if pct >= 8:
+                eta = int(max(3, elapsed * (100 - pct) / max(1, pct)))
+            elif last_secs:
+                eta = int(max(3, last_secs - elapsed))
+            else:
+                # 首次建库没有历史样本：按 90 秒预算倒计时，避免一开始就“卡住”
+                eta = int(max(3, self._REFRESH_BUDGET_SEC - elapsed))
+            if last_secs:
+                eta = min(eta, int(max(5, last_secs * 1.5)))
+            # 建库整体受 90 秒硬超时约束（调用侧 wait_for），剩余时间不应超过它
+            eta = min(eta, self._REFRESH_BUDGET_SEC)
+        return {"refreshing": refreshing, "phase": phase,
+                "phase_label": label, "done": int(done), "total": int(total),
+                "pct": pct, "started_at": int(started or 0),
+                "elapsed": elapsed, "eta": eta,
+                "last_finished_at": int(last_end or 0),
+                "last_duration": int(last_secs or 0),
+                "ok_cats": int(ok_cats), "cat_total": len(CATALOG_CATEGORIES),
+                "error": "" if refreshing else err}
+
     def status(self) -> dict[str, Any]:
         with self._lock:
             return {
                 "updated_at": int(self._updated),
+                "refresh": self.refresh_progress(),
                 "categories": {
                     cat: {
                         "routes": len(self._routes.get(
@@ -710,9 +1223,12 @@ class Catalog:
             return bool(self._routes.get(self._scope_key(scope, cat)))
 
     def _note_fine_result(self, cat: str, briefs: list) -> None:
-        """首页连续两次为空才隐藏该细分类：一次慢源抖动不误删目录。
+        """首页连续三次为空才隐藏该细分类：一次慢源抖动不误删目录。
 
-        恢复规则同样保守：任何一次非空首页都会清空计数并复活分类。
+        恢复规则同样保守：任何一次非空首页都会清空计数并复活分类。此前这里是
+        「一次为空即隐藏」，源站抖动/服务重启窗口会把整批分类写进 dead 快照，
+        之后因为卡片已隐藏、再没人访问，永远等不到复活——线上表现为一级目录的
+        视频分类目录整批消失。改成三次连续为空 + 重启不继承 dead 才安全。
         """
         if cat not in self._fine_meta:
             return
@@ -720,9 +1236,9 @@ class Catalog:
         with self._lock:
             routes = self._routes.get(self._scope_key(AGG_SCOPE, cat)) or []
             # 首页已经过 4+4 条路由竞速与两轮回退，仍为空基本等同于该入口
-            # 当前无内容；一次即隐藏，避免目录里长期留着点开必空的卡片。
+            # 当前无内容；但单次为空也可能只是源站抖动，故要求连续三次。
             # 恢复：任何一次非空首页立即复活，分类路由刷新（6h）也会清空 dead。
-            strikes = 1
+            strikes = 3
             if briefs:
                 self._fine_empty.pop(cat, None)
                 if cat in self._fine_dead:
@@ -797,11 +1313,124 @@ class Catalog:
             return min(int(routes[0].get("pagecount") or 0), MAX_PAGES)
 
     def total(self, cat: str, scope: str = AGG_SCOPE) -> int:
+        # 独立库：卡片/库根节点显示的总条数必须和库内真实可翻条数一致，
+        # 不能拿固定条数或哨兵页数（250 页 × 20 条 = 5000）虚报。
+        if scope != AGG_SCOPE:
+            src = self._source_by_id(scope)
+            pool = self._standalone_pool(src)
+            cats = [c for c in self._filter_pool(scope, pool)
+                    if self.available(c, scope)]
+            if not cats or cat not in cats:
+                return 0
+            eff = self._standalone_eff_total(scope, cats)
+            if not eff:
+                return 0
+            base, rem = divmod(int(eff), len(cats))
+            return base + (1 if cats.index(cat) < rem else 0)
         # 用规范源页数估算 total；最后一页条数未知，前端以空页自然停止。
         return self.pagecount(cat, scope) * PAGE_SIZE
 
-    def routes_stale(self) -> bool:
-        return (not self._updated) or (time.time() - self._updated) >= CLASS_REFRESH
+    def _standalone_eff_total(self, scope: str, cats: list[str]) -> int:
+        """独立库对外总条数：固定条数是上限，永远不超过已确认的真实条数。
+
+        注意：只有“确认翻到源站末页”（exhausted）时才允许收敛成真实条数。
+        绝不能拿单次 pagecount 估算去压固定条数——源站 pagecount 会抖、
+        分类可用数也会变，2 类×50页×20=2000、3 类=3000，用户看到的就是
+        固定条数在 2000/3000 之间随机跳。
+        """
+        fixed = _standalone_fixed_total()
+        if fixed:
+            total = min(int(fixed), STANDALONE_MAX)
+            st = _STANDALONE_STREAM.get(scope) or {}
+            if st.get("exhausted") or not st.get("rot"):
+                n = max(len(st.get("items") or []), int(st.get("n_hi") or 0))
+                if n:
+                    total = min(total, n)
+            return int(total)
+        cap = self._standalone_true_total(scope, cats)
+        if cap is not None:
+            return int(cap)
+        return self._standalone_est_total(scope, cats)
+
+    def _standalone_est_total(self, scope: str, cats: list[str]) -> int:
+        """未确认到底时的保守估算：可信页数优先，否则“已抓条数 + 各类一页”。
+
+        多多影视的 pagecount 是站点写死的 50，不是真实尾页，必须排除，
+        否则会给出 50×20×类数 的假总数。
+        """
+        st = _STANDALONE_STREAM.get(scope) or {}
+        items = max(len(st.get("items") or []), int(st.get("n_hi") or 0))
+        src = self._source_by_id(scope) or {}
+        if cats and not _is_dduo(src):
+            pcs = [self.pagecount(c, scope) for c in cats]
+            if all(0 < p < MAX_PAGES for p in pcs):
+                return int(min(max(sum(pcs) * PAGE_SIZE, items), STANDALONE_MAX))
+        rot = len(st.get("rot") or cats) or len(cats) or 1
+        return int(min(max(items + rot * PAGE_SIZE, PAGE_SIZE), STANDALONE_MAX))
+
+    def _cat_drained(self, scope: str, cat: str, cur: dict) -> bool:
+        """该大类源站分页是否已翻到底，且交错流已把这批条目全部消费。"""
+        sk = self._scope_key(scope, cat)
+        if sk not in self._dense_done:
+            return False
+        return int((cur or {}).get(cat) or 0) >= len(self._dense.get(sk) or [])
+
+    def _standalone_true_total(self, scope: str, cats: list[str],
+                               st: dict | None = None) -> int | None:
+        """独立库真实可翻条数；返回 None 表示无法判断（源站无可信页数）。
+
+        固定条数只是“上限”，绝不能用来虚报：能确认到底给精确值，
+        页数可信时给页数估算，两者都没有就返回 None，由调用方保留原值。
+        """
+        st = st if st is not None else _STANDALONE_STREAM.get(scope)
+        if st and st.get("exhausted"):
+            if st.get("items"):
+                return len(st["items"])
+            # 空库却被标成“到底”几乎都是抓取异常留下的死状态：不给 0，
+            # 放行让 _standalone_extend 走自愈重试（否则窗口永远返回空页）。
+        # 注意：这里曾按 idle（连续请求无新增）收敛成“已抓条数”，但用户反复
+        # 打开同一页时并无抓取动作，也会被算成 idle，结果是设定的固定条数
+        # （如 2000）被越压越小。现在只信“真的翻到末页”这一个依据。
+        if not cats:
+            return 0
+        pcs = [self.pagecount(c, scope) for c in cats]
+        trusted = [p for p in pcs if 0 < p < MAX_PAGES]
+        if trusted and len(trusted) == len(pcs) \
+                and not _is_dduo(self._source_by_id(scope) or {}):
+            est = sum(trusted) * PAGE_SIZE
+            if st and st.get("items"):
+                est = max(est, len(st["items"]))
+            # 源站 pagecount 会抖：同一库这次报 500 页、下次报 20 页，
+            # 单次估算直接当总数会让媒体库数字忽大忽小、越打开越少。
+            # 记住历史最高可信估算 cap_hi，只在“确认翻到底”时才允许下调
+            # （enhausted 分支在上面已提前返回真实条数）。
+            _st = st if st is not None else _STANDALONE_STREAM.get(scope)
+            if _st is not None:
+                hi = int(_st.get("cap_hi") or 0)
+                if est >= hi:
+                    _st["cap_hi"] = est
+                else:
+                    est = max(hi, len(_st.get("items") or []))
+            return est
+        if st and st.get("items") and all(
+                self._cat_drained(scope, c, st.get("cur") or {}) for c in cats):
+            return len(st["items"])
+        return None
+
+    def routes_stale(self, ignore_grace: bool = False) -> bool:
+        if not self._updated:
+            return True
+        # 启动宽限期：升级/重启后即便路由已过期，也先让旧路由顶上，
+        # 不在请求路径里触发全量重探，等后台定时任务接管。
+        if (not ignore_grace and self._routes
+                and time.time() - BOOT_TS < BOOT_GRACE):
+            return False
+        return (time.time() - self._updated) >= CLASS_REFRESH
+
+    def has_routes(self) -> bool:
+        """是否已有可用路由（升级/重启后从 state 恢复也算）。"""
+        with self._lock:
+            return bool(self._routes)
 
     # -------------------------------------------------- 页级抓取
     async def _extend_dense(self, scope: str, cat: str, need_count: int) -> int:
@@ -879,6 +1508,12 @@ class Catalog:
                 ts, data, ttl = hit
                 if time.time() - ts < ttl:
                     return data
+                if page == 1 and data:
+                    # 首屏快照过期不阻塞：海报墙先回旧列表（内容仍在），
+                    # 后台单飞刷新后再覆盖。否则每次缓存到期，第一次打开
+                    # 媒体库都要同步深翻源站，表现为“海报墙又卡了”。
+                    self._refresh_page_bg(scope, cat, page, key)
+                    return data
                 self._page_cache.pop(key, None)
             fut = self._inflight.get(key)
         if fut is None:
@@ -897,6 +1532,9 @@ class Catalog:
                         self._page_cache[key] = (time.time(), briefs, ttl)
                     if not fut.done():
                         fut.set_result(briefs)
+                    if page == 1 and briefs:
+                        # 首屏抓完立即落盘：下次启动/升级直接回这份列表
+                        asyncio.create_task(asyncio.to_thread(self._save_pages_state))
                 except Exception:
                     if not fut.done():
                         fut.set_result([])
@@ -977,11 +1615,10 @@ class Catalog:
                             nv["title"] = ck
                         fine_meta[ck] = nv
                     self._fine_meta = fine_meta
-                    dead = data.get("dead")
-                    if isinstance(dead, list):
-                        self._fine_dead = {
-                            alias.get(str(k), str(k)) for k in dead
-                            if alias.get(str(k), str(k)) not in _FINE_PARENT_NAMES}
+                    # 不再继承落盘的 dead：它是运行期判断（源站抖动、重启窗口、
+                    # 上游维护都可能触发），持久化后没有任何访问能让分类复活。
+                    # 每次启动从空集开始，真要为空再由 _note_fine_result 三次确认。
+                    self._fine_dead = set()
                     routes = data.get("routes") or {}
                     for k, v in routes.items():
                         if not (isinstance(v, list) and v):
@@ -1143,6 +1780,71 @@ class Catalog:
                         break
         return out
 
+    def _scope_filtered(self, scope: str) -> bool:
+        """该独立库是否配置了展示口径（catalog_filter）。"""
+        return bool(_scope_filter(self._source_by_id(scope)))
+
+    def _filter_pool(self, scope: str, pool: list[str]) -> list[str]:
+        """按 catalog_filter.cats 收窄独立库展示的大类。"""
+        _src = self._source_by_id(scope)
+        allow = (_scope_filter(_src) or {}).get("cats")
+        if not allow:
+            return pool
+        return [c for c in pool if c in allow]
+
+    def standalone_poster_briefs(self, scope: str, n: int = 8) -> list[dict]:
+        """纯本地、零网络：从独立库窗口/持久化流取 brief，供卡片海报做封面兜底。"""
+        out: list[dict] = []
+        seen: set[str] = set()
+        with self._lock:
+            pools = [list(v[1]) for k, v in sorted(
+                self._standalone_cache.items(), key=lambda kv: kv[0][1])
+                if k[0] == scope]
+        if not pools:
+            # 窗口缓存未命中（重启后首个请求/未预热）：直接读启动恢复的持久流，
+            # 海报墙不再等逐库联网预热才出图。
+            st = _STANDALONE_STREAM.get(scope) or {}
+            if st.get("items"):
+                pools = [list(st["items"][:60])]
+        for pool in pools:
+            for b in pool:
+                key = b.get("guid") or (b.get("title") or "")
+                if not key or key in seen:
+                    continue
+                if not (b.get("poster") or "").strip():
+                    continue
+                seen.add(key)
+                out.append(b)
+                if len(out) >= n:
+                    return out
+        return out
+
+    def cached_standalone_posters(self, scope: str, n: int = 8) -> list[str]:
+        """纯本地、零网络：从独立库窗口缓存取海报，供媒体库卡片秒回。
+
+        独立库不走聚合 get_window，_dense 里没有它的条目；启动预热只填
+        _standalone_cache，所以卡片海报必须从这里取。
+        """
+        out: list[str] = []
+        with self._lock:
+            pools = [list(v[1]) for k, v in sorted(
+                self._standalone_cache.items(), key=lambda kv: kv[0][1])
+                if k[0] == scope]
+        if not pools:
+            st = _STANDALONE_STREAM.get(scope) or {}
+            if st.get("items"):
+                pools = [list(st["items"][:60])]
+        seen: set[str] = set()
+        for pool in pools:
+            for b in pool:
+                p = (b.get("poster") or "").strip()
+                if p and p not in seen:
+                    seen.add(p)
+                    out.append(p)
+                    if len(out) >= n:
+                        return out
+        return out
+
     def _briefs_from_vods(self, vods: list, source: dict, route: dict,
                           scope: str, cat: str) -> list[dict]:
         from config import config as _cfg
@@ -1153,10 +1855,35 @@ class Catalog:
                 source.get("adult")
                 or (_is_adult_category(route.get("type_name")) and not _eth)):
             return []
+        flt = _scope_filter(source) if scope != AGG_SCOPE else {}
         briefs = []
         for v in vods:
             try:
-                t = providers._map_vod(v, source)
+                if source.get("drpy"):
+                    meta = drpy_vod_meta(v) if flt else {}
+                    if flt and not _meta_pass(meta, cat, flt):
+                        continue
+                    # 把解析结果回写：brief 的年份/分类/地区才是准确值，
+                    # 也让豆瓣按 title+year 能命中海报缓存。
+                    if meta.get("year"):
+                        v["vod_year"] = meta["year"]
+                    if meta.get("cls"):
+                        v["type_name"] = meta["cls"]
+                    if meta.get("area") and not v.get("vod_area"):
+                        v["vod_area"] = meta["area"]
+                    t = providers.drpy_title_from_vod(source, v)
+                elif _is_dduo(source):
+                    if v.get("vod_id") and _dduo_is_dead(
+                            str(source.get("id") or ""), v.get("vod_id")):
+                        continue
+                    t = providers.dduo_title_from_vod(source, v)
+                    if t is None:
+                        # 列表页没有 vod_play_url：先用轻量映射建卡（无线路），
+                        # 线路由 standalone_window 的 _fill_dduo_lines 只给最终
+                        # 窗口条目补，避免深翻时按页 ×24 条补详情。
+                        t = providers._dduo_map_vod(v, source)
+                else:
+                    t = providers._map_vod(v, source)
             except Exception:
                 continue
             if not t or not t.title:
@@ -1209,13 +1936,14 @@ class Catalog:
         if not routes:
             return []
 
-        async def fetch_one(client, route, timeout):
+        async def fetch_one(client, route, timeout, fill=True):
             source = self._source_by_id(route["source_id"])
             if not source:
                 return None
             try:
                 vods, pc = await _fetch_category_page(
-                    client, source, route["type_id"], page, timeout=timeout)
+                    client, source, route["type_id"], page, timeout=timeout,
+                    fill=fill)
             except Exception:
                 return None
             if not vods:
@@ -1225,27 +1953,71 @@ class Catalog:
         # 单源独立库：把该类下全部叶子的同一页并发抓取后“合并去重”，
         # 而不是竞速只取一个——慢/不稳的私有源单页常超时，合并所有叶子
         # 才能保证条目完整。首轮给较长超时，全空再重试两轮。
-        if scope != AGG_SCOPE and len(routes) > 1:
+        if scope != AGG_SCOPE and (len(routes) > 1
+                                   or self._scope_filtered(scope)):
             sem = asyncio.Semaphore(10)
 
             async def once(timeout):
                 async with netutil.async_client(verify=False, timeout=HTTP_TIMEOUT) as client:
                     async def bound(r):
                         async with sem:
-                            return await fetch_one(client, r, timeout)
+                            return await fetch_one(client, r, timeout, fill=False)
                     # 预初始化：任务被取消（CancelledError）时 results 也已定义，
                     # 避免 UnboundLocalError 导致后台预热 Future 异常未回收。
                     results: list = []
                     results = await asyncio.gather(
                         *[bound(r) for r in routes],
                         return_exceptions=True)
-                merged: list[dict] = []
-                seen_g: set[str] = set()
+                # 先按源+路由合并原始 vod（去重），只给本页头部可能上榜的条目
+                # 补详情：一页最终只要 PAGE_SIZE 条，逐叶子整页补会白跑几倍请求。
+                raw: list[tuple] = []
+                seen_v: set[tuple] = set()
                 for res in results:
                     if not isinstance(res, tuple):
                         continue
                     source, route, vods = res
-                    for b in self._briefs_from_vods(vods, source, route, scope, cat):
+                    for v in vods:
+                        vid = v.get("vod_id")
+                        if not vid:
+                            continue
+                        vk = (source.get("id"), vid)
+                        if vk in seen_v:
+                            continue
+                        seen_v.add(vk)
+                        raw.append((source, route, v))
+                # 详情补全只服务于“元数据过滤”（年份区间/国产剧地区）。
+                # 展示口径只配了 cats/routes 时没有任何过滤诉求，逐条补详情
+                # 反而让单页耗时从 2s 涨到 20s+，直接把窗口拖超时。
+                _flt = _scope_filter(self._source_by_id(scope)) or {}
+                _need_meta = bool(_flt.get("require_year") or _flt.get("cn_tv"))
+                # drpy 规则源的分类/榜单列表页常只给 vod_id/名称/封面/备注，
+                # 不带 vod_play_url；此时必须补详情拿线路，否则 _briefs_from_vods
+                # 会以“无可播线路”把整页丢光，独立库直接变空库。
+                # 只给第 1 页补详情：线路在点击详情时还会再解析一次，
+                # 深页逐条补只会把整页拖成超时，反而让库看起来是空的。
+                _need_play = page == 1 and any(
+                    not (v.get("vod_play_url") or v.get("vod_play_from"))
+                    for _s, _r, v in raw[:6])
+                if not (_need_meta or _need_play):
+                    _n = 0
+                elif _need_meta and self._scope_filtered(scope):
+                    _n = DRPY_DETAIL_MAX_FILTERED
+                else:
+                    _n = PAGE_SIZE
+                head = raw[:_n]
+                by_src: dict[str, tuple] = {}
+                for source, route, v in head:
+                    by_src.setdefault(source.get("id", ""),
+                                      (source, []))[1].append(v)
+                for source, vs in by_src.values():
+                    if source.get("drpy"):
+                        await _drpy_fill_details(source, vs, len(vs))
+                    elif _is_dduo(source):
+                        await _dduo_fill_details(source, vs, len(vs))
+                merged: list[dict] = []
+                seen_g: set[str] = set()
+                for source, route, v in raw:
+                    for b in self._briefs_from_vods([v], source, route, scope, cat):
                         g = b.get("guid")
                         if g and g not in seen_g:
                             seen_g.add(g)
@@ -1262,6 +2034,15 @@ class Catalog:
         # 跨源聚合：并发竞速（旧实现串行回退，首个源超时 12s 才换源，导致 TV 端
         # 首屏 item/list 卡 4~6s 触发“加载失败”）。所有源同时发，最快返回有效
         # 列表者胜出并取消其余；单飞去重由上层 _inflight/_page_cache 保证。
+        # 单源独立库（dduo 这类私有源）：页级不补详情，只把列表条目带回来。
+        # 一页 24 条 × 每条 1 次详情、深翻一页要翻 8 页源页 = 160 次详情请求，
+        # 实测第 8 页 15s、第 20 页 34s；线路改由窗口层 _fill_brief_lines 只给
+        # 最终展示的 22 条补，请求量降到 1/8。
+        # drpy 规则源例外：它的分类/地区/年份元信息只能从详情里解析，页级补
+        # 详情是必要的（否则海报卡元信息变差），因此仍保持 fill=True。
+        _page_fill = scope == AGG_SCOPE or any(
+            bool((self._source_by_id(r.get("source_id")) or {}).get("drpy"))
+            for r in routes)
         async with netutil.async_client(verify=False,
                                         timeout=HTTP_TIMEOUT) as client:
             for wave in (waves or [routes]):
@@ -1292,38 +2073,45 @@ class Catalog:
         """建库后后台预热独立库各分类首页，缓解慢源首屏空白。"""
         try:
             src = self._source_by_id(scope)
-            pool = CATS + [ADULT_CAT] if (_adult_on() and src and src.get("adult")) else CATS
+            pool = self._filter_pool(scope, self._standalone_pool(src))
+            # 已有持久化交错流（JS/PY 源建过的库）时无需预热：窗口直接从流里
+            # 切片返回，源站有没有更新交给后台首页探测，别在启动/建库后重抓。
+            _st = _STANDALONE_STREAM.get(scope)
+            if _st and _st.get("items"):
+                return
+            # 已有首屏缓存/快照的分类直接跳过：预热只补空缺，不重抓已有列表，
+            # 避免刷新后整库重建把用户在看的页面拖卡。
+            todo: list[str] = []
+            with self._lock:
+                for c in pool:
+                    if not self.available(c, scope):
+                        continue
+                    hit = self._page_cache.get((scope, c, 1))
+                    if hit and time.time() - hit[0] < hit[2]:
+                        continue
+                    if self._dense.get(self._scope_key(scope, c)):
+                        continue
+                    todo.append(c)
+            if not todo:
+                return
             await asyncio.gather(
-                *[self.get_page(c, 1, scope) for c in pool
-                  if self.available(c, scope)],
+                *[self.get_page(c, 1, scope) for c in todo],
                 return_exceptions=True)
         except Exception:
             pass
 
     async def _source_cat_window(self, scope: str, cat: str,
                                  offset: int, limit: int) -> list[dict]:
-        """单源某类窗口：每页 = 该类下全部叶子同页合并去重（首页约数百条）。
+        """单源某类窗口：走增量密集游标（dense + scanned_page）。
 
-        顺序取合并大页直到攒够 offset+limit；容忍慢源偶发的整页空（重试到
-        连续 3 个空页才认为到底），避免一次抖动就把分页永久截断。
+        旧实现每取一窗都从第 1 页重扫到 offset+limit，深翻一页要重抓十几次
+        源页（20~30s），一超时就整页空。get_window 复用已扫描游标与页缓存，
+        顺序翻页只新增一页请求，深翻也不再回扫。
         """
-        out: list[dict] = []
-        seen: set[str] = set()
-        pg = 1
-        empty_streak = 0
-        while len(out) < offset + limit and pg <= MAX_PAGES and empty_streak < 3:
-            rows = await self.get_page(cat, pg, scope)
-            added = 0
-            for b in rows:
-                g = b.get("guid")
-                if g and g not in seen:
-                    seen.add(g); out.append(b); added += 1
-            if added:
-                empty_streak = 0
-            else:
-                empty_streak += 1
-            pg += 1
-        return out[offset:offset + limit]
+        try:
+            return await self.get_window(cat, offset, limit, scope)
+        except Exception:  # noqa: BLE001
+            return []
 
     async def _standalone_details(self, scope: str, window: list[dict]) -> list[dict]:
         """Fetch missing CMS detail only for the requested window."""
@@ -1376,6 +2164,294 @@ class Catalog:
         return [ready[b["guid"]] for b in window if b["guid"] in ready]
 
     # --------------------------------------- 单源独立库：跨四类交错窗口
+    async def _fill_dduo_lines(self, source: dict, briefs: list[dict],
+                               budget: float = 8.0) -> None:
+        """给多多独立库窗口内缺线路的条目补详情（并发 8，按 (源, vod_id) 缓存）。
+
+        budget 是本轮总预算：个别详情会挂满 12s 超时，一条慢请求就能把整窗拖到
+        15s+。超预算的条目本轮直接放弃（不打 _line_miss，避免误踢），下次请求
+        命中详情缓存后自然补齐。
+        """
+        import dduo
+        todo: list[tuple[dict, str]] = []
+        for b in briefs:
+            if b.get("lines"):
+                continue
+            oid = str(b.get("online_id") or "")
+            vid = oid.split(":", 1)[1] if ":" in oid else ""
+            if vid:
+                todo.append((b, vid))
+        if not todo:
+            return
+        sid = source.get("id", "")
+
+        async def one(client, b: dict, vid: str):
+            if _dduo_is_dead(sid, vid):
+                b["_line_miss"] = True
+                return
+            key = (sid, vid)
+            hit = _dduo_detail_cache.get(key)
+            det = hit[1] if hit and time.monotonic() - hit[0] < DRPY_DETAIL_TTL else None
+            if det is None:
+                async with _dduo_sem():
+                    try:
+                        det = await asyncio.wait_for(
+                            dduo.get_detail(client, source, vid), timeout=5.0)
+                    except Exception:
+                        det = None
+                if not isinstance(det, dict) or not det:
+                    return
+                _dduo_detail_cache[key] = (time.monotonic(), det)
+            try:
+                t = providers.dduo_title_from_vod(source, det)
+            except Exception:
+                return
+            if not t or not t.sources:
+                # 白名单外的新线路（实测新片常只挂 CO4K）：逐条线路拿首集试解
+                # 一次，能解出来就说明网页端可播，补进线路表。未装 wasmtime 或
+                # 解码接口失效时直接返回，行为等同原来的白名单逻辑。
+                try:
+                    t = await self._dduo_probe_lines(client, source, det)
+                except Exception:
+                    t = None
+            if not t or not t.sources:
+                # 确认无可解码线路：标记后由窗口层踢掉，并记 3 天死名单，
+                # 之后页级就跳过，避免每次翻页都重新请求详情。
+                # 超时/异常的条目不标记，避免误踢。
+                b["_line_miss"] = True
+                if _dduo_probe_ready():
+                    # 只有“确认解码不可用”才会走到这里，记死名单才有意义。
+                    _dduo_mark_dead(sid, vid)
+                return
+            b["lines"] = {name: [e.__dict__ for e in eps]
+                          for name, eps in t.sources.items()}
+            if t.poster and not (b.get("poster") or "").strip():
+                b["poster"] = t.poster
+            if t.remarks and not b.get("remarks"):
+                b["remarks"] = t.remarks
+
+        try:
+            async with netutil.async_client(verify=False,
+                                            timeout=HTTP_TIMEOUT) as client:
+                tasks = [asyncio.create_task(one(client, b, vid))
+                         for b, vid in todo]
+                if not tasks:
+                    return
+                done, pending = await asyncio.wait(tasks, timeout=budget)
+                for p in pending:
+                    p.cancel()
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def _dduo_probe_lines(self, client, source: dict,
+                                det: dict) -> "providers.OnlineTitle | None":
+        """白名单外线路的兜底：每条线路拿首集试解一次，能解出就认为可播。
+
+        站点新片常只挂 CO4K 这类白名单没收录的线路。硬编码白名单会把这些片子
+        判成不可播（点开空卡），这里改用“实际解码结果”判定，只有真解不出
+        （PLATFORM_NOT_ALLOWED / 接口异常）才放弃。未装 wasmtime 的环境直接
+        返回 None，行为退回白名单。
+        """
+        import dduo
+        try:
+            dduo.DduoWasm.get()
+        except Exception:  # noqa: BLE001
+            return None
+        t = providers._dduo_map_vod(det, source, det)
+        if not t or not t.sources:
+            return None
+        keep: dict = {}
+
+        async def try_line(k: str, eps: list):
+            try:
+                async with _dduo_sem():
+                    url = await asyncio.wait_for(
+                        dduo.decode_url(client, source, eps[0].url, k),
+                        timeout=4.0)
+            except Exception:  # noqa: BLE001
+                return None
+            return url
+
+        names = [k for k in t.sources]
+        res = await asyncio.gather(
+            *[try_line(k, t.sources[k]) for k in names],
+            return_exceptions=True)
+        for k, url in zip(names, res):
+            if isinstance(url, str) and url:
+                keep[providers._DDUO_LINE_NAMES.get(k, k)] = t.sources[k]
+        if not keep:
+            return None
+        t.sources = keep
+        return t
+
+    async def _fill_brief_lines(self, source: dict, briefs: list[dict]) -> None:
+        """按需给交错流条目补真实播放线路。
+
+        drpy 规则源 / dduo 私有源的分类、榜单列表页不带 vod_play_url，若不补，
+        brief.lines 为空，客户端点开只能看到网盘兜底卡（不可播）。这里只补当前
+        窗口内缺线路的条目，并把结果回写进交错流条目（同一 dict 引用），后续翻页
+        与重启后直接命中，不会再重复请求详情。
+
+        1.4.31：dduo 也从“页级逐条补”改为“窗口级补”——深翻时页级补详情是
+        纯浪费（翻 8 页 = 160 次详情请求，实际只展示 22 条）。
+        """
+        if not source or not briefs:
+            return
+        if _is_dduo(source):
+            await self._fill_dduo_lines(source, briefs)
+            return
+        if not source.get("drpy"):
+            return
+        import drpy
+        site = providers._drpy_site(source)
+        todo: list[tuple[dict, str]] = []
+        for b in briefs:
+            if b.get("lines"):
+                continue
+            oid = str(b.get("online_id") or "")
+            vid = oid.split(":", 1)[1] if ":" in oid else ""
+            if vid:
+                todo.append((b, vid))
+        if not todo:
+            return
+
+        async def one(b: dict, vid: str):
+            key = (source.get("id", ""), vid)
+            hit = _drpy_detail_cache.get(key)
+            patch = hit[1] if hit and time.monotonic() - hit[0] < DRPY_DETAIL_TTL else None
+            if patch is None:
+                async with _DRPY_DETAIL_SEM:
+                    try:
+                        det = await asyncio.wait_for(
+                            asyncio.to_thread(drpy.detail, site, vid), timeout=12)
+                    except Exception:
+                        det = None
+                if not isinstance(det, dict) or not det.get("vod_play_url"):
+                    return
+                patch = {k: det[k] for k in ("vod_play_url", "vod_play_from",
+                                             "vod_remarks", "vod_pic", "vod_year",
+                                             "vod_area", "vod_content")
+                         if det.get(k)}
+                _drpy_detail_cache[key] = (time.monotonic(), patch)
+            vod = {"vod_id": vid}
+            vod.update(patch)
+            try:
+                t = providers.drpy_title_from_vod(source, vod)
+            except Exception:
+                return
+            if not t.sources:
+                return
+            b["lines"] = {name: [e.__dict__ for e in eps]
+                          for name, eps in t.sources.items()}
+            if t.poster and not (b.get("poster") or "").strip():
+                b["poster"] = t.poster
+            if t.remarks and not b.get("remarks"):
+                b["remarks"] = t.remarks
+
+        await asyncio.gather(*[one(b, vid) for b, vid in todo],
+                             return_exceptions=True)
+
+    async def agg_window(self, members: list[str], offset: int,
+                         limit: int) -> tuple[list[dict], int]:
+        """聚合媒体库分页：成员独立库窗口 → 按片名+年份去重归并。
+
+        分页稳定靠单调追加流：每轮向每个成员再取 _AGG_CHUNK 条，去重后追加到
+        已确认序列末尾，第 N 页永远接着第 N-1 页。成员自身仍按各自独立库的
+        轮次交错顺序供片，因此聚合库不会打乱原库的浏览顺序。
+        """
+        mem = [m for m in (members or []) if m]
+        if not mem:
+            return [], 0
+        key = "agg::" + ",".join(sorted(mem))
+        st = _AGG_STREAM.get(key)
+        if st and time.time() - st["built"] > _AGG_STREAM_TTL:
+            st = None
+        if st is None:
+            st = {"items": [], "seen": set(), "per": {}, "dead": set(),
+                  "built": time.time(), "done": False, "empty_round": 0}
+            _AGG_STREAM[key] = st
+        need = int(offset) + int(limit)
+        rounds = 0
+        deadline = time.time() + 18.0
+        while (not st["done"] and len(st["items"]) < need
+               and rounds < 16 and time.time() < deadline):
+            rounds += 1
+            grew = False
+            # 各成员并发取窗：串行会让首屏耗时按成员数累加（实测 3 张库串行
+            # 首屏要 6s+），并发后只等最慢的那张。
+            todo = [sid for sid in mem
+                    if sid not in st["dead"] and len(st["items"]) < need]
+            if not todo:
+                break
+            wins = await asyncio.gather(
+                *[self._agg_member_page(sid, st) for sid in todo],
+                return_exceptions=True)
+            for sid, win in zip(todo, wins):
+                if isinstance(win, Exception) or not win:
+                    # 空窗可能是源站抖动（不是真的到底）：连续两轮才判死，
+                    # 否则一次超时就会把该成员永久踢出聚合库。
+                    if isinstance(win, Exception):
+                        _log.debug("聚合库取窗失败 %s: %s", sid, win)
+                    _tries = st.setdefault("tries", {})
+                    _tries[sid] = int(_tries.get(sid, 0)) + 1
+                    if _tries[sid] >= 2:
+                        st["dead"].add(sid)
+                    continue
+                st.setdefault("tries", {})[sid] = 0
+                st["per"][sid] = int(st["per"].get(sid, 0)) + len(win)
+                for b in win:
+                    k = agg_item_key(b)
+                    if not k[0] or k in st["seen"]:
+                        continue
+                    st["seen"].add(k)
+                    st["items"].append(b)
+                    grew = True
+                    if len(st["items"]) >= AGG_MAX_ITEMS:
+                        st["done"] = True
+                        break
+            if not grew:
+                st["empty_round"] += 1
+                if st["empty_round"] >= 2 or len(st["dead"]) >= len(mem):
+                    st["done"] = True
+            else:
+                st["empty_round"] = 0
+
+        items = st["items"]
+        total = len(items)
+        if not st["done"]:
+            # 未到底：给客户端一个“还能往后翻”的保守总数，滑到底会自动续取。
+            total = max(len(items) + int(limit), int(offset) + int(limit))
+        return [dict(b) for b in items[int(offset):int(offset) + int(limit)]], total
+
+    async def _agg_member_page(self, sid: str, st: dict) -> list[dict]:
+        """取单个成员库的一小段窗口（供聚合流并发调用）。"""
+        off = int(st["per"].get(sid, 0))
+        try:
+            win, _tot = await asyncio.wait_for(
+                self.standalone_window(sid, off, _AGG_CHUNK), timeout=14.0)
+        except Exception:  # noqa: BLE001
+            return []
+        return [b for b in (win or []) if isinstance(b, dict)]
+
+    @staticmethod
+    def agg_total_cached(members: list[str]) -> int:
+        """已预热归并流的条目数（只读缓存，绝不触发联网，供 mediadb/sum 用）。"""
+        mem = [m for m in (members or []) if m]
+        if not mem:
+            return 0
+        st = _AGG_STREAM.get("agg::" + ",".join(sorted(mem)))
+        if not st:
+            return 0
+        if time.time() - st.get("built", 0) > _AGG_STREAM_TTL:
+            return 0
+        return len(st.get("items") or [])
+
+    @staticmethod
+    def agg_reset(members: list[str]) -> None:
+        """成员变更/强制刷新时清掉归并流。"""
+        key = "agg::" + ",".join(sorted([m for m in (members or []) if m]))
+        _AGG_STREAM.pop(key, None)
+
     async def standalone_window(self, scope: str, offset: int,
                                 limit: int, *, with_details: bool = True) -> tuple[list[dict], int]:
         """单源独立库：把该源的电影/剧/动漫/综艺按轮次交错成一条“最近更新”流。
@@ -1393,46 +2469,542 @@ class Catalog:
             window = list(hit[1])
             return (await self._standalone_details(scope, window) if with_details else window), hit[2]
         src = self._source_by_id(scope)
-        pool = CATS + [ADULT_CAT] if (_adult_on() and src and src.get("adult")) else CATS
+        pool = self._filter_pool(scope, self._standalone_pool(src))
         cats = [c for c in pool if self.available(c, scope)]
         if not cats:
             return [], 0
-        end = offset + limit
-        # 预初始化：任务取消时 results 仍已定义，避免 UnboundLocalError
-        results: list = []
-        results = await asyncio.gather(
-            *[self._source_cat_window(scope, c, 0, end) for c in cats],
-            return_exceptions=True)
-        per: list[list[dict]] = []
-        total = 0
-        for c, r in zip(cats, results):
-            per.append(r if isinstance(r, list) else [])
-            if isinstance(r, list):
-                total += self.total(c, scope)
-        merged: list[dict] = []
-        seen: set[str] = set()
-        maxlen = max((len(x) for x in per), default=0)
-        # 轮次交错：第 i 轮依次取每类第 i 条，近似源站“最近更新”混合排序
-        for i in range(maxlen):
-            for arr in per:
-                if i < len(arr):
-                    b = arr[i]
-                    g = b.get("guid")
-                    if g and g not in seen:
-                        seen.add(g)
-                        merged.append(b)
-        window = merged[offset:offset + limit]
-        # 写短时缓存（限制条目数，避免长会话下无限增长）
+        fixed = _standalone_fixed_total()
+        now = time.time()
         with self._lock:
-            self._standalone_cache[key] = (time.time(), list(window), total)
+            hit = self._standalone_cache.get(key)
+            _hit_ttl = STANDALONE_FIRST_TTL if int(offset) == 0 \
+                else STANDALONE_WINDOW_TTL
+            if hit and now - hit[0] < _hit_ttl:
+                # 缓存里存的是“当时估算的 total”。固定条数模式只认“确认到底”，
+                # 不用单次 pagecount 估算压数字，避免 2000/3000 来回跳。
+                _tot = hit[2]
+                if fixed:
+                    _tot = min(int(fixed), STANDALONE_MAX)
+                    _st = _STANDALONE_STREAM.get(scope) or {}
+                    if _st.get("exhausted") or not _st.get("rot"):
+                        _n = len(_st.get("items") or [])
+                        if _n:
+                            _tot = min(_tot, _n)
+                else:
+                    _cap = self._standalone_true_total(scope, cats)
+                    _st = _STANDALONE_STREAM.get(scope)
+                    _n = len((_st or {}).get("items") or [])
+                    _tot = int(_cap) if _cap is not None else max(_tot, _n)
+                self._standalone_prefetch_next(scope, offset, limit)
+                self._standalone_probe_update(scope, cats)
+                return list(hit[1]), _tot
+        if fixed:
+            # 与 _standalone_eff_total 同一口径：只有确认到底才提前结束翻页，
+            # 否则固定条数（如 3000）不能被单次 pagecount 估算压成 1200。
+            _eff0 = min(int(fixed), STANDALONE_MAX)
+            _st0 = _STANDALONE_STREAM.get(scope) or {}
+            if _st0.get("exhausted") or not _st0.get("rot"):
+                _n0 = len(_st0.get("items") or [])
+                if _n0:
+                    _eff0 = min(_eff0, _n0)
+            if int(offset) >= _eff0:
+                # 已翻完（固定上限或真实条数）：返回空窗，客户端按空页自然停止。
+                return [], _eff0
+        end = offset + limit
+        if fixed:
+            end = min(end, fixed)
+        st = await self._standalone_extend(
+            scope, cats, end, budget=22.0)
+        if len(st["items"]) < end and st["rot"]:
+            st = await self._standalone_extend(scope, cats, end, budget=10.0)
+        window = st["items"][offset:end]
+        if fixed:
+            # 固定条数就是对外承诺的上限；只有“确认源站翻到底”才收敛成真实条数。
+            # 单次 pagecount 估算/单页没抓满都不能压数字（源站抖动、分类可用数
+            # 变化都会让 2000/3000 随机跳）。
+            total = min(fixed, STANDALONE_MAX)
+            if st.get("exhausted") or not st["rot"]:
+                _n = max(len(st["items"]), int(st.get("n_hi") or 0))
+                if _n:
+                    total = min(total, _n)
+        elif st["rot"]:
+            # 与 total() 同一口径：确认到底/页数可信才用估算值，
+            # 否则回退“已抓条数 + 各类一页”，不再出现 250×20=5000 的假总数。
+            cap = self._standalone_true_total(scope, cats, st)
+            total = int(cap) if cap is not None \
+                else self._standalone_est_total(scope, cats)
+            total = max(min(total, STANDALONE_MAX),
+                        len(st["items"]), int(st.get("n_hi") or 0))
+        else:
+            # 各类都到底：以实际条数为准，不再给虚假的 1200
+            total = max(len(st["items"]), int(st.get("n_hi") or 0))
+        # 线路补全：只补本窗口缺线路的条目（同一 dict 引用，回写进交错流）
+        try:
+            await self._fill_brief_lines(src, window)
+        except Exception:  # noqa: BLE001
+            pass
+        if _is_dduo(src):
+            # 多多私有源：只有白名单线路（BBA/PAN1/NBY/qsvip）能在网页端解码。
+            # 详情确认拿不到白名单线路的条目（新片常只挂 CO4K）点开必失败，
+            # 踢出窗口并用后面的条目补满，保证“看得见的都能播”。最多补一轮；
+            # 每轮只多抓一两页源站（单页约 0.5s），补线受 4.5s 预算约束。
+            # 客户端按 page*page_size 固定推进 offset，窗口少给就会“跳片”，
+            # 所以踢掉不可播条目后必须继续往后抓、补满到 limit（源到底除外）。
+            _deadline = time.time() + 14.0
+            _rounds = 4 if _dduo_probe_ready() else 0
+            for _round in range(_rounds):
+                _bad = [b.get("guid") for b in window
+                        if b.get("_line_miss") or not b.get("lines")]
+                if not _bad or time.time() > _deadline:
+                    break
+                _bad_set = {g for g in _bad if g}
+                st["items"] = [b for b in st["items"]
+                               if b.get("guid") not in _bad_set]
+                if len(st["items"]) < end and st["rot"]:
+                    _left = max(2.0, _deadline - time.time())
+                    st = await self._standalone_extend(
+                        scope, cats, end, budget=min(8.0, _left))
+                window = st["items"][offset:end]
+                if len(window) >= limit and not any(
+                        not b.get("lines") for b in window):
+                    break
+                try:
+                    await self._fill_brief_lines(src, window)
+                except Exception:  # noqa: BLE001
+                    pass
+            for _b in st["items"]:
+                _b.pop("_line_miss", None)
+            # 两轮补满后还有个别条目没补到线路（详情超预算/源站抖动）：这类
+            # 也不留给用户，确保点开的每一条都能播。窗口可能因此短于 limit，
+            # 属预期（客户端会继续下翻）。
+            if _dduo_probe_ready() and any(
+                    not b.get("lines") for b in window):
+                _win_g = {b.get("guid") for b in window}
+                st["items"] = [b for b in st["items"]
+                               if b.get("guid") not in _win_g
+                               or b.get("lines")]
+                window = st["items"][offset:end]
+        # 海报预热：TMDB 图床不可达，提前把窗口内条目的豆瓣海报灌进缓存，
+        # 海报墙第二轮起就是真海报（首轮仍有片名海报兜底，不会空图）。
+        try:
+            import douban
+            if douban.enabled():
+                for _b in window[:24]:
+                    if "image.tmdb.org" in (_b.get("poster") or ""):
+                        douban.prefetch(_b)
+        except Exception:
+            pass
+        # 写短时缓存（限制条目数，避免长会话下无限增长）。
+        # 空窗口不入缓存：慢源一次抓取超时不应把该分页冻结 5 分钟，
+        # 否则用户滑到第二页会看到“空库”且刷新也无效。
+        with self._lock:
+            if window:
+                self._standalone_cache[key] = (time.time(), list(window), total)
             if len(self._standalone_cache) > 256:
                 for _k in list(self._standalone_cache)[:128]:
                     self._standalone_cache.pop(_k, None)
         return (await self._standalone_details(scope, window) if with_details else window), total
 
+    def _stream_path(self) -> str:
+        # 走 state_paths：与升级保留的 repo/state 同目录（旧数据可原地读取）
+        try:
+            import state_paths
+            return os.path.join(state_paths.data_dir(), "standalone_stream.json")
+        except Exception:  # noqa: BLE001
+            return "/vol3/@appcenter/fnmedia-ext/repo/state/standalone_stream.json"
+
+    def _load_stream_raws(self) -> dict:
+        """读取 state 里的全部库流槽（兼容旧版单库格式）。
+
+        解析结果缓存在内存：保存时只改缓存再异步落盘，不再每次整份读盘。
+        """
+        if self._stream_raws is not None:
+            return self._stream_raws
+        try:
+            with open(self._stream_path(), "r", encoding="utf-8") as f:
+                raw = json.load(f)
+        except Exception:  # noqa: BLE001
+            self._stream_raws = {}
+            return self._stream_raws
+        if int(raw.get("v") or 0) >= 2 and isinstance(raw.get("scopes"), dict):
+            self._stream_raws = dict(raw["scopes"])
+        else:
+            sc = raw.get("scope")
+            self._stream_raws = {sc: raw} if sc else {}
+        return self._stream_raws
+
+    def _st_from_raw(self, raw: dict, cats: list[str]) -> dict | None:
+        """把落盘的单库流还原成内存状态；cats 不一致/过期/损坏返回 None。"""
+        try:
+            if not isinstance(raw, dict) or not cats:
+                return None
+            if raw.get("cats") != list(cats):
+                return None
+            if time.time() - float(raw.get("built") or 0) >= STANDALONE_STREAM_TTL:
+                return None
+            items = [b for b in (raw.get("items") or []) if isinstance(b, dict)]
+            # 空库也恢复状态：保留 cap_hi（历史可信估算）并让
+            # _standalone_extend 的自愈分支把轮次补回来，避免重启后
+            # 该库一直显示 0 条直到缓存过期。
+            if not items and not raw.get("rot"):
+                return None
+            return {"items": items,
+                    "seen": {b.get("guid") for b in items if b.get("guid")},
+                    "cur": {c: int((raw.get("cur") or {}).get(c) or 0) for c in cats},
+                    "rot": [c for c in (raw.get("rot") or cats) if c in cats],
+                    "order": int(raw.get("order") or 0), "cats": list(cats),
+                    "built": float(raw.get("built") or 0),
+                    "exhausted": bool(raw.get("exhausted")),
+                    "cap_hi": int(raw.get("cap_hi") or 0),
+                    "n_hi": int(raw.get("n_hi") or 0),
+                    "checked": float(raw.get("checked") or raw.get("built") or 0),
+                    "idle": int(raw.get("idle") or 0)}
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _load_standalone_stream(self, scope: str, cats: list[str]) -> dict | None:
+        return self._st_from_raw(self._load_stream_raws().get(scope), cats)
+
+    def _load_standalone_streams(self) -> None:
+        """启动即恢复所有独立库的持久化流，并回填首屏窗口缓存。
+
+        否则重启/升级后 _standalone_cache 全空：媒体库接口取不到海报，
+        海报墙要等逐库预热才有图，用户看到的就是“每次更新后海报墙又卡又空”。
+        持久化的 items 本身已带前 600 条线路与海报，直接顶上即可。
+        """
+        try:
+            raws = self._load_stream_raws()
+            now = time.time()
+            for scope, raw in list(raws.items()):
+                cats = [c for c in ((raw or {}).get("cats") or []) if c]
+                st = self._st_from_raw(raw, cats)
+                if st is None:
+                    continue
+                scope = str(scope)
+                _STANDALONE_STREAM[scope] = st
+                items = st["items"]
+                if not items:
+                    continue
+                total = max(len(items), int(st.get("n_hi") or 0))
+                # 首屏 22 条先入短缓存：媒体库列表/独立库打开立即命中，
+                # 不再走跨四类深翻与逐条补详情。
+                with self._lock:
+                    self._standalone_cache[(scope, 0, 22)] = (
+                        now, list(items[:22]), total)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def standalone_stream_ready(self, scope: str) -> bool:
+        """该库是否已有启动恢复/本次运行构建的交错流（供启动预热降载）。"""
+        st = _STANDALONE_STREAM.get(scope)
+        return bool(st and st.get("items"))
+
+    def _save_standalone_stream(self, scope: str, st: dict,
+                                force: bool = False) -> None:
+        try:
+            now = time.time()
+            # “确认到底”是低频且关键的状态：即使还在 3 秒写入节流窗口内
+            # 也必须落盘，否则重启后总数会退回虚高的固定条数。
+            force = force or (bool(st.get("exhausted"))
+                              and not st.get("_exh_saved"))
+            if not force and now - float(st.get("saved") or 0) < 3:
+                return
+            st["saved"] = now
+            if st.get("exhausted"):
+                st["_exh_saved"] = True
+            if not st.get("built"):
+                st["built"] = now
+            # 多库共存：JS/PY 源可能建了多张独立库，各自一条流；只写单槽会
+            # 互相覆盖，导致除最后一个库外重启后都要重新拉取。
+            raws = self._load_stream_raws()
+            # 体积控制：条目全量保留（保证翻页连续、不漏片），但只有前 600 条
+            # 保留剧集线路（每条可达十几 KB），其余落盘时剥掉 lines，由
+            # _fill_brief_lines 在翻到时按需补回。
+            _items = []
+            for _i, _b in enumerate(st["items"][:STANDALONE_MAX]):
+                if _i < 600 or not _b.get("lines"):
+                    _items.append(_b)
+                else:
+                    _items.append({k: v for k, v in _b.items() if k != "lines"})
+            raws[scope] = {
+                "scope": scope, "built": st["built"], "cats": st["cats"],
+                "items": _items, "cur": st["cur"],
+                "rot": st["rot"], "order": st["order"],
+                "exhausted": bool(st.get("exhausted")),
+                "cap_hi": int(st.get("cap_hi") or 0),
+                "n_hi": max(int(st.get("n_hi") or 0), len(st["items"])),
+                "checked": float(st.get("checked") or st["built"]),
+                "idle": int(st.get("idle") or 0)}
+            # 只保留最近活跃的 6 个库，其余按 built 淘汰
+            _keep = sorted(raws.items(),
+                           key=lambda kv: float((kv[1] or {}).get("built") or 0)
+                           )[-6:]
+            data = {"v": 2, "scopes": {k: v for k, v in _keep}}
+            self._stream_raws = dict(data["scopes"])
+            self._stream_dirty = True
+            # 落盘改后台线程：几 MB 的 JSON 序列化+写盘不能占着事件循环，
+            # 否则独立库窗口构建完一保存，海报墙请求就被卡住。
+            self._flush_stream_state()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _flush_stream_state(self) -> None:
+        """单飞异步写 standalone_stream.json；忙时置脏，写完再补一次。"""
+        if not self._stream_save_lock.acquire(blocking=False):
+            self._stream_dirty = True
+            return
+        self._stream_dirty = False
+        data = {"v": 2, "scopes": dict(self._stream_raws or {})}
+        path = self._stream_path()
+
+        def _work():
+            try:
+                tmp = path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False)
+                os.replace(tmp, path)
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                self._stream_save_lock.release()
+                if self._stream_dirty:
+                    self._flush_stream_state()
+
+        threading.Thread(target=_work, daemon=True, name="stream-save").start()
+
+    def _standalone_stream_state(self, scope: str, cats: list[str]) -> dict:
+        st = _STANDALONE_STREAM.get(scope)
+        if st is None or st.get("cats") != list(cats):
+            st = self._load_standalone_stream(scope, cats)
+            if st is None:
+                st = {"items": [], "seen": set(), "cur": {c: 0 for c in cats},
+                      "rot": list(cats), "order": 0, "cats": list(cats),
+                      "exhausted": False, "checked": 0.0, "idle": 0,
+                      "n_hi": 0}
+            _STANDALONE_STREAM[scope] = st
+        return st
+
+    async def _standalone_extend(self, scope: str, cats: list[str],
+                                 need: int, budget: float | None = None) -> dict:
+        """把交错流追加到 need 条：各类并行取窗，再按轮次交错追加（顺序单调稳定）。
+
+        budget 是本次请求的总时间预算；深跳一次抓不完就返回已有部分（页短一点），
+        由后续请求/预取继续补齐，避免一页等 60 秒。
+        """
+        st = self._standalone_stream_state(scope, cats)
+        items, seen, cur, rot = st["items"], st["seen"], st["cur"], st["rot"]
+        # 自愈：上一轮若因抓取异常把活跃类清空且条目为空，这里恢复轮次，
+        # 否则该库会永久停在 0 条，直到服务重启或流缓存过期。
+        if not rot and not items:
+            st["rot"] = list(cats)
+            st["cur"] = {c: 0 for c in cats}
+            st["exhausted"] = False   # 否则总数永远是 0，窗口直接返回空页，救不回来
+            st["idle"] = 0
+            st.pop("stall", None)
+            rot, cur = st["rot"], st["cur"]
+        deadline = time.time() + float(budget or 60)
+        start_len = len(items)
+        # 本轮是否真的发起过抓取。用户反复打开同一页（条目已够本窗口）时
+        # for 循环一次都不进，此时“没有新增”是正常的，不能当成“库到底了”
+        # 去累计 idle、更不能把总数收敛成已抓条数（这就是设置 2000 条却
+        # 越打开越少的原因）。
+        attempted = False
+        for _round in range(12):
+            if len(items) >= need or not rot or len(items) >= STANDALONE_MAX:
+                break
+            remain = deadline - time.time()
+            if remain <= 0.5:
+                break
+            per = max(6, (int(need) - len(items) + len(rot) - 1) // len(rot) + 6)
+            attempted = True
+            tasks = {c: asyncio.create_task(self.get_window(c, cur[c], per, scope))
+                     for c in rot}
+            _done, _pending = await asyncio.wait(
+                set(tasks.values()), timeout=min(STANDALONE_WINDOW_TIMEOUT, remain))
+            for _t in _pending:
+                _t.cancel()
+            bufs: dict[str, list[dict]] = {}
+            _done_cats: set[str] = set()
+            for c, t in tasks.items():
+                if t in _done and not t.cancelled() and t.exception() is None \
+                        and isinstance(t.result(), list):
+                    bufs[c] = t.result()
+                    _done_cats.add(c)
+                else:
+                    bufs[c] = []
+            before = len(items)
+            idx = {c: 0 for c in rot}
+            added = {c: 0 for c in rot}
+            while len(items) < need and len(items) < STANDALONE_MAX:
+                moved = False
+                for c in list(rot):
+                    arr = bufs.get(c) or []
+                    if idx[c] >= len(arr):
+                        continue
+                    b = arr[idx[c]]
+                    idx[c] += 1
+                    cur[c] += 1
+                    moved = True
+                    g = b.get("guid")
+                    if g and g in seen:
+                        continue
+                    if g:
+                        seen.add(g)
+                    items.append(b)
+                    added[c] = added.get(c, 0) + 1
+                if not moved:
+                    break
+            # 只有“本次取窗成功却返回空”才算该类到底；超时/取消不算，
+            # 免得把慢源误判成结束，也避免再 await 一次探针把请求拖到超时。
+            # 另：源站分页实际是“同一页反复返回同一批条目”时（规则源常见），
+            # 连续两轮零新增也判定到底，否则 total 会一直虚高、深翻永远空转。
+            _stall = st.setdefault("stall", {})
+            for c in list(rot):
+                if c not in _done_cats:
+                    continue
+                if not bufs.get(c):
+                    rot.remove(c)
+                    _stall.pop(c, None)
+                    continue
+                if not added.get(c):
+                    _stall[c] = int(_stall.get(c) or 0) + 1
+                    if _stall[c] >= 6:
+                        rot.remove(c)
+                        _stall.pop(c, None)
+                else:
+                    _stall[c] = 0
+            if len(items) == before:
+                break
+        # 到底判定：所有大类都被移出轮次（真翻到末页），或连续多次请求都没
+        # 新增且每个大类都已翻完源站分页。只有确认到底才允许把“固定条数”
+        # 收敛成真实条数，慢源一次超时不会被误判成库里只有几十条。
+        st["grew"] = len(items) > start_len
+        if not rot:
+            st["exhausted"] = True
+            st["idle"] = 0
+        elif not attempted:
+            # 本轮没有触发抓取（条目已够当前窗口）：状态保持原样。
+            # 反复打开媒体库首页不应该被误判成“翻不到新条目”。
+            pass
+        elif len(items) <= start_len:
+            st["idle"] = int(st.get("idle") or 0) + 1
+            # 每个活跃大类都已翻到源站末页、且这轮没有任何新增：确认到底。
+            if all(self._cat_drained(scope, c, cur) for c in rot):
+                st["exhausted"] = True
+        else:
+            st["idle"] = 0
+            st["exhausted"] = False
+        st["n_hi"] = max(int(st.get("n_hi") or 0), len(items))
+        self._save_standalone_stream(scope, st)
+        return st
+
+    def _standalone_probe_update(self, scope: str, cats: list[str]) -> None:
+        """后台探测源站更新：只重抓各类第 1 页，有新 guid 才插到流头部。
+
+        列表请求永远先回上次持久化的结果（秒开）；源站没更新就不动缓存，
+        真正做到“只有资源更新时才更新”，而不是每次打开都重抓。
+        """
+        st = _STANDALONE_STREAM.get(scope)
+        if st is None:
+            return
+        now = time.time()
+        if not st.get("built"):
+            st["checked"] = now
+            return
+        # 刚建/刚扩展完的流不探测：本次请求已经抓过源站首页。
+        if now - float(st.get("built") or 0) < 60:
+            return
+        if now - float(st.get("checked") or st.get("built") or 0) \
+                < _STANDALONE_PROBE_GAP:
+            return
+        if scope in _STANDALONE_PROBE:
+            return
+        _STANDALONE_PROBE.add(scope)
+
+        async def _run():
+            added = 0
+            try:
+                for c in [c for c in (st.get("rot") or cats) if c]:
+                    try:
+                        rows = await asyncio.wait_for(
+                            self._load_page(scope, c, 1), timeout=12.0)
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if not rows:
+                        continue
+                    seen = st.setdefault("seen", set())
+                    fresh = [b for b in rows
+                             if b.get("guid") and b["guid"] not in seen]
+                    if not fresh:
+                        continue
+                    for b in fresh:
+                        seen.add(b["guid"])
+                    st["items"][0:0] = fresh
+                    added += len(fresh)
+                st["checked"] = time.time()
+                if added:
+                    # 有更新才让窗口缓存失效，下一秒打开就是新资源
+                    with self._lock:
+                        for k in list(self._standalone_cache):
+                            if k[0] == scope:
+                                self._standalone_cache.pop(k, None)
+                    _log.info("standalone probe scope=%s new=%d", scope, added)
+                self._save_standalone_stream(scope, st, force=True)
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                _STANDALONE_PROBE.discard(scope)
+
+        asyncio.create_task(_run())
+
+    def _standalone_prefetch_next(self, scope: str, offset, limit) -> None:
+        """后台预取下一页（最多领先用户 2 页），让连续滚动命中缓存。"""
+        try:
+            offset = int(offset); limit = int(limit)
+            if limit <= 0:
+                return
+            nxt = offset + limit
+            _fx = _standalone_fixed_total()
+            if _fx and nxt >= _fx:
+                return
+            if nxt > _STANDALONE_USER_MAX.get(scope, 0) + 3 * limit:
+                return
+            pkey = (scope, nxt, limit)
+            if pkey in _STANDALONE_PREF:
+                return
+            with self._lock:
+                hit = self._standalone_cache.get(pkey)
+            if hit and time.time() - hit[0] < STANDALONE_WINDOW_TTL:
+                return
+            _STANDALONE_PREF.add(pkey)
+            _log.debug("standalone prefetch scope=%s offset=%s", scope, nxt)
+
+            async def _run():
+                try:
+                    await self.standalone_window(scope, nxt, limit, _prefetch=True)
+                except Exception:  # noqa: BLE001
+                    pass
+                finally:
+                    _STANDALONE_PREF.discard(pkey)
+
+            asyncio.create_task(_run())
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _standalone_pool(self, src: dict | None) -> list[str]:
+        """单源独立库参与交错的大类：常规四类 + 短剧类（有则收录）+ 授权成人类。
+
+        短剧/漫剧/AI 剧/热播榜走 SHORT_CAT，只在本源独立库出现；它们不在
+        CATS 里，因此永远不会被跨源「海量四库」收录。
+        """
+        pool = CATS + [SHORT_CAT]
+        if _adult_on() and src and src.get("adult"):
+            pool.append(ADULT_CAT)
+        return pool
+
     def standalone_available(self, scope: str) -> bool:
         src = self._source_by_id(scope)
-        pool = CATS + [ADULT_CAT] if (_adult_on() and src and src.get("adult")) else CATS
+        pool = self._filter_pool(scope, self._standalone_pool(src))
         return any(self.available(c, scope) for c in pool)
 
 
@@ -1445,3 +3017,314 @@ def flush() -> None:
         catalog.flush()
     except Exception:
         pass
+
+
+def _scope_filter(source: dict | None) -> dict:
+    """源级展示口径：catalog_filter 只作用于该源自己的独立库。"""
+    if not isinstance(source, dict):
+        return {}
+    flt = source.get("catalog_filter")
+    return flt if isinstance(flt, dict) else {}
+
+
+def _meta_pass(meta: dict, cat: str, flt: dict) -> bool:
+    """年份区间 + 国产剧地区判定；拿不到年份时按 require_year 决定去留。"""
+    # 短剧/综艺不是用户要的“国产电视剧/电影/动漫”，陆剧分类首页常混入短剧。
+    _cls = str(meta.get("cls") or "")
+    if cat in CATS and any(_k in _cls for _k in ("短剧", "综艺")):
+        return False
+    year = str(meta.get("year") or "")
+    if year.isdigit():
+        ymin = int(flt.get("year_min") or 0)
+        ymax = int(flt.get("year_max") or 9999)
+        if not (ymin <= int(year) <= ymax):
+            return False
+    elif flt.get("require_year"):
+        return False
+    if cat == "tv" and flt.get("cn_tv"):
+        blob = (meta.get("area") or "") + " " + (meta.get("cls") or "")
+        if not any(k in blob for k in ("大陆", "中国", "内地", "国产", "陆剧")):
+            return False
+    return True
+
+
+def _is_dduo(source) -> bool:
+    """config.all_sources() 不保留 dduo 专有字段，故按固定源 id 兜底判定。"""
+    if not isinstance(source, dict):
+        return False
+    return bool(source.get("dduo")) or str(source.get("id") or "") == "dduo"
+
+
+def drpy_vod_meta(vod: dict) -> dict:
+    """解析 drpy 详情里的 分类/地区/年份。
+
+    独播库规则把详情页摘要行（分类：X 地区：Y 年份：Z）整段塞进 vod_year，
+    直接当成年份展示会出现长文本、也让豆瓣按年份匹配全部落空，这里拆开。
+    """
+    if not isinstance(vod, dict):
+        return {}
+    txt = " ".join(str(vod.get(k) or "")
+                   for k in ("vod_year", "vod_remarks", "vod_area"))
+    out = {}
+    cls = _meta_from_text(txt, "分类")
+    area = _meta_from_text(txt, "地区")
+    year = ""
+    _ym = re.search(r"年份[:：]\s*(\d{4})", txt)
+    if _ym:
+        year = _ym.group(1)
+    if not year.isdigit():
+        m = re.search(r"(19|20)\d{2}", txt)
+        year = m.group(0) if m else ""
+    if cls:
+        out["cls"] = cls
+    if area:
+        out["area"] = area
+    if year:
+        out["year"] = year[:4]
+    return out
+
+
+async def _drpy_fill_details(source: dict, vods: list, limit: int) -> None:
+    """给 drpy 列表页条目补详情（取 vod_play_url），原地更新 vods。
+
+    单条 6s 超时、按 (源, vod_id) 缓存 30 分钟；补失败或无剧集的条目保持
+    无线路，由 _briefs_from_vods 丢弃，避免出现点开不能播的空卡。
+    """
+    import drpy
+    todo = [v for v in vods[:limit] if isinstance(v, dict) and v.get("vod_id")]
+    if not todo:
+        return
+    site = providers._drpy_site(source)
+
+    async def one(v: dict):
+        vid = str(v.get("vod_id") or "")
+        key = (source.get("id", ""), vid)
+        hit = _drpy_detail_cache.get(key)
+        if hit and time.monotonic() - hit[0] < DRPY_DETAIL_TTL:
+            v.update(hit[1])
+            return
+        async with _DRPY_DETAIL_SEM:
+            try:
+                det = await asyncio.wait_for(
+                    asyncio.to_thread(drpy.detail, site, vid), timeout=12)
+            except Exception:
+                det = None
+        if not isinstance(det, dict) or not det.get("vod_play_url"):
+            return
+        patch = {k: det[k] for k in ("vod_play_url", "vod_play_from", "vod_remarks",
+                                     "vod_pic", "vod_year", "vod_area", "vod_content")
+                 if det.get(k)}
+        # 独播库规则会把详情摘要行（分类：X 地区：Y 年份：Z）同时写进 vod_year
+        # 和 vod_remarks。若原样覆盖，海报卡备注就变成「分类：…」，看起来像分类
+        # 目录；这里保留列表页的真实备注（如「更新至44集」），只让 vod_year
+        # 继续供 drpy_vod_meta 解析分类/地区/年份。
+        if _is_meta_blob(patch.get("vod_remarks")):
+            patch.pop("vod_remarks", None)
+        if _is_meta_blob(patch.get("vod_area")):
+            patch.pop("vod_area", None)
+        v.update(patch)
+        _drpy_detail_cache[key] = (time.monotonic(), patch)
+
+    await asyncio.gather(*[one(v) for v in todo], return_exceptions=True)
+
+
+async def _dduo_fill_details(source: dict, vods: list, limit: int) -> None:
+    """给多多列表页条目补详情（拿 vod_play_from/vod_play_url），原地更新 vods。"""
+    import dduo
+    todo = [v for v in vods[:limit] if isinstance(v, dict) and v.get("vod_id")]
+    if not todo:
+        return
+    lim = asyncio.Semaphore(8)
+
+    async def one(client, v):
+        async with lim:
+            try:
+                det = await dduo.get_detail(client, source, str(v.get("vod_id")))
+            except Exception:
+                det = None
+        if not isinstance(det, dict) or not det:
+            return
+        keep_rm = v.get("vod_remarks")
+        v.update(det)
+        if not v.get("vod_remarks") and keep_rm:
+            v["vod_remarks"] = keep_rm
+
+    try:
+        async with netutil.async_client(verify=False, timeout=HTTP_TIMEOUT) as client:
+            await asyncio.gather(*[one(client, v) for v in todo],
+                                 return_exceptions=True)
+    except Exception:
+        return
+
+
+_DRPY_DETAIL_SEM = asyncio.Semaphore(10)
+
+
+def _meta_from_text(txt: str, key: str) -> str:
+    """从「分类：陆剧地区：大陆年份：2026」这类拼接串里取字段。"""
+    m = re.search(key + r"[:：]\s*(.+?)\s*(?=(?:分类|地区|年份|语言|备注)[:：]|$)", txt)
+    return (m.group(1) or "").strip() if m else ""
+
+
+def _is_meta_blob(txt) -> bool:
+    """判断是否为独播库这类「分类：X地区：Y年份：Z」详情摘要串。"""
+    return bool(_META_BLOB_RE.search(str(txt or "")))
+
+
+_META_BLOB_RE = re.compile(r"(?:分类|地区|年份)[:：]")
+
+
+# ---- 以下为 1.4.116 的独立库分类探测（合并自上游，2026-12-06）----
+def _indie_cat(name: str, adult_allowed: bool = False) -> str | None:
+    """独立库分类归属：用户在管理页显式勾选的分类不受"短剧/综艺"等排除词限制，
+    但红线与成人分类仍然排除；无法归类时归入电影桶，避免整库因归类失败而空白。
+    """
+    n = (name or "").strip()
+    if not n or is_redline(n) or _is_adult_category(n):
+        return None
+    return classify(n) or "movie"
+
+async def _drpy_class_list(source: dict) -> list[dict]:
+    """drpy(JS) 源分类表：走规则 home()，不受苹果 CMS ac=list 约束。"""
+    import drpy
+    try:
+        home = await asyncio.wait_for(
+            asyncio.to_thread(drpy.home, providers._drpy_site(source)), timeout=20)
+    except Exception:
+        return []
+    # 探活与建库同一口径：class 为空时回退 filters 里的分类维度，
+    # 否则 filter-only 源探活能过、独立库却因“没有分类”建不起来。
+    return [{"type_id": c["type_id"], "type_name": c["type_name"], "type_pid": "0"}
+            for c in drpy.classes_from_home(home)]
+
+def _cms_base(api: str) -> str:
+    """苹果 CMS 请求根地址。JSON 源沿用去 /at/json 的旧行为；XML 源保留原接口
+    （XML 接口同样接受 ac 参数，去掉 /at/ 段在部分站会返回不同线路集合）。"""
+    s = (api or "").split("?")[0]
+    if "/at/xml" in s.lower():
+        return s
+    return s.split("/at/json")[0]
+
+def _cms_json_api(api: str) -> str:
+    """XML 源对应的 JSON 接口（探测分类时要用结构化 type_id_1 判断父子）。"""
+    s = (api or "").split("?")[0]
+    if "/at/xml" in s.lower():      # 含 /at/xml/ 与 /at/xmlsea/
+        return re.sub(r"/at/(xml|xmlsea)/?$", "/at/json/", s, flags=re.I)
+    return s
+
+def _cms_payload(text: str) -> dict | None:
+    """解析采集响应：苹果CMS JSON → XML(RSS) → 其他 CMS 结构归一。
+
+    归一后统一为 {page, pagecount, total, list:[vod_*]}，分类深翻无需再区分站点。
+    """
+    if not text:
+        return None
+    if not text.lstrip().startswith("<"):
+        try:
+            j = json.loads(text.lstrip("\ufeff"))
+            if isinstance(j, dict):
+                if isinstance(j.get("list"), list):
+                    return j
+                norm = cmscompat.norm_payload(j)
+                return norm or j
+        except Exception:
+            pass
+    j = providers.parse_cms_xml(text)
+    if not isinstance(j, dict):
+        return cmscompat.normalize_text(text)
+    m = re.search(r'pagecount\s*=\s*"(\d+)"', text)
+    if m:
+        j["pagecount"] = int(m.group(1))
+    return j
+
+def _parse_xml_class_list(text: str) -> list[dict]:
+    """解析 at/xml 的 <class><ty id pid>名称</ty></class> 分类表。"""
+    if not text or "<" not in text:
+        return []
+    try:
+        import xml.etree.ElementTree as ET
+        root = ET.fromstring(text)
+    except Exception:
+        return []
+    out = []
+    for node in root.iter():
+        if (node.tag or "").lower() not in ("ty",):
+            continue
+        name = (node.text or "").strip()
+        tid = node.get("id") or ""
+        if not name or not tid:
+            continue
+        out.append({"type_id": tid, "type_name": name,
+                    "type_pid": node.get("pid") or "0"})
+    return out
+
+# 分类探测缓存/预算：正结果 12 小时、负结果 10 分钟；最多 80 个分类、6 并发、30s。
+_PROBE_MAX_TID = 80
+_PROBE_TTL = 12 * 3600
+_PROBE_CONCURRENCY = 6
+_PROBE_BUDGET = 30.0
+_PROBE_CACHE: dict[str, tuple[float, list[dict], bool]] = {}
+
+async def _probe_classes(client: httpx.AsyncClient, source: dict) -> list[dict]:
+    api = str(source.get("api") or "")
+    hit = _PROBE_CACHE.get(api)
+    if hit and time.time() - hit[0] < (_PROBE_TTL if hit[2] else 600):
+        return list(hit[1])
+    sem = asyncio.Semaphore(_PROBE_CONCURRENCY)
+
+    async def _one(base: str, tid: int):
+        async with sem:
+            # 走 providers.cms_list：detail / videolist 自动切换（苹果CMS10 用 videolist）
+            j = await providers.cms_list(client, base, {"t": tid, "pg": 1},
+                                         timeout=min(HTTP_TIMEOUT, 6.0))
+        lst = (j or {}).get("list") or []
+        if not lst:
+            return None
+        v = lst[0]
+        name = str(v.get("type_name") or "").strip()
+        if not name:
+            return None
+        try:
+            real = int(v.get("type_id") or tid)
+        except Exception:
+            real = tid
+        pid = v.get("type_id_1")
+        if pid in (None, ""):
+            pid = v.get("type_1") or 0
+        try:
+            pid = int(pid or 0)
+        except Exception:
+            pid = 0
+        return {"type_id": real, "type_name": name, "type_pid": str(pid)}
+
+    async def _sweep(base: str) -> list[dict]:
+        try:
+            res = await asyncio.gather(
+                *[_one(base, t) for t in range(1, _PROBE_MAX_TID + 1)])
+        except Exception:
+            return []
+        out, seen = [], set()
+        for x in res:
+            if not x or x["type_id"] in seen:
+                continue
+            seen.add(x["type_id"])
+            out.append(x)
+        return out
+
+    bases = [_cms_json_api(api)]
+    raw = _cms_base(api)
+    if raw not in bases:
+        bases.append(raw)
+    out: list[dict] = []
+    for base in bases:
+        try:
+            out = await asyncio.wait_for(_sweep(base), timeout=_PROBE_BUDGET)
+        except Exception:
+            out = []
+        if out:
+            break
+    if out:
+        # 无父子信息（XML 回退）时只缓存 10 分钟，之后重试带 type_id_1 的 JSON 变体
+        has_pid = any(str(x.get("type_pid") or "0") not in ("", "0") for x in out)
+        _PROBE_CACHE[api] = (time.time(), out, has_pid)
+    return out

@@ -185,3 +185,42 @@ v2 解决了「看起来像什么」，v3 只解决「动起来像什么」：�
 - 惯性滚动只在 `(hover:hover) and (pointer:fine)` 且未开减少动效时启用；`window.__ui6force` 仅用于无头环境自检。
 - 实测（headless Chrome 1440×900，模拟 hover/pointer 走 `__ui6force`）：滚轮 600px 时滚动值按 661→673→682→697→708→712→718→722 缓入到 732（页面最大 733），环境光层同步 `translate3d(0,40.3px,0)`；`.icon-action` hover 时 `::before` 的 `clip-path` 为 `inset(0px)`，移开后回到 `inset(99.4% 0 0 0)`。
 - 换页后 13 个页面逐页巡检：`nav-ind` 与当前项 `top` 差 0px、标题 `opacity` 均为 1、`scrollWidth` 不超出视口；`::view-transition-group(ui-rail|ui-bar|ui-dock)` 的动画为 `none`。
+
+## 9. v1.4.6 新能力卡（115 / 光鸭 / 转码 / Python 源 / 聚合库）
+
+1.4.6 合并 1.4.116 后，管理台需要在**不改动既有视觉语言**的前提下承接一批新能力。做法是复用现有卡片/表格/表单组件，只补最小样式与页面进入钩子，没有引入新的布局体系。
+
+### 9.1 落点
+
+| 页面 | 新增卡片 | 接口 |
+| --- | --- | --- |
+| 网盘与小雅 | `#panCard-p115`、`#panCard-guangya`（复用既有扫码登录流程） | `POST /v/api/ext/pan/{p115,guangya}/qr/start|poll`、`/cookie`、`/logout`、`/list` |
+| 播放设置 | `#v146PlayCard` 转码与画面处理（含按源片头裁剪表） | `POST /v/api/ext/config`、`GET/POST /v/api/ext/adfilter/head-trim` |
+| CMS 源列表 | `#v146PyCard` Python 站源 | `GET /v/api/ext/pysource/list`、`POST /pysource/import|probe|delete` |
+| 媒体库 | `#v146AggCard` 聚合库 | `GET /v/api/ext/agglib/list`、`POST /agglib/save|delete` |
+
+### 9.2 工程约束
+
+- **页面进入钩子不能用 `window.switchPage` 包装**：导航按钮调用的是模块内的 `switchPage`，`window.switchPage` 只是导出别名；包装 window 上的函数拦不到点击（1.4.6 踩过）。改用 `MutationObserver` 观察 `.page.active` 的 class 变化，导航/底栏/更多菜单/外部调用都能触发。
+- 卡片数据只在进入对应页面时拉取，延迟 240ms 让换页动画先跑完，避免接口慢时过渡被冻住。
+- 所有保存都走 `uiConfirm`/`toast`（v4 对话层），不再出现原生 alert/confirm。
+- 新增样式只在 `.fx-grid`（表单两列）/`.fx-chips`（成员多选）/`#v146PyText`（脚本文本域）三处，均复用既有 CSS 变量与深色主题覆盖。
+
+### 9.3 后端契约
+
+- `/v/api/ext/config` 白名单新增 `web_transcode`、`play_bitrate_mode`、`play_bitrate_cap_kbps`、`text_blur`、`line_names`、`standalone_fixed_total`、`search_line_wall`、`search_indie_libs`；校验失败返回 400 与中文原因。
+- `/adfilter/head-trim` 用 `{items:{<源 id 或显示名>: <秒>}}` 覆盖式写入，`0` 表示删除该源规则；读取时返回 `{trims, sources}` 供表格回填。
+- 115 扫码支持 `{"client":"web|tv|wxmini|alipaymini"}`，二维码图片由平台下发时原样透传（本地重画可能扫不出）；光鸭走设备码，`qr_text` 与 `user_code` 同时返回。
+- Python 源导入支持 `{url}`、`{text}`、`{name}`，落盘到 `state/pyspider/scripts/<key>.py`；导入后立即出现在列表，删除只删注册记录、保留脚本文件。
+- 聚合库要求成员 ≥2 且都是已启用的独立库，否则 400 并指明哪张库不合格。
+
+### 9.4 实测
+
+- 115 扫码：`POST /pan/p115/qr/start` 返回 `qr_text` 与 `qr_png`（官方图），管理台弹窗 220×220 正常显示。
+- 光鸭：设备码接口返回 `user_code` 与授权链接；未扫码时 `logins.guangya.logged_in=false`。
+- STRM：生成子系统（`#v146StrmCard`、`/v/api/ext/xlib/strm/*`、`xiaoya_strm_auto/dir`）已按需求整体移除；小雅播放直接走 alist 搜索链路，不再写 `.strm` 文件。
+- Python 源：导入示例脚本后列表出现 1 条、`probe` 可跑，删除后列表回到空态（脚本保留）。
+- 转码与画面：界面改码率上限 3000 → 保存 → `/v/api/ext/status` 读回 3000；片头裁剪表按启用源生成 17 行。
+- 聚合库：成员为空时界面提示「还没有可用的独立库成员」，提交不足 2 张库时后端 400 并给出原因。
+- 搜索结果线路墙开关（默认关）：勾选状态严格取自 `search_line_wall === true`，缺省渲染为不勾选；默认态保持开发版主线「搜索卡带集数聚合、点开直接播最优线」，勾选后才切成按来源选线路的目录形态，保存后 `/v/api/ext/status` 读回（`tests/test_t4_app.py` 两态都覆盖）。
+- 线路显示名：播放设置页按启用源生成 17 行，填 `小雅影院` 保存后 `config.line_names.xiaoya` 落库、`_provider_display("xiaoya")` 即刻返回别名；清空保存即恢复默认名。

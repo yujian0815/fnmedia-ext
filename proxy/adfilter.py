@@ -310,6 +310,34 @@ def _ad_like_duration(total: float) -> bool:
     return 10.0 <= total <= 180.0
 
 
+def _dir_prefix_of(url: str, base: str = "") -> str:
+    """分片 URL 的目录指纹：优先“8 位日期段 + 紧随目录”，否则取路径前两级。
+
+    传 base（当前 m3u8 地址）可把相对分片名解析成绝对路径，否则这类裸文件名
+    无法判断目录，直接返回空串。
+    """
+    u = (url or "").strip()
+    if not u:
+        return ""
+    if base and not u.startswith(("http://", "https://")):
+        try:
+            u = urljoin(base, u)
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        path = urlsplit(u).path
+    except Exception:  # noqa: BLE001
+        return ""
+    parts = [x for x in path.split("/") if x]
+    if len(parts) <= 1:      # 只有文件名，没有目录信息
+        return ""
+    for i, seg in enumerate(parts):
+        if len(seg) == 8 and seg.isdigit():
+            tail = parts[i + 1] if i + 1 < len(parts) else ""
+            return "/" + "/".join(parts[:i + 1]) + ("/" + tail if tail else "")
+    return "/" + "/".join(parts[:2])
+
+
 def _median(values: list[int]) -> float:
     if not values:
         return 0.0
@@ -862,7 +890,7 @@ def _sanitize_rebuilt(original: str, rebuilt: str, entries: list[dict],
     return rebuilt
 
 
-def _detect_ad_blocks(text: str) -> tuple[str, int]:
+def _detect_ad_blocks(text: str, base_url: str = "") -> tuple[str, int]:
     """播放当下按 DISCONTINUITY 分段、多信号评分识别广告段并删除。
 
     信号：片头/片中位置、分片时长模式异于正片主体、CDN 域名切换、广告典型
@@ -902,6 +930,15 @@ def _detect_ad_blocks(text: str) -> tuple[str, int]:
         if h:
             main_hosts[h] = main_hosts.get(h, 0) + 1
     main_host = max(main_hosts, key=main_hosts.get) if main_hosts else ""
+    # 主块分片目录指纹（多数票）：用于识别“同 CDN、仅上传目录切换”的插播广告。
+    main_dirs: dict[str, int] = {}
+    for idx in blocks[main_blk]:
+        d = _dir_prefix_of(segs[idx][1], base_url)
+        if d:
+            main_dirs[d] = main_dirs.get(d, 0) + 1
+    main_dir = max(main_dirs, key=main_dirs.get) if main_dirs else ""
+    main_dir_share = (main_dirs.get(main_dir, 0) / sum(main_dirs.values())
+                      if main_dirs and main_dir else 0.0)
 
     pre_duration = 0.0
     drop: set[int] = set()
@@ -921,7 +958,13 @@ def _detect_ad_blocks(text: str) -> tuple[str, int]:
         # 封装边界（采集站固定切块），不是广告，跳过启发式删除；URL 强信号除外。
         is_lead = pre_duration < 60.0 and k < main_blk
         has_kw = any(kw in url_blob for kw in _AD_URL_HINTS)
-        if is_lead and not has_kw:
+        # 目录切换：本块分片全部来自另一批上传目录，而主块稳定在同目录。
+        blk_dirs = {_dir_prefix_of(segs[idx][1], base_url) for idx in blk}
+        blk_dirs.discard("")
+        dir_switch = bool(main_dir and main_dir_share >= 0.6
+                          and len(blk_dirs) == 1 and main_dir not in blk_dirs
+                          and total <= 300.0)
+        if is_lead and not has_kw and not dir_switch:
             other_sizes = [sz for j, sz in enumerate(block_sizes)
                            if j != k and sz > 0]
             if _lead_group_looks_routine(len(blk), other_sizes):
@@ -933,6 +976,8 @@ def _detect_ad_blocks(text: str) -> tuple[str, int]:
             score += 2            # 片头
         elif k != main_blk:
             score += 1            # 片中/片尾边界
+        if dir_switch:
+            score += 3            # 分片目录切换（强信号）
         if main_dur_med and med and med < main_dur_med * 0.75:
             score += 2            # 切片明显更小
         if durs and len({round(x, 3) for x in durs}) <= max(2, len(durs) // 3):
@@ -1067,11 +1112,41 @@ def _drop_time_ranges(text: str, ranges: list[tuple[float, float]]) -> tuple[str
         hit = any(start < r_end and end > r_start for r_start, r_end in ranges)
         if hit:
             removed += 1
-            i += 2  # EXTINF + URL；其余标签保留，由后续清理处理间断
+            i += 1  # 丢弃 EXTINF 及其分片 URI；KEY/MAP 等全局标签必须保留
+            while i < len(lines):
+                st = lines[i].strip()
+                if not st:
+                    i += 1
+                    continue
+                if st.startswith("#EXT-X-KEY") or st.startswith("#EXT-X-MAP"):
+                    out.append(lines[i])
+                    i += 1
+                    continue
+                if st.startswith("#"):
+                    i += 1      # 该分片的附属标签一并丢弃
+                    continue
+                i += 1          # 分片 URI
+                break
         else:
             out.append(ln)
             i += 1
         cursor = end
+    if removed:
+        # 清单开头的 DISCONTINUITY 在裁掉片头后已无意义，去掉避免部分播放器闪断
+        first_seg = next((k for k, ln in enumerate(out)
+                          if ln.strip().startswith("#EXTINF")), None)
+        if first_seg:
+            out = [ln for k, ln in enumerate(out)
+                   if not (k < first_seg
+                           and ln.strip() == "#EXT-X-DISCONTINUITY")]
+        # 删掉开头/中间分片后，首个保留分片的原始序号往后移 removed，
+        # MEDIA-SEQUENCE 必须同步递增：隐式 IV 的 AES-128 清单按
+        # (MEDIA-SEQUENCE + 分片序号) 推导 IV，序号错位会直接解密失败。
+        for idx, ln in enumerate(out):
+            m = re.match(r"^\s*#EXT-X-MEDIA-SEQUENCE:\s*(\d+)", ln)
+            if m:
+                out[idx] = f"#EXT-X-MEDIA-SEQUENCE:{int(m.group(1)) + removed}"
+                break
     return "\n".join(out), removed
 
 
@@ -1086,7 +1161,12 @@ def filter_hls(text: str | None, media_url: str = "",
     注意：识别"重新编码拼接、无任何结构特征"的广告需要读分片头 SPS，属于
     网络异步操作，由 ``filter_hls_async`` 完成；本函数只跑零网络的规则层。
     """
-    if not text or not enabled():
+    if not text:
+        return text or "", 0
+    # 显式 skip_ranges（用户标记 / 按源片头裁剪）独立于去广告总开关：
+    # 关掉启发式去广告不等于关掉用户自己要的片头裁剪。
+    _on = enabled()
+    if not _on and not skip_ranges:
         return text or "", 0
     try:
         original = text
@@ -1096,24 +1176,24 @@ def filter_hls(text: str | None, media_url: str = "",
         before = _segment_url_count(text)
 
         # 1) 订阅 host 规则（TVBox rules）
-        if media_url:
+        if _on and media_url:
             patterns = _rules_for(media_url)
             if patterns:
                 text = _apply_host_regex(text, patterns)
 
-        # 2) 用户显式标记的 middle 跳过区间（默认 None，零行为变更）
+        # 2) 用户显式标记的 middle 跳过区间 / 按源片头裁剪（默认 None，零行为变更）
         if skip_ranges:
             text, _ = _drop_time_ranges(text, skip_ranges)
 
         # 3) 通用启发式（SCTE35/关键字）
-        if use_heuristic:
+        if use_heuristic and _on:
             text, removed_h = _apply_heuristic(text)
         else:
             removed_h = 0
         # 3) 播放时动态检测（无 rules 时按分段+时长+CDN 识别广告段）
         removed_dyn = 0
-        if _dynamic_enabled() and _segment_url_count(text) >= 8:
-            text, removed_dyn = _detect_ad_blocks(text)
+        if _on and _dynamic_enabled() and _segment_url_count(text) >= 8:
+            text, removed_dyn = _detect_ad_blocks(text, media_url)
 
         # 4) 后台 SPS 已识别的烧录广告分片（只读缓存，零网络，不拖慢起播）
         if media_url:

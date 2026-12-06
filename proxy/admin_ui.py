@@ -1365,6 +1365,16 @@ html.ui-smooth{scroll-behavior:auto}
   .ui-amb{display:none}
 }
 /* ===== 设计系统 v6 结束 ===== */
+
+/* ===== 1.4.6 新能力卡（115/光鸭、转码、Python 源、聚合库） ===== */
+.fx-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px 16px;align-items:end}
+.fx-grid .field{margin:0}
+.fx-chips{display:flex;flex-wrap:wrap;gap:8px}
+.fx-chips label{display:inline-flex;align-items:center;gap:6px;padding:6px 10px;border:1px solid var(--line,#e6e0d8);border-radius:10px;background:rgba(255,255,255,.5);font-size:12px;cursor:pointer}
+.fx-chips label.on{background:color-mix(in srgb,var(--accent) 12%,transparent);border-color:color-mix(in srgb,var(--accent) 40%,transparent)}
+[data-theme="dark"] .fx-chips label{background:rgba(255,255,255,.06);border-color:rgba(255,255,255,.16)}
+#v146PyText{width:100%;font-family:var(--mono,ui-monospace,monospace);font-size:12px;line-height:1.5;padding:10px 12px;border-radius:12px;border:1px solid var(--line,#e6e0d8);background:rgba(255,255,255,.55);resize:vertical}
+[data-theme="dark"] #v146PyText{background:rgba(255,255,255,.05);border-color:rgba(255,255,255,.16);color:inherit}
 </style>
 </head>
 <body>
@@ -1509,6 +1519,7 @@ html.ui-smooth{scroll-behavior:auto}
       <h2 class="page-title">虚拟媒体库</h2>
       <p class="page-desc">插件在飞牛影视媒体库中虚拟出的内容。热门榜单与海量片库各自独立开关；每张库卡可单独「置顶」；影视元数据与显示排序也在本页维护。</p>
 
+
       <div class="card">
         <div class="card-title">热门资源</div>
         <p class="card-sub">海报 / 评分 / 排名来自豆瓣榜单，后台定时刷新、打开秒读缓存；
@@ -1603,6 +1614,7 @@ html.ui-smooth{scroll-behavior:auto}
     <section class="page" id="page-sources">
       <h2 class="page-title">CMS 源列表</h2>
       <p class="page-desc">只呈现标准苹果 CMS 源与由 CMS 派生的独立媒体库；启用后进入聚合搜索与海量片库。源质量策略与源健康画像同在本页。</p>
+
       <div class="card source-list-card">
         <div class="card-title" style="flex-wrap:wrap;gap:8px">CMS 源列表 <span class="badge" id="srcCount"></span>
           <span class="grow" style="flex:1"></span>
@@ -1756,6 +1768,49 @@ html.ui-smooth{scroll-behavior:auto}
     <section class="page" id="page-playback">
       <h2 class="page-title">播放设置</h2>
       <p class="page-desc">仅管理播放链路：线路选择、坏线切换、分片直连与去广告；不改变订阅、源站或媒体库配置。</p>
+      <div class="card" id="v146PlayCard">
+        <div class="card-title">转码与画面处理 <span class="pill off" id="v146PlayPill">读取中</span></div>
+        <p class="card-sub">服务端转码只在该线路的分片当前端播不动时才启用；码率上限只剔除明确高于上限的线路，全部超限时保留最低一条，不影响秒播基线。</p>
+        <div class="fx-grid">
+          <label class="switch-row"><input type="checkbox" id="v146WebTc"/>
+            <span>允许服务端转码<span class="sub">关闭后只做直连/直放，不再转码兜底</span></span></label>
+          <label class="field"><span>码率偏好</span>
+            <select id="v146Brmode">
+              <option value="auto">自动（按网络与片源）</option>
+              <option value="high">优先高码率</option>
+              <option value="low">优先低码率</option>
+            </select></label>
+          <label class="field"><span>码率上限（kbps，0 = 不限）</span>
+            <input type="number" id="v146BrCap" min="0" max="100000" step="500" placeholder="0"/></label>
+        </div>
+        <div class="fx-grid" style="margin-top:10px">
+          <label class="switch-row"><input type="checkbox" id="v146Blur"/>
+            <span>文字模糊（画面广告）<span class="sub">识别画面里的赌博/引流文字并局部模糊；需要 OCR 运行时，缺失时自动不可用</span></span></label>
+          <label class="field"><span>模糊关键词（逗号分隔）</span>
+            <input type="text" id="v146BlurKw" placeholder="新葡京, 澳门, 棋牌, 立即注册"/></label>
+        </div>
+        <div class="btn-row" style="margin-top:10px">
+          <button class="primary small" onclick="v146PlaySave()">保存</button>
+          <span class="hint" id="v146PlayMsg"></span>
+        </div>
+        <div class="sec-title" style="margin-top:16px">片头裁剪（按源删除开头若干秒）</div>
+        <p class="card-sub">只影响该源出流的清单起始时间；作用于播放当下，不改变源站文件。留 0 表示不裁。</p>
+        <table>
+          <thead><tr><th>源</th><th style="width:150px">裁剪秒数</th></tr></thead>
+          <tbody id="v146TrimRows"><tr><td colspan="2" class="muted">读取中…</td></tr></tbody>
+        </table>
+        <div class="btn-row"><button class="small" onclick="v146TrimSave()">保存片头裁剪</button>
+          <span class="hint" id="v146TrimMsg"></span></div>
+        <div class="sec-title" style="margin-top:16px">线路显示名（可选）</div>
+        <p class="card-sub">只改播放器线路菜单里显示的名字，不影响资源站名称与媒体库标题；留空用默认名。</p>
+        <table>
+          <thead><tr><th>资源站</th><th style="width:220px">显示名</th></tr></thead>
+          <tbody id="v146AliasRows"><tr><td colspan="2" class="muted">读取中…</td></tr></tbody>
+        </table>
+        <div class="btn-row"><button class="small" onclick="v146AliasSave()">保存显示名</button>
+          <span class="hint" id="v146AliasMsg"></span></div>
+      </div>
+
       <div class="card">
         <div class="card-title">播放线路</div>
         <label class="switch-row"><input type="checkbox" id="lineFastest"/>
@@ -1793,6 +1848,8 @@ html.ui-smooth{scroll-behavior:auto}
           <span>在线资源结果前排展示<span class="sub">在线片库更齐全；关闭则本地优先</span></span></label>
         <label class="field" style="max-width:240px"><span>每个关键词最多注入条数</span>
           <input type="number" id="maxn" min="1" max="50" style="width:100%"/></label>
+        <label class="switch-row"><input type="checkbox" id="searchWall"/>
+          <span>搜索结果点开先看线路墙<span class="sub">默认关闭：搜索卡保留集数聚合、点开直接播最优线路；开启则与首页一致，先按来源选线路</span></span></label>
         <label class="switch-row"><input type="checkbox" id="junk"/>
           <span>按关键词过滤噪音<span class="sub">标题或备注命中噪音词则不注入</span></span></label>
         <label class="field"><span>噪音关键词 <span id="kwN" class="muted"></span>
@@ -3557,7 +3614,7 @@ async function resetKw(){
   else toast("失败","fail");
 }
 async function saveCfg(){
-  const body={max_per_keyword:parseInt($("maxn").value)||12,filter_junk:$("junk").checked,online_first:$("onlineFirst").checked};
+  const body={max_per_keyword:parseInt($("maxn").value)||12,filter_junk:$("junk").checked,online_first:$("onlineFirst").checked,search_line_wall:$("searchWall").checked};
   const r=await jpost("/v/api/ext/config",body);
   if(r.code===0){toast("已保存");Object.assign(CFG,body);}else toast("保存失败 "+r.msg,"fail");
 }
@@ -3587,8 +3644,10 @@ const PAN_META={quark:{name:"夸克网盘",tip:"用夸克网盘 App「扫一扫�
                 aliWeb:{name:"阿里云盘 · 网页态",tip:"网页态凭据管「转存他人分享 + 取原画直链」：用阿里云盘 App 扫码并在手机上确认"},
                 aliOpen:{name:"阿里云盘 · 开放平台",tip:"开放平台 OAuth 管「读取/管理自己盘」：用阿里云盘 App 扫码授权"},
                 baidu:{name:"百度网盘",tip:"粘贴 pan.baidu.com 的 Cookie（至少包含 BDUSS、STOKEN）；登录后可转存分享并原画播放"},
-                xunlei:{name:"迅雷云盘",tip:"用迅雷 App「扫一扫」并在手机上确认；也可粘贴 refresh_token 导入"}};
-const PAN_ROUTE={quark:"",uc:"uc/",aliWeb:"ali/",aliOpen:"ali/",baidu:"baidu/",xunlei:"xunlei/"};
+                xunlei:{name:"迅雷云盘",tip:"用迅雷 App「扫一扫」并在手机上确认；也可粘贴 refresh_token 导入"},
+                p115:{name:"115 网盘",tip:"用 115 App 扫码（可在登录窗切换网页端/电视端/小程序）；登录后可转存分享并原画播放"},
+                guangya:{name:"光鸭云盘",tip:"用光鸭 App 扫码或设备码授权；登录后转存分享原画播放"}};
+const PAN_ROUTE={quark:"",uc:"uc/",aliWeb:"ali/",aliOpen:"ali/",baidu:"baidu/",xunlei:"xunlei/",p115:"p115/",guangya:"guangya/"};
 let PAN_STATUS=null,PAN_CUR="quark",PAN_TIMER=null,PAN_LAST=null,PAN_DEADLINE=0;
 const panApi=(k)=>{const r=PAN_ROUTE[k];return r===undefined?"":("/v/api/ext/pan/"+r);};
 const panIsAliWeb=(k)=>k==="aliWeb";
@@ -3903,6 +3962,7 @@ async function init(){
     $("maxn").value=CFG.max_per_keyword;
     $("junk").checked=CFG.filter_junk;
     $("onlineFirst").checked=CFG.online_first!==false;
+    $("searchWall").checked=CFG.search_line_wall===true;
     $("lineFastest").checked=CFG.line_fastest!==false;
     $("lineAutofail").checked=CFG.line_autofail!==false;
     if($("directPlay"))$("directPlay").checked=CFG.direct_play_enabled===true;
@@ -4902,6 +4962,198 @@ else boot();
 /* ===== 设计系统 v6 行为层结束 ===== */
 </script>
 <!-- ===== 设计系统 v6 行为层结束 ===== -->
+
+<script>
+/* ===== 1.4.6 管理台新能力（115/光鸭、转码与画面、Python 源、聚合库） ===== */
+(function(){
+  const API="/v/api/ext/";
+  const $=id=>document.getElementById(id);
+  const cfg=()=> (window.CFG||{});
+  async function refetchCfg(){
+    try{const st=await jget("/v/api/ext/status");
+      if(st&&st.config){window.CFG=window.CFG||{};Object.assign(window.CFG,st.config);}
+    }catch(e){}
+  }
+
+  /* ---- 播放页：转码与画面 ---- */
+  async function playLoad(){
+    if(!$("v146PlayCard"))return;
+    await refetchCfg();
+    const c=cfg();
+    $("v146WebTc").checked=c.web_transcode!==false;
+    $("v146Brmode").value=c.play_bitrate_mode||"auto";
+    $("v146BrCap").value=Number(c.play_bitrate_cap_kbps||0);
+    const tb=c.text_blur||{};
+    $("v146Blur").checked=!!tb.enabled;
+    $("v146BlurKw").value=(tb.keywords||[]).join(", ");
+    $("v146PlayPill").className="pill on";$("v146PlayPill").textContent="已载入";
+    v146TrimLoad();
+    v146AliasLoad(c);
+  }
+  function v146AliasLoad(c){
+    const rows=$("v146AliasRows");if(!rows)return;
+    const names=c.line_names||{};
+    const list=(c.sources||[]).filter(s=>s.enabled!==false).slice(0,200);
+    if(!list.length){rows.innerHTML='<tr><td colspan="2" class="muted">暂无启用中的源</td></tr>';return;}
+    rows.innerHTML=list.map(s=>'<tr><td>'+esc(s.name||s.id)+' <span class="muted sm">'+esc(s.id||"")+'</span></td>'
+      +'<td><input type="text" maxlength="20" data-alias="'+esc(s.id||"")+'" placeholder="' + esc(s.name||s.id) + '" value="'+esc(names[s.id]||"")+'" style="width:180px"/></td></tr>').join("");
+  }
+  window.v146AliasSave=async function(){
+    const rows=$("v146AliasRows");const msg=$("v146AliasMsg");
+    const names={};rows.querySelectorAll("input[data-alias]").forEach(inp=>{
+      const v=(inp.value||"").trim();if(v)names[inp.getAttribute("data-alias")]=v;
+    });
+    msg.textContent="保存中…";
+    try{const r=await jpost(API+"config",{line_names:names});
+      msg.textContent=r.code===0?"已保存 ✓":"保存失败："+(r.msg||("code="+r.code));
+      if(r.code===0)toast("线路显示名已保存");
+    }catch(e){msg.textContent="保存失败："+(e&&e.message||e);}
+  };
+  window.v146PlaySave=async function(){
+    const msg=$("v146PlayMsg");msg.textContent="保存中…";
+    const kw=$("v146BlurKw").value.split(/[,，\s]+/).map(x=>x.trim()).filter(Boolean).slice(0,60);
+    try{
+      const r=await jpost(API+"config",{
+        web_transcode:$("v146WebTc").checked,
+        play_bitrate_mode:$("v146Brmode").value,
+        play_bitrate_cap_kbps:Number($("v146BrCap").value||0),
+        text_blur:{enabled:$("v146Blur").checked,keywords:kw},
+      });
+      if(r.code===0){msg.textContent="已保存 ✓";toast("转码与画面设置已保存");await playLoad();}
+      else msg.textContent="保存失败（code="+r.code+"）："+(r.msg||"");
+    }catch(e){msg.textContent="保存失败："+(e&&e.message||e);}
+  };
+  let TRIM={};
+  async function v146TrimLoad(){
+    const rows=$("v146TrimRows");if(!rows)return;
+    try{
+      const r=await jget(API+"adfilter/head-trim");const d=r.data||{};
+      TRIM=d.trims||{};
+      const list=(d.sources||[]).filter(s=>s.enabled!==false).slice(0,200);
+      if(!list.length){rows.innerHTML='<tr><td colspan="2" class="muted">暂无启用中的源</td></tr>';return;}
+      rows.innerHTML=list.map(s=>'<tr><td>'+esc(s.name||s.id)+' <span class="muted sm">'+esc(s.id||"")+'</span></td>'
+        +'<td><input type="number" min="0" max="300" step="1" data-trim="'+esc(s.id||s.name)+'" value="'+Number(TRIM[s.id]||0)+'" style="width:90px"/></td></tr>').join("");
+    }catch(e){rows.innerHTML='<tr><td colspan="2" class="muted">读取失败</td></tr>';}
+  }
+  window.v146TrimSave=async function(){
+    const rows=$("v146TrimRows");const msg=$("v146TrimMsg");
+    const items={};rows.querySelectorAll("input[data-trim]").forEach(inp=>{
+      const v=Number(inp.value||0);if(v>0)items[inp.getAttribute("data-trim")]=v;
+    });
+    msg.textContent="保存中…";
+    try{const r=await jpost(API+"adfilter/head-trim",{items});
+      msg.textContent=r.code===0?"已保存 ✓":"保存失败："+(r.msg||("code="+r.code));
+      if(r.code===0)toast("片头裁剪已保存");
+    }catch(e){msg.textContent="保存失败："+(e&&e.message||e);}
+  };
+
+  /* ---- CMS 源页：Python 源 ---- */
+  async function pyLoad(){
+    if(!$("v146PyCard"))return;
+    const rows=$("v146PyRows"),pill=$("v146PyPill");
+    try{
+      const r=await jget(API+"pysource/list");const d=r.data||{};
+      pill.className="pill "+(d.available?"on":"off");
+      pill.textContent=d.available?"运行时可用":"运行时不可用";
+      const srcs=(d.sources||[]);
+      if(!srcs.length){rows.innerHTML='<tr><td colspan="4" class="muted">还没有 Python 站源</td></tr>';return;}
+      rows.innerHTML=srcs.map(s=>'<tr><td>'+esc(s.name||"—")+'</td><td class="mono sm">'+esc(s.id||s.key||"")+'</td>'
+        +'<td><span class="pill '+(s.enabled?"on":"off")+'">'+(s.enabled?"启用":"停用")+'</span></td>'
+        +'<td><button class="small" onclick="v146PyProbe(\''+esc(s.id||s.key||"")+'\')">测试</button> '
+        +'<button class="del small" onclick="v146PyDel(\''+esc(s.id||s.key||"")+'\')">删除</button></td></tr>').join("");
+    }catch(e){rows.innerHTML='<tr><td colspan="4" class="muted">读取失败</td></tr>';}
+  }
+  window.v146PyProbe=async function(id){
+    const msg=$("v146PyMsg");msg.textContent="测试中…";
+    try{const r=await jpost(API+"pysource/probe",{id});const d=r.data||{};
+      msg.textContent=r.code===0?("可用："+(d.home??d.classes??"ok")+"；搜索 "+(d.search??"ok")):("失败："+(r.msg||""));
+      toast(r.code===0?"源可用":"源不可用",r.code===0?"ok":"fail");
+    }catch(e){msg.textContent="失败："+(e&&e.message||e);}
+  };
+  window.v146PyDel=async function(id){
+    if(!await uiConfirm({title:"确认删除",body:"删除该 Python 源记录？脚本文件保留（可在 state/pyspider/scripts/ 找到）。",danger:true}))return;
+    try{const r=await jpost(API+"pysource/delete",{id});
+      toast(r.code===0?"已删除":"删除失败："+(r.msg||""));pyLoad();
+    }catch(e){toast("删除失败","fail");}
+  };
+  window.v146PyImportUrl=async function(){
+    const msg=$("v146PyMsg"),url=$("v146PyUrl").value.trim(),name=$("v146PyName").value.trim();
+    if(!/^https?:\/\//.test(url)){msg.textContent="请填写 http(s) 脚本地址";return;}
+    msg.textContent="导入中…";
+    try{const r=await jpost(API+"pysource/import",{url,name});
+      msg.textContent=r.code===0?"导入成功 ✓":("导入失败："+(r.msg||""));
+      if(r.code===0){$("v146PyUrl").value="";$("v146PyName").value="";toast("Python 源已导入");pyLoad();}
+    }catch(e){msg.textContent="导入失败："+(e&&e.message||e);}
+  };
+  window.v146PyImportText=async function(){
+    const msg=$("v146PyMsg"),text=$("v146PyText").value.trim(),name=$("v146PyName").value.trim();
+    if(!text){msg.textContent="请先粘贴脚本内容";return;}
+    msg.textContent="导入中…";
+    try{const r=await jpost(API+"pysource/import",{text,name});
+      msg.textContent=r.code===0?"导入成功 ✓":("导入失败："+(r.msg||""));
+      if(r.code===0){$("v146PyText").value="";$("v146PyName").value="";toast("Python 源已导入");pyLoad();}
+    }catch(e){msg.textContent="导入失败："+(e&&e.message||e);}
+  };
+
+  /* ---- 媒体库页：聚合库 ---- */
+  let AGG={members:[],libs:[]};
+  async function aggLoad(){
+    if(!$("v146AggCard"))return;
+    const box=$("v146AggMembers"),rows=$("v146AggRows"),pill=$("v146AggPill");
+    try{
+      const r=await jget(API+"agglib/list");const d=r.data||{};
+      AGG.members=d.members||[];AGG.libs=d.libs||[];
+      pill.className="pill "+(AGG.libs.length?"on":"off");
+      pill.textContent=AGG.libs.length?(AGG.libs.length+" 个"):"未建库";
+      rows.innerHTML=AGG.libs.length?AGG.libs.map(l=>'<tr><td>'+esc(l.name||l.id)+'</td>'
+        +'<td class="sm">'+esc((l.member_names||[]).join("、"))+'</td>'
+        +'<td><button class="del small" onclick="v146AggDel(\''+esc(l.id)+'\')">删除</button></td></tr>').join("")
+        :'<tr><td colspan="3" class="muted">还没有聚合库</td></tr>';
+      box.innerHTML=AGG.members.length?AGG.members.map(m=>'<label id="agm-'+esc(m.id)+'" class="'+(m.enabled?"on":"")+'">'
+        +'<input type="checkbox" value="'+esc(m.id)+'" '+(m.enabled?"":"disabled")+'/>'+esc(m.name||m.id)+'</label>').join("")
+        :'<span class="muted sm">还没有可用的独立库成员</span>';
+    }catch(e){rows.innerHTML='<tr><td colspan="3" class="muted">读取失败</td></tr>';}
+  }
+  window.v146AggSave=async function(){
+    const msg=$("v146AggMsg"),name=$("v146AggName").value.trim();
+    const members=[...$("v146AggMembers").querySelectorAll("input:checked")].map(i=>i.value);
+    if(members.length<2){msg.textContent="至少选择两张库";return;}
+    msg.textContent="保存中…";
+    try{const r=await jpost(API+"agglib/save",{name:name||("聚合库 "+(AGG.libs.length+1)),members});
+      msg.textContent=r.code===0?"已保存 ✓":("保存失败："+(r.msg||""));
+      if(r.code===0){$("v146AggName").value="";toast("聚合库已保存");aggLoad();}
+    }catch(e){msg.textContent="保存失败："+(e&&e.message||e);}
+  };
+  window.v146AggDel=async function(id){
+    if(!await uiConfirm({title:"确认删除",body:"删除该聚合库？成员各自独立库不受影响。",danger:true}))return;
+    try{const r=await jpost(API+"agglib/delete",{id});toast(r.code===0?"已删除":"删除失败");aggLoad();}catch(e){}
+  };
+
+  /* ---- 页面进入钩子 ----
+     导航按钮调用的是模块内的 switchPage，window.switchPage 只是导出别名，
+     包装 window 上的函数无法拦到点击；这里用 MutationObserver 直接盯 .page.active，
+     无论从导航、底栏、更多菜单还是外部调用进入都能触发。 */
+  const HOOK={playback:playLoad,sources:pyLoad,library:aggLoad};
+  let lastActive="";
+  function onPageActive(id){
+    const page=String(id||"").replace(/^page-/,"");
+    if(!page||page===lastActive)return;
+    lastActive=page;
+    const fn=HOOK[page];
+    if(fn)setTimeout(()=>{try{fn();}catch(e){}},240);
+  }
+  const obs=new MutationObserver(muts=>{
+    for(const m of muts){
+      const el=m.target;
+      if(el.classList&&el.classList.contains("page")&&el.classList.contains("active")){
+        onPageActive(el.id);break;
+      }
+    }
+  });
+  document.querySelectorAll(".page").forEach(el=>obs.observe(el,{attributes:true,attributeFilter:["class"]}));
+  window.v146LoadAll=async function(){await playLoad();await pyLoad();await aggLoad();};
+})();
+</script>
 </body>
 </html>
 """

@@ -48,7 +48,7 @@ def reset() -> None:
 
 def record(ua: str, ip: str, method: str, path: str, query: str,
            status: int, origin: str, title: str = "", stage: str = "",
-           note: str = "", line: str = "") -> None:
+           note: str = "", line: str = "", mode: str = "") -> None:
     """记录一条播放链路请求。
 
     origin: local=本插件构造；upstream=透传官方；mixed=先查官方再合并；redirect=302。
@@ -80,7 +80,7 @@ def record(ua: str, ip: str, method: str, path: str, query: str,
             dev["errors"] += 1
         ev = {"t": round(now, 3), "seq": _SEQ, "m": method,
               "p": (path + ("?" + query if query else ""))[:160],
-              "status": status, "origin": origin,
+              "status": status, "origin": origin, "mode": mode,
               "stage": stage, "title": title[:80], "note": note[:120],
               "line": line[:120], "err": is_err}
         _SEQ += 1

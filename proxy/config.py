@@ -12,7 +12,7 @@ import threading
 from pathlib import Path
 
 import features
-from providers import DEFAULT_SOURCES
+from providers import DEFAULT_SOURCES, RETIRED_BUILTIN_IDS
 
 _STATE = Path(__file__).resolve().parent.parent / "state" / "config.json"
 _LOCK = threading.RLock()
@@ -43,6 +43,14 @@ JUNK_KEYWORDS = [
     "AI漫剧", "漫剧", "动态漫画", "彩蛋", "删减", "片场", "开机", "特辑",
 ]
 
+# 伦理/成人内容的标题、备注强特征词（仅在「过滤伦理分类」开关开启时生效）。
+# 刻意不含"成人""伦理"这类会误伤正常片名的短词（如《成人礼》），
+# 分类维度的判断交给 catalog._is_adult_category。
+ETHIC_TITLE_KEYWORDS = (
+    "伦理片", "伦理剧", "情色片", "三级片", "成人片", "成人影片", "成人视频",
+    "A片", "无码", "有码", "素人妻", "女优", "换妻", "迷奸",
+)
+
 DEFAULTS = {
     "sources": [dict(s) for s in DEFAULT_SOURCES],
     # 被删除的内置源 id（自定义源删除时直接从 sources 移除）
@@ -50,6 +58,9 @@ DEFAULTS = {
     "max_per_keyword": 12,
     "filter_junk": True,
     "junk_keywords": JUNK_KEYWORDS,
+    # 过滤伦理/成人分类：分类名命中伦理类词，或标题/备注命中伦理强特征词，
+    # 搜索与聚合结果一律不注入（永不放开的是 _REDLINE_KW 红线词）。
+    "filter_ethic": True,
     # 在线资源前排展示（在线片库更齐全，默认前排）
     "online_first": True,
     # 播放线路健康探测与自动换线：当前线路解析失败/文件不存在时，自动探测同集其他
@@ -67,6 +78,13 @@ DEFAULTS = {
     "line_fastest_timeout": 4.0,
     # 默认线（高质量源）领先优势（秒）：它在该优势内返回就算赢，避免无谓抖动
     "line_fastest_prefer": 0.25,
+    # —— 播放码率偏好（播放设置）——
+    # auto=跟随最快线/默认顺序；low=优先低码率线路（省流量、小盒子/弱网）；
+    # high=优先高码率线路（画质优先）。估算依据线路备注/名称里的清晰度标记
+    # （2160p/1080p/720p/480p），不额外探测、不影响秒播。
+    "play_bitrate_mode": "auto",
+    # 码率上限（kbps，0=不限）：只剔除备注明确高于上限的线路，无标记的线不误伤。
+    "play_bitrate_cap_kbps": 0,
     # —— 本片线路预测（linepredict）：浏览海报时对首屏影片的少数候选线做轻量探活，
     # 预测出本片最快线并记忆，点播放零竞速秒播；取代旧的全局源测速 speedbench ——
     # 是否在海报/搜索列表阶段对可见影片做轻量预热
@@ -109,6 +127,8 @@ DEFAULTS = {
     "lib_hidden": [],
     # 虚拟库自定义相对顺序（库键数组；未列出的库按默认顺序追加）
     "lib_order": [],
+    # 播放器线路显示别名：provider/source id -> 显示名（只影响线路菜单，不改库名）
+    "line_names": {},
     # 虚拟库整体相对本地库的位置：front=本地库之前（默认）/ back=本地库之后 /
     # after=插到 anchor 指定的某个本地库之后
     "lib_placement": "front",
@@ -173,6 +193,21 @@ DEFAULTS = {
     # 单源独立/自定义等其它库先排除；元素可为库类型或具体库键(chart:movie 等)，
     # 后期管理页按库开关直接写此配置。空数组=所有库都不识别。
     "tmdb_libs": ["chart", "catalog"],
+    # 单源独立媒体库固定条数：库卡片显示的数量与库内实际可翻条数统一为该值，
+    # 滑到底即自然结束；0 = 不限制（沿用各分类真实尾页估算）。
+    "standalone_fixed_total": 240,
+    # 搜索结果交互：默认关闭，搜索结果保持「一张卡带集数聚合、点开直接播最优线」的
+    # 开发版主线形态；开启后与首页一致，点卡片先进该片线路墙再选线路播放。
+    # 首页/媒体库交互：True=点影片先进二级线路墙，由用户选线路播放（默认）；
+    # False=跳过线路墙，直接把当前最优线路作为可播卡下发。
+    "home_line_wall": True,
+    "search_line_wall": False,
+    # 聚合搜索是否覆盖独立库源（JS/Py 按分类建的库、CMS 资源库）。开启后这些库
+    # 收录的片也能在全网搜索里搜到；同一 JS/Py 源只跑一次，不重复扇出。
+    "search_indie_libs": True,
+    # 聚合媒体库：把多张独立库合并成一张库（同片只出一张海报，二级目录里按来源
+    # 列出各成员库的线路）。成员各自独立库不受影响，删除聚合并行不影响成员。
+    "agg_libs": [],
     # m3u8 流层去广告总开关（TVBox/OK影视 Pro rules 引擎 + 通用启发式）。
     "ad_filter_enabled": True,
     # 播放时动态检测（无订阅 rules 时，按 DISCONTINUITY 分段+时长/CDN/位置识别广告段）。
@@ -180,6 +215,32 @@ DEFAULTS = {
     # 分片编码参数(SPS)指纹去广告：识别"重新编码拼接、无任何结构特征"的广告。
     # 只读分片头 4~32KB，按块时长加权投票 + 多重守卫，判定不确定时绝不删。
     "ad_filter_sps": True,
+    # HLS 片头内嵌推广裁剪（秒），按源精确指定：{"custom_xxx": 20, "源名": 20}。
+    # 只作用于该源播放的在线 HLS 清单，按累计 EXTINF 删掉开头 N 秒的分片；
+    # 0/未配置 = 不裁剪。适用于广告直接烧进正片开头、无独立分片特征的源（如速播）。
+    "hls_head_trim": {},
+    # 播放画面「文字遮挡」：对分片抽帧 OCR，命中自定义关键词就把该文字所在的
+    # 小块区域模糊掉（不删分片、不裁剪时长）。适用于推广文字直接烧进正片画面、
+    # 无法按分片结构识别的源。sources 为空 = 对所有源生效；否则按源 id/线路名/
+    # 源显示名包含匹配启用。需要本机安装 OCR 组件（rapidocr + onnxruntime），
+    # 缺失时该功能自动不可用、播放不受影响。
+    "text_blur": {
+        "enabled": False,
+        "keywords": ["新葡京", "澳门", "棋牌", "彩票", "真人娱乐", "赞助发布",
+                     "89320", "40086"],
+        "sources": [],
+        "detect_width": 720,
+        "padding": 120,
+        "blur_power": 12,
+        "min_score": 0.5,
+        "workers": 2,
+        "cache_mb": 1024,
+        "detect_every": 3,
+        "hit_watch_seconds": 180,
+        "detect_frames": 3,
+        # 来源判不出来（独立库直连/标题记录已淘汰）时是否仍按启用处理
+        "fallback_unknown": True,
+    },
     # —— 混合直连（播放端直连源站，视频分片不经过 NAS 中转）——
     # 总开关，默认关闭：关闭时完全保持 v0.2.42 全量中转行为。开启后仅对【探测确认
     # 可裸连】的普通 HLS 直放线，把 m3u8 内分片地址改写为源站绝对 URL 让播放器直连；
@@ -190,6 +251,43 @@ DEFAULTS = {
     "direct_play_probe": True,
     # 直连资格探测结果的内存记忆时长（秒）；失败域名在此时长内直接回退中转。
     "direct_play_probe_ttl": 30 * 60,
+    # —— 以下键合并自上游 1.4.116（管理台/播放展示层增强，不改变播放策略）——
+    # 过滤伦理/成人分类：分类名命中伦理类词，或标题/备注命中伦理强特征词，
+    # 搜索与聚合结果一律不注入（永不放开的是 _REDLINE_KW 红线词）。
+    "filter_ethic": True,
+    # 服务端转码总开关：仅对浏览器无法直放的编码（HEVC/AV1/10bit 等）按需转码；
+    # 可直放的 H.264 保持 -c:v copy 不重编码，绝不影响秒播。
+    "web_transcode": True,
+    # 播放码率偏好：auto=不限（默认）/ high=优先高码率线路（按备注清晰度标记估算）
+    "play_bitrate_mode": "auto",
+    # 码率上限（kbps，0=不限）：只剔除备注明确高于上限的线路，无标记的线不误伤。
+    "play_bitrate_cap_kbps": 0,
+    # 只作用于该源播放的在线 HLS 清单，按累计 EXTINF 删掉开头 N 秒的分片；
+    # 0/未配置 = 不裁剪。适用于广告直接烧进正片开头、无独立分片特征的源。
+    "hls_head_trim": {},
+    # 播放画面「文字遮挡」：对分片抽帧 OCR，命中自定义关键词就把该文字所在的
+    # 小块区域模糊掉（不删分片、不裁剪时长）。需要本机安装 OCR 组件
+    # （rapidocr + onnxruntime），缺失时该功能自动不可用、播放不受影响。
+    "text_blur": {
+        "enabled": False,
+        "keywords": ["新葡京", "澳门", "棋牌", "彩票", "真人娱乐", "赞助发布",
+                     "威尼斯", "太阳城", "立即注册", "官方网址"],
+        "sources": [],
+    },
+    # 播放器线路显示别名：provider/source id -> 显示名（只影响线路菜单，不改库名）
+    "line_names": {},
+    # 单源独立媒体库固定条数：库卡片显示的数量与库内实际可翻条数统一为该值，
+    # 滑到底即自然结束；0 = 不限制（沿用各分类真实尾页估算）。
+    "standalone_fixed_total": 240,
+    # 搜索结果交互：默认关闭，搜索结果保持「一张卡带集数聚合、点开直接播最优线」的
+    # 开发版主线形态；开启后与首页一致，点卡片先进该片线路墙再选线路播放。
+    "search_line_wall": False,
+    # 聚合搜索是否覆盖独立库源（JS/Py 按分类建的库、CMS 资源库）。开启后这些库
+    # 收录的片也能在全网搜索里搜到；同一 JS/Py 源只跑一次，不重复扇出。
+    "search_indie_libs": True,
+    # 聚合媒体库：把多张独立库合并成一张库（同片只出一张海报，二级目录里按来源
+    # 列出各成员库的线路）。成员各自独立库不受影响，删除聚合不影响成员。
+    "agg_libs": [],
 }
 
 # 已废弃、需从旧配置里清除的键（含曾引入后又移除的海报/冠军磁盘缓存）
@@ -203,6 +301,10 @@ _DEPRECATED = {
     "on_demand_race", "short_window_race", "poster_prewarm",
 }
 _BUILTIN_IDS = {s["id"] for s in DEFAULT_SOURCES}
+# v1.4.54 起不再预置苹果CMS采集站。旧版本写进 state/config.json 的内置记录
+# （builtin=True 且 id 在退休名单内）在加载时丢弃；用户自行添加的同名自定义
+# 源（builtin=False）保留不动。
+_RETIRED_BUILTIN_IDS = set(RETIRED_BUILTIN_IDS)
 
 
 def _is_android_source(source: dict) -> bool:
@@ -215,6 +317,8 @@ def _is_android_source(source: dict) -> bool:
     return bool(source.get("guard") or source.get("spider_src")
                 or sid.startswith(("guard-", "spider-"))
                 or api.startswith(("guard://", "csprun://")))
+
+
 
 
 def _normalize_no_android(cfg: dict) -> None:
@@ -246,7 +350,10 @@ def _normalize_no_android(cfg: dict) -> None:
         if _is_android_source(source):
             source["enabled"] = False
             source["runtime_unavailable"] = True
-            source["runtime_reason"] = "主线已移除安卓运行时"
+            if source.get("legacy_guard_bridge_unavailable"):
+                source["runtime_reason"] = "原生引擎暂无可用适配（站点可能已失效）"
+            else:
+                source["runtime_reason"] = "主线已移除安卓运行时"
 
 
 class Config:
@@ -298,18 +405,30 @@ class Config:
                 m["builtin"] = True
                 m["standalone"] = bool(cur.get("standalone", False))
                 m["loose_filter"] = bool(cur.get("loose_filter", False))
+                if isinstance(cur.get("catalog_filter"), dict):
+                    m["catalog_filter"] = cur["catalog_filter"]
                 merged.append(m)
             for sid, s in saved_by_id.items():
                 if sid in _BUILTIN_IDS or sid in removed:
                     continue
+                # 历史内置采集站：上游 1.4.116 起不再注册进默认底表，但用户
+                # 已有配置里这些记录仍在用（如 暴风资源/非凡资源），直接丢弃
+                # 会静默删源。因此这里保留既有记录，只禁止新装默认注册。
                 m = {k: s.get(k) for k in ("id", "name", "api", "enabled")}
                 m["enabled"] = bool(s.get("enabled", True))
                 m["standalone"] = bool(s.get("standalone", False))
+                # 独立库（按 JS 源分类生成的库，不作为可搜索资源站参与聚合）
+                if s.get("indie_lib"):
+                    m["indie_lib"] = True
+                    m["indie_key"] = str(s.get("indie_key") or "")
+                    m["indie_type_id"] = str(s.get("indie_type_id") or "")
                 m["loose_filter"] = bool(s.get("loose_filter", False))
+                if isinstance(s.get("catalog_filter"), dict):
+                    m["catalog_filter"] = s["catalog_filter"]
                 m["builtin"] = bool(s.get("builtin", False))
-                # T4 远程订阅源的透传字段
+                # T4 远程订阅源的透传字段；pyspider 标记 Python 站源
                 for key in ("kind", "site_key", "ext", "searchable",
-                            "filterable", "indexs", "method"):
+                            "filterable", "indexs", "method", "pyspider"):
                     if key in s:
                         m[key] = s[key]
                 merged.append(m)
@@ -404,10 +523,16 @@ class Config:
         return "custom_" + hashlib.md5(api.strip().encode()).hexdigest()[:10]
 
     def add_source(self, name: str, api: str, enabled: bool = True,
-                   standalone: bool = False) -> tuple[bool, str]:
+                   standalone: bool = False,
+                   cms_style: str = "auto") -> tuple[bool, str]:
+        """新增采集源。
+
+        cms_style 仅作提示，实际解析由 cmscompat 自动识别：
+        auto / maccms10 / maccms8 / seacms / generic。
+        """
         with _LOCK:
             cfg = self.get()
-            api = (api or "").strip()
+            api = normalize_cms_api((api or "").strip())
             name = (name or "").strip()
             if not api.startswith(("http://", "https://")):
                 return False, "API 地址需以 http(s):// 开头"
@@ -418,10 +543,13 @@ class Config:
             if any(s["id"] == sid or s.get("api", "").rstrip("/").lower() == norm
                    for s in cfg["sources"]):
                 return False, "该资源站地址已存在"
-            cfg["sources"].append(
-                {"id": sid, "name": name, "api": api,
-                 "enabled": bool(enabled), "standalone": bool(standalone),
-                 "builtin": False})
+            style = str(cms_style or "auto").strip().lower() or "auto"
+            rec = {"id": sid, "name": name, "api": api,
+                   "enabled": bool(enabled), "standalone": bool(standalone),
+                   "builtin": False}
+            if style != "auto":
+                rec["cms_style"] = style
+            cfg["sources"].append(rec)
             self._persist(cfg)
             return True, sid
 
@@ -448,6 +576,44 @@ class Config:
                 self._persist(cfg)
             return {"candidates": len(sources), "added": len(added),
                     "added_names": added, "duplicate": duplicate}
+
+    def add_pysource(self, name: str, key: str, enabled: bool = True,
+                     standalone: bool = False) -> tuple[bool, str]:
+        """登记一个 Python 站源（脚本已在 state/pyspider/scripts 落盘）。
+
+        api 用 py://<key> 标识；drpy=True 让 catalog/providers/app 里的 spider
+        链路（分类/详情/播放）直接复用，不用到处加语言分支。
+        """
+        key = str(key or "").strip()
+        name = (name or "").strip()
+        if not key:
+            return False, "缺少脚本 key"
+        with _LOCK:
+            cfg = self.get()
+            sid = "py-" + key
+            if any(s.get("id") == sid for s in cfg["sources"]):
+                return True, sid  # 幂等：重复登记直接返回既有 id
+            if not name:
+                name = "Python 源 " + key[-4:]
+            cfg["sources"].append({
+                "id": sid, "name": name, "api": "py://" + key,
+                "enabled": bool(enabled), "standalone": bool(standalone),
+                "builtin": False, "drpy": True, "pyspider": True, "kind": "py",
+            })
+            self._persist(cfg)
+            return True, sid
+
+    def remove_pysource(self, sid: str) -> bool:
+        """删除 Python 站源记录（脚本文件由 pyspiders 单独管理）。"""
+        with _LOCK:
+            cfg = self.get()
+            before = len(cfg["sources"])
+            cfg["sources"] = [s for s in cfg["sources"]
+                              if not (s.get("id") == sid and s.get("pyspider"))]
+            if len(cfg["sources"]) == before:
+                return False
+            self._persist(cfg)
+            return True
 
     def set_source_priority(self, mapping: dict) -> tuple[bool, str]:
         """整体保存源优先级（id -> 整数权重），忽略未知源与非法值。"""
@@ -514,7 +680,8 @@ class Config:
             return "auto"
 
     def update_source(self, sid: str, name: str | None = None,
-                      api: str | None = None) -> tuple[bool, str]:
+                      api: str | None = None,
+                      cms_style: str | None = None) -> tuple[bool, str]:
         """编辑资源站的显示名称 / 订阅(API)链接。
 
         - 改名：任意源均可；空名回退为域名。
@@ -533,7 +700,7 @@ class Config:
                     nm = api0.split("/")[2] if "://" in api0 else str(target.get("name", "资源站"))
                 target["name"] = nm
             if api is not None:
-                newapi = str(api).strip()
+                newapi = normalize_cms_api(str(api).strip())
                 if not newapi.startswith(("http://", "https://")):
                     return False, "API 地址需以 http(s):// 开头"
                 if target.get("builtin"):
@@ -553,6 +720,61 @@ class Config:
                 if sid in pr:
                     pr[new_id] = pr.pop(sid)
                 sid = new_id
+            if cms_style is not None:
+                st = str(cms_style).strip().lower() or "auto"
+                if st == "auto":
+                    target.pop("cms_style", None)
+                else:
+                    target["cms_style"] = st
+            self._persist(cfg)
+            return True, sid
+
+    def set_line_name(self, provider: str, alias: str) -> tuple[bool, str]:
+        """设置/清除某资源站在播放器线路菜单里的显示别名（不改资源站名与库标题）。"""
+        if not provider:
+            return False, "缺少资源站"
+        with _LOCK:
+            cfg = self.get()
+            names = cfg.get("line_names")
+            if not isinstance(names, dict):
+                names = {}
+                cfg["line_names"] = names
+            alias = str(alias or "").strip()[:40]
+            if alias:
+                names[provider] = alias
+            else:
+                names.pop(provider, None)
+            self._persist(cfg)
+            return True, "ok"
+
+    def upsert_indie_source(self, indie_key: str, type_id: str,
+                            name: str, api: str, kind: str = "drpy",
+                            ext: str = "") -> tuple[bool, str]:
+        """新增/更新一个独立库源（源的一个分类 = 一张媒体库）。
+
+        id 由 (源类型, 源key, 分类id) 决定，重复勾选只更新名称与启用态，不重复建库。
+        kind="py" 表示 Python 站源（api=py://<key>），路由/详情/播放仍复用
+        drpy 链路（pyspider=True 让 providers._drpy_site 返回 pyscript）。
+        """
+        is_py = str(kind or "").lower() == "py"
+        with _LOCK:
+            cfg = self.get()
+            sid = ("indie-py-" if is_py else "indie-") + indie_key + "-" + \
+                hashlib.md5(str(type_id).encode()).hexdigest()[:8]
+            target = next((s for s in cfg["sources"] if s["id"] == sid), None)
+            patch = {"name": name, "api": api, "enabled": True,
+                     "standalone": True, "builtin": False,
+                     "drpy": True, "indie_lib": True,
+                     "indie_key": indie_key, "indie_type_id": str(type_id)}
+            if is_py:
+                patch.update({"pyspider": True, "kind": "py",
+                              "ext": str(ext or "")})
+            else:
+                patch.update({"xsrc": True})
+            if target:
+                target.update(patch)
+            else:
+                cfg["sources"].append(dict(patch, id=sid))
             self._persist(cfg)
             return True, sid
 
@@ -708,5 +930,169 @@ class Config:
         hay = f"{title} {remarks}"
         return any(k and k in hay for k in kws)
 
+    # ---- HLS 片头裁剪（合并自上游 1.4.116）--------------------------------
+    HEAD_TRIM_MAX = 300
+
+    def head_trim_map(self) -> dict:
+        """{源id 或 源名: 秒数}，非法项自动丢弃。"""
+        try:
+            self.maybe_reload()   # 管理页改完无需重启即生效
+            raw = self.get().get("hls_head_trim") or {}
+        except Exception:
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, int] = {}
+        for k, v in raw.items():
+            try:
+                n = int(round(float(v)))
+            except (TypeError, ValueError):
+                continue
+            if n <= 0 or not str(k or "").strip():
+                continue
+            out[str(k).strip()] = min(self.HEAD_TRIM_MAX, n)
+        return out
+
+    def head_trim_seconds(self, *keys: str) -> int:
+        """按源 id / 源名依次查找片头裁剪秒数，命中即返回，未配置返回 0。"""
+        m = self.head_trim_map()
+        if not m:
+            return 0
+        for k in keys:
+            if not k:
+                continue
+            v = m.get(str(k))
+            if v:
+                return int(v)
+        return 0
+
+    def set_head_trim(self, items: dict) -> dict:
+        """整体替换片头裁剪配置：仅接受 0~300 的整数秒，0 表示删除该项。"""
+        clean: dict[str, int] = {}
+        if isinstance(items, dict):
+            for k, v in items.items():
+                key = str(k or "").strip()
+                if not key:
+                    continue
+                try:
+                    n = int(round(float(v)))
+                except (TypeError, ValueError):
+                    continue
+                if n > 0:
+                    clean[key] = min(self.HEAD_TRIM_MAX, n)
+        self.save({"hls_head_trim": clean})
+        return clean
+    # ---------------------------------------------------------- 聚合媒体库
+    def agg_libs(self) -> list[dict]:
+        """全部聚合媒体库（多张独立库合并成一张库）。"""
+        with _LOCK:
+            libs = self.get().get("agg_libs")
+            if not isinstance(libs, list):
+                return []
+            return [dict(x) for x in libs if isinstance(x, dict) and x.get("id")]
+
+    def agg_lib(self, aid: str) -> dict | None:
+        return next((dict(x) for x in self.agg_libs() if x.get("id") == aid), None)
+
+    def upsert_agg_lib(self, name: str, members: list[str],
+                       aid: str = "") -> tuple[bool, str]:
+        """新建/更新聚合媒体库。
+
+        成员必须是已存在的独立库源（standalone=True 的源，含 drpy/pyspider 分类库
+        与 CMS 资源库）。至少两张库才有聚合意义，单库请直接用原独立库。
+        """
+        nm = str(name or "").strip()[:40]
+        mem: list[str] = []
+        for m in (members or []):
+            m = str(m or "").strip()
+            if m and m not in mem:
+                mem.append(m)
+        if not nm:
+            return False, "请填写聚合库名称"
+        if len(mem) < 2:
+            return False, "至少选择两张媒体库"
+        with _LOCK:
+            cfg = self.get()
+            cfg_sources = {s["id"]: s for s in cfg["sources"]}
+            for m in mem:
+                s = cfg_sources.get(m)
+                if not s or not s.get("standalone"):
+                    return False, f"成员库不存在或不是独立库：{m}"
+            libs = cfg.get("agg_libs")
+            if not isinstance(libs, list):
+                libs = []
+                cfg["agg_libs"] = libs
+            target = next((x for x in libs if x.get("id") == aid), None) if aid else None
+            if target is None:
+                aid = str(aid or "").strip()
+                if not aid or any(x.get("id") == aid for x in libs):
+                    aid = "agg-" + hashlib.md5(
+                        (nm + "|" + ",".join(sorted(mem))).encode()).hexdigest()[:10]
+                libs.append({"id": aid, "name": nm, "members": mem})
+            else:
+                target.update({"name": nm, "members": mem})
+            self._persist(cfg)
+            return True, aid
+
+    def remove_agg_lib(self, aid: str) -> tuple[bool, str]:
+        with _LOCK:
+            cfg = self.get()
+            libs = cfg.get("agg_libs")
+            if not isinstance(libs, list):
+                return False, "聚合库不存在"
+            keep = [x for x in libs if x.get("id") != aid]
+            if len(keep) == len(libs):
+                return False, "聚合库不存在"
+            cfg["agg_libs"] = keep
+            # 同步清掉该库的显隐/排序设置，避免残留库键
+            key = "agg:" + str(aid)
+            cfg["lib_hidden"] = [k for k in (cfg.get("lib_hidden") or []) if k != key]
+            cfg["lib_order"] = [k for k in (cfg.get("lib_order") or []) if k != key]
+            acl = cfg.get("lib_acl") or {}
+            for u, keys in list(acl.items()):
+                if isinstance(keys, list) and key in keys:
+                    acl[u] = [k for k in keys if k != key]
+            cfg["lib_acl"] = acl
+            self._persist(cfg)
+            return True, "ok"
 
 config = Config()
+
+
+def normalize_cms_api(api: str) -> str:
+    """规整苹果CMS采集地址，兼容苹果CMS10 的裸地址写法。
+
+    支持并统一为可直接带 ac/t/pg 参数请求的形态：
+      - https://x.com/api.php/provide/vod/            → 原样（补尾斜杠）
+      - https://x.com/api.php/provide/vod             → 补尾斜杠
+      - https://x.com/provide/vod/                    → 原样
+      - https://x.com/api.php                          → /api.php/provide/vod/
+      - https://x.com                                  → /api.php/provide/vod/
+      - .../at/json 或 .../at/xml                      → 原样（保留格式声明）
+    非苹果CMS形态（drpy/t4/其它聚合接口）原样返回，不做任何改写。
+    """
+    s = (api or "").strip()
+    low = s.lower()
+    if not low.startswith(("http://", "https://")):
+        return s
+    # 已带查询串的地址（如海洋CMS/自研接口 api.php?ac=list&t=1）原样保留：
+    # 这类接口的路径本身就是采集入口，补 /provide/vod/ 会直接 404。
+    if "?" in s:
+        return s
+    core, sep, query = s.partition("?")
+    tail = (sep + query) if sep else ""
+    m = re.match(r"^(https?://[^/]+)(/.*)?$", core, re.I)
+    if not m:
+        return s
+    host, path = m.group(1), (m.group(2) or "")
+    lowp = path.lower().rstrip("/")
+    if "/provide/vod" in lowp:
+        # PATH_INFO 形式的格式声明（/api.php/provide/vod/at/json）本身就是完整入口，
+        # 补尾斜杠后部分站的 Nginx rewrite 会 404，这里原样保留。
+        if re.search(r"/at/(json|xml|xmlsea)$", lowp):
+            return core
+        return core.rstrip("/") + "/" + tail
+    if lowp in ("", "/api.php", "/api.php/provide", "/api.php/provide/vod"):
+        return host + "/api.php/provide/vod/" + tail
+    return s
+

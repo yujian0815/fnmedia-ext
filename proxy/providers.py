@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import html
 import json
 import os as _os
 from pathlib import Path
@@ -25,19 +26,15 @@ import features
 import netutil
 
 # 2026-10-17 国内直连实测（搜索+m3u8 直链可达性）。403/404 多为走 Clash 代理所致。
-DEFAULT_SOURCES: list[dict] = [
-    {"id": "baofeng", "name": "暴风资源", "api": "https://bfzyapi.com/api.php/provide/vod/at/json", "enabled": True},
-    {"id": "ffzy", "name": "非凡资源", "api": "https://cj.ffzyapi.com/api.php/provide/vod/at/json", "enabled": True},
-    {"id": "lzi", "name": "量子资源", "api": "https://cj.lziapi.com/api.php/provide/vod/at/json", "enabled": True},
-    {"id": "wujin", "name": "无尽资源", "api": "https://api.wujinapi.me/api.php/provide/vod/at/json", "enabled": False},
-    {"id": "youku", "name": "优酷资源", "api": "https://api.ukuapi88.com/api.php/provide/vod/at/json", "enabled": True},
-    {"id": "guangsu", "name": "光速资源", "api": "https://api.guangsuapi.com/api.php/provide/vod/at/json", "enabled": True},
-    {"id": "ruyi", "name": "如意资源", "api": "https://cj.rycjapi.com/api.php/provide/vod/at/json", "enabled": False},
-    {"id": "jisu", "name": "极速资源", "api": "https://jszyapi.com/api.php/provide/vod/at/json", "enabled": True},
-    {"id": "xinlang", "name": "新狼资源", "api": "https://api.xinlangapi.com/xinlangapi.php/provide/vod/at/json", "enabled": True},
-    {"id": "dytt", "name": "电影天堂", "api": "https://caiji.dyttzyapi.com/api.php/provide/vod/at/json", "enabled": True},
-    {"id": "s360", "name": "360资源", "api": "https://360zy.com/api.php/provide/vod/at/json", "enabled": False},
-]
+DEFAULT_SOURCES: list[dict] = []
+# v1.4.54：不再预置下列苹果CMS采集站。资源站默认留空，由用户在管理页
+# 「资源站」自行添加；旧版本写进 state/config.json 的同名内置记录（builtin=True）
+# 在加载时丢弃，用户自行添加的同名自定义源（builtin=False）保留不动。
+RETIRED_BUILTIN_IDS = (
+    "baofeng", "ffzy", "lzi", "wujin", "youku", "guangsu",
+    "ruyi", "jisu", "xinlang", "dytt", "s360",
+)
+
 
 
 # 源质量默认权重（越高越优先；未列出取 0）。基于国内直连可达性、直链率与片单质量
@@ -139,10 +136,17 @@ def _parse_play(vod_play_from: str, vod_play_note: str, vod_play_url: str,
         eps = []
         for item in raw_group.split("#"):
             item = item.strip()
-            if not item or "$" not in item:
+            if "$" not in item:
                 continue
             name, url = item.split("$", 1)
             url = url.strip()
+            # 旧式苹果 CMS XML（海洋/赞片等）会在地址后再挂一段 `$线路标识`，
+            # 形如「第1集$https://x/a.m3u8$wjm3u8」；这里裁掉非地址尾巴，
+            # 否则会把 `...m3u8$wjm3u8` 当成整条 URL，既判不出直链也播不了。
+            if "$" in url:
+                head = url.split("$", 1)[0].strip()
+                if _DIRECT_RE.match(head) or head.startswith(("/", "./", "../")):
+                    url = head
             if not _DIRECT_RE.match(url):
                 continue
             ep_name = name.strip() or f"第{len(eps)+1}集"
@@ -170,6 +174,18 @@ def _parse_play(vod_play_from: str, vod_play_note: str, vod_play_url: str,
         if eps:
             out[line] = eps
     return out
+
+
+def sanitize_xml(text: str) -> str:
+    """清洗不合法的 XML，避免 ElementTree 直接抛错。
+
+    常见问题：采集站输出的简介里带裸 `&nbsp;`、多余的 `&#x` 实体、BOM 前缀。
+    """
+    s = (text or "").strip().lstrip("\ufeff")
+    # HTML 命名实体（&nbsp; 等）不是合法 XML 实体，先还原成字符；
+    # 再把仍然裸露的 & 转义，避免 ElementTree 解析失败。
+    s = html.unescape(s)
+    return re.sub(r"&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)", "&amp;", s)
 
 
 def _xml_text(elem) -> str:
@@ -202,6 +218,14 @@ def parse_cms_xml(text: str) -> dict | None:
         list_node = root if root.tag.lower() == "list" else None
     if list_node is None:
         return {"code": 1, "list": [], "class": classes} if classes else None
+
+    # <list page="1" pagecount="6320" recordcount="126399">：XML 源的分页信息
+    # 只在属性里，不带出来的话 catalog 会以为只有一页，独立库深翻就断在第一页。
+    def _attr_int(name):
+        try:
+            return int(str(list_node.get(name) or "0").strip())
+        except Exception:
+            return 0
 
     def child(video, name):
         el = video.find(name)
@@ -297,7 +321,211 @@ async def cms_detail(client: httpx.AsyncClient, source: dict, vod_id: str,
                  if isinstance(row, dict) and str(row.get("vod_id")) == vod_id), None)
 
 
+# ---- 苹果CMS10 参数风格自适应 -------------------------------------------
+# 老版/魔改站列表接口用 ac=detail&t=<分类>&pg=<页>，苹果CMS10 标准则是
+# ac=videolist（ac=detail 在 V10 只接受 ids，传 t/pg 多返回空列表）。
+# 这里按“站”记住可用的 ac 取值：首次按 detail 试，失败自动切 videolist 并缓存，
+# 避免每页都探测两次，也避免破坏已在用 detail 的V8/魔改源。
+_CMS_AC_STYLE: dict[str, str] = {}
+
+
+def cms_style_key(api: str) -> str:
+    """同站不同格式变体（/at/json、/at/xml、/at/xmlsea、裸 provide/vod）共用一份
+    风格缓存。海洋CMS/赞片CMS 的 /at/xmlsea/ 与 /at/xml/ 都是 RSS 输出，归一到同
+    一个 key，才能共用 ac 风格与 GET/POST 偏好。"""
+    s = re.split(r"[?#]", api or "", maxsplit=1)[0].lower()
+    s = re.sub(r"/at/(json|xml|xmlsea)/?$", "", s)
+    return s.rstrip("/")
+
+
+# 部分站（如 api.wujinapi.me）的 WAF 只放行 POST 表单，GET 一旦带 wd 就整条 403，
+# 连 ac=list 空查询也会被拦。这里按站点记住"必须 POST"，避免每次请求先撞一次 403。
+_CMS_POST_STYLE: dict[str, bool] = {}
+
+
+async def cms_request(client: httpx.AsyncClient, api: str, params: dict,
+                      timeout: float = HTTP_TIMEOUT):
+    """苹果CMS接口请求：默认 GET；403/405 等被 WAF 挡下时改用 POST 表单重试，
+    并按站点记住结果。返回 httpx.Response，调用方自行判 status。"""
+    key = cms_style_key(api)
+    headers = {"User-Agent": "Mozilla/5.0"}
+    if _CMS_POST_STYLE.get(key):
+        return await client.post(api, data=params, headers=headers, timeout=timeout)
+    r = await client.get(api, params=params, headers=headers, timeout=timeout)
+    if r.status_code in (400, 403, 405, 406, 429) or r.status_code >= 500:
+        try:
+            r2 = await client.post(api, data=params, headers=headers, timeout=timeout)
+            if r2.status_code == 200 and len(r2.text or "") > 20:
+                _CMS_POST_STYLE[key] = True
+                return r2
+        except Exception:
+            pass
+    return r
+
+
+async def cms_text(client: httpx.AsyncClient, api: str, params: dict,
+                   timeout: float = HTTP_TIMEOUT) -> str:
+    """取采集接口原始响应文本（分类表 ac=list 等非 list 结构场景用）。
+
+    统一走 cmscompat.decode_body：兼容不带 charset 的 GBK/GB2312 站点。
+    """
+    try:
+        r = await cms_request(client, api, params, timeout=timeout)
+        return cmscompat.decode_body(r) if r.status_code == 200 else ""
+    except Exception:
+        return ""
+
+
+def _cms_decode(api: str, text: str) -> dict | None:
+    """解析采集响应：苹果CMS JSON / XML(RSS) / 其他 CMS 结构自动归一。"""
+    if not text:
+        return None
+    low = (api or "").lower()
+    is_xml_style = _is_xml_api(api) or "at=xml" in low or text.lstrip().startswith("<")
+    if is_xml_style:
+        j = parse_cms_xml(text)
+        if j and j.get("list"):
+            return j
+        # 非苹果CMS 的 RSS 2.0（<channel><item>）
+        j2 = cmscompat.normalize_text(text)
+        if j2:
+            return j2
+        return j
+    try:
+        j = json.loads(text.lstrip("\ufeff"))
+    except Exception:
+        j = None
+    if isinstance(j, dict):
+        lst = j.get("list")
+        if isinstance(lst, list):
+            # 标准苹果CMS：list 已是 vod_*；其他 CMS 可能是 video 字段，归一一次
+            if lst and isinstance(lst[0], dict) \
+                    and not cmscompat.pick(lst[0], cmscompat._NAME):
+                return cmscompat.norm_payload(j) or j
+            # 结构已合规，但 code 可能是 200/缺失/字符串，统一归一成 1，
+            # 避免下游按 code==1 判定时把正常源当成无 list 结构。
+            if j.get("code") not in (1, "1"):
+                j = dict(j)
+                j["code"] = 1
+            return j
+        # 结构不是 {list:[...]}：尝试从 data/items/records 等层级找列表
+        norm = cmscompat.norm_payload(j)
+        if norm and norm.get("list") is not None:
+            return norm
+        return j
+    return cmscompat.normalize_text(text)
+
+
+def _cms_has_list(j: dict | None) -> bool:
+    if not isinstance(j, dict):
+        return False
+    lst = j.get("list")
+    return bool(lst) and isinstance(lst, list)
+
+
+def _cms_empty_ok(j: dict | None) -> bool:
+    """合法但无结果的采集响应（用于区分"源挂了"与"这个词没有"）。"""
+    return bool(isinstance(j, dict) and isinstance(j.get("list"), list))
+
+
+async def cms_list(client: httpx.AsyncClient, api: str, extra: dict,
+                   timeout: float = HTTP_TIMEOUT,
+                   action: str = "list") -> dict | None:
+    """取采集列表。
+
+    action=list  分类深翻（extra 里带 t / pg）
+    action=search 关键词搜索（extra 里带 wd）
+
+    除苹果CMS10(detail/videolist) 外，按 cmscompat 的策略表兼容其他 CMS 的
+    分页参数（pg/page）、搜索参数（wd/keyword/k/name/search），并把响应统一
+    归一成 {code:1,page,pagecount,list:[vod_*]}。
+    """
+    key = cms_style_key(api)
+    tried = 0
+    empty_hit = None
+    for st in cmscompat.strategies(api, "search" if action == "search" else "list"):
+        # 已确认 ac 风格的站，第一次就用对的，避免每页多打两次
+        if tried >= 6:
+            break
+        tried += 1
+        params = dict(extra)
+        if st.get("ac"):
+            params["ac"] = st["ac"]
+        # extra 里的分页/搜索键名按策略重写
+        if action == "search":
+            wd = extra.get("wd") or extra.get("keyword") or extra.get("k") or ""
+            for k in ("wd", "keyword", "k", "name", "search"):
+                params.pop(k, None)
+            if wd:
+                params[st["search_key"]] = wd
+        else:
+            pg = extra.get("pg") or extra.get("page") or 1
+            params.pop("pg", None); params.pop("page", None)
+            params[st["page_key"]] = pg
+        try:
+            r = await cms_request(client, api, params, timeout=timeout)
+            if r.status_code != 200:
+                continue
+            text = cmscompat.decode_body(r)
+            j = _cms_decode(api, text)
+        except Exception:
+            continue
+        if _cms_has_list(j):
+            _CMS_AC_STYLE[key] = st["ac"] or "none"
+            cmscompat.remember(api, ac=st["ac"] or "none",
+                               page_key=st["page_key"], search_key=st["search_key"])
+            return j
+        if _cms_empty_ok(j):
+            # 结构正确但没结果：记住这个可用策略，继续试别的方法确认不是
+            # ac/参数选错（苹果CMS10 的 ac=detail 搜索会返回合法空列表）
+            cmscompat.remember(api, ac=st["ac"] or "none",
+                               page_key=st["page_key"], search_key=st["search_key"])
+            empty_hit = empty_hit or j
+            if tried >= 3:
+                break
+    return empty_hit
+
+
+async def fill_play_details(client: httpx.AsyncClient, api: str, vods: list[dict],
+                            limit: int = 20,
+                            timeout: float = HTTP_TIMEOUT) -> None:
+    """列表页不带播放地址的 CMS，按 ids 拉一次详情补齐 vod_play_url。
+
+    很多非苹果CMS站（自研 JSON、部分海洋CMS皮肤）列表只给元数据，详情接口才有
+    播放地址；不补会导致卡片建出来点开无线路。
+    """
+    need = [v for v in vods
+            if isinstance(v, dict) and not str(v.get("vod_play_url") or "").strip()
+            and str(v.get("vod_id") or "").strip()]
+    if not need:
+        return
+    ids = ",".join(str(v["vod_id"]) for v in need[:limit])
+    for st in cmscompat.strategies(api, "detail")[:4]:
+        params = {"ac": st["ac"]} if st.get("ac") else {}
+        params[st["ids_key"]] = ids
+        try:
+            r = await cms_request(client, api, params, timeout=timeout)
+            if r.status_code != 200:
+                continue
+            j = _cms_decode(api, cmscompat.decode_body(r))
+        except Exception:
+            continue
+        lst = (j or {}).get("list") or []
+        if not isinstance(lst, list) or not lst:
+            continue
+        patch = {str(x.get("vod_id")): x for x in lst if isinstance(x, dict)}
+        for v in need:
+            hit = patch.get(str(v.get("vod_id")))
+            if hit and str(hit.get("vod_play_url") or "").strip():
+                v["vod_play_url"] = hit["vod_play_url"]
+                if hit.get("vod_play_from"):
+                    v["vod_play_from"] = hit["vod_play_from"]
+        cmscompat.remember(api, ids_key=st["ids_key"])
+        return
+
+
 def _map_vod(v: dict, source: dict) -> OnlineTitle | None:
+    v = cmscompat.norm_record(v)
     sources = _parse_play(v.get("vod_play_from", ""), v.get("vod_play_note", ""),
                           v.get("vod_play_url", ""), _site_root(source["api"]))
     return OnlineTitle(
@@ -346,6 +574,13 @@ async def search_source(client: httpx.AsyncClient, source: dict,
         if _raise:
             raise RuntimeError("invalid_response")
         return []
+    rows = j.get("list") or []
+    if not any(str(v.get("vod_play_url") or "").strip()
+               for v in rows if isinstance(v, dict)):
+        try:
+            await fill_play_details(client, source["api"], rows)
+        except Exception:
+            pass
     out = []
     for v in j.get("list", []) or []:
         try:
@@ -450,9 +685,61 @@ async def resolve_share(client: httpx.AsyncClient, page_url: str,
     return found
 
 
+async def _probe_sniff(client: httpx.AsyncClient, api: str,
+                       params: dict | None = None) -> dict:
+    """探测失败时采样一次原始响应，用于区分超时、HTTP 错误、HTML/WAF 页与格式不支持。"""
+    out = {"status": 0, "ctype": "", "snippet": "", "url": api}
+    tries = [params or {"ac": "videolist"}, {"wd": "庆余年"}]
+    for p in tries:
+        try:
+            r = await cms_request(client, api, p, timeout=6.0)
+        except Exception as exc:
+            out["error"] = type(exc).__name__
+            continue
+        out["status"] = r.status_code
+        out["url"] = str(r.url)
+        out["ctype"] = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
+        try:
+            t = cmscompat.decode_body(r)
+        except Exception:
+            t = r.text or ""
+        out["snippet"] = " ".join((t or "").split())[:200]
+        if out["status"] == 200 and out["snippet"]:
+            return out
+    return out
+
+
+def _probe_fail_hint(sn: dict, api: str) -> str:
+    """把采样结果翻译成用户能看懂的一句话。"""
+    st = sn.get("status") or 0
+    ct = sn.get("ctype") or ""
+    snip = sn.get("snippet") or ""
+    if not st:
+        if sn.get("error"):
+            return f"接口请求失败（{sn['error']}），检查地址是否可访问"
+        return "接口请求失败（超时或连接被拒绝）"
+    if st != 200:
+        if st in (401, 403):
+            return f"接口返回 HTTP {st}（被拒绝访问），可能需要 UA/Cookie 或该站做了防盗链"
+        if st == 404:
+            return "接口返回 HTTP 404，采集地址不存在（检查路径是否写错）"
+        if 300 <= st < 400:
+            return f"接口返回 HTTP {st} 跳转，未能拿到采集数据"
+        return f"接口返回 HTTP {st}，无法解析采集数据"
+    if not snip:
+        return "接口返回空内容（HTTP 200），确认该地址是否就是采集接口"
+    low = snip.lower()
+    if ("html" in ct or low.startswith("<!doctype") or low.startswith("<html")
+            or "<body" in low or "<head" in low):
+        return "接口返回的是网页而非采集数据（HTTP 200），可能被 WAF/验证页拦截，或该地址不是采集接口"
+    if low.startswith("{") or low.startswith("["):
+        return "接口返回了 JSON，但里面没有可识别的影片列表（检查 ac 参数或该词是否收录）"
+    return f"接口返回的内容不是 JSON/XML 采集结构（HTTP 200，{ct or '未知类型'}）"
+
+
 async def probe_source(api: str, keyword: str = "庆余年",
                        timeout: float = 8.0, source: dict | None = None) -> dict:
-    """探测一个苹果CMS资源站是否可用。
+    """探测一个采集资源站是否可用。
     返回 {ok,status,elapsed_ms,count,sample,error}。"""
     api = (api or "").strip()
     if source and source.get("kind") == "t4":
@@ -463,6 +750,7 @@ async def probe_source(api: str, keyword: str = "庆余年",
     if not api.startswith(("http://", "https://")):
         return {"ok": False, "status": 0, "elapsed_ms": 0, "count": 0,
                 "sample": "", "error": "地址需以 http(s):// 开头"}
+    sn: dict = {}
     try:
         async with netutil.async_client(timeout=timeout) as client:
             j = await cms_feed(client, api, {"ac": "detail", "wd": keyword}, timeout)
@@ -472,10 +760,17 @@ async def probe_source(api: str, keyword: str = "庆余年",
         return {"ok": False, "status": status,
                 "elapsed_ms": int((time.monotonic() - t0) * 1000),
                 "count": 0, "sample": "", "error": f"HTTP {status}" if status else type(exc).__name__}
-    if not isinstance(j, dict) or j.get("code") not in (1, "1"):
+    # 判定只看「有没有列表结构」：海洋CMS/自研站常见 {code:200,list:[...]}。
+    if not isinstance(j, dict):
         return {"ok": False, "status": 200, "elapsed_ms": ms, "count": 0,
-                "sample": "", "error": "非苹果CMS JSON（code≠1）"}
-    lst = j.get("list", []) or []
+                "sample": "", "error": "无法识别的采集接口（无 list 结构）"}
+    lst = j.get("list")
+    if not isinstance(lst, list):
+        code = j.get("code", j.get("retcode", j.get("errno")))
+        hint = f"（接口返回 code={code!r}）" if code is not None else ""
+        return {"ok": False, "status": 200, "elapsed_ms": ms, "count": 0,
+                "sample": "", "error": f"无法识别的采集接口（无 list 结构）{hint}"}
+    lst = lst or []
     sample = ""
     direct = 0
     for v in lst:
@@ -597,6 +892,36 @@ def _search_progress_done(progress: dict | None, source: dict,
         pending.remove(sid)
 
 
+_KW_PUNCT_RE = re.compile(r"[\s·・:：,，.。!！?？'’\"\-—_()（）\[\]【】]+")
+
+
+def _early_hits(groups, keyword, need_hits: int = 3) -> bool:
+    """早退前的相关性门槛：已完成结果里是否已有与关键词真正沾边的条目。
+
+    无搜索能力的采集站会把"最新上架"整页当作结果返回（每源 20 条），只按条数
+    早退时两个这样的源就能凑满阈值，把还在路上的真实命中源（dduo / drpy 订阅 /
+    独播库）整体取消——这正是"搜索出来不全、明明有的片搜不到"的根因。
+    """
+    kw = _KW_PUNCT_RE.sub("", keyword or "")
+    if not kw:
+        return True
+    kwset = set(kw)
+    need = min(2, len(kwset))
+    hits = 0
+    for grp in groups:
+        for t in (grp if isinstance(grp, list) else []):
+            title = _KW_PUNCT_RE.sub("", getattr(t, "title", "") or "")
+            if not title:
+                continue
+            if kw in title or title in kw or len(kwset & set(title)) >= need:
+                hits += 1
+                # 一条相关命中可能只是巧合（如短剧的「三国演义：乱世群雄」而
+                # 多多/独播库的主结果仍在路上）；攒够 need_hits 条才允许早退。
+                if hits >= need_hits:
+                    return True
+    return False
+
+
 async def _search_cms(keyword: str, sources,
                             soft_timeout: float | None = None,
                             *, early_min_wait: float | None = None,
@@ -662,9 +987,11 @@ async def _search_cms(keyword: str, sources,
                                 collected.append(r)
                         except Exception:
                             pass
-                    # 过了最小等待且结果已够多：提前收手，取消在途慢源
+                    # 过了最小等待、结果已够多，且样本里确有相关命中：才提前收手。
+                    # 只有凑数的"最新上架"页不算（否则会把在途的真实命中源取消）。
                     total = sum(len(x) for x in collected)
-                    if loop.time() >= early_gate and total >= early_min_results:
+                    if (loop.time() >= early_gate and total >= early_min_results
+                            and _early_hits(collected, keyword)):
                         break
             finally:
                 for t in pending:
@@ -772,7 +1099,8 @@ async def search_all(keyword: str, sources=None,
                             if not t.cancelled() and t.exception() is None:
                                 results.append(t.result())
                         total = sum(len(x) for x in results if isinstance(x, list))
-                        if loop.time() >= early_gate and total >= early_min_results:
+                        if (loop.time() >= early_gate and total >= early_min_results
+                                and _early_hits(results, keyword)):
                             break
                 else:
                     results = []
@@ -799,3 +1127,8 @@ def detail_source(source: dict, vod_id: str) -> OnlineTitle | None:
     """同步取详情（带缓存由调用方做）。"""
     import requests  # 仅 PoC；主代理内用 httpx 异步版
     return None
+
+
+def _is_xml_api(api: str) -> bool:
+    return "/at/xml" in (api or "").lower()
+

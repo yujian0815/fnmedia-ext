@@ -416,3 +416,70 @@ class CatalogDenseSpeedTests(unittest.TestCase):
             self.assertIsNone(self.cat.standalone_brief("not-there"))
         finally:
             self.cat._standalone_cache.pop(sk, None)
+
+
+class FineCategoryDeadBookkeepingTests(unittest.TestCase):
+    """细分类「隐藏/复活」纪律：一次为空不许隐藏，重启不继承 dead。
+
+    线上事故：源站抖动窗口里一次空首页就把全部细分类写进 dead 快照，卡片隐藏后
+    再没人访问，永远等不到复活，一级目录的视频分类目录整批消失。
+    """
+
+    KEY = "动作片"
+
+    def setUp(self):
+        self.cat = catalogmod.catalog
+        self._saved_routes = dict(self.cat._routes)
+        self._saved_meta = dict(self.cat._fine_meta)
+        self._saved_dead = set(self.cat._fine_dead)
+        self._saved_empty = dict(self.cat._fine_empty)
+        self.cat._fine_meta = {self.KEY: {"title": self.KEY, "cat": "movie",
+                                         "sources": 1}}
+        self.cat._routes[self.cat._scope_key(catalogmod.AGG_SCOPE, self.KEY)] = [
+            {"source_id": "s1", "type_id": 1, "type_name": self.KEY,
+             "pagecount": 10}]
+        self.cat._fine_dead = set()
+        self.cat._fine_empty = {}
+
+    def tearDown(self):
+        self.cat._routes.clear()
+        self.cat._routes.update(self._saved_routes)
+        self.cat._fine_meta.clear()
+        self.cat._fine_meta.update(self._saved_meta)
+        self.cat._fine_dead = self._saved_dead
+        self.cat._fine_empty = self._saved_empty
+
+    def test_single_empty_page_keeps_category_visible(self):
+        with mock.patch.object(self.cat, "_save_fine_meta"):
+            self.cat._note_fine_result(self.KEY, [])
+            self.cat._note_fine_result(self.KEY, [])
+        self.assertTrue(self.cat.available(self.KEY))
+        self.assertIn(self.KEY, [c["key"] for c in self.cat.fine_categories()])
+
+    def test_three_consecutive_empty_pages_hide_category(self):
+        with mock.patch.object(self.cat, "_save_fine_meta"):
+            for _ in range(3):
+                self.cat._note_fine_result(self.KEY, [])
+        self.assertFalse(self.cat.available(self.KEY))
+        self.assertNotIn(self.KEY, [c["key"] for c in self.cat.fine_categories()])
+
+    def test_non_empty_page_revives_hidden_category(self):
+        with mock.patch.object(self.cat, "_save_fine_meta"):
+            for _ in range(3):
+                self.cat._note_fine_result(self.KEY, [])
+            self.assertFalse(self.cat.available(self.KEY))
+            self.cat._note_fine_result(self.KEY, [{"guid": "x"}])
+        self.assertTrue(self.cat.available(self.KEY))
+
+    def test_persisted_dead_list_is_not_restored_on_load(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {"FNM_STATE_DIR": td}):
+                with mock.patch.object(self.cat, "_save_fine_meta"):
+                    for _ in range(3):
+                        self.cat._note_fine_result(self.KEY, [])
+                self.cat._save_fine_meta()
+                self.cat._fine_dead = set()
+                self.cat._load_fine_meta()
+                self.assertEqual(self.cat._fine_dead, set())
+                self.assertTrue(self.cat.available(self.KEY))

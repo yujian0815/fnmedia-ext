@@ -20,7 +20,7 @@ class CatalogAggRaceTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.slow_cancelled = asyncio.Event()
 
-        async def fake_fetch(client, source, type_id, page, timeout):
+        async def fake_fetch(client, source, type_id, page, timeout, **kw):
             if source["id"] == "slow":
                 try:
                     await asyncio.sleep(5)
