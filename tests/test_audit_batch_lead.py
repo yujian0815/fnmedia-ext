@@ -159,7 +159,8 @@ class AdminGetGateTests(unittest.TestCase):
     def test_get_endpoints_not_gated(self):
         """GET 一律不需要管理员：播放、中转、列表、状态、探针全部放行。"""
         from fastapi.testclient import TestClient
-        with TestClient(app.app, raise_server_exceptions=False) as c:
+        with TestClient(app.app, raise_server_exceptions=False,
+                        headers={"x-fnmedia-admin": "1"}) as c:
             for path in ("/v/api/ext/accounts", "/v/api/ext/pan/list",
                          "/v/api/ext/hongguo/update/check",
                          "/v/api/ext/status", "/v/api/ext/whoami",
@@ -170,7 +171,8 @@ class AdminGetGateTests(unittest.TestCase):
     def test_write_no_longer_requires_admin_login(self):
         """管理台写操作不再被账号库管理员身份闸门拦截。"""
         from fastapi.testclient import TestClient
-        with TestClient(app.app, raise_server_exceptions=False) as c:
+        with TestClient(app.app, raise_server_exceptions=False,
+                        headers={"x-fnmedia-admin": "1"}) as c:
             r = c.post("/v/api/ext/source/delete-dead", json={})
         self.assertEqual(r.status_code, 400)
 

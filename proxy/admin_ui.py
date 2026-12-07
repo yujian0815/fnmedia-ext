@@ -2198,7 +2198,7 @@ async function adminNeedLogin(retry){
     if(n>80&&_adminPoll){clearInterval(_adminPoll);_adminPoll=null;toast("登录等待超时，请重试","fail");}
   },1500);
 }
-async function jpost(p,b){const r=await fetch(p,{method:"POST",headers:{"Content-Type":"application/json"},
+async function jpost(p,b){const r=await fetch(p,{method:"POST",headers:{"Content-Type":"application/json","x-fnmedia-admin":"1"},
   body:JSON.stringify(b||{})});const j=await r.json();
   if(j&&j.code===403&&String(j.msg||"").includes("管理员")){
     adminNeedLogin(()=>jpost(p,b).then(x=>{
@@ -3981,7 +3981,7 @@ async function init(){
   safe(startLivePoll);
 }
 $("liveClear").addEventListener("click",async e=>{e.preventDefault();
-  try{await fetch("/v/api/ext/live/clear",{method:"POST"});await loadLive();toast("已清空实时记录");}catch(_){}});
+  try{await fetch("/v/api/ext/live/clear",{method:"POST",headers:{"x-fnmedia-admin":"1"}});await loadLive();toast("已清空实时记录");}catch(_){}});
 $("liveCopy").addEventListener("click",e=>{e.preventDefault();copyDiagnosis();});
 $("kwAdd").addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();addKw();}});
 $("kw").addEventListener("input",()=>{clearTimeout(window._t);window._t=setTimeout(loadOnline,250);});

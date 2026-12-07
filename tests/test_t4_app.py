@@ -92,7 +92,8 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         # 管理台写操作不再依赖同域登录管理员，无需替换鉴权桩。
         # Do not run lifespan: it starts production workers and config polling.
         self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=appmod.app),
-                                        base_url="http://fnmedia.test")
+                                        base_url="http://fnmedia.test",
+                                        headers={"x-fnmedia-admin": "1"})
         self.addAsyncCleanup(self.client.aclose)
         constructor = httpx.AsyncClient
 

@@ -16722,6 +16722,19 @@ def _status_config_dto(cfg: dict, jar_hints: dict | None = None) -> dict:
 
 
 @app.middleware("http")
+async def _ext_write_requires_admin_header(request: Request, call_next):
+    """Reject cross-site writes to the management API.
+
+    Browsers cannot attach a custom header to a cross-site simple request, so
+    requiring it on every POST blocks CSRF against /v/api/ext/* (for example
+    importing and probing a Python source, which executes code)."""
+    if request.method == "POST" and request.url.path.startswith("/v/api/ext/")             and request.headers.get("x-fnmedia-admin") != "1":
+        return JSONResponse({"code": 403, "msg": "missing x-fnmedia-admin header"},
+                            status_code=403)
+    return await call_next(request)
+
+
+@app.middleware("http")
 async def _status_no_store(request: Request, call_next):
     """status 是实时运行态，任何中间缓存都可能给出过期线路判断。"""
     response = await call_next(request)

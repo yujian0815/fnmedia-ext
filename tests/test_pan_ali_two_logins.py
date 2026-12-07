@@ -55,7 +55,7 @@ class _AliStateMixin:
 
     def _client(self):
         from fastapi.testclient import TestClient
-        return TestClient(appmod.app)
+        return TestClient(appmod.app, headers={"x-fnmedia-admin": "1"})
 
     def _info(self):
         info = panali.account_info_safe()
