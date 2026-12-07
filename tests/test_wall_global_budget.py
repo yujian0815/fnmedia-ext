@@ -49,6 +49,52 @@ class WallGlobalBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(spent, 0.5)  # 档1+档2 全份额
         self.assertEqual(reason, "hard_cap")
 
+    async def test_growth_floor_returns_on_first_new_line(self):
+        # 冷开 0 条：第一条真线一到就出墙，不再等满档1/档2。
+        fut = asyncio.get_event_loop().create_future()
+        reads = {"n": 0}
+
+        async def fill():
+            await asyncio.sleep(0.1)
+            reads["n"] = 1
+
+        with (mock.patch.object(a, "_FOLDER_WALL_TIER1_WAIT", 0.6),
+              mock.patch.object(a, "_FOLDER_WALL_HARD_WAIT", 2.0),
+              mock.patch.object(a, "_FOLDER_WALL_POLL", 0.05)):
+            task = asyncio.create_task(fill())
+            t0 = time.monotonic()
+            pending, reason = await a._wall_tiered_wait(
+                fut, t0, lambda: reads["n"], 0, "g-grow-first", 1,
+                caller="route", count=False, growth_floor=1)
+            spent = time.monotonic() - t0
+            await task
+        self.assertTrue(pending)
+        self.assertEqual(reason, "grew")
+        self.assertLess(spent, 0.5)
+
+    async def test_growth_floor_catches_line_during_hard_phase(self):
+        # 档1 内零增长，硬顶段才到 2 条：轮询必须立刻返回，不能拖到 refresh 收口。
+        fut = asyncio.get_event_loop().create_future()
+        reads = {"n": 0}
+
+        async def fill():
+            await asyncio.sleep(0.4)
+            reads["n"] = 2
+
+        with (mock.patch.object(a, "_FOLDER_WALL_TIER1_WAIT", 0.2),
+              mock.patch.object(a, "_FOLDER_WALL_HARD_WAIT", 2.0),
+              mock.patch.object(a, "_FOLDER_WALL_POLL", 0.05)):
+            task = asyncio.create_task(fill())
+            t0 = time.monotonic()
+            pending, reason = await a._wall_tiered_wait(
+                fut, t0, lambda: reads["n"], 0, "g-grow-hard", 1,
+                caller="route", count=False, growth_floor=1)
+            spent = time.monotonic() - t0
+            await task
+        self.assertTrue(pending)
+        self.assertEqual(reason, "grew")
+        self.assertLess(spent, 1.0)
+
     async def test_early_exit_still_wins_with_elapsed(self):
         fut = asyncio.get_event_loop().create_future()
         reads = {"n": 1}

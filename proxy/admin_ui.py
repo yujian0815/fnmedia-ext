@@ -1367,6 +1367,8 @@ html.ui-smooth{scroll-behavior:auto}
 /* ===== 设计系统 v6 结束 ===== */
 
 /* ===== 1.4.6 新能力卡（115/光鸭、转码、Python 源、聚合库） ===== */
+.dm-api{display:block;margin:8px 0 0;padding:9px 12px;border-radius:12px;background:rgba(0,0,0,.045);font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--accent);word-break:break-all}
+.dm-log{margin:12px 0 0;padding:10px 12px;max-height:180px;overflow:auto;border-radius:12px;background:rgba(0,0,0,.045);font-size:11.5px;line-height:1.55;color:var(--muted,#6b6560);white-space:pre-wrap;word-break:break-all}
 .fx-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px 16px;align-items:end}
 .fx-grid .field{margin:0}
 .fx-chips{display:flex;flex-wrap:wrap;gap:8px}
@@ -1717,6 +1719,7 @@ html.ui-smooth{scroll-behavior:auto}
         <p class="card-sub">自动识别并分类：标准苹果CMS影视站（type 0/1）、T4 选片源
           能直接播放的<strong>自动启用</strong>；DRPY 脚本暂未就绪的源导入后默认关闭，可稍后重试；
           Guard 源命中原生适配层（引擎已安装）时随订阅启用并携带 ext；无适配层或需登录态配置的 Guard 源与普通 csp_ 仅列出识别结果、不导入；网盘/直播/无法识别的源跳过并说明原因。</p>
+        <div class="hint sm" id="subPanState">网盘统一登录态读取中…</div>
         <div class="row"><input type="text" id="subUrl" placeholder="配置订阅 URL（支持 base64 与多订阅聚合）" style="flex:2"/>
           <button class="primary small" onclick="importSubscription('url')">按 URL 导入</button>
         </div>
@@ -1739,6 +1742,7 @@ html.ui-smooth{scroll-behavior:auto}
           <button class="small" style="margin-left:auto" onclick="loadSubMgmt()">刷新列表</button>
         </div>
         <p class="card-sub">每个订阅下列出本次解析到的线路及格式；支持立即更新、修改名称/刷新周期、删除订阅（默认同时移除该订阅导入的线路）。</p>
+        <div class="chip-row" id="subTypeBar" style="margin:8px 0 0"></div>
         <div class="toolbar" style="margin:10px 0">
           <input type="text" id="subMgFilter" placeholder="搜索订阅名称 / URL / 线路…" oninput="renderSubMgmt()"/>
           <select id="subMgFmt" onchange="renderSubMgmt()" aria-label="按线路格式筛选">
@@ -1747,6 +1751,9 @@ html.ui-smooth{scroll-behavior:auto}
           </select>
           <label class="sm" style="display:flex;align-items:center;gap:4px;cursor:pointer">
             <input type="checkbox" id="subMgOk" onchange="renderSubMgmt()" style="width:15px;height:15px;accent-color:var(--accent)"/>仅看可用
+          </label>
+          <label class="sm" style="display:flex;align-items:center;gap:4px;cursor:pointer">
+            <input type="checkbox" id="subMgBad" onchange="renderSubMgmt()" style="width:15px;height:15px;accent-color:var(--accent)"/>只看异常/未启用
           </label>
           <span class="grow"></span>
           <button class="small" id="subCheckBtn" onclick="checkSubs()">一键检测</button>
@@ -1769,11 +1776,9 @@ html.ui-smooth{scroll-behavior:auto}
       <h2 class="page-title">播放设置</h2>
       <p class="page-desc">仅管理播放链路：线路选择、坏线切换、分片直连与去广告；不改变订阅、源站或媒体库配置。</p>
       <div class="card" id="v146PlayCard">
-        <div class="card-title">转码与画面处理 <span class="pill off" id="v146PlayPill">读取中</span></div>
-        <p class="card-sub">服务端转码只在该线路的分片当前端播不动时才启用；码率上限只剔除明确高于上限的线路，全部超限时保留最低一条，不影响秒播基线。</p>
+        <div class="card-title">画质与片头裁剪 <span class="pill off" id="v146PlayPill">读取中</span></div>
+        <p class="card-sub">码率偏好只影响线路菜单排序：上限只剔除明确高于上限的线路，全部超限时保留最低一条，不影响秒播基线。</p>
         <div class="fx-grid">
-          <label class="switch-row"><input type="checkbox" id="v146WebTc"/>
-            <span>允许服务端转码<span class="sub">关闭后只做直连/直放，不再转码兜底</span></span></label>
           <label class="field"><span>码率偏好</span>
             <select id="v146Brmode">
               <option value="auto">自动（按网络与片源）</option>
@@ -1783,14 +1788,8 @@ html.ui-smooth{scroll-behavior:auto}
           <label class="field"><span>码率上限（kbps，0 = 不限）</span>
             <input type="number" id="v146BrCap" min="0" max="100000" step="500" placeholder="0"/></label>
         </div>
-        <div class="fx-grid" style="margin-top:10px">
-          <label class="switch-row"><input type="checkbox" id="v146Blur"/>
-            <span>文字模糊（画面广告）<span class="sub">识别画面里的赌博/引流文字并局部模糊；需要 OCR 运行时，缺失时自动不可用</span></span></label>
-          <label class="field"><span>模糊关键词（逗号分隔）</span>
-            <input type="text" id="v146BlurKw" placeholder="新葡京, 澳门, 棋牌, 立即注册"/></label>
-        </div>
         <div class="btn-row" style="margin-top:10px">
-          <button class="primary small" onclick="v146PlaySave()">保存</button>
+          <button class="primary small" onclick="v146PlaySave()">保存码率偏好</button>
           <span class="hint" id="v146PlayMsg"></span>
         </div>
         <div class="sec-title" style="margin-top:16px">片头裁剪（按源删除开头若干秒）</div>
@@ -1809,6 +1808,83 @@ html.ui-smooth{scroll-behavior:auto}
         </table>
         <div class="btn-row"><button class="small" onclick="v146AliasSave()">保存显示名</button>
           <span class="hint" id="v146AliasMsg"></span></div>
+      </div>
+
+      <div class="card" id="dmCard">
+        <div class="card-title">弹幕 <span class="pill off" id="dmPill">读取中</span></div>
+        <p class="card-sub">可选组件：danmu_api 不随本安装包分发，点「安装组件」会下载到数据目录、装好即自动启动，
+          之后默认走本机 <code>127.0.0.1:端口</code>，<b>不需要填外部地址</b>；只有想复用别人/别的机器上的实例时才填。
+          弹幕只多一次接口请求，失败全静默，不参与起播与选线。</p>
+        <label class="switch-row"><input type="checkbox" id="dmEnabled"/>
+          <span>在播放器中加载弹幕<span class="sub">关闭后播放器完全不请求弹幕接口</span></span></label>
+        <div class="fx-grid">
+          <label class="field"><span>外部实例地址（留空 = 用本地组件）</span>
+            <input type="text" id="dmBase" placeholder="http://192.168.1.10:19321" spellcheck="false"/></label>
+          <label class="field"><span>本地端口</span>
+            <input type="number" id="dmPort" min="1024" max="65535" step="1"/></label>
+        </div>
+        <label class="switch-row"><input type="checkbox" id="dmAuto"/>
+          <span>随服务自动启动<span class="sub">只在本地组件模式下生效；启动失败不影响播放</span></span></label>
+        <label class="switch-row"><input type="checkbox" id="dmNativeSub"/>
+          <span>官方 App 里以字幕轨显示弹幕<span class="tag">主方案</span>
+            <span class="sub">飞牛影视 App（手机/平板/TV）没有弹幕层，但播放器带 libass：把弹幕生成 ASS 字幕轨
+              随播放接口下发，播放中打开字幕菜单会多一条「弹幕」，选中即显示滚动弹幕（首次 1–7 秒，之后走缓存）。
+              网页端不受影响。</span></span></label>
+        <div class="fx-grid" style="margin-top:8px">
+          <label class="field"><span>弹幕时间偏移（秒）</span>
+            <input type="number" id="dmSubOffset" min="-600" max="600" step="1" value="0"/></label>
+          <span class="hint">片源开头带广告/片头时用来对齐：正数＝弹幕整体延后，负数＝提前。只影响字幕轨弹幕。</span>
+        </div>
+        <div class="btn-row" style="margin-top:10px">
+          <button class="primary small" onclick="dmSave()">保存设置</button>
+          <button class="small" id="dmInstallBtn" onclick="dmInstall()">安装组件</button>
+          <button class="small" onclick="dmStart()">启动</button>
+          <button class="small" onclick="dmStop()">停止</button>
+          <button class="small ghost" onclick="dmUninstall()">卸载</button>
+          <span class="hint" id="dmMsg"></span>
+        </div>
+        <div class="sec-title" style="margin-top:16px">测试匹配</div>
+        <div class="fx-grid">
+          <label class="field"><span>片名</span><input type="text" id="dmTestTitle" placeholder="例如 庆余年"/></label>
+          <label class="field"><span>季 / 集</span>
+            <div style="display:flex;gap:8px;align-items:center">
+              <input type="number" id="dmTestSeason" min="0" max="99" value="1" style="width:80px"/>
+              <span class="muted">/</span>
+              <input type="number" id="dmTestEpisode" min="0" max="9999" value="1" style="width:90px"/>
+            </div></label>
+        </div>
+        <div class="btn-row"><button class="small" onclick="dmTest()">测试匹配</button>
+          <span class="hint" id="dmTestMsg"></span></div>
+        <div class="sec-title" style="margin-top:16px">各端播放</div>
+        <p class="card-sub" style="margin-top:0">Web 用下面这个自带弹幕的播放页；TV / 手机 / iOS 把客户端里的
+          <b>弹幕接口</b>填成对应地址即可（匹配与弹幕数据共用，客户端不用直连组件端口）。</p>
+        <div class="btn-row">
+          <button class="small" onclick="dmOpenPlayer()">打开弹幕播放页</button>
+          <button class="small ghost" onclick="dmCopyApi()">复制客户端弹幕地址</button>
+          <span class="hint" id="dmApiHint">播放页需要 guid，可从影片/线路卡链接里带过来</span>
+        </div>
+        <code class="dm-api" id="dmApiUrl"></code>
+        <div class="btn-row" style="margin-top:10px">
+          <button class="small ghost" onclick="dmCopyFongmi()">复制 FongMi / OK影视 弹幕接口</button>
+          <span class="hint" id="dmFongmiHint">支持 {name}/{episode} 占位，客户端不要填成 /v/danmaku 根路径</span>
+        </div>
+        <code class="dm-api" id="dmFongmiUrl"></code>
+        <div class="btn-row" style="margin-top:10px">
+          <button class="small ghost" onclick="dmCopyAss()">复制弹幕字幕轨地址</button>
+          <span class="hint" id="dmAssHint">给官方 App 手动挂「外挂字幕」用；App 内自动下发则不用填</span>
+        </div>
+        <code class="dm-api" id="dmAssUrl"></code>
+        <div class="sec-title" style="margin-top:16px">弹幕版（可选兜底：烧进画面）</div>
+        <p class="card-sub" style="margin-top:0">iOS 与系统播放器没有弹幕渲染层，只能把弹幕烧进画面。生成后这部片的
+          线路墙会多一条 <b>弹幕版</b> 线路，点它播放即可；不影响默认秒播。后台单并发转码，
+          1080p 约占 0.1～1 个核。</p>
+        <div class="btn-row">
+          <button class="small" onclick="dmBurnStart()">为当前播放生成弹幕版</button>
+          <button class="small ghost" onclick="dmBurnRefresh(true)">刷新进度</button>
+          <span class="hint" id="dmBurnHint">先在任意客户端播放该片一集，再点生成</span>
+        </div>
+        <pre class="dm-log" id="dmBurnLog" hidden></pre>
+        <pre class="dm-log" id="dmLog" hidden></pre>
       </div>
 
       <div class="card">
@@ -3312,8 +3388,23 @@ async function pruneDeadSubs(){
   }catch(e){toast("清除失败："+e,"fail");}
   finally{updateSubCheckBtns();}
 }
+async function loadSubPanState(){
+  const el=$("subPanState");if(!el)return;
+  const fallback={quark:"夸克",uc:"UC",ali:"阿里云盘",baidu:"百度",xunlei:"迅雷",p115:"115",guangya:"光鸭",tianyi:"天翼"};
+  try{
+    const r=await jget("/v/api/ext/pan/status");const d=r.data||{};
+    if(d.supported===false){el.textContent="当前构建不含网盘登录能力：TVBox 网盘源无法复用统一登录态。";return;}
+    const logins=d.logins||{};
+    const names={};(d.providers||[]).forEach(p=>{if(p&&p.key)names[p.key]=p.name||fallback[p.key]||p.key;});
+    const on=Object.keys(logins).filter(k=>logins[k]&&logins[k].logged_in).map(k=>names[k]||fallback[k]||k);
+    el.innerHTML=on.length
+      ? "网盘统一登录态：<b>"+on.map(esc).join("、")+"</b> 已登录；TVBox/Guard 网盘源导入与播放会直接复用这些登录信息，订阅里的旧 Cookie 不会落库。"
+      : "网盘统一登录态：均未登录。TVBox/Guard 网盘源会复用「网盘管理」的登录信息；请先在「网盘管理」登录对应网盘，再导入/启用这些源。";
+  }catch(e){el.textContent="网盘登录态读取失败（不影响其它源导入）";}
+}
 async function loadSubMgmt(){
   const box=$("subMgmt");if(!box)return;
+  loadSubPanState();
   try{
     const r=await jget("/v/api/ext/subscriptions");
     if(r.code!==0){box.innerHTML='<div class="hint">加载失败：'+esc(r.msg||"")+'</div>';return;}
@@ -3324,15 +3415,31 @@ async function loadSubMgmt(){
 function subMgFilters(){
   return {q:($("subMgFilter")?.value||"").trim().toLowerCase(),
           fmt:$("subMgFmt")?.value||"all",
-          onlyOk:!!$("subMgOk")?.checked};
+          onlyOk:!!$("subMgOk")?.checked,
+          onlyBad:!!$("subMgBad")?.checked};
+}
+function subPickFmt(fmt){
+  const sel=$("subMgFmt");if(sel)sel.value=fmt;renderSubMgmt();
+}
+function renderSubTypeBar(){
+  const bar=$("subTypeBar");if(!bar)return;
+  const counts={};_SUBS.forEach(rec=>(rec.lines||[]).forEach(x=>{const k=x.format||"other";counts[k]=(counts[k]||0)+1;}));
+  const total=Object.values(counts).reduce((a,b)=>a+b,0);
+  const cur=$("subMgFmt")?.value||"all";
+  const defs=[["all","全部 "+total],["cms","苹果CMS"],["t4","T4"],["guard","Guard"],["drpy","DRPY"],["python","Python"],["csp","csp"]];
+  bar.innerHTML=defs.filter(d=>d[0]==="all"||counts[d[0]]).map(d=>{
+    const n=d[0]==="all"?total:counts[d[0]];
+    return '<button class="small'+(cur===d[0]?' primary':'')+'" onclick="subPickFmt(\''+d[0]+'\')">'+d[1]+' '+n+'</button>';
+  }).join("");
 }
 function fmtCounts(lines){
   const m={};lines.forEach(x=>{const k=x.format||"other";m[k]=(m[k]||0)+1;});return m;
 }
 function renderSubMgmt(){
   const box=$("subMgmt");if(!box)return;
-  const {q,fmt,onlyOk}=subMgFilters();
-  const active=!!(q||fmt!=="all"||onlyOk);
+  renderSubTypeBar();
+  const {q,fmt,onlyOk,onlyBad}=subMgFilters();
+  const active=!!(q||fmt!=="all"||onlyOk||onlyBad);
   if(!_SUBS.length){box.innerHTML='<div class="muted sm">还没有导入过订阅。在上方按 URL 或粘贴配置导入后，这里会出现订阅及其线路清单。</div>';$("subMgCount").textContent="";updateSubCheckBtns();return;}
   const totalLines=_SUBS.reduce((n,r)=>n+((r.lines||[]).length),0);
   const totalOk=_SUBS.reduce((n,r)=>n+((r.lines||[]).filter(x=>x.status==="enabled").length),0);
@@ -3343,6 +3450,7 @@ function renderSubMgmt(){
     const lines=allLines.filter(x=>{
       if(fmt!=="all"&&x.format!==fmt)return false;
       if(onlyOk&&x.status!=="enabled")return false;
+      if(onlyBad&&x.status==="enabled")return false;
       if(q){const hay=((x.name||"")+" "+(x.key||"")+" "+(x.api||"")+" "+(x.reason||"")+" "+(SUB_FMT[x.format]||"csp")).toLowerCase();if(!hay.includes(q))return false;}
       return true;
     });
@@ -3439,13 +3547,23 @@ async function importSubscription(kind){
   const standalone=$("subStandalone").checked;
   const payload={standalone:standalone};
   payload.refresh_days=parseInt(($("subRefreshDays")?.value||"1"),10)||0;
-  if(kind==="url"){payload.url=$("subUrl").value.trim();if(!payload.url){toast("请填写订阅 URL","fail");return;}}
+  if(kind==="url"){
+    payload.url=$("subUrl").value.trim();
+    if(!payload.url){toast("请填写订阅 URL","fail");return;}
+    payload.guard_async=true;
+  }
   else{payload.text=$("subText").value.trim();if(!payload.text){toast("请粘贴配置 JSON","fail");return;}}
   const out=$("subResult");out.innerHTML='<div class="muted sm">正在解析订阅并探测源，请稍候…</div>';
   try{
     const r=await jpost("/v/api/ext/source/import-subscription",payload);
     if(r.code!==0){out.innerHTML='<div class="hint" style="color:var(--danger)">导入失败：'+esc(r.msg||"")+'</div>';return;}
-    renderSubResult(r.data||{});
+    let d=r.data||{};
+    renderSubResult(d);
+    if(d.guard&&d.guard.async&&d.guard.job){
+      out.insertAdjacentHTML("beforeend",'<div class="hint sm" id="subGuardWait">订阅已解析，Guard 站点正在后台探测…</div>');
+      d.guard=await gnWaitGuardImport(d.guard.job,$("subGuardWait"));
+      renderSubResult(d);
+    }
     toast("导入完成");
     try{loadAdfilter();}catch(e){}
     try{await refreshSources();}catch(e){}
@@ -3453,16 +3571,21 @@ async function importSubscription(kind){
     try{await loadSubMgmt();}catch(e){}
   }catch(e){out.innerHTML='<div class="hint" style="color:var(--danger)">导入出错：'+esc(String(e))+'</div>';}
 }
-function renderAndroidSubGroup(icon,title,rep){
+function renderAndroidSubGroup(icon,title,rep,native){
   if(!rep)return "";
   const items=rep.items||[];
   if(!items.length&&!rep.error)return "";
+  const okN=items.filter(x=>x.enabled).length;
   let h='<details class="subgrp android-dep"><summary class="subgrp-t" style="cursor:pointer">'
-    +icon+' '+title+'　'+items.length+' 个 <span class="tag off">主线无安卓 · 不导入</span></summary>';
+    +icon+' '+title+'　'+items.length+' 个 '+(native
+      ?'<span class="tag">已启用 '+okN+'</span>'
+      :'<span class="tag off">主线无安卓 · 不导入</span>')+'</summary>';
   if(rep.error)h+='<div class="hint" style="color:var(--danger)">'+esc(rep.error)+'</div>';
+  else if(native)h+='<div class="muted sm" style="padding:4px 2px">通过原生探测的站点已登记为固定线路，统一在上方「引擎源列表」管理；其余项保留原因。</div>';
   else h+='<div class="muted sm" style="padding:4px 2px">这些源仅作识别报告，未写入源列表，不计入可用数量；CMS/T4/DRPY 仍按正常流程导入。</div>';
   items.slice(0,60).forEach(it=>{
-    h+='<div class="subrow android-dep"><span>'+esc(it.name||it.key)+'</span><span class="tag off">未导入</span></div>';
+    const tag=native?(it.enabled?'<span class="tag">已启用</span>':'<span class="tag off" title="'+esc(it.reason||"")+'">未启用</span>'):'<span class="tag off">未导入</span>';
+    h+='<div class="subrow android-dep"><span>'+esc(it.name||it.key)+(it.reason?' <span class="muted sm">'+esc(it.reason)+'</span>':'')+'</span>'+tag+'</div>';
   });
   if(items.length>60)h+='<div class="muted sm" style="padding:4px 2px">其余 '+(items.length-60)+' 个同类源同样未导入。</div>';
   return h+'</details>';
@@ -3502,8 +3625,8 @@ function renderSubResult(d){
     h+='<div class="muted sm" style="padding:4px 2px">脚本若 401/下载失败，可在下方「已导入的远程 JS 爬虫」处重试。</div></div>';
   }
   if(dr && dr.error){h+='<div class="hint" style="color:var(--danger)">远程JS导入失败：'+esc(dr.error)+'</div>';}
-  h+=renderAndroidSubGroup('','Guard 加固源',d.guard);
-  h+=renderAndroidSubGroup('','普通 csp_ 爬虫',d.csp);
+  h+=renderAndroidSubGroup('','Guard 加固源',d.guard,true);
+  h+=renderAndroidSubGroup('','普通 csp_ 爬虫',d.csp,false);
   // 跳过
   if(skips.length){
     h+='<details class="subgrp" style="margin-top:8px"><summary class="subgrp-t" style="cursor:pointer">跳过 '+ (d.skipped||skips.length) +' 个（网盘/直播/无法识别/探测失败）</summary>';
@@ -4980,12 +5103,8 @@ else boot();
     if(!$("v146PlayCard"))return;
     await refetchCfg();
     const c=cfg();
-    $("v146WebTc").checked=c.web_transcode!==false;
     $("v146Brmode").value=c.play_bitrate_mode||"auto";
     $("v146BrCap").value=Number(c.play_bitrate_cap_kbps||0);
-    const tb=c.text_blur||{};
-    $("v146Blur").checked=!!tb.enabled;
-    $("v146BlurKw").value=(tb.keywords||[]).join(", ");
     $("v146PlayPill").className="pill on";$("v146PlayPill").textContent="已载入";
     v146TrimLoad();
     v146AliasLoad(c);
@@ -5011,15 +5130,12 @@ else boot();
   };
   window.v146PlaySave=async function(){
     const msg=$("v146PlayMsg");msg.textContent="保存中…";
-    const kw=$("v146BlurKw").value.split(/[,，\s]+/).map(x=>x.trim()).filter(Boolean).slice(0,60);
     try{
       const r=await jpost(API+"config",{
-        web_transcode:$("v146WebTc").checked,
         play_bitrate_mode:$("v146Brmode").value,
         play_bitrate_cap_kbps:Number($("v146BrCap").value||0),
-        text_blur:{enabled:$("v146Blur").checked,keywords:kw},
       });
-      if(r.code===0){msg.textContent="已保存 ✓";toast("转码与画面设置已保存");await playLoad();}
+      if(r.code===0){msg.textContent="已保存 ✓";toast("码率偏好已保存");await playLoad();}
       else msg.textContent="保存失败（code="+r.code+"）："+(r.msg||"");
     }catch(e){msg.textContent="保存失败："+(e&&e.message||e);}
   };
@@ -5129,11 +5245,191 @@ else boot();
     try{const r=await jpost(API+"agglib/delete",{id});toast(r.code===0?"已删除":"删除失败");aggLoad();}catch(e){}
   };
 
+  /* ---- 播放页：弹幕可选组件 ---- */
+  async function dmLoad(){
+    if(!$("dmCard"))return;
+    await refetchCfg();
+    const c=cfg();
+    $("dmEnabled").checked=c.danmaku_enabled===true;
+    $("dmAuto").checked=c.danmaku_autostart!==false;
+    const ns=$("dmNativeSub"); if(ns)ns.checked=c.danmaku_native_sub!==false;
+    const so=$("dmSubOffset"); if(so)so.value=Number(c.danmaku_sub_offset||0);
+    $("dmPort").value=Number(c.danmaku_port||19321);
+    /* 外部地址由 danmaku/status 单独回填（status 白名单只回布尔，避免泄露地址） */
+    const api=$("dmApiUrl"); if(api){ api.textContent=dmApiUrl(); }
+    const fm=$("dmFongmiUrl"); if(fm){ fm.textContent=dmFongmiUrl(); }
+    const au=$("dmAssUrl"); if(au){ au.textContent=dmAssUrl(); }
+    dmRefresh();
+    dmBurnRefresh();
+  }
+  let dmTimer=0;
+  async function dmRefresh(){
+    try{
+      const r=await jget("/v/api/ext/danmaku/status");
+      const d=(r&&r.data)||{};
+      const pill=$("dmPill");
+      let txt="未安装",cls="off";
+      if(d.external){txt="外部实例";cls="on";}
+      else if(d.running){txt="运行中";cls="on";}
+      else if(d.installed){txt="已安装 · 未运行";}
+      if(pill){pill.textContent=txt;pill.className="pill "+cls;}
+      const log=$("dmLog");
+      if(log){log.hidden=!d.log;log.textContent=d.log||"";}
+      const base=$("dmBase");
+      if(base&&document.activeElement!==base)base.value=d.api_base||"";
+      const p=(d.progress||{});const btn=$("dmInstallBtn");const msg=$("dmMsg");
+      if(btn)btn.disabled=!!p.running||!!d.external;
+      if(p.running){if(msg)msg.textContent="安装中："+(p.phase||"");clearTimeout(dmTimer);dmTimer=setTimeout(dmRefresh,1500);}
+      else if(p.error&&msg)msg.textContent="安装失败："+p.error;
+    }catch(e){}
+  }
+  window.dmApiUrl=function(){ return location.origin+"/v/danmaku"; };
+  window.dmFongmiUrl=function(){ return location.origin+"/v/danmaku/api/v2/fongmi/danmaku?name={name}&episode={episode}"; };
+  window.dmAssUrl=function(){
+    const t=(($("dmTestTitle")&&$("dmTestTitle").value)||"").trim()||"{片名}";
+    const s=(($("dmTestSeason")&&$("dmTestSeason").value)||"1");
+    const e=(($("dmTestEpisode")&&$("dmTestEpisode").value)||"1");
+    return location.origin+"/v/danmaku/ass?title="+encodeURIComponent(t)+"&season="+s+"&episode="+e;
+  };
+  window.dmCopyAss=async function(){
+    const u=dmAssUrl();
+    const ok=await dmClip(u);
+    const hint=$("dmAssHint");
+    if(hint)hint.textContent=ok?("已复制："+u):("复制失败，请手动选中下面地址");
+    toast(ok?"弹幕字幕轨地址已复制":"复制失败");
+  };
+  window.dmClip=async function(text){
+    try{ if(navigator.clipboard&&navigator.clipboard.writeText){ await navigator.clipboard.writeText(text); return true; } }catch(e){}
+    try{ const ta=document.createElement("textarea"); ta.value=text; ta.style.position="fixed"; ta.style.opacity="0";
+      document.body.appendChild(ta); ta.select(); const ok=document.execCommand("copy"); ta.remove(); return ok; }catch(e){ return false; }
+  };
+  window.dmCopyApi=async function(){
+    const u=dmApiUrl();
+    const ok=await dmClip(u);
+    const hint=$("dmApiHint");
+    if(hint)hint.textContent=ok?("已复制："+u):("复制失败，请手动选中下面地址");
+    toast(ok?"弹幕接口地址已复制":"复制失败");
+  };
+  window.dmCopyFongmi=async function(){
+    const u=dmFongmiUrl();
+    const ok=await dmClip(u);
+    const hint=$("dmFongmiHint");
+    if(hint)hint.textContent=ok?("已复制："+u):("复制失败，请手动选中下面地址");
+    toast(ok?"FongMi 弹幕接口已复制":"复制失败");
+  };
+  window.dmBurnTimer=0;
+  window.dmBurnPaint=function(rows){
+    const box=$("dmBurnLog"); if(!box)return;
+    if(!rows||!rows.length){box.hidden=true;box.textContent="";return;}
+    box.hidden=false;
+    box.textContent=rows.slice(0,8).map(function(j){
+      const st={queued:"排队",running:"生成中",done:"完成",error:"失败"}[j.state]||j.state;
+      let tail="";
+      if(j.state==="running"){
+        tail="  "+(j.progress?((j.progress*100).toFixed(0)+"%"):"")+
+          "  已转 "+((j.seconds||0).toFixed(0))+"s"+(j.encoder?("  "+j.encoder):"");
+      }else if(j.state==="done"){
+        tail="  "+(j.comments||0)+" 条弹幕 · "+(j.segments||0)+" 个分片";
+      }else if(j.state==="error"){
+        tail="  "+(j.error||"");
+      }
+      return (j.title||"")+"  第"+(j.episode||1)+"集  "+st+tail;
+    }).join("\n");
+  };
+  window.dmBurnRefresh=async function(manual){
+    try{
+      const r=await fetch(API+"danmaku/burn/status",{cache:"no-store"});
+      const j=await r.json(); const d=(j&&j.data)||{};
+      dmBurnPaint(d.jobs||[]);
+      const busy=(d.jobs||[]).some(function(x){return x.state==="running"||x.state==="queued";});
+      clearTimeout(dmBurnTimer);
+      if(busy)dmBurnTimer=setTimeout(function(){dmBurnRefresh();},2500);
+    }catch(e){
+      if(manual){const h=$("dmBurnHint");if(h)h.textContent="读取进度失败："+((e&&e.message)||e);}
+    }
+  };
+  window.dmBurnStart=async function(){
+    const h=$("dmBurnHint");
+    if(h)h.textContent="提交中…";
+    try{
+      const r=await jpost("/v/api/ext/danmaku/burn/start",{});
+      if(r.code!==0){if(h)h.textContent=(r.msg||("失败 code="+r.code));toast("生成失败","fail");return;}
+      const j=(r&&r.data)||{};
+      if(h)h.textContent="已入队："+(j.title||"")+" 第"+(j.episode||1)+
+        "集；完成后该片线路墙会多一条「弹幕版」";
+      toast("已开始生成弹幕版");
+      dmBurnRefresh(true);
+    }catch(e){if(h)h.textContent="生成失败："+((e&&e.message)||e);}
+  };
+  window.dmOpenPlayer=async function(){
+    const u=await uiPrompt({title:"打开弹幕播放页",
+      body:"可粘贴影片 / 集 / 线路卡的 guid；留空则打开后手动输入。",
+      placeholder:"guid", okText:"打开"});
+    if(u===null||u===false)return;
+    const q=u.trim(); const url="/v/danmaku/play"+(q?("?guid="+encodeURIComponent(q)):"");
+    window.open(url,"_blank","noopener");
+  };
+  window.dmSave=async function(){
+    const msg=$("dmMsg");if(msg)msg.textContent="保存中…";
+    try{
+      const r=await jpost(API+"config",{
+        danmaku_enabled:$("dmEnabled").checked,
+        danmaku_autostart:$("dmAuto").checked,
+        danmaku_port:Number($("dmPort").value||19321),
+        danmaku_api_base:($("dmBase").value||"").trim(),
+        danmaku_native_sub:$("dmNativeSub").checked,
+        danmaku_sub_offset:parseInt($("dmSubOffset").value||"0",10)||0,
+      });
+      if(r.code===0){if(msg)msg.textContent="已保存 ✓";toast("弹幕设置已保存");await dmLoad();}
+      else if(msg)msg.textContent="保存失败（code="+r.code+"）："+(r.msg||"");
+    }catch(e){if(msg)msg.textContent="保存失败："+(e&&e.message||e);}
+  };
+  window.dmInstall=async function(){
+    const msg=$("dmMsg");if(msg)msg.textContent="开始安装（首次约需 1~3 分钟）…";
+    try{const r=await jpost("/v/api/ext/danmaku/install",{});
+      const d=(r&&r.data)||{};
+      if(msg)msg.textContent=r.code===0
+        ?(d.running?"安装完成，已自动启动 ✓（无需填外部地址）":"安装完成，点「启动」即可使用 ✓")
+        :"安装失败："+(r.msg||("code="+r.code));
+      if(r.code===0)toast("弹幕组件已就绪");
+      dmRefresh();
+    }catch(e){if(msg)msg.textContent="安装失败："+(e&&e.message||e);}
+  };
+  window.dmStart=async function(){
+    const msg=$("dmMsg");if(msg)msg.textContent="启动中…";
+    try{const r=await jpost("/v/api/ext/danmaku/start",{});
+      if(msg)msg.textContent=r.code===0?"已启动 ✓":"启动失败："+(r.msg||("code="+r.code));
+      dmRefresh();
+    }catch(e){if(msg)msg.textContent="启动失败："+(e&&e.message||e);}
+  };
+  window.dmStop=async function(){
+    try{await jpost("/v/api/ext/danmaku/stop",{});toast("已停止");dmRefresh();}catch(e){}
+  };
+  window.dmUninstall=async function(){
+    const ok=await uiConfirm({title:"卸载弹幕组件",body:"会删除已下载的 danmu_api 源码与依赖（数据目录内），弹幕随即停用。",danger:true});
+    if(!ok)return;
+    try{await jpost("/v/api/ext/danmaku/uninstall",{});toast("已卸载");dmRefresh();}catch(e){}
+  };
+  window.dmTest=async function(){
+    const title=($("dmTestTitle").value||"").trim();const msg=$("dmTestMsg");
+    if(!title){if(msg)msg.textContent="先填片名";return;}
+    if(msg)msg.textContent="匹配中…";
+    try{
+      const r=await jpost("/v/api/ext/danmaku/search",{title,
+        season:Number($("dmTestSeason").value||1),episode:Number($("dmTestEpisode").value||1)});
+      const d=(r&&r.data)||{};
+      if(!d.matched){if(msg)msg.textContent="未命中（"+(d.reason||"no_match")+"）";return;}
+      const c=await jpost("/v/api/ext/danmaku/comments",{episode_id:d.episode_id});
+      const n=((c&&c.data&&c.data.count)||0);
+      if(msg)msg.textContent="命中："+(d.anime_title||"")+" · "+(d.episode_title||"")+" · "+n+" 条";
+    }catch(e){if(msg)msg.textContent="测试失败："+(e&&e.message||e);}
+  };
+
   /* ---- 页面进入钩子 ----
      导航按钮调用的是模块内的 switchPage，window.switchPage 只是导出别名，
      包装 window 上的函数无法拦到点击；这里用 MutationObserver 直接盯 .page.active，
      无论从导航、底栏、更多菜单还是外部调用进入都能触发。 */
-  const HOOK={playback:playLoad,sources:pyLoad,library:aggLoad};
+  const HOOK={playback:()=>{playLoad();dmLoad();},sources:pyLoad,library:aggLoad};
   let lastActive="";
   function onPageActive(id){
     const page=String(id||"").replace(/^page-/,"");
@@ -5151,7 +5447,12 @@ else boot();
     }
   });
   document.querySelectorAll(".page").forEach(el=>obs.observe(el,{attributes:true,attributeFilter:["class"]}));
-  window.v146LoadAll=async function(){await playLoad();await pyLoad();await aggLoad();};
+  window.v146LoadAll=async function(){await playLoad();await pyLoad();await aggLoad();if(typeof dmLoad==="function")await dmLoad();};
+  /* 首屏就是目标页（刷新/深链）时没有 class 变化，补一次进入钩子。 */
+  setTimeout(()=>{
+    const cur=document.querySelector(".page.active");
+    if(cur)onPageActive(cur.id);
+  },300);
 })();
 </script>
 </body>

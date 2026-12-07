@@ -69,6 +69,7 @@ def _aggregate_state(sources: list[dict], *, final_wait: float = 0.06):
             patch.object(appmod, "_FOLDER_FULL_DONE", set()), \
             patch.object(appmod, "_FOLDER_SOURCE_SEEN", {}), \
             patch.object(appmod, "_SEARCH_FINAL_WAIT", final_wait), \
+            patch.object(appmod, "_SEARCH_FULL_WAIT", final_wait), \
             patch.object(appmod, "_SEARCH_FIRST_SCREEN_WAIT", final_wait), \
             patch.object(appmod.config, "enabled_sources", return_value=sources), \
             patch.object(appmod.config, "get", return_value=safe_config), \

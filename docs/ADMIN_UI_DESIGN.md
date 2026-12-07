@@ -224,3 +224,34 @@ v2 解决了「看起来像什么」，v3 只解决「动起来像什么」：�
 - 聚合库：成员为空时界面提示「还没有可用的独立库成员」，提交不足 2 张库时后端 400 并给出原因。
 - 搜索结果线路墙开关（默认关）：勾选状态严格取自 `search_line_wall === true`，缺省渲染为不勾选；默认态保持开发版主线「搜索卡带集数聚合、点开直接播最优线」，勾选后才切成按来源选线路的目录形态，保存后 `/v/api/ext/status` 读回（`tests/test_t4_app.py` 两态都覆盖）。
 - 线路显示名：播放设置页按启用源生成 17 行，填 `小雅影院` 保存后 `config.line_names.xiaoya` 落库、`_provider_display("xiaoya")` 即刻返回别名；清空保存即恢复默认名。
+
+## 10. 弹幕可选组件（播放设置页）
+
+### 10.1 界面
+
+- `#dmCard`：状态胶囊（未安装 / 已安装·未运行 / 运行中 / 外部实例）、启用开关、外部实例地址、本地端口、自动启动开关、「官方 App 里以字幕轨显示弹幕」开关（`#dmNativeSub` ↔ `danmaku_native_sub`，默认开）。
+- 按钮组：保存设置、安装组件（安装中禁用并 1.5s 轮询进度）、启动、停止、卸载（走 `uiConfirm` 危险确认）。
+- 底部「测试匹配」：片名 + 季/集 → 命中标题、集标题与弹幕条数；`#dmLog` 折叠显示安装/运行日志尾巴（`.dm-log`，180px 滚动区）。
+
+### 10.2 工程约束
+
+- 卡片属于仓库自有代码；danmu_api 源码**不随包**，由用户点安装后下载到 `<state>/danmaku/`（AGPL 合规，见 `docs/DANMAKU.md`）。
+- 进入播放页时 `HOOK.playback` 同时执行 `playLoad()` 与 `dmLoad()`；弹幕接口 5 秒超时、失败静默，不阻塞页面其它数据。
+- 所有按钮都走 `uiConfirm/uiAlert`，不出现原生弹窗。
+
+### 10.3 后端契约
+
+`GET /v/api/ext/danmaku/status`、`POST /v/api/ext/danmaku/{install,start,stop,uninstall,search,comments}`；配置键 `danmaku_enabled`（默认 false）/`danmaku_autostart`/`danmaku_port`（1024–65535 夹取）/`danmaku_api_base`（必须以 http(s):// 开头，≤300 字符）/`danmaku_native_sub`（默认 true，给官方 App 下发 ASS 字幕轨）。
+
+官方 App 字幕轨：`_dm_subtitle_mw` 在 `play/info`、`stream`、`stream/list` 响应的 `data` 上补 `subtitle_guid`（`danmaku.<base64url>`）、`subtitle_link`（`/v/api/v1/subtitle/dl/…`）、`is_subtitle_external=1` 与 `subtitle_streams` 数组项（**App 的字幕菜单读 `/v/api/v1/stream`**）；片名从 `item`、线路卡 guid、`media_guid` 反查，取不到不下发；`danmaku.ass_for()` 生成 ASS（`\move` 滚动 / `\an8` `\an2` 固定），结果落 `<state>/danmaku-ass/` 缓存 6 小时。网页客户端不注入、已有官方字幕不覆盖。
+
+### 10.4 实测（2026-12-06）
+
+- 真实安装：下载 1.2MB 源码 + `npm install --omit=dev` + 裁剪 → **50.0s / 37.4MB**，`.installed` 落盘，`start` 后端口 19351 可连。
+- 匹配与取弹幕：`庆余年 S02E01` → `episode_id=10168`，`【qq】 庆余年第二季 第1集 范闲死讯传遍全城`，**42,307 条**弹幕（4.19MB），归一化后 `{time,mode,color,text}`。
+- 外部实例模式：管理台胶囊显示「外部实例」，测试匹配同一片返回同一集与 42,307 条。
+- 未安装 + 关闭状态：所有接口返回空结果 / `installed:false`，播放链路零请求。
+- 各端入口（10.5）：播放设置卡新增「打开弹幕播放页」（带 guid 新窗口打开 `/v/danmaku/play`）与「复制客户端弹幕地址」（`location.origin + /v/danmaku`），地址以只读等宽块展示；TV/手机把该地址填进客户端弹幕接口，走 `/v/danmaku/api/v2/*` 反代，不暴露组件端口。
+- 弹幕播放页实测（预览 28801）：`play/info` → 标题「笑探太平镇 / 第 01 集」，hls.js 取到 `main.m3u8`（duration 1199s、readyState 4、无 video error），弹幕 2 条渲染上屏（canvas 非透明像素 1052）；`/v/danmaku/api/v2/match` POST 转发原 body、`comment/42?format=json` 保留 query、OPTIONS 204 带 CORS，未启用时 503 带提示。
+- 安装即用（无外部地址）：隔离 state 下 `install` 50s 完成并**自动拉起**，`running=true`、`api_base=""`，直接 `match`/`comments` 命中同一集 42,307 条；外部实例模式下 `install` 返回 400「当前使用外部实例，无需安装」。
+- ASS 字幕轨（10.6）：管理台勾选后 `/v/danmaku/ass?title=庆余年&season=2&episode=1` 返回 3000 条 `Dialogue`（`\move` 横移、`\an8/\an2` 固定、按 RGB 转 BGR 着色）；`play/info`（`fnmedia-line-folder:…`）返回 `subtitle_guid=danmaku.…`、`subtitle_link=…/v/api/v1/subtitle/dl/…`。截图 `fnmedia-ext/.work/ui-preview/dm-ass-card2.png`。

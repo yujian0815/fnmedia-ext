@@ -42,7 +42,8 @@ class AdminUiFeatureTests(unittest.TestCase):
         for element, page in (("prioRows", "sources"), ("healthRows", "sources"),
                               ("engCleanBtn", "engine"), ("nodePill", "engine"),
                               ("guardNativeCard", "engine"), ("gnJars", "engine"),
-                              ("engRows", "engine"), ("hongguoCard", "hongguo"),
+                              ("engRows", "engine"), ("subTypeBar", "importsub"),
+                              ("subMgBad", "importsub"), ("hongguoCard", "hongguo"),
                               ("panCard-quark", "pan"), ("jvmPill", "pan"),
                               ("panLibEnabled", "pan"),
                               ("lineFastest", "playback"), ("adfEnable", "playback"),
@@ -53,6 +54,15 @@ class AdminUiFeatureTests(unittest.TestCase):
                               ("aclBox", "access")):
             with self.subTest(element=element, page=page):
                 self.assertIn(f'id="{element}"', section(page))
+
+    def test_subscription_pan_state_reads_live_provider_keys(self):
+        """订阅页网盘登录提示按 /pan/status 的实况键（含 p115）渲染，不能写死 115。"""
+        html = admin_ui.ADMIN_HTML
+        for token in ('id="subPanState"', 'async function loadSubPanState()',
+                      '(d.providers||[]).forEach', 'p115:"115"',
+                      'const logins=d.logins||{}'):
+            with self.subTest(token=token):
+                self.assertIn(token, html)
 
     def test_library_groups_fall_back_to_kind(self):
         """/libs 接口历史数据可能只给 kind（chart/catalog），媒体库卡片仍需分组。"""

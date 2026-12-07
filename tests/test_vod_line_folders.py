@@ -1186,7 +1186,12 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
             fut.set_result(merged)
 
         pending = asyncio.create_task(finish())
-        with patch.object(appmod.store, "get_title_by_guid",
+        old_hash = appmod._FOLDER_SOURCE_HASH
+        self.addCleanup(setattr, appmod, "_FOLDER_SOURCE_HASH", old_hash)
+        with patch.object(appmod, "_FOLDER_SOURCE_SEEN", {"og": "old-source"}), \
+                patch.object(appmod.config, "enabled_sources",
+                             return_value=[{"id": "new", "api": "https://new.test/api.php"}]), \
+                patch.object(appmod.store, "get_title_by_guid",
                           side_effect=lambda _guid: current["brief"]), \
                 patch.object(appmod.store, "target_lines",
                              side_effect=lambda _brief: [target(line) for line in current["brief"]["lines"]]), \
@@ -1194,6 +1199,7 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(appmod.chart_cache, "is_chart_guid", return_value=True), \
                 patch.object(appmod, "_vod_resume_index", return_value=0), \
                 patch.object(appmod, "_vod_pansou_card", return_value=None):
+            appmod._FOLDER_SOURCE_HASH = "old-source"
             response = await appmod._vod_line_folder(
                 "og", {}, clientmod.Client(kind="ios"))
         await pending
@@ -1208,6 +1214,12 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancelling_folder_request_does_not_cancel_shared_refresh(self):
         fut = asyncio.get_running_loop().create_future()
+        # 有在途刷新且尚未跑够 LKG 年龄时，请求仍会 join 这份共享 future；
+        # 取消请求只能取消等待者，不能取消共享刷新本身。
+        appmod._FOLDER_FULL_TASKS["og"] = fut
+        appmod._FOLDER_FULL_START["og"] = appmod._clock.monotonic()
+        self.addCleanup(appmod._FOLDER_FULL_TASKS.pop, "og", None)
+        self.addCleanup(appmod._FOLDER_FULL_START.pop, "og", None)
         with patch.object(appmod.store, "get_title_by_guid", return_value=brief()), \
                 patch.object(appmod.store, "target_lines", return_value=[target()]), \
                 patch.object(appmod, "_start_folder_bind", return_value=fut), \

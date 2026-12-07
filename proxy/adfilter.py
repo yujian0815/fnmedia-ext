@@ -155,10 +155,27 @@ def _host_matches(hosts: list[str], media_url: str) -> bool:
         return False
     # 去掉端口
     host_no_port = host.split(":", 1)[0]
-    for h in hosts:
-        h = h.lower()
-        if host == h or host_no_port == h or host.endswith("." + h) or h in host:
+    labels = [p for p in host_no_port.split(".") if p]
+    for raw in hosts:
+        h = str(raw or "").strip().lower().lstrip(".")
+        if not h:
+            continue
+        # 完整域名 / 域名后缀：vip.ffzy 命中 vip.ffzy.com
+        if (host == h or host_no_port == h
+                or host_no_port.endswith("." + h)
+                or host_no_port.startswith(h + ".")):
             return True
+        # 短域名片段按 DNS 标签边界匹配："c1" 只命中 c1.xxx，
+        # 不再用裸子串把 pic1.mgzywpic.com 误判成暴风源（会触发
+        # 该源的重正则，在长清单上灾难性回溯并卡死事件循环）。
+        if "." not in h:
+            for lab in labels:
+                if lab == h:
+                    return True
+                if len(h) >= 3 and (lab.startswith(h) or lab.endswith(h)):
+                    return True
+                if h in lab.split("-"):
+                    return True
     return False
 
 
@@ -171,11 +188,32 @@ def _rules_for(media_url: str) -> list[str]:
     return pat
 
 
+_LITERAL_RUN = re.compile(r"[A-Za-z0-9_]{4,}")
+
+
+def _literal_anchors(pat: str) -> list[str]:
+    """取规则里必然出现的字面量，用于替换前做 O(n) 预检。
+
+    含分组/分支的规则直接返回空（无法证明字面量必然出现），保持原语义。
+    暴风等源带 `#EXTINF.*?adjump.*?` 这条 DOTALL 规则，在 1700+ 分片的
+    清单上若无 `adjump`，re.sub 会做指数级回溯，足以卡死整个事件循环；
+    只要任一必然字面量不在文本里，这条规则就不可能命中，直接跳过。
+    """
+    if "|" in pat or "(" in pat:
+        return []
+    return _LITERAL_RUN.findall(pat)
+
+
 def _apply_host_regex(text: str, patterns: list[str]) -> str:
     """对命中 host 的 TVBox 规则逐条 DOTALL 替换。"""
     for pat in patterns:
         pat = pat.strip()
         if not pat:
+            continue
+        anchors = _literal_anchors(pat)
+        if anchors and any(a not in text for a in anchors):
+            # 某个必然字面量不在清单里，re.sub 不可能命中；跳过可避免
+            # 长清单上的指数级回溯（实测会永久占满事件循环）。
             continue
         try:
             if _PURE_DURATION.match(pat):

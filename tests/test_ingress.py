@@ -18,10 +18,11 @@ import fnmedia_authx
 class IngressTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.requests = []
+        self.official_body = {"code": 0, "data": []}
 
         def official(request):
             self.requests.append(request)
-            return httpx.Response(200, json={"code": 0, "data": []})
+            return httpx.Response(200, json=self.official_body)
 
         self.upstream = httpx.AsyncClient(transport=httpx.MockTransport(official))
         self.addAsyncCleanup(self.upstream.aclose)
@@ -40,7 +41,7 @@ class IngressTests(unittest.IsolatedAsyncioTestCase):
             ("_t4_sources", lambda: []),
             ("guard_libs_active", lambda: []),
             ("_xlib_active_cats", lambda *a, **k: []),
-            ("chart_cache", SimpleNamespace(items=lambda cat: [])),
+            ("chart_cache", SimpleNamespace(items=lambda cat: [{"cover": ""}])),
         ):
             item = patch.object(appmod, name, value)
             item.start()
@@ -63,6 +64,31 @@ class IngressTests(unittest.IsolatedAsyncioTestCase):
                                                    headers={"User-Agent": ua})
                     self.assertEqual(detail.json()["code"], 0)
                     self.assertEqual(detail.json()["data"]["guid"], guid)
+
+    async def test_mediadb_survives_official_invalid_sign(self):
+        # 官方鉴权失败时，媒体库列表与计数都必须由插件兜底返回 code=0，
+        # 否则客户端会一直重试并显示“在线媒体库加载不出片源”。
+        self.official_body = {"code": 5000, "msg": "invalid sign", "data": None}
+        expected = set(appmod.CHART_LIB_GUIDS.values())
+        for method in ("get", "post"):
+            with self.subTest(method=method, endpoint="list"):
+                response = await getattr(self.client, method)(
+                    "/v/api/v1/mediadb/list")
+                self.assertEqual(response.status_code, 200)
+                payload = response.json()
+                self.assertEqual(payload["code"], 0)
+                self.assertNotIn("message", payload)
+                self.assertEqual({row["guid"] for row in payload["data"]}, expected)
+            with self.subTest(method=method, endpoint="sum"):
+                response = await getattr(self.client, method)(
+                    "/v/api/v1/mediadb/sum")
+                self.assertEqual(response.status_code, 200)
+                payload = response.json()
+                self.assertEqual(payload["code"], 0)
+                self.assertEqual(payload["msg"], "")
+                self.assertNotIn("message", payload)
+                self.assertTrue(expected.issubset(set(payload["data"])))
+                self.assertGreaterEqual(payload["data"]["total"], len(expected))
 
     async def test_proxy_preserves_signature_path_query_and_authentication(self):
         path = "/v/api/v1/mediadb/list"

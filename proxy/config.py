@@ -205,6 +205,18 @@ DEFAULTS = {
     # 聚合搜索是否覆盖独立库源（JS/Py 按分类建的库、CMS 资源库）。开启后这些库
     # 收录的片也能在全网搜索里搜到；同一 JS/Py 源只跑一次，不重复扇出。
     "search_indie_libs": True,
+    # 弹幕（可选组件）：danmu_api 不随 FPK 分发。安装后由本服务拉起 Node 子进程，
+    # 本地代理其接口；也可只填「外部实例地址」直接使用现成的 danmu_api。
+    # 弹幕只在播放器里额外拉一次接口，失败一律静默，不参与播放策略。
+    "danmaku_enabled": False,
+    "danmaku_autostart": True,
+    # 官方 App（Flutter + libass）没有弹幕层，但字幕层能渲染 ASS：
+    # 把弹幕生成 ASS 字幕轨塞进 play/info，App 里就能看到滚动弹幕。
+    "danmaku_native_sub": True,
+    # 片源开头带广告/片头时，字幕轨弹幕整体平移（秒），正值延后、负值提前。
+    "danmaku_sub_offset": 0,
+    "danmaku_port": 19321,
+    "danmaku_api_base": "",
     # 聚合媒体库：把多张独立库合并成一张库（同片只出一张海报，二级目录里按来源
     # 列出各成员库的线路）。成员各自独立库不受影响，删除聚合并行不影响成员。
     "agg_libs": [],

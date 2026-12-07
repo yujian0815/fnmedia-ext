@@ -372,6 +372,10 @@ class CatalogDenseSpeedTests(unittest.TestCase):
 
     def test_fresh_instance_loads_snapshots(self):
         import tempfile
+        # 隔离：全局 catalog 可能已从真实 state 载入 dense 快照，先清空再断言
+        self.cat._dense.clear()
+        self.cat._dense_count.clear()
+        self.cat._scanned_page.clear()
         with tempfile.TemporaryDirectory() as td:
             with mock.patch.dict(os.environ, {"FNM_STATE_DIR": td}):
                 self.cat._dense[self.cat._scope_key(

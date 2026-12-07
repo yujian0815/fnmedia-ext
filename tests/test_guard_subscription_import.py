@@ -1,5 +1,6 @@
 """订阅导入 Guard 原生源：命中适配层且探测有内容才启用，其余仍只报告。"""
 import asyncio
+import json
 import os
 import sys
 import unittest
@@ -21,8 +22,8 @@ class _Cfg:
         self.enabled = dict(enabled)
         self.calls = []
 
-    def enable_guard_native(self, sid, ext=""):
-        self.calls.append((sid, ext))
+    def enable_guard_native(self, sid, ext="", pan_auth=""):
+        self.calls.append((sid, ext, pan_auth))
         if sid not in self.enabled:
             return False, False
         already = self.enabled[sid]
@@ -56,7 +57,7 @@ class GuardSubscriptionImportTests(unittest.TestCase):
         self.assertFalse(report["skipped_runtime"])
         self.assertEqual(report["added"], 1)
         self.assertEqual(report["enabled_count"], 1)
-        self.assertEqual(cfg.calls, [("guard-native-dm84", "http://example.test/ext.json")])
+        self.assertEqual(cfg.calls, [("guard-native-dm84", "http://example.test/ext.json", "")])
         self.assertTrue(report["items"][0]["enabled"])
 
     def test_already_enabled_counts_updated(self):
@@ -77,7 +78,7 @@ class GuardSubscriptionImportTests(unittest.TestCase):
         report = self._run([{"key": "dm84", "api": "csp_Dm84",
                              "ext": {"token": "secret"}}], cfg)
         self.assertEqual(cfg.calls, [])
-        self.assertEqual(report["items"][0]["reason"], "需登录态外部配置")
+        self.assertTrue(report["items"][0]["reason"].startswith("需登录态外部配置"))
 
     def test_benign_dict_ext_serialized_and_passed(self):
         cfg = _Cfg({"guard-native-dm84": False})
@@ -85,7 +86,30 @@ class GuardSubscriptionImportTests(unittest.TestCase):
         report = self._run([{"key": "dm84", "api": "csp_Dm84", "ext": ext}], cfg)
         self.assertEqual(report["enabled_count"], 1)
         self.assertEqual(cfg.calls, [("guard-native-dm84",
-                                     '{"siteUrl":"https://www.libvio.pw/","Cloud-drive":"tvfan/Cloud-drive.txt"}')])
+                                     '{"siteUrl":"https://www.libvio.pw/","Cloud-drive":"tvfan/Cloud-drive.txt"}', "")])
+
+    def test_pan_login_scrubs_old_cookie_from_ext(self):
+        cfg = _Cfg({"guard-native-dm84": False})
+        site = {"key": "quark", "name": "夸克分享", "api": "csp_Dm84",
+                "ext": {"siteUrl": "https://pan.quark.cn", "cookie": "quark=OLD"}}
+        with mock.patch.object(providers.panauth, "available", return_value=True), \
+                mock.patch.object(providers.panauth, "provider_for", return_value="quark"):
+            report = self._run([site], cfg)
+        self.assertEqual(report["enabled_count"], 1)
+        sid, ext, pan_auth = cfg.calls[0]
+        self.assertNotIn("OLD", ext)
+        self.assertEqual(json.loads(ext), {"siteUrl": "https://pan.quark.cn"})
+        self.assertEqual(pan_auth, "quark")
+
+    def test_pan_login_required_message_names_provider(self):
+        cfg = _Cfg({"guard-native-dm84": False})
+        site = {"key": "quark", "api": "csp_Dm84",
+                "ext": {"cookie": "quark=OLD"}}
+        with mock.patch.object(providers.panauth, "available", return_value=False), \
+                mock.patch.object(providers.panauth, "provider_for", return_value="quark"):
+            report = self._run([site], cfg)
+        self.assertEqual(cfg.calls, [])
+        self.assertIn("夸克", report["items"][0]["reason"])
 
     def test_guard_risky_rejects_credential_ext(self):
         import tvbox

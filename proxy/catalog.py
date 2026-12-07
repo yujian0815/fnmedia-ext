@@ -441,8 +441,15 @@ async def _fetch_class_list(client: httpx.AsyncClient, source: dict) -> list[dic
 
 async def _fetch_category_page(client: httpx.AsyncClient, source: dict,
                                type_id, page: int,
-                               timeout: float = HTTP_TIMEOUT) -> tuple[list, int]:
-    """Fetch a lightweight list page and its advertised page count."""
+                               timeout: float = HTTP_TIMEOUT,
+                               fill: bool = True) -> tuple[list, int]:
+    """Fetch a lightweight list page and its advertised page count.
+
+    ``fill`` 保留按页补详情的调用语义：详情补全由 ``_load_page`` 在合并去重
+    后按需执行，这里只取列表。参数必须接受，否则调用方传 ``fill=False``
+    会 TypeError；异常被 ``fetch_one`` 吞掉后所有分类页都会变空。
+    """
+    _ = fill
     data = await providers.cms_feed(
         client, _cms_listing_url(source), {"ac": "detail", "t": type_id, "pg": page}, timeout)
     return (data.get("list") or [], int(data.get("pagecount") or 0)) if data else ([], 0)
@@ -498,6 +505,9 @@ class Catalog:
         self._identity: "OrderedDict[str, dict]" = OrderedDict()
         self._identity_dirty = False
         self._identity_saved = 0.0
+        # 首屏快照落盘节流时间戳；缺省必须在 __init__ 初始化，否则全新
+        # 安装/升级后第一次 _save_pages_state 会 AttributeError 丢快照。
+        self._pages_saved = 0.0
         # 线路墙首屏原始快照（stream/list 复用，避免重复深翻）
         self._stream_raws: dict | None = None
         # 快照加载必须在全部缓冲字典初始化之后：此前放在 __init__ 前段，
@@ -761,7 +771,13 @@ class Catalog:
         except Exception:
             return False
         with self._lock:
+            # 红果这类“短剧/真人剧/漫剧/AI剧/热播榜”分类在常规四类关键词里
+            # 全部落空，只会写进 _classes_sa；轻量自愈必须像 routes_for_scope
+            # 一样合并两份分类，否则永远建不出路由、独立库一直空。
             classes = list(self._classes.get(scope) or [])
+            classes += [cl for cl in (self._classes_sa.get(scope) or [])
+                        if all(cl.get("type_id") != x.get("type_id")
+                               for x in classes)]
             if not classes:
                 return False
             cats = CATS + [SHORT_CAT] + ([ADULT_CAT] if _adult_on() else [])
@@ -774,8 +790,32 @@ class Catalog:
                       for cl in classes if cl.get("cat") == cat]
                 if rs:
                     self._routes[self._scope_key(scope, cat)] = rs
+                else:
+                    self._routes.pop(self._scope_key(scope, cat), None)
         self._save_routes_state()
         return True
+
+    def invalidate_scope(self, scope: str) -> None:
+        """清掉单个独立库源的窗口/分页/深度缓存，强制按新路由重取。
+
+        源站或分类表修复后，旧的空窗口/空分页会按 TTL 继续命中；部署等待
+        与手动修复都必须先调用它，不能拿缓存当“已建库”。
+        """
+        prefix = f"{scope}:"
+        with self._lock:
+            for key in list(self._routes):
+                if key.startswith(prefix):
+                    self._routes.pop(key, None)
+            for key in list(self._page_cache):
+                if key and key[0] == scope:
+                    self._page_cache.pop(key, None)
+            for key in list(self._dense):
+                if key.startswith(prefix):
+                    self._dense.pop(key, None)
+            for key in list(self._standalone_cache):
+                if key and key[0] == scope:
+                    self._standalone_cache.pop(key, None)
+            _STANDALONE_STREAM.pop(scope, None)
 
     async def refresh_routes(self, sources: list[dict]) -> dict[str, Any]:
         # T4 浏览不是 CMS 深翻，绝不预展开云插件

@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import gzip
 import hashlib
 import importlib
 import json
@@ -64,12 +65,14 @@ import t4_metadata
 from t4_browser import T4Browser, LIB_GUID as T4_LIB_GUID, LIB_TITLE as T4_LIB_TITLE
 import client as clientmod
 import live as livemod
+import danmaku  # 弹幕可选组件（未安装时所有调用静默失败）
+import danmaku_ui
+import danmakuburn as dm_burn  # 弹幕烧录（预生成 HLS，按需、单并发）
 import panqr
 import inject as inj
 import config as cfgmod
 from config import config
 import vlibs
-import transcode as transcodable
 import pyspiders as _pyspider
 import fnusers
 import hot as hotmod
@@ -1175,6 +1178,8 @@ def _xiaoya_cached_duration(target: dict) -> float:
 _FOLDER_FULL_FB: set[str] = set()
 # 在途任务句柄与去重集合分开：目录刷新可等待同一个Task，不能对set按下标。
 _FOLDER_FULL_TASKS: dict[str, asyncio.Task] = {}
+# 任务启动时间（monotonic）：路由据此判断"在途已跑够久，先给 LKG"。
+_FOLDER_FULL_START: dict[str, float] = {}
 # 早返回后的后台续跑任务：同一 (guid, source_hash, bind_gen) 只允许一条，
 # 退出时 cancel + 有界等待（不许无声消失在 event loop 默认 handler 里）。
 _FOLDER_CONT_TASKS: set[asyncio.Task] = set()
@@ -1629,6 +1634,7 @@ def _schedule_folder_full_fallback(guid: str, title: str,
                 _FOLDER_FULL_FB.discard(guid)
                 _FOLDER_FULL_TASKS.pop(guid, None)
                 _FOLDER_FULL_TASK_SOURCES.pop(guid, None)
+                _FOLDER_FULL_START.pop(guid, None)
             else:
                 return task
     retry_key = (guid, source_hash)
@@ -2051,6 +2057,7 @@ def _schedule_folder_full_fallback(guid: str, title: str,
                     if _FOLDER_FULL_TASKS.get(_g) is _t:
                         _FOLDER_FULL_FB.discard(_g)
                         _FOLDER_FULL_TASKS.pop(_g, None)
+                        _FOLDER_FULL_START.pop(_g, None)
                         if _FOLDER_FULL_TASK_SOURCES.get(_g) == _h:
                             _FOLDER_FULL_TASK_SOURCES.pop(_g, None)
 
@@ -2069,9 +2076,11 @@ def _schedule_folder_full_fallback(guid: str, title: str,
                 _FOLDER_FULL_FB.discard(guid)
                 _FOLDER_FULL_TASKS.pop(guid, None)
                 _FOLDER_FULL_TASK_SOURCES.pop(guid, None)
+                _FOLDER_FULL_START.pop(guid, None)
         return store.get_title_by_guid(guid)
 
     task = asyncio.create_task(_job())
+    _FOLDER_FULL_START[guid] = _clock.monotonic()
     _FOLDER_FULL_TASKS[guid] = task
     _FOLDER_FULL_TASK_SOURCES[guid] = source_hash
     return task
@@ -2607,6 +2616,15 @@ async def lifespan(app: FastAPI):
             _log.info("chart bindings restored on startup: %d", _n)
     except Exception as exc:  # noqa: BLE001
         _log.warning("chart binding restore failed: %s", exc)
+    # 弹幕可选组件：默认关闭。开启且本地已安装时后台拉起 Node 子进程；
+    # 任何失败都只记日志，不参与播放路径。
+    try:
+        _dmsg = config.get()
+        if bool(_dmsg.get("danmaku_enabled")) and bool(_dmsg.get("danmaku_autostart", True)):
+            if danmaku.installed() and not danmaku.running():
+                asyncio.create_task(asyncio.to_thread(danmaku.start))
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("danmaku autostart skipped: %r", exc)
     # 方案B：同时恢复冠军线记忆（重启即秒播，不用现建播放清单）
     try:
         if prewarm_persist_mode():
@@ -2795,6 +2813,10 @@ async def lifespan(app: FastAPI):
             pass
         try:
             await asyncio.to_thread(store.close)
+        except Exception:
+            pass
+        try:
+            danmaku.stop()
         except Exception:
             pass
 
@@ -3185,10 +3207,273 @@ async def forward_upstream(request: Request) -> Response:
                     media_type=r.headers.get("content-type"))
 
 
+# ---------------------------------------------------------------- 弹幕注入
+# fnOS 影视 Web 前端的页面（/v/…）与脚本都经 nginx 转到本进程的 unix socket，
+# 所以不用改官方静态文件：在 HTML 响应里补一个 <script src="/v/danmaku/inject.js" defer>
+# 就能让播放器页带上弹幕层。注入只在弹幕组件可用时进行，组件关闭时完全不碰响应体。
+_DANMAKU_INJECT_TAG = '<script src="/v/danmaku/inject.js" defer></script>'
+_DANMAKU_INJECT_MARK = "/v/danmaku/inject.js"
+
+
+def _dm_want_inject() -> bool:
+    """弹幕组件可用（自建实例在跑 / 填了外部实例 / 开关打开）才注入。"""
+    try:
+        return bool(danmaku.enabled() or danmaku._external() or danmaku.running())
+    except Exception:
+        return False
+
+
+def _dm_inject_html(data: bytes, encoding: str) -> bytes | None:
+    """把注入标签塞进 HTML 的 </body> 前；返回 None 表示不改（调用方原样返回）。
+
+    响应可能是 gzip/deflate 压缩的：先解压再改写，改写后不重新压缩，
+    由调用方去掉 content-encoding/length（HTML 只有几 KB，省一次压缩更稳）。
+    """
+    enc = (encoding or "").strip().lower()
+    try:
+        if enc == "gzip":
+            raw = gzip.decompress(data)
+        elif enc == "deflate":
+            raw = zlib.decompress(data)
+        elif enc in ("br", "zstd", "zst"):
+            return None
+        else:
+            raw = data
+    except Exception:
+        return None
+    if _DANMAKU_INJECT_MARK.encode() in raw or b"data-fnmedia-danmaku" in raw:
+        return None
+    tag = _DANMAKU_INJECT_TAG.encode()
+    pos = raw.lower().rfind(b"</body>")
+    out = raw[:pos] + tag + raw[pos:] if pos >= 0 else raw + tag
+    return out
+
+
+# ---- 官方客户端：把弹幕写成 ASS 字幕轨 ----
+# fnOS 官方 App（Flutter + ijkplayer）的渲染层没有弹幕组件，但播放器静态链接了
+# libass（libijkplayer.so 内有 ass_render_frame / IjkMediaPlayer_libAssRerender），
+# 能渲染 ASS 的 \move 动画。于是把弹幕生成 ASS 字幕轨，塞进 play/info 的
+# subtitle_link/subtitle_guid（外部字幕），App 的原生字幕层就会画出滚动弹幕，
+# 不需要改包、也不改动视频与清单。
+_DM_SUB_PREFIX = "danmaku."
+_DM_SUB_PATHS = ("/v/api/v1/play/info", "/v/api/v1/stream/list",
+                 "/v/api/v1/stream")
+
+
+def _dm_sub_on() -> bool:
+    try:
+        return bool(danmaku.enabled() or danmaku._external() or danmaku.running())
+    except Exception:
+        return False
+
+
+def _dm_sub_guid(title: str, season: int, episode: int) -> str:
+    raw = json.dumps([str(title), int(season or 0), int(episode or 0)],
+                     ensure_ascii=False).encode("utf-8")
+    return _DM_SUB_PREFIX + base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def _dm_sub_decode(guid: str) -> tuple[str, int, int] | None:
+    body = guid[len(_DM_SUB_PREFIX):] if guid.startswith(_DM_SUB_PREFIX) else ""
+    if not body:
+        return None
+    try:
+        raw = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))
+        title, season, episode = json.loads(raw.decode("utf-8"))
+        return str(title), int(season), int(episode)
+    except Exception:
+        return None
+
+
+def _dm_origin(request: Request) -> str:
+    host = request.headers.get("host") or request.url.netloc
+    return f"{request.url.scheme}://{host}"
+
+
+def _dm_rec_is_movie(rec: dict) -> bool:
+    """单集影片：所有线路加起来最多 1 个条目。连续剧/动漫/综艺不走这里。"""
+    try:
+        if "电影" in str(rec.get("type_name") or ""):
+            return True
+        lines = rec.get("lines") or {}
+        counts = [len(v) for v in lines.values() if isinstance(v, list)]
+        if not counts:
+            return False           # 没有线路信息：不猜，交给调用方原有季集
+        return max(counts) <= 1
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _dm_title_from_path(request: Request) -> tuple[str, int, int]:
+    """stream/list/<线路卡 guid> → (剧名, 季, 集)。查不到返回空串。"""
+    path = request.url.path
+    pre = "/v/api/v1/stream/list/"
+    if not path.startswith(pre):
+        return "", 0, 0
+    try:
+        raw = urllib.parse.unquote(path[len(pre):].strip("/"))
+        parts = _parse_line_item_parts(raw)
+        if not parts:
+            return "", 0, 0
+        og, _line, idx = parts[0], parts[1], parts[2]
+        rec = store.get_title_by_guid(og) or {}
+        title = str(rec.get("title") or "").strip()
+        if not title:
+            return "", 0, 0
+        if _dm_rec_is_movie(rec):
+            return title, 0, 0
+        return title, int(rec.get("season") or 0), int(idx) + 1
+    except Exception:
+        return "", 0, 0
+
+
+def _dm_stamp_payload(obj: dict, request: Request, guid_hint: str = "") -> bool:
+    """给 play/info、stream/list 的 data 挂一条「弹幕」外部字幕轨。"""
+    if not isinstance(obj, dict) or obj.get("code") not in (0, None):
+        return False
+    try:
+        if not config.get().get("danmaku_native_sub", True):
+            return False
+    except Exception:
+        pass
+    # 网页端走 canvas 注入层，不需要（也不该）在官方播放器 UI 里多出一条字幕
+    try:
+        if _client_of(request).kind == clientmod.WEB:
+            return False
+    except Exception:
+        pass
+    data = obj.get("data")
+    if not isinstance(data, dict):
+        return False
+    # 官方已有字幕时不抢：保留用户原本的字幕选择
+    if str(data.get("subtitle_guid") or "").strip():
+        return False
+    item = data.get("item") if isinstance(data.get("item"), dict) else {}
+    title = str(item.get("tv_title") or item.get("title") or "").strip()
+    try:
+        season = int(item.get("season_number") or 0)
+        episode = int(item.get("episode_number") or 0)
+    except (TypeError, ValueError):
+        season = episode = 0
+    if not title:
+        # stream/list 没有 item：从路径里的线路卡 guid 反查剧名与集号
+        title, season, episode = _dm_title_from_path(request)
+    if not title:
+        # play/info 的 item 偶尔没带标题：用线路卡登记表 / 媒体库标题兜底
+        try:
+            for _mg in (data.get("media_guid"), data.get("guid"),
+                        (data.get("video_streams") or [{}])[0].get("media_guid")
+                        if isinstance(data.get("video_streams"), list) and data.get("video_streams")
+                        else None):
+                ref = _line_media_ref(_mg) if _mg else None
+                if ref:
+                    rec = store.get_title_by_guid(ref[0]) or {}
+                    title = str(rec.get("title") or "").strip()
+                    if title:
+                        season = int(rec.get("season") or season or 0)
+                        episode = episode or (int(ref[2]) + 1)
+                        break
+        except Exception:
+            title = title or ""
+    if not title and guid_hint:
+        # play/info 带 item_guid、stream 带 media_guid：反查真实剧名与集号
+        try:
+            target = _fixed_media_target(guid_hint) or store.resolve_media_guid(guid_hint)
+        except Exception:  # noqa: BLE001
+            target = None
+        if isinstance(target, dict):
+            title = str(target.get("tv_title") or target.get("title") or
+                        target.get("show_title") or "").strip()
+            rec = {}
+            try:
+                rec = store.get_title_by_guid(target.get("online_guid") or "") or {}
+            except Exception:  # noqa: BLE001
+                rec = {}
+            title = title or str(rec.get("title") or "").strip()
+            if title:
+                if str(target.get("kind") or rec.get("kind") or "") == "episode":
+                    season = int(target.get("season") or rec.get("season") or season or 0)
+                    episode = int(target.get("index", 0) or 0) + 1 or episode
+                else:
+                    season, episode = 0, 0
+    if not title:
+        # 宁可不下发，也不要给客户端一条空字幕轨
+        return False
+    # 单集影片统一 0/0：同一部电影在不同接口里会给出 (0,0)/(0,1)/(1,1)，
+    # 三个 guid 各生成一份 ASS，App 选中空的那份就等于没有弹幕。
+    try:
+        _movie = str(item.get("type") or "").strip().lower() in ("movie", "vod")
+        if not _movie:
+            for _rg in (item.get("parent_guid"), guid_hint):
+                _rec = store.get_title_by_guid(str(_rg or "")) or {}
+                if _rec and _dm_rec_is_movie(_rec):
+                    _movie = True
+                    break
+        if _movie:
+            season, episode = 0, 0
+    except Exception:  # noqa: BLE001
+        pass
+    guid = _dm_sub_guid(title, season, episode)
+    link = f"{_dm_origin(request)}/v/api/v1/subtitle/dl/{guid}"
+    data["subtitle_guid"] = guid
+    data["is_subtitle_external"] = 1
+    data["subtitle_link"] = link
+    # 官方 App 的字幕菜单读 subtitle_streams（流的数组），只给顶层字段它不显示。
+    streams = data.get("subtitle_streams")
+    if not isinstance(streams, list):
+        streams = []
+        data["subtitle_streams"] = streams
+    streams.append({"guid": guid, "link": link, "is_external": 1,
+                    "language": "zh", "index": 0, "codec_name": "ass",
+                    "title": "弹幕"})
+    try:
+        _log.info("danmaku sub track title=%s s=%s e=%s guid=%s", title, season,
+                  episode, guid[:40])
+    except Exception:
+        pass
+    return True
+
+
+@app.middleware("http")
+async def _dm_subtitle_mw(request: Request, call_next):
+    """只在 play/info、stream 这类小 JSON 上改写，媒体流不经过这里。"""
+    if not _dm_sub_on() or not request.url.path.startswith(_DM_SUB_PATHS):
+        return await call_next(request)
+    guid_hint = ""
+    _p = request.url.path.rstrip("/")
+    if request.method == "POST" and (_p.endswith("/play/info") or _p.endswith("/stream")):
+        try:
+            raw = await request.body()      # Starlette 缓存，下游仍能读
+            hint_body = json.loads(raw or b"{}")
+            guid_hint = str(hint_body.get("item_guid") or hint_body.get("guid")
+                            or hint_body.get("media_guid") or "")
+        except Exception:  # noqa: BLE001
+            guid_hint = ""
+    response = await call_next(request)
+    if "application/json" not in (response.headers.get("content-type") or ""):
+        return response
+    if getattr(response, "body_iterator", None) is None:   # 普通 Response（测试/短路径）
+        body = bytes(getattr(response, "body", b"") or b"")
+    else:
+        chunks = []
+        async for chunk in response.body_iterator:
+            chunks.append(chunk if isinstance(chunk, bytes) else str(chunk).encode())
+        body = b"".join(chunks)
+    try:
+        obj = json.loads(body)
+    except Exception:
+        obj = None
+    if isinstance(obj, dict) and _dm_stamp_payload(obj, request, guid_hint):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    headers = {k: v for k, v in response.headers.items()
+               if k.lower() not in ("content-length", "content-encoding")}
+    headers["content-length"] = str(len(body))
+    return Response(content=body, status_code=response.status_code, headers=headers)
+
+
 # 需要逐块流式转发的响应类型（视频/文件/媒体流）。这些绝不能整包缓冲，
 # 否则本地播放几 GB 的影片会被一次性读进内存，打满 RAM+swap 拖死整机。
-_STREAM_CONTENT_TYPE = (
-    "video/", "audio/", "application/octet-stream", "application/x-mpegurl",
+_STREAM_CONTENT_TYPE = (    "video/", "audio/", "application/octet-stream", "application/x-mpegurl",
     "application/vnd.apple.mpegurl", "image/", "multipart/", "binary",
 )
 
@@ -3230,17 +3515,36 @@ async def forward_upstream_streaming(request: Request) -> Response:
     # 或大小未知（分块）一律流式，绝不把大文件读进内存。
     _SMALL_MAX = 4 * 1024 * 1024
     ct = (up.headers.get("content-type") or "").lower()
+    is_html = "text/html" in ct
+    # 官方前端是 Vite 构建：静态资源缺失时上游回 index.html（200 + text/html）。
+    # 浏览器把这段 HTML 当 module 解析会整页空白（React #130），而且刷新也不会好——
+    # 这里让缺失的 /v/assets/*、/v/static/* 明确 404，前端能立刻报错/重试而不是假成功。
+    if (up.status_code == 200 and is_html
+            and request.url.path.startswith(("/v/assets/", "/v/static/"))):
+        await up.aclose()
+        return Response(content="/* missing asset */", status_code=404,
+                        media_type="text/plain; charset=utf-8",
+                        headers={"Cache-Control": "no-store"})
+    # 弹幕注入只在 HTML 上做；官方页面是分块(chunked)响应、不带长度，必须放行缓冲。
+    inject_html = bool(is_html and _dm_want_inject())
     looks_json = ("json" in ct) or ct.startswith("text/") or ct == ""
     try:
         clen = int(up.headers.get("content-length", "-1"))
     except (TypeError, ValueError):
         clen = -1
     buffer_small = (request.method != "HEAD" and looks_json
-                    and 0 <= clen <= _SMALL_MAX)
+                    and (0 <= clen <= _SMALL_MAX or (clen < 0 and inject_html)))
     if buffer_small:
         try:
             data = await up.aread()
             resp_headers = _safe_response_headers(up.headers)
+            if inject_html and up.status_code == 200 and data:
+                _patched = _dm_inject_html(data, up.headers.get("content-encoding", ""))
+                if _patched is not None:
+                    data = _patched
+                    for _k in ("content-encoding", "content-length", "etag", "last-modified"):
+                        resp_headers.pop(_k, None)
+                    resp_headers["cache-control"] = "no-cache"
             return Response(content=data, status_code=up.status_code,
                             headers=resp_headers,
                             media_type=up.headers.get("content-type"))
@@ -3301,6 +3605,10 @@ class SearchResult(dict):
 _AGG_PARTIAL: dict[tuple[str, int, str], tuple[float, dict]] = {}
 _AGG_PARTIAL_TTL = 0.25
 _SEARCH_FINAL_WAIT = 10.0
+# 全量代（线路墙/目录补全）给 TVBox 原生订阅源留出冷启窗口：它们并发受
+# heavy_sem 限制，随便一个都要 2–15s，10s 统一预算会把慢源整批取消，墙里
+# 只剩少数快 Guard 线。首屏/搜索等待仍用 _SEARCH_FINAL_WAIT，不额外变慢。
+_SEARCH_FULL_WAIT = 24.0
 _SEARCH_FIRST_SCREEN_WAIT = 2.0
 # 目录全源补全在后台跑，必须等 producer 真正 final 才能把该片标记 DONE；
 # 与首屏共用 10s 预算会正好卡在 producer 收尾之前，导致墙永远 refreshing。
@@ -3383,7 +3691,8 @@ def _ensure_aggregate_task(keyword: str, *, refresh: bool = False,
     async def produce():
         try:
             returned = await providers.search_all(
-                keyword, sources, budget=_SEARCH_FINAL_WAIT,
+                keyword, sources,
+                budget=(_SEARCH_FINAL_WAIT if fast_only else _SEARCH_FULL_WAIT),
                 # A result count is a reason to publish a first screen, never a
                 # reason to cancel the independent producer.
                 early_min_wait=_SEARCH_FINAL_WAIT,
@@ -4397,7 +4706,7 @@ async def user_get_data(request: Request):
     return await forward_upstream(request)
 
 
-@app.get("/v/api/v1/mediadb/list")
+@app.api_route("/v/api/v1/mediadb/list", methods=["GET", "POST"])
 async def mediadb_list(request: Request):
     upstream = await forward_upstream(request)
     # 当前账号（用于按账号显隐；识别失败/管理员安全放行）
@@ -4417,11 +4726,11 @@ async def mediadb_list(request: Request):
     # 透传可能已含“旧虚拟库”的上游响应。先剥掉上游里残留的我们自己的虚拟库，再统一注入。
     if isinstance(dbs, list):
         dbs = [d for d in dbs if d.get("guid") not in vlib_guids]
-    if not isinstance(dbs, list):
-        if not (payload and payload.get("code") == 0):
-            dbs = []  # 官方失败：以我们的虚拟库兜底
-        else:
-            return upstream
+    synthetic = not isinstance(dbs, list)
+    if synthetic:
+        # 官方失败、鉴权失败（invalid sign）或返回了异常形状时，都由插件用
+        # 自己的虚拟库兜底。不能把官方错误原样透传，否则客户端会整页“加载失败”。
+        dbs = []
     try:
         inserts = []
         if _t4_sources():
@@ -4564,6 +4873,10 @@ async def mediadb_list(request: Request):
         if payload.get("code") != 0:
             payload["code"] = 0
             payload["msg"] = ""
+        if synthetic:
+            # POST 打到官方不支持的路径时上游会带 message=Not Implemented，
+            # 即便我们已改成 code=0，严格客户端仍可能把 message 当错误弹出来。
+            payload.pop("message", None)
         payload["data"] = dbs
         return JSONResponse(payload)
     except Exception as exc:
@@ -4689,14 +5002,23 @@ async def mdb_detail(guid: str, request: Request):
     return await forward_upstream(request)
 
 
-@app.get("/v/api/v1/mediadb/sum")
+@app.api_route("/v/api/v1/mediadb/sum", methods=["GET", "POST"])
 async def mediadb_sum(request: Request):
     upstream = await forward_upstream(request)
     if not any_virtual_lib_enabled():
         return upstream
     payload = await _json_from_upstream(upstream)
-    if not payload or not isinstance(payload.get("data"), dict):
-        return upstream
+    synthetic = (not payload or not isinstance(payload.get("data"), dict)
+                 or payload.get("code") != 0)
+    # 官方鉴权失败（invalid sign）或返回非对象时不能原样透传：客户端轮询本接口
+    # 拿不到 code=0 会一直重试/显示媒体库加载失败。这里补空对象后继续注入虚拟库计数。
+    if not payload:
+        payload = {"code": 0, "msg": "", "data": {}}
+    elif not isinstance(payload.get("data"), dict):
+        payload["data"] = {}
+    if payload.get("code") != 0:
+        payload["code"] = 0
+        payload["msg"] = ""
     total_added = 0
     if _t4_sources() and _viewer_can_open_lib(request, T4_LIB_GUID):
         count = len(_t4_sources())
@@ -4727,6 +5049,8 @@ async def mediadb_sum(request: Request):
                 total_added += n
     if total_added:
         payload["data"]["total"] = int(payload["data"].get("total", 0)) + total_added
+    if synthetic:
+        payload.pop("message", None)
     return JSONResponse(payload)
 
 
@@ -4849,6 +5173,12 @@ def _vod_resume_index(brief: dict) -> int:
 def _line_episode_count(og: str, line: str) -> int:
     """固定线路的可播集数：优先按该线路直放集统计（保持各线路独立集数），
     解析线（direct=False，list_episodes 为 0）回退到全局集索引，避免显示 0。"""
+    if dm_burn.is_line(line):
+        # 烧录线只按“已生成完的集”计数：集号可能与原线路不同步，按 index 对齐。
+        try:
+            return dm_burn.episodes_count(dm_burn.key_of_line(line))
+        except Exception:  # noqa: BLE001
+            return 0
     try:
         per_line = len(store.list_episodes(og, line))
         if per_line > 0:
@@ -5069,6 +5399,17 @@ def _catalog_fixed_target(og: str, line: str, index: int) -> dict | None:
 # media_guid 调 play/play，store 重启后该片未绑定时无法反查线路身份，会误判
 # 410 line_not_ready（客户端显示“没有访问权限”）。此表让固定线身份随卡片恢复。
 _LINE_MEDIA_MAP: dict[str, tuple] = {}
+# 烧录线的清单由本进程提供，客户端播放时按 (series_key, index) 取回自调用基址：
+# 播放解析是同步函数，不能 await 回环桥，所以在渲染线路墙（异步）时登记。
+_BURN_URL: dict[tuple[str, int], str] = {}
+
+
+def _burn_media_url(skey: str, index: int) -> str:
+    hit = _BURN_URL.get((skey, int(index)))
+    if hit:
+        return hit
+    base = str(_SELF_BRIDGE.get("base") or "").rstrip("/") or SELF_BASE.rstrip("/")
+    return base + dm_burn.playlist_rel(skey, int(index))
 
 
 def _register_line_media(mg: str, og: str, line: str, index: int,
@@ -5106,6 +5447,35 @@ def _line_media_ref(mg: str):
 
 
 
+def _burn_fixed_target(og: str, line: str, index: int) -> dict | None:
+    """烧录版固定线目标：只认磁盘上已完成的集，未完成按固定线失效处理。"""
+    try:
+        skey = dm_burn.key_of_line(line)
+        meta = dm_burn.read_meta(skey, int(index))
+    except Exception:  # noqa: BLE001
+        return None
+    if not meta or meta.get("state") != "done":
+        return None
+    try:
+        brief = store.get_title_by_guid(og) or catalog.find_brief_by_guid(og) or {}
+    except Exception:  # noqa: BLE001
+        brief = {}
+    is_tv = False
+    try:
+        is_tv = bool(inj.is_tv(brief))
+    except Exception:  # noqa: BLE001
+        is_tv = False
+    return {"url": _burn_media_url(skey, int(index)), "line": line,
+            "index": int(index),
+            "season": int(meta.get("season") or 0) or 1,
+            "kind": "episode" if is_tv else "title",
+            "ep_guid": episode_guid(og, "", int(index)) if is_tv else "",
+            "online_guid": og,
+            "title": brief.get("title", "") or meta.get("title", ""),
+            "m3u8": True, "resolve": False, "_fixed_line": True,
+            "_burn_manual": True, "headers": {}}
+
+
 def _fixed_media_target(mg: str, request: Request | None = None,
                         line: str | None = None,
                         index: int | None = None) -> dict | None:
@@ -5129,6 +5499,10 @@ def _fixed_media_target(mg: str, request: Request | None = None,
         _log_, _lline, _lidx, _lseason = _lref
         if query_index is not None:
             _lidx = int(query_index)
+        if dm_burn.is_line(_lline):
+            _burn_t = _burn_fixed_target(_log_, _lline, _lidx)
+            if _burn_t:
+                return _burn_t
         _lt = None
         try:
             _lt = store.resolve_episode(_log_, _lline, _lidx)
@@ -5195,6 +5569,10 @@ def _fixed_media_target(mg: str, request: Request | None = None,
         if not _is_xiaoya_line_name(line):
             return None
         brief = {"guid": og, "title": "", "type_name": "电影"}
+    # 弹幕烧录版是独立的手动线：清单由本进程生成，不解析任何资源站，
+    # 也不参与竞速；只认已生成完的集，未生成完按固定线失效处理。
+    if dm_burn.is_line(line):
+        return _burn_fixed_target(og, line, index)
     # PanSou/小雅是虚拟手动线（不在 store），构造专用 target，不解析、不测速。
     if _is_pansou_line_name(line):
         target = _pansou_manual_target(index)
@@ -5462,6 +5840,9 @@ _FOLDER_SOFT_COUNT: dict[tuple[str, str], int] = {}
 # 无增长提前退出：只在进入时 real<4 启用；每 200ms 读一次真实线数，
 # 到 2.0s 相对进入时零增长即返回（有增长就继续等到硬顶）。
 _FOLDER_WALL_POLL = 0.2
+# 已有真线且在途刷新已跑过此时长：直接秒回 LKG + partial，避免同一代每次重开
+# 都重新等满分档预算（2026-12-06 生产 9400bc 实测：3s 前已有 2 条仍等满 4s）。
+_FOLDER_WALL_QUICK_AGE = 0.9
 # 重聚合冷却：`_FOLDER_FORCE_TS[parent] = (source_hash, mono, ttl)`。
 # 成功 6s、零行 20s；source_hash 一变立即放行（换源不用等 TTL）。
 _FOLDER_WALL_FORCE_TTL_OK = 6.0
@@ -5610,7 +5991,8 @@ async def _wall_tiered_wait(refresh, t0: float, read_count, entered: int | None 
                             parent: str = "", gen: int | None = None,
                             caller: str = "route",
                             count: bool = True,
-                            elapsed: float = 0.0) -> tuple[bool, str]:
+                            elapsed: float = 0.0,
+                            growth_floor: int | None = None) -> tuple[bool, str]:
     """W2：单次响应内分档等待绑定，返回"仍有源在跑"（partial 判据）。
 
     全局预算（L23）：`elapsed` 为本墙请求此前已耗时间（如 ensure_folder_bound
@@ -5621,12 +6003,17 @@ async def _wall_tiered_wait(refresh, t0: float, read_count, entered: int | None 
     档 2：不足则同一请求内宽限到 4s 硬顶；到点无论几条都返回，绝不另起后台两段式。
     共享 future 用 shield 等，超时不取消 producer（后台继续补全是既有契约）。
 
+    首行提速：`growth_floor` 非空时，轮询中一旦真实线数比进入时增长且达到该
+    下限，立即返回（partial=True，不计软超时）。冷开 0→1/2 条不必再白等
+    2–4s，后台 producer 继续补全，下一次轮询自然拿到更多线路。
+
     乙（DP 11:55 定稿）：**所有 return 走同一个 `_exit`**——每次进入分档等待，
     只要结束时分档真线仍 <4 就 +1（`done`/`no_growth`/`hard_cap` 都算、`soft_timeout`
     另有自己的出口但共用幂等键），同代 `(guid, source_hash, bind_gen)` 只 +1 一次。
     """
     if refresh is None:
         return False, "done"
+    _entered_n = int(entered or 0)
     _tier1 = min(float(_FOLDER_WALL_TIER1_WAIT), float(_FOLDER_WALL_HARD_WAIT))
     _hard = float(_FOLDER_WALL_HARD_WAIT)
     _poll = float(_FOLDER_WALL_POLL) if int(entered) < int(_FOLDER_WALL_FULL_LINES) else 0.0
@@ -5647,7 +6034,9 @@ async def _wall_tiered_wait(refresh, t0: float, read_count, entered: int | None 
     def _exit(pending: bool, reason: str) -> tuple[bool, str]:
         real_now = int(read_count())
         used_after = int(_wall_soft_used(parent))
-        if count and real_now < int(_FOLDER_WALL_FULL_LINES):
+        # grew 是"已拿到新增真线，主动先给"，不应消耗本代 3 次软超时预算；
+        # 否则连续两次首行提前返回就会把墙停车，反而看不到后续补全。
+        if count and reason != "grew" and real_now < int(_FOLDER_WALL_FULL_LINES):
             # 不传 gen：route 在一次请求里只有一个出口，"一次请求一格"由结构保证。
             # 用 `(guid, hash, gen)` 去重会把"同一代里用户再打开两次"吞掉
             # （used 永远停在 1、budget_exhausted 永不触发）。
@@ -5680,12 +6069,16 @@ async def _wall_tiered_wait(refresh, t0: float, read_count, entered: int | None 
         except Exception:  # noqa: BLE001
             break
         _spent += _slice
-        if int(read_count()) >= int(_FOLDER_WALL_FULL_LINES):
+        _cnt = int(read_count())
+        if _cnt >= int(_FOLDER_WALL_FULL_LINES):
             break
+        if (growth_floor is not None and _cnt >= int(growth_floor)
+                and _cnt > _entered_n):
+            return _exit(True, "grew")
     _reason = "done"
     if not refresh.done() and int(read_count()) < int(_FOLDER_WALL_FULL_LINES):
         hard_left = _hard - _spent
-        if hard_left > _FOLDER_REMAINING_EPS:
+        if hard_left > _FOLDER_REMAINING_EPS and _poll <= 0:
             try:
                 await asyncio.wait_for(asyncio.shield(refresh), timeout=hard_left)
             except asyncio.TimeoutError:
@@ -5694,6 +6087,30 @@ async def _wall_tiered_wait(refresh, t0: float, read_count, entered: int | None 
                              parent, int(read_count()), int(_hard * 1000))
             except Exception:  # noqa: BLE001
                 pass
+        elif hard_left > _FOLDER_REMAINING_EPS:
+            # 硬顶段也按 200ms 轮询：生产常见的"2 条在 3s 才到"若只等 refresh
+            # future，会拖到 producer 4s 收口；轮询后新增即走。
+            while not refresh.done() and _spent < _hard - _FOLDER_REMAINING_EPS:
+                _slice = min(_poll, _hard - _spent)
+                try:
+                    await asyncio.wait_for(asyncio.shield(refresh), timeout=_slice)
+                except asyncio.TimeoutError:
+                    pass
+                except Exception:  # noqa: BLE001
+                    break
+                _spent += _slice
+                _cnt = int(read_count())
+                if (growth_floor is not None and _cnt >= int(growth_floor)
+                        and _cnt > _entered_n):
+                    return _exit(True, "grew")
+                if _cnt >= int(_FOLDER_WALL_FULL_LINES):
+                    break
+            if (not refresh.done()
+                    and int(read_count()) < int(_FOLDER_WALL_FULL_LINES)
+                    and _spent >= _hard - _FOLDER_REMAINING_EPS):
+                _reason = "hard_cap"
+                _log.warning("folder wall hard cap reached guid=%s lines=%s hard_ms=%s",
+                             parent, int(read_count()), int(_hard * 1000))
     return _exit(bool(not refresh.done()), _reason)
 
 
@@ -5807,13 +6224,25 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
     _wall_quick = False
     _wall_phase = ""
     try:
-        _folder_sources_changed()
+        # 源配置真的变了（且此前已有墙）时，旧 LKG 可能已经把被删/被换的
+        # 资源站线路带进播放器；这一代必须等新源收口再出墙。进程刚重启时
+        # _FOLDER_SOURCE_SEEN 本来就是空的，不能把它误判成"源刚变更"。
+        _wall_had_seen = bool(_FOLDER_SOURCE_SEEN)
+        _wall_source_changed = bool(_folder_sources_changed() and _wall_had_seen)
         source_stale = _FOLDER_SOURCE_SEEN.get(parent) != _FOLDER_SOURCE_HASH
         # W2（beta.5）：先判要不要聚合，避免每条都白起一次 bind（≥4 条应零聚合）。
         _wall_real = len(lines)
         _wall_inflight_task = _FOLDER_FULL_TASKS.get(parent)
         _wall_inflight = (_wall_inflight_task is not None
                           and not _wall_inflight_task.done())
+        # 在途任务已经跑了多久：跑够 _FOLDER_WALL_QUICK_AGE 后即使只有 1 条
+        # 也应先出墙，不能让用户每次轮询都重新等满 4s。
+        _wall_inflight_age = 0.0
+        if _wall_inflight:
+            _wall_started = _FOLDER_FULL_START.get(parent)
+            if _wall_started is not None:
+                _wall_inflight_age = max(
+                    0.0, _clock.monotonic() - float(_wall_started))
         _wall_cool_ok = _wall_cooldown_ok(parent, _FOLDER_SOURCE_HASH)
         # 乙：本代计满后不再发起新的 full refresh（架构 11:50）——只复用 LKG +
         # partial=true；否则 bind_gen 会 4→5→6 继续涨、上游照样被打。
@@ -5849,13 +6278,20 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
         # complete 同样不能挡：源版本过期但本代已全源收口（哪怕只有 2–3 条）时
         # 再进等待只会重扫同一批源并白等 2–4s（实测 2607ms/3 行），此时应秒回
         # LKG 并在后台 force 刷新，新源到齐后由下一次请求自然替换。
-        _wall_quick = bool(not _force and _wall_real >= 2
-                           and (source_stale or _wall_inflight
-                                or _wall_phase == "provisional")
-                           and (_wall_real >= int(_FOLDER_WALL_FULL_LINES)
-                                or _wall_phase == "provisional"
-                                or (_wall_phase == "complete"
-                                    and _wall_real >= 3)))
+        _wall_quick = bool(not _force and not _wall_source_changed and (
+            (_wall_real >= 2
+             and (source_stale or _wall_inflight
+                  or _wall_phase == "provisional")
+             and (_wall_real >= int(_FOLDER_WALL_FULL_LINES)
+                  or _wall_phase == "provisional"
+                  or (_wall_phase == "complete" and _wall_real >= 3)))
+            or (_wall_real >= 1 and _wall_inflight
+                and _wall_inflight_age >= float(_FOLDER_WALL_QUICK_AGE)
+                and _wall_phase != "complete")
+            # 无在途任务但已有真线：立即回 LKG 并后台 force 补全。这是冷开
+            # 最新鲜的路径——用户不必为"可能多出的几条线"白等 4s；本轮先
+            # 看到已有线路，下一次轮询/自动补拉自然拿到新增线路。
+            or (_wall_real >= 1 and not _wall_inflight)))
         needs_full = bool((not _wall_quick) and (_force or not _wall_soft_full)
                           and not _wall_local_complete
                           and (source_stale or _wall_inflight
@@ -5907,7 +6343,8 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
             _wall_pending, _wall_exit = await _wall_tiered_wait(
                 refresh, _wall_t0, _wall_read_lines, _wall_real, parent,
                 _wall_gen_now, caller="route", count=not _force,
-                elapsed=_clock.monotonic() - _wall_t0)
+                elapsed=_clock.monotonic() - _wall_t0,
+                growth_floor=None if _force else 1)
             refreshed = store.get_title_by_guid(parent)
             if refreshed:
                 brief = refreshed
@@ -5958,6 +6395,24 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
             config.get().get("source_priority") or {}), str(t.get("line") or "")))
     rows = [_vod_line_card(brief, t["line"], index, parent)
             for t in ordered_targets if t.get("line")]
+    # 弹幕烧录版（预生成 HLS）：独立手动线，只在这部片已经生成过时出现。
+    # 不参与竞速、不改默认线；点击即播服务端烧好的文件（iOS 等无弹幕渲染层
+    # 的客户端也能看到弹幕）。
+    try:
+        _bog = str(brief.get("guid") or parent)
+        _burn_series = dm_burn.series_for(_bog)
+        if _burn_series:
+            _burn_base = (await _self_tcp_base()).rstrip("/")
+            for _bs in _burn_series:
+                _bsk = str(_bs["series_key"])
+                _beps = _bs.get("episodes") or {}
+                _bidx = int(index) if int(index) in _beps else int(_bs["first_index"])
+                _BURN_URL[(_bsk, _bidx)] = (
+                    _burn_base + dm_burn.playlist_rel(_bsk, _bidx))
+                rows.append(_vod_line_card(
+                    brief, dm_burn.line_name(_bsk), _bidx, parent))
+    except Exception as _be:  # noqa: BLE001
+        _log.warning("burn rows failed: %s", _be)
     # 小雅固定手动卡：仅当小雅索引确有同名同年资源时才展示，避免用户点进
     # 一张必然 404 的幻影卡。已绑定过的片直接出卡；否则做一次 1s 短预检，
     # 不取详情、不探测文件，点击后的 direct 起播仍走原有绑定链路。
@@ -7631,6 +8086,15 @@ def _vod_play_info(guid: str, client, request: Request = None) -> JSONResponse |
             og, line, index, client, request, fixed_season)
     is_pansou = _is_pansou_line_name(line)
     is_xiaoya = _is_xiaoya_line_name(line)
+    # 弹幕烧录版：清单由本进程生成（已烧进弹幕的 HLS），不解析资源站、不竞速。
+    # 与网盘/小雅手动线同构：target 里已带 url/m3u8，本函数只负责套原生 play/info。
+    is_burn = dm_burn.is_line(line)
+    if not is_burn and request is not None:
+        # play/play 只带媒体哈希：反查出烧录 line 时同样要按烧录线处理。
+        _rl = _line_media_ref(str(guid))
+        if _rl and dm_burn.is_line(_rl[1]):
+            line = _rl[1]
+            is_burn = True
     # 必须尊重请求中显式编码的集 index：线路卡已用 _vod_resume_index 生成默认
     # 续播卡，而 episode/list 的每一集与原生自动连播的“下一集”都有明确 guid。
     # 不能再拿 latest_episode_record 覆盖它，否则手动选集和连播都会退回最近观看集。
@@ -7642,6 +8106,10 @@ def _vod_play_info(guid: str, client, request: Request = None) -> JSONResponse |
         _pansou_register_media(og, index)
     elif is_xiaoya:
         target = _xiaoya_manual_target(og, index, fixed_season)
+    elif is_burn:
+        target = _fixed_media_target(guid, request)
+        if not target:
+            return _fixed_line_error_response(line)
     else:
         target = store.resolve_episode(og, line, index)
         if not target:
@@ -7678,6 +8146,14 @@ def _vod_play_info(guid: str, client, request: Request = None) -> JSONResponse |
                       "season": fixed_season, "episode_number": index + 1,
                       "ep_title": _pk.get("ep_title") or f"第{index + 1}集",
                       "season_guid": _line_season_guid(og, line, fixed_season)}
+        if not ep and is_burn:
+            # 烧录集只存在于磁盘（meta.json），不进 store.episodes：用 meta 合成
+            # Episode，否则会落快照分支→video_streams 空→客户端 410「线路缺少分集」。
+            ep = {"ep_guid": eg, "online_guid": og, "index": index,
+                  "season": int(target.get("season") or fixed_season or 1),
+                  "episode_number": index + 1,
+                  "ep_title": f"第{index + 1}集",
+                  "season_guid": _line_season_guid(og, line, fixed_season)}
         if not ep and not is_xiaoya and not is_pansou:
             # 固定 CMS 线路（红果 resolver 等）的集可能只存在于 brief.lines 而
             # 未登记 store.episodes：store.get_episode 空→历史快照又无未播集记录
@@ -11017,60 +11493,6 @@ def _play_link_gone() -> JSONResponse:
                         headers={"Cache-Control": "no-store"})
 
 
-# ---- Web 端服务端转码回退（合并自 1.4.116，2026-12-06）----
-_TC_BAD_EXT = (".mkv", ".m2ts", ".mts", ".avi", ".wmv", ".rmvb", ".flv")
-_TC_BAD_TOKENS = ("hevc", "h265", "x265", "h.265", "dolby", "dovi", "dolbyvision",
-                  "10bit", "2160p", "atmos", "eac3", "ddp5", "dts", "truehd",
-                  "true-hd", "flac")
-
-
-def _web_player(request: Request) -> bool:
-    try:
-        return _client_of(request).kind == clientmod.WEB
-    except Exception:  # noqa: BLE001
-        return False
-
-
-def _needs_server_decode(target: dict) -> bool:
-    """源是否属于浏览器解不了的类型（需要服务端解码/转码）。"""
-    if not target:
-        return False
-    blob = " ".join(str(target.get(k) or "") for k in
-                    ("url", "file_name", "wrapper", "title", "ep_title")).lower()
-    try:
-        path = urllib.parse.urlparse(str(target.get("url") or "")).path.lower()
-    except Exception:  # noqa: BLE001
-        path = ""
-    if path.endswith(_TC_BAD_EXT):
-        return True
-    if str(target.get("wrapper") or "").upper() in ("MKV", "AVI", "TS"):
-        return True
-    return any(tok in blob for tok in _TC_BAD_TOKENS)
-
-
-def _tc_enabled() -> bool:
-    """服务端转码总开关：配置 web_transcode=false 可关闭（默认开启）。"""
-    try:
-        if config.get().get("web_transcode", True) is False:
-            return False
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        return bool(transcodable.available())
-    except Exception:  # noqa: BLE001
-        return False
-
-
-def _tc_query(target: dict, request: Request | None = None) -> str:
-    q = {"line": str(target.get("line") or "")}
-    q["index"] = int(target.get("index", 0) or 0)
-    try:
-        q["season"] = int(target.get("season", 1) or 1)
-    except Exception:  # noqa: BLE001
-        q["season"] = 1
-    return urllib.parse.urlencode(q)
-
-
 def _wants_abs_play_link(request: Request) -> bool:
     """鸿蒙影视客户端不会把相对 play_link 补成完整地址，故对其返回绝对地址。"""
     try:
@@ -11084,18 +11506,6 @@ def _play_link_for(request: Request, path: str) -> str:
     if request is not None and path.startswith("/") and _wants_abs_play_link(request):
         return _absolute_media_url(request, path)
     return path
-
-
-def _tc_play_link(request: Request, mg: str, target: dict) -> str | None:
-    """Web + 浏览器不可解码的源 → 返回服务端转码的 HLS 地址，否则 None。"""
-    if request is None or not _web_player(request) or not _tc_enabled():
-        return None
-    if not target or not str(target.get("line") or ""):
-        return None
-    if not _needs_server_decode(target):
-        return None
-    return _play_link_for(request, f"{ONLINE_PREFIX}/tc/{mg}/master.m3u8?"
-                          f"{_tc_query(target, request)}")
 
 
 @app.post("/v/api/v1/play/play")
@@ -11310,12 +11720,6 @@ async def play_play(request: Request):
             pass
     else:
         play_link = _play_link_for(request, f"{ONLINE_PREFIX}/{mg}/direct?{q}")
-    # Web 端浏览器解不了的源（MKV/HEVC/HDR/EAC3）：改指服务端转码 HLS，
-    # 由 NAS 解码+编码成 H.264/AAC，网页只播标准 HLS。
-    if not is_hls:
-        _tc = _tc_play_link(request, mg, target)
-        if _tc:
-            play_link, wrapper = _tc, "HLS"
     # 官方 iOS play/play 返回相对路径；真机使用绝对 http://nas.local 地址时曾在
     # fncache 发起 media/range 之前报 HTTP Error。相对路径复用 App 当前服务器会话。
     return JSONResponse({"code": 0, "msg": "", "data": {
@@ -11798,6 +12202,226 @@ def _ios_relay_history_body(body: dict, request: Request) -> tuple[dict, bool]:
         return body, False
 
 
+# 弹幕浮层用：最近一次在线播放的进度快照（进程内，重启即失；浮层只关心"现在在放什么"）
+_DM_NOW: dict = {}
+
+
+_DM_WARM: dict[str, float] = {}
+# 弹幕库确实没有这部片时，30 分钟内直接回提示，不再每次等 5–10 秒去搜。
+_DM_NODATA: dict[str, float] = {}
+_DM_NODATA_TTL = 1800
+
+
+def _dm_warm(title: str, season: int, episode: int) -> None:
+    """播放开始就预热该片弹幕（后台任务，不占用起播路径）。
+
+    作用：用户打开字幕菜单时 ASS 往往已经生成好，避免“等 1–7 秒才出弹幕”；
+    同一片名 10 分钟内只预热一次，失败静默。
+    """
+    if not title:
+        return
+    key = f"{title}|{season}|{episode}"
+    now = time.time()
+    if now - float(_DM_WARM.get(key) or 0) < 600:
+        return
+    _DM_WARM[key] = now
+    if len(_DM_WARM) > 500:
+        _DM_WARM.clear()
+        _DM_WARM[key] = now
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    async def _run() -> None:
+        try:
+            await danmaku.for_title(title, season, episode)
+        except Exception:  # noqa: BLE001
+            pass
+
+    try:
+        loop.create_task(_run())
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _dm_capture_play(ig: str, body: dict, line: str = "") -> None:
+    """记录当前播放片名/季集/进度，供 /v/api/ext/danmaku/now 给浮层取用。"""
+    try:
+        title, season, ep = "", 0, 0
+        e = store.get_episode(ig)
+        brief = None
+        if e:
+            brief = store.get_title_by_guid(e.get("online_guid", ""))
+            ep = int(e.get("index") or 0) + 1
+        if brief is None:
+            brief = store.get_title_by_guid(ig)
+        if brief:
+            title = str(brief.get("title") or brief.get("tv_title") or "")
+            season = int(brief.get("season_number") or 0)
+        if not title:
+            return
+        if brief and _dm_rec_is_movie(brief):
+            season, ep = 0, 0
+        try:
+            if config.get().get("danmaku_native_sub", True):
+                _dm_warm(title, season, ep)
+        except Exception:  # noqa: BLE001
+            pass
+        _DM_NOW.update({
+            "title": title, "season": season, "episode": ep,
+            "ts": float(body.get("ts") or 0),
+            "duration": int(float(body.get("duration") or 0)),
+            "guid": ig, "media_guid": str(body.get("media_guid") or ""),
+            "line": str(line or ""),
+            "at": time.time(),
+        })
+    except Exception:  # noqa: BLE001  进度快照失败不得影响播放记录
+        pass
+
+
+@app.get("/v/api/ext/danmaku/now")
+async def ext_danmaku_now(request: Request):
+    """浮层拉取的"当前播放"：片名/季集/进度（分段请求与 play/record 都会刷新 at）。"""
+    d = dict(_DM_NOW)
+    now = time.time()
+    if d:
+        age = now - float(d.get("at") or 0)
+        playing = age < 22
+        d["age"] = round(age, 2)
+        d["position"] = round(float(d.get("ts") or 0) + (age if playing else 0), 2)
+        d["playing"] = playing
+    return JSONResponse({"code": 0, "msg": "", "data": d, "server_time": now})
+
+
+def _burn_resolve(body: dict | None) -> dict | None:
+    """把「当前播放/手动指定」解析成烧录所需的影片身份与取源地址。"""
+    body = dict(body or {})
+    if not body:
+        body = dict(_DM_NOW)
+    guid = str(body.get("guid") or body.get("item_guid")
+               or body.get("media_guid") or "")
+    if not guid:
+        return None
+    line = str(body.get("line") or "")
+    season = max(0, int(body.get("season") or 0))
+    index = body.get("index")
+    try:
+        index = int(index) if index is not None else None
+    except (TypeError, ValueError):
+        index = None
+    og = ""
+    parts = _parse_line_item_parts(guid)
+    if parts:
+        og, line0, pidx, pseason = parts
+        line = line or line0
+        if index is None:
+            index = pidx
+        if pseason:
+            season = season or max(0, int(pseason) - 1)
+    if not og:
+        ep = store.get_episode(guid)
+        if ep:
+            og = str(ep.get("online_guid") or "")
+            if index is None:
+                index = int(ep.get("index") or 0)
+        if not og:
+            og = str(store.online_guid_by_media(guid) or "")
+        if not og:
+            t = store.get_title_by_guid(guid)
+            if t:
+                og = str(t.get("guid") or "")
+        if not og:
+            og = str(_history_og_by_media(guid) or "")
+    if not og:
+        return None
+    brief = store.get_title_by_guid(og) or catalog.find_brief_by_guid(og) or {}
+    title = str(brief.get("title") or body.get("title") or "")
+    if not title:
+        return None
+    is_tv = bool(inj.is_tv(brief))
+    if index is None:
+        index = 0
+    season = int(season or brief.get("season_number") or 0)
+    if not line:
+        try:
+            line = (_line_pick_of(str(body.get("media_guid") or ""),
+                                  str(body.get("video_guid") or ""))
+                    or store.best_line(og) or "")
+        except Exception:  # noqa: BLE001
+            line = ""
+    if not line:
+        return None
+    episode = int(body.get("episode") or 0) or (int(index) + 1 if is_tv else 0)
+    # 取源必须用「线路锁定的 media_guid」：/v/media/online/<guid>/main.m3u8 只认
+    # ep_media_guid(集 guid, line)，裸集 guid/影片 guid 会 404。
+    if is_tv:
+        basic = ep_media_guid(episode_guid(og, "", int(index)), line)
+    else:
+        basic = ep_media_guid(og, line)
+    return {"og": og, "title": title, "season": season, "episode": episode,
+            "index": int(index), "line": line, "basic": basic, "is_tv": is_tv}
+
+
+@app.post("/v/api/ext/danmaku/burn/start")
+async def ext_danmaku_burn_start(request: Request):
+    """为当前播放（或手动指定）生成「弹幕版」HLS：后台单并发，不阻塞播放。"""
+    if not (danmaku.enabled() or danmaku._external() or danmaku.running()):
+        return JSONResponse({"code": 1, "msg": "弹幕组件未启用，无法生成弹幕版"},
+                            status_code=400)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    info = _burn_resolve(body)
+    if not info:
+        return JSONResponse(
+            {"code": 1, "msg": "解析不到正在播放的影片（请先播放一集，或手动指定）"},
+            status_code=400)
+    if dm_burn.is_line(info["line"]) or info["line"].startswith(
+            ("builtin-pansou::",)):
+        return JSONResponse({"code": 1, "msg": "请选择普通资源站线路再生成"},
+                            status_code=400)
+    base = (await _self_tcp_base()).rstrip("/")
+    src = (f"{base}/v/media/online/{info['basic']}/main.m3u8"
+           f"?line={urllib.parse.quote(info['line'], safe='')}&index={int(info['index'])}")
+    try:
+        _dur = float(body.get("duration") or body.get("total_ts")
+                     or (_DM_NOW.get("duration") or 0) or 0)
+    except (TypeError, ValueError):
+        _dur = 0.0
+    job = await dm_burn.start(og=info["og"], title=info["title"],
+                              season=int(info["season"]),
+                              episode=int(info["episode"]),
+                              index=int(info["index"]), src_url=src,
+                              duration=_dur)
+    return JSONResponse({"code": 0, "msg": "", "data": job})
+
+
+@app.get("/v/api/ext/danmaku/burn/status")
+async def ext_danmaku_burn_status():
+    rows = dm_burn.jobs()
+    return JSONResponse({"code": 0, "msg": "", "data": {
+        "jobs": rows,
+        "running": next((r["key"] for r in rows if r.get("state") == "running"), ""),
+        "count": len(rows),
+    }})
+
+
+@app.get("/v/danmaku/burn/{skey}/{index}/{name}")
+async def danmaku_burn_file(skey: str, index: int, name: str):
+    """烧录产物：只读已生成完成的集，视频分片按 HLS 常规播放。"""
+    p = dm_burn.file_path(skey, index, name)
+    if p is None:
+        return JSONResponse({"code": 404, "msg": "not found"}, status_code=404)
+    media = ("application/vnd.apple.mpegurl" if name.endswith(".m3u8")
+             else "video/mp2t" if name.endswith(".ts") else "application/octet-stream")
+    return FileResponse(p, media_type=media,
+                        headers={"Cache-Control": "public, max-age=3600"})
+
+
 @app.post("/v/api/v1/play/record")
 async def play_record(request: Request):
     import json
@@ -11820,17 +12444,20 @@ async def play_record(request: Request):
         body["item_guid"] = _normalize_history_guid(ig)
         history.record(body, snapshot=_history_snapshot(ig, body["item_guid"]),
                        line=_rec_line)
+        _dm_capture_play(body["item_guid"], body, _rec_line)
         return JSONResponse({"code": 0, "msg": "", "data": True})
     if store.get_title_by_guid(ig) or store.get_episode(ig):
         # 记录在线播放进度到本地（继续观看），不上报官方库
         history.record(body, snapshot=_history_snapshot(ig, ig, line=_rec_line),
                        line=_rec_line)
+        _dm_capture_play(ig, body, _rec_line)
         return JSONResponse({"code": 0, "msg": "", "data": True})
     # store 缓存可能已淘汰该片，但 history 里已有该 guid（含快照）：进度仍应更新，
     # 不能因此 forward 到官方（否则在线片的续播点会丢失、从头播放）。
     if history.get(ig):
         prev_snap = history.get_snapshot(ig)
         history.record(body, snapshot=prev_snap, line=_rec_line)
+        _dm_capture_play(ig, body, _rec_line)
         return JSONResponse({"code": 0, "msg": "", "data": True})
     return await forward_upstream(request)
 
@@ -12232,6 +12859,45 @@ async def _await_pending_chart(mg: str) -> str:
             await resolve_chart(og)
             return og if not store.resolve_media_guid(mg) else ""
     return ""
+
+
+def _burn_seg_name(url: str) -> str:
+    try:
+        return urllib.parse.urlsplit(url).path.rsplit("/", 1)[-1]
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _burn_local_path(name_or_url: str) -> str:
+    """烧录清单/分片 URL → 本机路径前缀（/v/danmaku/burn/<skey>/<idx>/<name>）。"""
+    try:
+        path = urllib.parse.urlsplit(name_or_url).path
+    except Exception:  # noqa: BLE001
+        return ""
+    if not path.startswith("/v/danmaku/burn/"):
+        return ""
+    return path
+
+
+def _rewrite_burn_playlist(text: str, mg: str, skey: str, index: int,
+                           base: str) -> str:
+    """把烧录清单里的相对分片改成 /seg?u=<b64 本机烧录地址>，播放器只认本进程。"""
+    out = []
+    for line in text.splitlines():
+        t = line.strip()
+        if not t or t.startswith("#"):
+            out.append(line)
+            continue
+        if t.startswith("/v/danmaku/burn/"):
+            name = t.rsplit("/", 1)[-1]
+        else:
+            name = t.split("?", 1)[0].rsplit("/", 1)[-1]
+        if not name:
+            out.append(line)
+            continue
+        absolute = f"{base.rsplit('/', 1)[0]}/{name}"
+        out.append(_seg_url(mg, absolute))
+    return "\n".join(out) + ("\n" if text.endswith("\n") else "")
 
 
 def _seg_url(mg: str, absolute: str, qs: str = "") -> str:
@@ -14191,8 +14857,22 @@ def _apply_cached_ad_drops(key: str, body: str) -> str:
 async def _build_playlist_body(mg: str, picked: dict, request: Request):
     """抓取该线路的上游媒体列表，并把分片改写为经本代理的绝对地址。
     返回 (body_text, base_url)；失败返回 (None, None)。"""
-    headers = picked["headers"]
+    headers = picked.get("headers") or {}
     was_redirect = bool(picked.get("redirect"))
+    # 烧录版：清单就在本机磁盘上，直接读，绝不回环 HTTP 抓自己。
+    if picked.get("_burn_manual") or dm_burn.is_line(str(picked.get("line") or "")):
+        try:
+            _bsk = dm_burn.key_of_line(str(picked.get("line") or ""))
+            _bidx = int(picked.get("index") or 0)
+            _btxt = dm_burn.read_playlist(_bsk, _bidx)
+            if _btxt is None:
+                return None, None
+            return _rewrite_burn_playlist(_btxt, mg, _bsk, _bidx,
+                                          _burn_media_url(_bsk, _bidx)), \
+                _burn_media_url(_bsk, _bidx)
+        except Exception:  # noqa: BLE001
+            _log.info("burn playlist read failed", exc_info=True)
+            return None, None
     await _resolve_if_needed(picked, request)
     src_url = _self_url(picked["url"])
     # 红果 resolver 的 .m3u8 是伪 HLS：实测返回 video/mp4 + ftyp。先探测一次，
@@ -15153,6 +15833,7 @@ _PROVIDER_CN = {
     "youku": "优酷", "guangsu": "光速", "ruyi": "如意", "jisu": "极速",
     "xinlang": "新狼", "dytt": "电影天堂", "s360": "360",
     "builtin-xiaoya": XIAOYA_LABEL,
+    "danmaku-burn": "弹幕版",
 }
 _GROUP_CN = {"m3u8": "主线路", "yun": "云播", "ff": "非凡", "uk": "优酷",
              "gs": "光速", "bf": "暴风", "lz": "量子"}
@@ -15821,6 +16502,19 @@ async def hls_seg(mg: str, request: Request):
     #（分片 URL 会进上游请求），不能先出站再失败。
     if any((c in "\r\n\t ") or (not c.isprintable()) for c in src_url):
         return Response("bad u", status_code=400)
+    _blp = _burn_local_path(src_url)
+    if _blp:
+        try:
+            _bparts = _blp[len("/v/danmaku/burn/"):].split("/")
+            _bsk, _bidx, _bname = _bparts[0], int(_bparts[1]), _bparts[2]
+            _bp = dm_burn.seg_path(_bsk, _bidx, _bname)
+            if _bp is None:
+                return Response("not found", status_code=404)
+            return FileResponse(str(_bp), media_type="video/mp2t",
+                                headers={"Cache-Control": "public, max-age=3600",
+                                         "Access-Control-Allow-Origin": "*"})
+        except Exception:  # noqa: BLE001
+            return Response("bad u", status_code=400)
     try:
         _scheme = urllib.parse.urlsplit(src_url).scheme.lower()
     except ValueError:
@@ -16708,6 +17402,10 @@ def _status_config_dto(cfg: dict, jar_hints: dict | None = None) -> dict:
                         row[f"has_{secret_key}"] = bool(secret_value)
                 rows.append(row)
             out[key] = rows
+        elif key == "danmaku_api_base":
+            # 外部实例地址可能含内网地址或凭据，status 只回布尔；地址由
+            # /v/api/ext/danmaku/status 单独提供（管理台自己用）。
+            out["danmaku_external"] = bool(str(value or "").strip())
         elif key in _STATUS_SECRET_KEYS:
             out[f"has_{key}"] = bool(value)
         elif key in getattr(cfgmod, "DEFAULTS", {}):
@@ -17054,12 +17752,32 @@ async def ext_set_config(request: Request):
         "update_proxy", "update_channel",
         "tmdb_enabled", "tmdb_api_key", "tmdb_libs", "douban_enabled",
         # 1.4.6 合并上游后新增的配置项
-        "web_transcode", "play_bitrate_mode", "play_bitrate_cap_kbps",
-        "text_blur",
+        "play_bitrate_mode", "play_bitrate_cap_kbps",
         "line_names", "standalone_fixed_total",
         "search_line_wall", "search_indie_libs",
+        "danmaku_enabled", "danmaku_autostart", "danmaku_port", "danmaku_api_base",
+        "danmaku_native_sub", "danmaku_sub_offset",
     }
     patch = {k: v for k, v in body.items() if k in allowed}
+    if "danmaku_port" in patch:
+        try:
+            patch["danmaku_port"] = max(1024, min(65535, int(float(patch["danmaku_port"]))))
+        except (TypeError, ValueError):
+            patch.pop("danmaku_port", None)
+    if "danmaku_api_base" in patch:
+        _dmv = str(patch.get("danmaku_api_base") or "").strip().rstrip("/")
+        if _dmv and not (_dmv.startswith("http://") or _dmv.startswith("https://")):
+            return JSONResponse({"code": 400, "msg": "外部实例地址需以 http:// 或 https:// 开头",
+                                 "data": None})
+        patch["danmaku_api_base"] = _dmv[:300]
+    for _dmk in ("danmaku_enabled", "danmaku_autostart", "danmaku_native_sub"):
+        if _dmk in patch:
+            patch[_dmk] = bool(patch[_dmk])
+    if "danmaku_sub_offset" in patch:
+        try:
+            patch["danmaku_sub_offset"] = max(-600, min(600, int(float(patch["danmaku_sub_offset"]))))
+        except (TypeError, ValueError):
+            patch.pop("danmaku_sub_offset", None)
     if "prewarm_mode" in patch:
         # 只允许两种预热方式，非法值回退默认 realtime（方案A）
         patch["prewarm_mode"] = "persist" if str(patch["prewarm_mode"]) == "persist" else "realtime"
@@ -17143,7 +17861,7 @@ async def ext_set_config(request: Request):
         except (TypeError, ValueError):
             patch.pop("pan_cache_cleanup_interval_hours", None)
     for _bk in ("direct_play_enabled", "direct_play_probe",
-                "browse_fill_lines_enabled", "web_transcode",
+                "browse_fill_lines_enabled",
                 "search_line_wall", "search_indie_libs"):
         if _bk in patch:
             patch[_bk] = bool(patch[_bk])
@@ -17171,22 +17889,6 @@ async def ext_set_config(request: Request):
                                    and isinstance(v, str) and str(v).strip()}
         else:
             patch.pop("line_names", None)
-    if "text_blur" in patch:
-        _tb = patch["text_blur"]
-        if isinstance(_tb, dict):
-            _kw = _tb.get("keywords")
-            patch["text_blur"] = {
-                "enabled": bool(_tb.get("enabled")),
-                "keywords": ([str(x).strip()[:20] for x in _kw
-                              if isinstance(x, str) and str(x).strip()][:60]
-                             if isinstance(_kw, list) else
-                             list(cfgmod.DEFAULTS.get("text_blur", {}).get("keywords") or [])),
-                "sources": ([str(x).strip()[:80] for x in (_tb.get("sources") or [])
-                             if isinstance(x, str) and str(x).strip()][:200]
-                            if isinstance(_tb.get("sources"), list) else []),
-            }
-        else:
-            patch.pop("text_blur", None)
     sources_changed = False
     if "sources" in body and isinstance(body["sources"], list):
         cur = {s["id"]: s for s in config.all_sources()}
@@ -18569,6 +19271,306 @@ async def ext_bind_ready(request: Request):
                                                   6 * 3600))))
     return {"ok": True, "data": _bind_ready_snapshot()}
 
+_DANMAKU_HLS_JS = Path(__file__).resolve().parent / "assets" / "hls" / "hls.min.js"
+
+
+@app.get("/v/danmaku/play")
+async def danmaku_play_page():
+    """自带弹幕的 Web 播放页（hls.js + canvas 弹幕引擎）。
+
+    不碰 fnOS 自带播放器：用户从管理台或影片链接带 guid 进来，这里复用同一套
+    /v/media/online/<mg>/main.m3u8 取流，在画面上叠一层弹幕。
+    """
+    return HTMLResponse(danmaku_ui.PLAYER_HTML, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/v/danmaku/static/hls.min.js")
+async def danmaku_hls_js():
+    if not _DANMAKU_HLS_JS.exists():
+        return JSONResponse({"code": 404, "msg": "hls.js 未内置"}, status_code=404)
+    return FileResponse(_DANMAKU_HLS_JS, media_type="text/javascript",
+                        headers={"Cache-Control": "public, max-age=604800"})
+
+
+_DANMAKU_INJECT_JS = Path(__file__).resolve().parent / "assets" / "danmaku" / "inject.js"
+
+
+@app.get("/v/danmaku/inject.js")
+async def danmaku_inject_js():
+    """Web 播放器弹幕层：由代理注入到 fnOS 影视页面，官方文件一个都不改。"""
+    if not _DANMAKU_INJECT_JS.exists():
+        return JSONResponse({"code": 404, "msg": "inject.js 缺失"}, status_code=404)
+    return FileResponse(_DANMAKU_INJECT_JS, media_type="text/javascript",
+                        headers={"Cache-Control": "no-cache"})
+
+
+@app.api_route("/v/danmaku/api/v2/{path:path}", methods=["GET", "POST", "OPTIONS"])
+async def danmaku_api_proxy(path: str, request: Request):
+    """danmu_api 协议反代：TV / 手机 / iOS 把「弹幕接口」指向本服务即可。
+
+    客户端只需一个能 POST /api/v2/match、GET /api/v2/comment/{id} 的地址；
+    填 http://<NAS>:<端口>/v/danmaku 就会打到 /v/danmaku/api/v2/*，由这里转发到
+    本机组件（127.0.0.1:<danmaku_port>）或用户填的外部实例，客户端不用直连 19321。
+    """
+    cors = {"Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization"}
+    if request.method == "OPTIONS":
+        return Response(status_code=204, headers=cors)
+    if not (danmaku.enabled() or danmaku._external()):
+        return JSONResponse({"code": 503, "msg": "弹幕组件未启用：请在管理台「播放设置 → 弹幕」开启"},
+                            status_code=503, headers=cors)
+    base = (danmaku.base_url() or "").rstrip("/")
+    if not base:
+        return JSONResponse({"code": 503, "msg": "弹幕服务地址未就绪"}, status_code=503, headers=cors)
+    url = f"{base}/api/v2/{path}"
+    if request.url.query:
+        url += "?" + request.url.query
+    body = await request.body() if request.method != "GET" else None
+    ctype = request.headers.get("content-type") or "application/json"
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as cli:
+            up = await cli.request(request.method, url, content=body,
+                                   headers={"Content-Type": ctype, "Accept": "application/json, text/xml, */*"})
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"code": 502, "msg": f"弹幕服务不可达：{type(exc).__name__}"},
+                            status_code=502, headers=cors)
+    content = up.content
+    # FongMi / OK影视的「弹幕接口」：GET ?name=&episode= 返回 [{name,url}]，url 是
+    # 该集的弹幕地址（{apiBase}/api/v2/comment/<id>?format=xml）。上游按它自己看到的
+    # 请求地址拼（127.0.0.1:<端口>），手机/电视够不到；这里统一改写成经本服务反代的地址。
+    if up.status_code == 200 and path.rstrip("/").endswith("fongmi/danmaku"):
+        try:
+            items = json.loads(content.decode("utf-8", "ignore") or "[]")
+        except Exception:  # noqa: BLE001
+            items = None
+        if isinstance(items, list):
+            host = request.headers.get("host") or request.url.netloc
+            origin = f"{request.url.scheme}://{host}"
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                raw = str(it.get("url") or "").strip()
+                if not raw:
+                    continue
+                parts = urllib.parse.urlsplit(raw)
+                it["url"] = f"{origin}/v/danmaku{parts.path}" + (
+                    f"?{parts.query}" if parts.query else "")
+            content = json.dumps(items, ensure_ascii=False).encode("utf-8")
+            out = {"Content-Type": "application/json; charset=utf-8"}
+            out.update(cors)
+            return Response(content=content, status_code=200, headers=out)
+    out = {"Content-Type": up.headers.get("content-type", "application/json")}
+    out.update(cors)
+    return Response(content=content, status_code=up.status_code, headers=out)
+
+
+_DM_ASS_TTL = 6 * 3600
+
+
+def _dm_sub_offset() -> float:
+    """字幕轨弹幕的整体时间偏移（秒），用于对齐带前贴广告的片源。"""
+    try:
+        return float(config.get().get("danmaku_sub_offset") or 0)
+    except (TypeError, ValueError, AttributeError):
+        return 0.0
+
+
+def _dm_ass_cache_path(title: str, season: int, episode: int, offset: float = 0.0):
+    try:
+        import hashlib
+        import state_paths
+        key = hashlib.sha1(f"{title}|{season}|{episode}|{offset:+.0f}".encode("utf-8")).hexdigest()[:20]
+        d = Path(state_paths.data_dir("danmaku-ass"))   # data_dir 返回 str，已建好目录
+        return d / f"{key}.ass"
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _dm_ass_notice(title: str, offset: float = 0.0) -> Response:
+    """没有弹幕数据时返回一条可见提示，而不是空字幕文件。"""
+    text = danmaku.ass_for([], offset=offset, title=title).rstrip("\n") + (
+        "\nDialogue: 0,0:00:00.00,0:00:08.00,DM,,0,0,0,,"
+        "{\\an8\\pos(960,72)\\c&H00FFFFFF&}本片弹幕库暂无数据（换一部或稍后重试）\n")
+    return Response(content=text, media_type="text/x-ass; charset=utf-8",
+                    headers={"Content-Disposition": 'inline; filename="danmaku.ass"',
+                             "Cache-Control": "no-store",
+                             "Access-Control-Allow-Origin": "*"})
+
+
+async def _dm_ass_response(title: str, season: int, episode: int) -> Response:
+    """按片名+季集取弹幕，生成 ASS 字幕轨（滚动用 \\move）。"""
+    offset = _dm_sub_offset()
+    _nd_key = f"{title}|{season}|{episode}"
+    _nd_at = float(_DM_NODATA.get(_nd_key) or 0)
+    if _nd_at and time.time() - _nd_at < _DM_NODATA_TTL:
+        return _dm_ass_notice(title, offset)
+    cache = _dm_ass_cache_path(title, season, episode, offset)
+    if cache is not None:
+        try:
+            if cache.stat().st_size > 64 and (time.time() - cache.stat().st_mtime) < _DM_ASS_TTL:
+                return Response(content=cache.read_bytes(),
+                                media_type="text/x-ass; charset=utf-8",
+                                headers={"Content-Disposition": 'inline; filename="danmaku.ass"',
+                                         "Cache-Control": "no-store",
+                                         "Access-Control-Allow-Origin": "*"})
+        except Exception:  # noqa: BLE001
+            pass
+    res = await danmaku.for_title(title, season, episode)
+    if not (res.get("items") or []):
+        # 组件刚启动/缓存冷时首次抓评论可能超时：等一拍再试一次
+        await asyncio.sleep(1.5)
+        res = await danmaku.for_title(title, season, episode)
+    if not (res.get("items") or []) and (season or episode):
+        # 电影的季/集在不同接口里不一致（0/0、0/1、1/1），命中的那个可能没有评论；
+        # 统一按「单集影片」再取一次，避免用户选中「弹幕」却是空字幕。
+        alt = await danmaku.for_title(title, 0, 0)
+        if alt.get("items"):
+            res = alt
+    try:
+        _log.info("danmaku ass title=%s s=%s e=%s matched=%s reason=%s count=%s file=%s",
+                  title, season, episode, res.get("matched"),
+                  res.get("reason") or "", res.get("count"),
+                  res.get("episode_id"))
+    except Exception:
+        pass
+    empty = not (res.get("items") or [])
+    if empty:
+        # 弹幕库没有这部片的数据时，给用户一句明确提示（App 的字幕菜单里能直接看到），
+        # 而不是一条什么都没有的空字幕让人以为功能坏了。不写正缓存，等数据上线会自动重取。
+        if len(_DM_NODATA) > 500:
+            _DM_NODATA.clear()
+        _DM_NODATA[_nd_key] = time.time()
+        return _dm_ass_notice(title, offset)
+    text = danmaku.ass_for(res.get("items") or [], offset=offset,
+                           title=f"{title} S{season:02d}E{episode:02d}"
+                           if season and episode else title)
+    if cache is not None and not empty and "Dialogue:" in text:
+        try:
+            tmp = cache.with_suffix(".tmp")
+            tmp.write_text(text, encoding="utf-8")
+            tmp.replace(cache)
+        except Exception:  # noqa: BLE001
+            pass
+    return Response(
+        content=text, media_type="text/x-ass; charset=utf-8",
+        headers={"Content-Disposition": 'inline; filename="danmaku.ass"',
+                 "Cache-Control": "no-store",
+                 "Access-Control-Allow-Origin": "*"})
+
+
+@app.get("/v/api/v1/subtitle/dl/{guid}")
+async def dm_subtitle_dl(guid: str, request: Request):
+    """官方 App 拉外部字幕的入口：danmaku.* 走本地生成，其余按原样透传。"""
+    if str(guid).startswith(_DM_SUB_PREFIX):
+        parsed = _dm_sub_decode(guid)
+        if not parsed:
+            return JSONResponse({"code": -1, "msg": "bad danmaku guid", "data": None},
+                                status_code=400)
+        title, season, episode = parsed
+        return await _dm_ass_response(title, season, episode)
+    return await forward_upstream(request)
+
+
+@app.get("/v/danmaku/ass")
+async def dm_ass_manual(request: Request):
+    """手动挂外挂字幕用：/v/danmaku/ass?title=庆余年&season=1&episode=1"""
+    q = request.query_params
+    title = str(q.get("title") or q.get("t") or "").strip()
+    if not title:
+        return JSONResponse({"code": -1, "msg": "缺少 title", "data": None},
+                            status_code=400)
+    def _i(name: str) -> int:
+        try:
+            return max(0, int(q.get(name) or 0))
+        except (TypeError, ValueError):
+            return 0
+    return await _dm_ass_response(title, _i("season") or _i("s"), _i("episode") or _i("e"))
+
+
+@app.get("/v/api/ext/danmaku/status")
+async def ext_danmaku_status():
+    """弹幕组件状态：是否安装/运行、外部实例地址、安装进度与日志尾巴。"""
+    try:
+        return {"code": 0, "msg": "", "data": danmaku.status()}
+    except Exception as exc:  # noqa: BLE001
+        return {"code": 500, "msg": f"{type(exc).__name__}: {exc}", "data": {}}
+
+
+@app.post("/v/api/ext/danmaku/install")
+async def ext_danmaku_install():
+    """下载并安装 danmu_api 到 state/danmaku（用户显式触发，FPK 不含这些源码）。"""
+    try:
+        r = await danmaku.install()
+        return {"code": r["code"], "msg": r["msg"], "data": r["data"]}
+    except Exception as exc:  # noqa: BLE001
+        return {"code": 500, "msg": f"{type(exc).__name__}: {exc}", "data": danmaku.status()}
+
+
+@app.post("/v/api/ext/danmaku/uninstall")
+async def ext_danmaku_uninstall():
+    try:
+        return {"code": 0, "msg": "", "data": danmaku.uninstall()["data"]}
+    except Exception as exc:  # noqa: BLE001
+        return {"code": 500, "msg": f"{type(exc).__name__}: {exc}", "data": {}}
+
+
+@app.post("/v/api/ext/danmaku/start")
+async def ext_danmaku_start():
+    try:
+        r = await asyncio.to_thread(danmaku.start)
+        return {"code": r["code"], "msg": r["msg"], "data": r["data"]}
+    except Exception as exc:  # noqa: BLE001
+        return {"code": 500, "msg": f"{type(exc).__name__}: {exc}", "data": {}}
+
+
+@app.post("/v/api/ext/danmaku/stop")
+async def ext_danmaku_stop():
+    try:
+        r = await asyncio.to_thread(danmaku.stop)
+        return {"code": 0, "msg": "", "data": r["data"]}
+    except Exception as exc:  # noqa: BLE001
+        return {"code": 500, "msg": f"{type(exc).__name__}: {exc}", "data": {}}
+
+
+@app.post("/v/api/ext/danmaku/search")
+async def ext_danmaku_search(request: Request):
+    """按片名+季集匹配弹幕库。body: {"title","season","episode","refresh"}"""
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    title = str(body.get("title") or "").strip()
+    if not title:
+        return {"code": 400, "msg": "缺少片名", "data": {}}
+    season = max(0, min(99, int(body.get("season") or 1)))
+    episode = max(0, min(9999, int(body.get("episode") or 1)))
+    data = await danmaku.match(title, season, episode, refresh=bool(body.get("refresh")))
+    return {"code": 0, "msg": "", "data": data}
+
+
+@app.post("/v/api/ext/danmaku/comments")
+async def ext_danmaku_comments(request: Request):
+    """取弹幕。body: {"episode_id"} 或 {"title","season","episode"}；失败返回空列表。"""
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    if body.get("episode_id"):
+        data = await danmaku.comments(int(body["episode_id"]))
+        return {"code": 0, "msg": "", "data": data}
+    title = str(body.get("title") or "").strip()
+    if not title:
+        return {"code": 400, "msg": "缺少 episode_id 或片名", "data": {"count": 0, "items": []}}
+    season = max(0, min(99, int(body.get("season") or 1)))
+    episode = max(0, min(9999, int(body.get("episode") or 1)))
+    data = await danmaku.for_title(title, season, episode, refresh=bool(body.get("refresh")))
+    # 自带播放页按「有没有可用后端」展示弹幕：开关只控制 fnOS 自带播放器的注入，
+    # 不该拦住用户主动打开的弹幕页。
+    data = dict(data or {}, enabled=bool(danmaku.enabled() or danmaku._external() or danmaku.running()))
+    return {"code": 0, "msg": "", "data": data}
+
+
 @app.get("/v/api/ext/adfilter/head-trim")
 async def ext_adfilter_head_trim_get():
     """片头裁剪配置：{源id或源名: 秒} + 可选源清单，供管理页逐源设置。"""
@@ -18593,27 +19595,6 @@ async def ext_adfilter_head_trim_set(request: Request):
     items = body.get("items") if isinstance(body.get("items"), dict) else {}
     clean = config.set_head_trim(items)
     return {"code": 0, "msg": "", "data": {"items": clean}}
-
-@app.get("/v/api/ext/textblur")
-async def ext_textblur_get():
-    """画面文字遮挡已于 1.4.20 下线（OCR 内存占用过高），保留端点仅作兼容应答。"""
-    return {"code": 0, "msg": "", "data": {"config": {"enabled": False},
-                                           "removed": True,
-                                           "ocr": {"ready": False,
-                                                   "error": "功能已下线"},
-                                           "cache": {"files": 0, "bytes": 0},
-                                           "sources": []}}
-
-@app.post("/v/api/ext/textblur")
-async def ext_textblur_set(request: Request):
-    """画面文字遮挡已下线：忽略写入，避免旧客户端继续开启。"""
-    return {"code": 1, "msg": "画面文字遮挡功能已下线", "data": {"removed": True}}
-
-@app.post("/v/api/ext/textblur/clear")
-async def ext_textblur_clear():
-    """画面文字遮挡已下线：兼容应答。"""
-    return {"code": 0, "msg": "", "data": {"removed": 0,
-                                           "cache": {"files": 0, "bytes": 0}}}
 
 @app.get("/v/api/ext/xlib/probe")
 async def xlib_probe():
@@ -19147,79 +20128,6 @@ def _xiaoya_url_path(url: str) -> str:
             return ""
     return path[2:]
 
-async def _tc_source(mg: str, request: Request) -> tuple[str, dict] | None:
-    """解析出转码要用的真实源与请求头（与 /direct 同一套线路解析规则）。"""
-    target = _fixed_media_target(mg, request) or store.resolve_media_guid(mg)
-    if not target:
-        return None
-    qline = request.query_params.get("line")
-    if qline and qline != target.get("line"):
-        if target.get("kind") == "episode" and target.get("ep_guid"):
-            switched = store.get_episode_target(target["ep_guid"], qline)
-        else:
-            switched = store.resolve_episode(
-                target["online_guid"], qline, int(target.get("index", 0) or 0))
-        if switched:
-            target = switched
-    request.state._play_mg = mg
-    _qline0 = str(request.query_params.get("line") or "")
-    _qidx = int(request.query_params.get("index", target.get("index", 0)) or 0)
-    try:
-        _qseason = int(request.query_params.get("season",
-                                                target.get("season", 1)) or 1)
-    except Exception:  # noqa: BLE001
-        _qseason = 1
-    if _qline0 == XIAOYA_LINE:
-        # 小雅虚拟线不在 store 里：按片名/集序先现场绑定（拿不到也让 /direct 自己
-        # 重试），再让 ffmpeg 读 /direct。ffmpeg 只认 TCP，必须用回环桥地址；
-        # 也不能直连网盘 CDN（签名绑服务端 IP，直连必 403）。
-        try:
-            await _ensure_xiaoya_manual(
-                str(target.get("online_guid") or ""), _qidx, _qseason,
-                wait=_XIAOYA_PLAY_WAIT)
-        except Exception:  # noqa: BLE001
-            pass
-        return await _ffmpeg_src(
-            f"{ONLINE_PREFIX}/{mg}/direct?"
-            + urllib.parse.urlencode({"line": XIAOYA_LINE,
-                                      "index": _qidx, "season": _qseason})), {}
-    if _is_pansou_line_name(_qline0 or str(target.get("line") or "")):
-        # 网盘线：先等搜索/转存就绪，再让 ffmpeg 读同源 /direct（302 到 /pan/play
-        # 中转或免 Cookie CDN）。绝不能让 ffmpeg 直连网盘直链：签名绑服务端 IP、
-        # 夸克还要 Cookie，且短时效。
-        if not _pansou_available():
-            return None
-        _pt = await _await_pansou_target(mg, request, timeout=8.0)
-        if _pt is None:
-            return None
-        if _pt.get("m3u8"):
-            # 转存源本身已是平台现成 HLS，浏览器可直接播，无需再转一遍。
-            return None
-        return await _ffmpeg_src(
-            f"{ONLINE_PREFIX}/{mg}/direct?"
-            + urllib.parse.urlencode({"line": PANSOU_LINE,
-                                      "index": _qidx})), {}
-    if features.CATVOD:
-        _xyp = _xiaoya_target_path(target)
-        if _xyp:
-            # 小雅由服务端经 /direct → /d 取字节后再喂给 ffmpeg，避免签名/IP 不匹配。
-            return await _ffmpeg_src(
-                f"{ONLINE_PREFIX}/{mg}/direct?"
-                + urllib.parse.urlencode({"line": str(target.get("line") or ""),
-                                          "index": _qidx,
-                                          "season": _qseason})), {}
-    try:
-        await _resolve_if_needed(target, request)
-    except Exception:  # noqa: BLE001
-        pass
-    url = str(target.get("url") or "")
-    if not url:
-        return None
-    if re.search(r"\.m3u8(\?|$)", url, re.I):
-        return None
-    return await _ffmpeg_src(url), dict(target.get("headers") or {})
-
-
 def _auto_wire_after_import(sids) -> None:
     """导入源后自动接线，目标：导入即用，不需要再手工“修复/重进”。
 
@@ -19253,68 +20161,6 @@ def _auto_wire_after_import(sids) -> None:
         asyncio.create_task(_run())
     except Exception:
         pass
-
-
-@app.get(ONLINE_PREFIX + "/tc/{mg}/master.m3u8")
-async def tc_master(mg: str, request: Request):
-    got = await _tc_source(mg, request)
-    if not got:
-        didx = int(request.query_params.get("index", 0) or 0)
-        _fl = str(request.query_params.get("line") or "")
-        if _is_pansou_line_name(_fl):
-            # 转存尚未就绪：回网盘线自己的占位 master（preset 带 line 只输出该线），
-            # 由既有占位清单持续等待并在就绪后自动转正；绝不回全线路菜单，否则
-            # 播放器会自行切到别的 CMS 线。
-            return RedirectResponse(
-                f"{ONLINE_PREFIX}/{mg}/preset.m3u8?"
-                + urllib.parse.urlencode({"line": PANSOU_LINE, "index": didx}),
-                status_code=302, headers={"Cache-Control": "no-store"})
-        return RedirectResponse(
-            f"{ONLINE_PREFIX}/{mg}/preset.m3u8?index={didx}", status_code=302,
-            headers={"Cache-Control": "no-store"})
-    src, hdrs = got
-    key = await transcodable.ensure(
-        src, hdrs, str(request.query_params.get("line") or ""))
-    if not key:
-        q = urllib.parse.urlencode({
-            "line": request.query_params.get("line") or "",
-            "index": int(request.query_params.get("index", 0) or 0)})
-        _log.info("服务端转码不可用，回退直链 mg=%s", mg)
-        return RedirectResponse(f"{ONLINE_PREFIX}/{mg}/direct?{q}",
-                                status_code=302,
-                                headers={"Cache-Control": "no-store"})
-    body = ("#EXTM3U\n#EXT-X-VERSION:3\n"
-            "#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,"
-            'CODECS="avc1.640029,mp4a.40.2"\n'
-            f"{key}/index.m3u8\n")
-    return Response(body, media_type="application/vnd.apple.mpegurl",
-                    headers={"Cache-Control": "no-store",
-                             "X-fnmedia-Mode": "transcode"})
-
-
-@app.get(ONLINE_PREFIX + "/tc/{mg}/{key}/index.m3u8")
-async def tc_playlist(mg: str, key: str, request: Request):
-    job = transcodable.touch(key)
-    if not job:
-        return JSONResponse({"code": 404, "msg": "转码会话已回收，请重新播放",
-                             "data": None}, status_code=404,
-                            headers={"Cache-Control": "no-store"})
-    body = (job["dir"] / "index.m3u8").read_text(encoding="utf-8",
-                                                 errors="ignore")
-    return Response(body, media_type="application/vnd.apple.mpegurl",
-                    headers={"Cache-Control": "no-store"})
-
-
-@app.get(ONLINE_PREFIX + "/tc/{mg}/{key}/{seg}")
-async def tc_segment(mg: str, key: str, seg: str, request: Request):
-    transcodable.touch(key)
-    path = transcodable.file_path(key, seg)
-    if path is None:
-        return JSONResponse({"code": 404, "msg": "分片不存在", "data": None},
-                            status_code=404,
-                            headers={"Cache-Control": "no-store"})
-    return FileResponse(str(path), media_type="video/mp2t",
-                        headers={"Cache-Control": "no-store"})
 
 
 def _bind_ready_snapshot() -> dict:

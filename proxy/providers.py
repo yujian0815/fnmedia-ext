@@ -24,6 +24,7 @@ import httpx
 import cmscompat
 import features
 import netutil
+import panauth
 
 # 2026-10-17 国内直连实测（搜索+m3u8 直链可达性）。403/404 多为走 Clash 代理所致。
 DEFAULT_SOURCES: list[dict] = []
@@ -1048,14 +1049,20 @@ async def search_all(keyword: str, sources=None,
             return search_source(client, s, keyword, _raise=True)
 
         _heavy_src_timeout = 10.0
+        # TVBox/Guard 原生订阅源首次调用要拉起引擎并跑 Spider，冷启实测 2–15.5s；
+        # 10s 上限会把「比特┃秒播」这类慢但可用的源整批判死，线路墙永远少它们。
+        # 只放宽 Guard 原生，普通 CMS/其它重源维持 10s（首屏与播放不受影响）。
+        _guard_src_timeout = 22.0
 
         async def one(source):
             heavy = _is_heavy_search_source(source)
+            _timeout = (_guard_src_timeout if source.get("guard_native")
+                        else _heavy_src_timeout)
             try:
                 if heavy:
                     async with heavy_sem:
                         rows = await asyncio.wait_for(
-                            _coro_for(source), timeout=_heavy_src_timeout)
+                            _coro_for(source), timeout=_timeout)
                 else:
                     rows = await _coro_for(source)
             except asyncio.CancelledError:
