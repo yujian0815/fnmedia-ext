@@ -441,8 +441,14 @@ async def _fetch_class_list(client: httpx.AsyncClient, source: dict) -> list[dic
 
 async def _fetch_category_page(client: httpx.AsyncClient, source: dict,
                                type_id, page: int,
-                               timeout: float = HTTP_TIMEOUT) -> tuple[list, int]:
-    """Fetch a lightweight list page and its advertised page count."""
+                               timeout: float = HTTP_TIMEOUT,
+                               fill: bool = True) -> tuple[list, int]:
+    """Fetch a lightweight list page and its advertised page count.
+
+    `fill` 由 _load_page() 按调用链传入（是否补详情）；列表页本身不补详情，
+    这里只做签名兼容。缺少该参数会让每次翻页抛 TypeError 并被上层吞成空页，
+    表现为分类库 total 正常但翻到第 2 页起全空。
+    """
     data = await providers.cms_feed(
         client, _cms_listing_url(source), {"ac": "detail", "t": type_id, "pg": page}, timeout)
     return (data.get("list") or [], int(data.get("pagecount") or 0)) if data else ([], 0)
@@ -489,6 +495,9 @@ class Catalog:
         # "scope:cat" 已把源站分页翻到底（真实尾页）的标记；
         # 独立库用它判断“固定条数”是否该收敛为真实条数。
         self._dense_done: set[str] = set()
+        # _save_pages_state() 的节流时间戳；此前只在 reset() 里赋值，
+        # 首次启动落盘会 AttributeError（后台任务异常、首屏快照丢失）。
+        self._pages_saved = 0.0
         # (sid, cat) -> [备用叶子 route...]（首选分类探测失败时 rescue 得到）
         self._fallbacks: dict[tuple[str, str], list[dict]] = {}
         # standalone 独立库窗口的短时结果缓存：key=(scope, offset, limit)，
