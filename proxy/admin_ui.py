@@ -88,6 +88,19 @@ h2.page-title{margin:0;font-size:32px;line-height:1.2;font-weight:500;letter-spa
 .card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:24px;margin-bottom:24px;box-shadow:var(--shadow)}
 .card-title{font-weight:500;margin-bottom:4px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:17px;line-height:1.4}
 .card-sub{color:var(--muted);font-size:13px;margin:6px 0 16px}
+.fb-list{display:flex;flex-direction:column;gap:8px;margin-top:14px}
+.fb-item{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border:1px solid var(--line);border-radius:10px;color:var(--text);text-decoration:none;transition:border-color .16s var(--ease),background .16s var(--ease)}
+.fb-item:hover{border-color:var(--accent);background:var(--raised)}
+.fb-num{color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums;padding-top:1px;flex:none}
+.fb-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px}
+.fb-name{font-size:13px;line-height:1.45;overflow-wrap:anywhere}
+.fb-sub{font-size:11px;color:var(--muted)}
+.fb-state{flex:none;font-size:11px;padding:2px 7px;border-radius:999px;background:var(--raised);color:var(--muted)}
+.fb-state.open{background:var(--accent-soft);color:var(--accent)}
+.fb-empty{padding:12px;border:1px dashed var(--line);border-radius:10px;color:var(--muted);font-size:13px}
+.fb-form{margin-top:14px;padding:14px;border:1px solid var(--line);border-radius:12px;background:var(--raised)}
+.fb-form[hidden]{display:none}.fb-form .field{margin:0 0 10px}.fb-form textarea{min-height:112px}
+.fb-form .row{margin-top:10px}
 .hint{color:var(--muted);font-size:13px;margin:8px 0}.muted{color:var(--muted)}.sm{font-size:12px}
 .stack{display:flex;flex-direction:column;gap:8px}.row{display:flex;flex-wrap:wrap;gap:12px;align-items:center}.mt{margin-top:12px}
 
@@ -1450,6 +1463,55 @@ html.ui-smooth{scroll-behavior:auto}
         </div>
       </div>
 
+      <div class="card" id="feedbackCard">
+        <div class="card-head">
+          <div>
+            <div class="card-title">问题反馈<span class="live-label"><span class="dot ok" id="fbPulse"></span><span id="fbState">实时监控</span></span></div>
+            <p class="card-sub">可直接在下方提交，无需跳转 GitHub；提交后会创建反馈 Issue，并在这里实时显示处理状态。</p>
+          </div>
+          <div class="card-actions">
+            <a href="#" id="fbRefresh" class="icon-action">刷新</a>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <span class="muted sm">当前版本：<b id="fbVer">—</b><span id="fbEnv"></span></span>
+          <button class="btn primary" id="fbNew" type="button">提交问题反馈</button>
+          <button class="btn" id="fbCopy" type="button">复制诊断信息</button>
+          <span class="hint" id="fbMsg"></span>
+        </div>
+        <div class="fb-form" id="fbForm" hidden>
+          <div class="row">
+            <label class="field" style="flex:0 0 160px;margin:0">
+              <span>问题类型</span>
+              <select id="fbKind">
+                <option value="播放失败">播放失败</option>
+                <option value="起播慢">起播慢</option>
+                <option value="媒体库">媒体库</option>
+                <option value="海报墙">海报墙</option>
+                <option value="管理页">管理页</option>
+                <option value="安装更新">安装更新</option>
+                <option value="其他" selected>其他</option>
+              </select>
+            </label>
+            <label class="field" style="flex:1 1 260px;margin:0;min-width:220px">
+              <span>标题</span>
+              <input type="text" id="fbTitle" maxlength="100" placeholder="一句话描述问题"/>
+            </label>
+          </div>
+          <label class="field">
+            <span>详细描述</span>
+            <textarea id="fbBody" rows="5" maxlength="6000" placeholder="复现步骤、报错原文、影片/线路、设备与播放端；版本号会自动附加。"></textarea>
+          </label>
+          <div class="hint" id="fbFormMsg">提交后会创建 GitHub 反馈 Issue，处理结果会显示在下方列表；请勿粘贴账号、Cookie、令牌等敏感信息。</div>
+          <div class="row" style="justify-content:flex-end">
+            <button class="small" id="fbCancel" type="button">取消</button>
+            <button class="primary small" id="fbSend" type="button">提交反馈</button>
+          </div>
+        </div>
+        <div class="fb-list" id="fbList"><div class="muted sm">正在读取反馈池…</div></div>
+        <div class="diagnostic-foot"><span id="fbMeta">等待首次同步</span><span id="fbCount"></span></div>
+      </div>
+
       <div class="card" id="takeoverCard">
         <div class="card-title">插件接管</div>
         <p class="card-sub">控制扩展是否接管飞牛影视接口。关闭后会停止本服务并恢复官方接口，媒体库与播放不再经过扩展。</p>
@@ -2313,8 +2375,8 @@ async function switchPage(page){
   const navItem=$$("#nav [data-page]").find(el=>el.dataset.page===page);
   if(navItem&&$("currentPageName"))$("currentPageName").textContent=navItem.textContent.trim();
   window.scrollTo(0,0);
-  if(page!=="overview")stopLivePoll();
-  if(page==="overview"){renderOverview();startLivePoll();}
+  if(page!=="overview"){stopLivePoll();stopFeedbackPoll();}
+  if(page==="overview"){renderOverview();startLivePoll();startFeedbackPoll();}
   if(page==="library"){
     loadLibs().then(()=>{
       renderLibrary();renderLibManage();
@@ -2559,13 +2621,20 @@ function liveLine(v){
   return s.length>36?s.slice(0,36)+"…":s;
 }
 function clockOf(ts){const d=new Date((ts||0)*1000);return isNaN(d.getTime())?"—":d.toLocaleTimeString("zh-CN",{hour12:false});}
-async function loadLive(){
+let LIVE_SIG="",LIVE_RENDER_AT=0;
+async function loadLive(force){
   if(!document.getElementById("liveDevices"))return;
+  // 后台标签页/手机切后台时不再每轮拉 59KB 并重建整块 DOM，回来时补一次。
+  if(!force&&document.visibilityState==="hidden")return;
   let d;
   try{d=(await jget("/v/api/ext/live")).data||{devices:[]};}
   catch(e){$("liveState").textContent="连接失败";$("livePulse").className="dot bad";return;}
   $("liveState").textContent="实时";$("livePulse").className="dot ok";
   LIVE_NOW=d.now||Date.now()/1000;
+  // 数据未变时不重排活动表（现在时间仍在走），每 30s 强制刷新一次相对时间。
+  const sig=JSON.stringify(d.devices||[]);
+  if(!force&&sig===LIVE_SIG&&Date.now()-LIVE_RENDER_AT<30000)return;
+  LIVE_SIG=sig;LIVE_RENDER_AT=Date.now();
   const devs=d.devices||[],summary=$("liveSummary");
   const reqN=devs.reduce((n,dv)=>n+(dv.reqs||0),0),errN=devs.reduce((n,dv)=>n+(dv.errors||0),0);
   if(summary)summary.innerHTML=`<span><strong>${devs.length} 台设备</strong> · <strong>${reqN} 次请求</strong></span><span>最近 30 分钟 · <strong>${errN} 次错误</strong></span>`;
@@ -2695,7 +2764,16 @@ async function copyDiagnosis(){
     toast("诊断信息已复制，可直接粘贴反馈");
   }catch(e){toast("复制失败："+e,"fail");}
 }
-function startLivePoll(){ if(LIVE_TIMER)return; LIVE_TIMER=setInterval(loadLive,3000); loadLive(); }
+function startLivePoll(){
+  if(LIVE_TIMER)return;
+  LIVE_TIMER=setInterval(()=>loadLive(false),5000);loadLive(false);
+  if(!startLivePoll._vis){
+    startLivePoll._vis=true;
+    document.addEventListener("visibilitychange",()=>{
+      if(document.visibilityState==="visible")loadLive(true);
+    });
+  }
+}
 function stopLivePoll(){if(LIVE_TIMER){clearInterval(LIVE_TIMER);LIVE_TIMER=null;}}
 
 function renderOverview(){
@@ -2783,7 +2861,8 @@ async function toggleLibVisible(key,el){
   try{
     const r=await jpost("/v/api/ext/lib/visibility",{key,hidden:!el.checked});
     if(r.code===0){const L=LIBS.find(x=>x.key===key);if(L)L.hidden=!el.checked;
-      toast(el.checked?"已设为显示":"已隐藏（所有账号不可见）");}
+      await loadLibs();renderLibrary();
+      toast(el.checked?"已设为显示":"已隐藏（所有账号不可见，后台刷新中）");}
     else{el.checked=!el.checked;toast(r.msg||"设置失败","fail");}
   }catch(e){el.checked=!el.checked;toast("设置失败","fail");}
 }
@@ -4055,6 +4134,177 @@ async function clearSrcProxy(){
   }else toast(r.msg||"失败","fail");
 }
 
+/* ---------- 问题反馈 ---------- */
+function feedbackText(){
+  const ver=(STATUS&&STATUS.version)||"未知";
+  const ua=navigator.userAgent||"";
+  const lines=[
+    "版本："+ver,
+    "页面："+(location&&location.href||""),
+    "UA："+ua,
+    "语言："+(navigator.language||""),
+    "平台："+(navigator.platform||""),
+    "时间："+new Date().toISOString(),
+  ];
+  return lines.join("\n");
+}
+let FB_TIMER=null,FB_LAST=null;
+function fbWhen(s){
+  if(!s)return "—";
+  const d=new Date(s);
+  if(isNaN(d.getTime()))return s;
+  return d.toLocaleString("zh-CN",{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"});
+}
+function renderFeedback(d){
+  const list=$("fbList");if(!list)return;
+  const issues=Array.isArray(d.issues)?d.issues:[];
+  list.textContent="";
+  if(!issues.length){
+    const empty=document.createElement("div");
+    empty.className="fb-empty";
+    empty.textContent=(d.stale?"反馈池暂时不可达，稍后自动重试。":"反馈池暂无新问题，提交后会在这里实时出现。");
+    list.appendChild(empty);
+  }else{
+    issues.forEach(it=>{
+      const a=document.createElement("a");
+      a.className="fb-item";a.href=it.html_url||"#";a.target="_blank";a.rel="noopener";
+      const num=document.createElement("span");num.className="fb-num";num.textContent="#"+it.number;
+      const main=document.createElement("span");main.className="fb-main";
+      const name=document.createElement("span");name.className="fb-name";name.textContent=it.title||"(无标题)";
+      const bits=["#"+(it.number||"")];
+      if(it.user)bits[0]=it.user+" · "+bits[0];
+      bits.push(fbWhen(it.updated_at));
+      if(it.comments)bits.push(it.comments+" 条回复");
+      const sub=document.createElement("span");sub.className="fb-sub";sub.textContent=bits.join(" · ");
+      main.appendChild(name);main.appendChild(sub);
+      const st=document.createElement("span");
+      st.className="fb-state"+(it.state==="open"?" open":"");
+      st.textContent=it.state==="open"?"待处理":(it.state==="closed"?"已修复":"已处理");
+      a.appendChild(num);a.appendChild(main);a.appendChild(st);
+      list.appendChild(a);
+    });
+  }
+  const meta=$("fbMeta");
+  if(meta)meta.textContent=d.fetched_at?("更新于 "+new Date(d.fetched_at*1000).toLocaleTimeString("zh-CN")):"等待首次同步";
+  const cnt=$("fbCount");
+  if(cnt){
+    const done=issues.filter(x=>x.state!=="open").length;
+    cnt.textContent="待处理 "+(d.pending||0)+" · 已处理 "+done;
+  }
+  const st=$("fbState");if(st)st.textContent=d.stale?"缓存":"实时监控";
+  const msg=$("fbMsg");
+  if(msg)msg.textContent=d.stale?"反馈池暂时不可达，显示上次结果":"";
+}
+async function loadFeedback(force){
+  if(!force){
+    if(document.visibilityState==="hidden")return;
+    const ov=$("page-overview");if(ov&&!ov.classList.contains("active"))return;
+  }
+  try{
+    const r=await jget("/v/api/ext/feedback/list"+(force?"?force=1":""));
+    if(r&&r.code===0&&r.data){FB_LAST=r.data;renderFeedback(r.data);}
+    else if(FB_LAST)renderFeedback(Object.assign({},FB_LAST,{stale:true}));
+    else renderFeedback({issues:[],stale:true,fetched_at:0});
+  }catch(e){
+    if(FB_LAST)renderFeedback(Object.assign({},FB_LAST,{stale:true}));
+    else renderFeedback({issues:[],stale:true,fetched_at:0});
+  }
+}
+function startFeedbackPoll(){
+  if(FB_TIMER)return;
+  FB_TIMER=setInterval(()=>loadFeedback(false),60000);
+  loadFeedback(false);
+  if(!startFeedbackPoll._vis){
+    startFeedbackPoll._vis=true;
+    document.addEventListener("visibilitychange",()=>{
+      if(document.visibilityState==="visible")loadFeedback(false);
+    });
+  }
+}
+function stopFeedbackPoll(){if(FB_TIMER){clearInterval(FB_TIMER);FB_TIMER=null;}}
+function fbToggleForm(show){
+  const f=$("fbForm");if(!f)return;
+  f.hidden=!show;
+  if(show){
+    const t=$("fbTitle");if(t){t.value="";t.focus();}
+    const b=$("fbBody");if(b)b.value="";
+    const m=$("fbFormMsg");if(m)m.textContent="提交后会创建 GitHub 反馈 Issue，处理结果会显示在下方列表；请勿粘贴账号、Cookie、令牌等敏感信息。";
+    f.scrollIntoView({block:"nearest",behavior:"smooth"});
+  }
+}
+async function submitFeedback(){
+  const title=($("fbTitle")&&$("fbTitle").value||"").trim();
+  const body=($("fbBody")&&$("fbBody").value||"").trim();
+  const kind=($("fbKind")&&$("fbKind").value)||"其他";
+  const msg=$("fbFormMsg");
+  if(title.length<4){if(msg)msg.textContent="请填写至少 4 个字的标题";return;}
+  if(body.length<10){if(msg)msg.textContent="请填写至少 10 个字的详细描述";return;}
+  const btn=$("fbSend");
+  if(btn){btn.disabled=true;btn.textContent="提交中…";}
+  try{
+    const r=await jpost("/v/api/ext/feedback/submit",{title,body,kind});
+    if(r&&r.code===0&&r.data){
+      fbToggleForm(false);
+      await loadFeedback(false);
+      const box=$("fbMsg");
+      if(box)box.textContent="已提交 #"+r.data.number+"，处理进度会显示在下方";
+      toast("反馈已提交");
+    }else if(msg){
+      msg.textContent=(r&&r.msg)||"提交失败，请稍后重试";
+    }
+  }catch(_){
+    if(msg)msg.textContent="提交失败，请稍后重试";
+  }finally{
+    if(btn){btn.disabled=false;btn.textContent="提交反馈";}
+  }
+}
+function initFeedback(){
+  const ver=$("fbVer");if(ver)ver.textContent="v"+((STATUS&&STATUS.version)||"—");
+  const env=$("fbEnv");if(env)env.textContent=(navigator.platform?(" · "+navigator.platform):"");
+  const btn=$("fbCopy");
+  if(btn&&!btn._wired){
+    btn._wired=true;
+    btn.addEventListener("click",async e=>{
+      e.preventDefault();
+      const text=feedbackText();
+      try{
+        if(navigator.clipboard&&navigator.clipboard.writeText){
+          await navigator.clipboard.writeText(text);
+        }else{
+          const ta=document.createElement("textarea");ta.value=text;
+          ta.style.position="fixed";ta.style.opacity="0";
+          document.body.appendChild(ta);ta.select();
+          document.execCommand("copy");ta.remove();
+        }
+        $("fbMsg").textContent="已复制，粘贴到反馈正文即可";
+      }catch(_){
+        $("fbMsg").textContent="复制失败，请手动复制版本号";
+      }
+      setTimeout(()=>{const m=$("fbMsg");if(m)m.textContent="";},4000);
+    });
+  }
+  const rf=$("fbRefresh");
+  if(rf&&!rf._wired){
+    rf._wired=true;
+    rf.addEventListener("click",e=>{e.preventDefault();loadFeedback(true);});
+  }
+  const nw=$("fbNew");
+  if(nw&&!nw._wired){
+    nw._wired=true;
+    nw.addEventListener("click",e=>{e.preventDefault();fbToggleForm($("fbForm").hidden);});
+  }
+  const cancel=$("fbCancel");
+  if(cancel&&!cancel._wired){
+    cancel._wired=true;
+    cancel.addEventListener("click",e=>{e.preventDefault();fbToggleForm(false);});
+  }
+  const send=$("fbSend");
+  if(send&&!send._wired){
+    send._wired=true;
+    send.addEventListener("click",e=>{e.preventDefault();submitFeedback();});
+  }
+}
+
 /* ---------- 初始化 ---------- */
 function scrubStatusSecrets(cfg){
   if(!cfg)return cfg;
@@ -4093,18 +4343,21 @@ async function init(){
     $("fastestTimeout").value=CFG.line_fastest_timeout||4;
     renderKw();
   }catch(e){console.error("search form",e);}
-  safe(renderSources);safe(initSrcProxy);safe(loadCacheStatus);
+  // 首屏只做概览必需的初始化：数据/源/网盘等页面在 switchPage 时再加载，
+  // 避免管理页刚打开就并发拉 6 个接口、重建隐藏表格拖慢首屏操作。
+  safe(initSrcProxy);
   try{
     const gs=$("globalState");gs.textContent="服务运行正常";gs.className="dot ok";if($("globalCache"))$("globalCache").textContent="完整版 · 已缓存 "+STATUS.cached_titles+" 条";
     const ed=$("aboutEdition");if(ed)ed.textContent="完整版 · 自研解析引擎，在飞牛原生搜索与媒体库中注入在线影视";
   }catch(e){console.error("status bar",e);}
-  safe(loadOnline);
   safe(renderOverview);
   safe(loadWhoami);
+  safe(initFeedback);
+  safe(startFeedbackPoll);
   safe(startLivePoll);
 }
 $("liveClear").addEventListener("click",async e=>{e.preventDefault();
-  try{await fetch("/v/api/ext/live/clear",{method:"POST"});await loadLive();toast("已清空实时记录");}catch(_){}});
+  try{await fetch("/v/api/ext/live/clear",{method:"POST"});await loadLive(true);toast("已清空实时记录");}catch(_){}});
 $("liveCopy").addEventListener("click",e=>{e.preventDefault();copyDiagnosis();});
 $("kwAdd").addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();addKw();}});
 $("kw").addEventListener("input",()=>{clearTimeout(window._t);window._t=setTimeout(loadOnline,250);});

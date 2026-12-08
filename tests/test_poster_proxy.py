@@ -64,9 +64,22 @@ class NormalizePosterUrlTests(unittest.TestCase):
     def test_byteimg_unchanged(self):
         self.assertEqual(appmod._normalize_poster_url(BYTEIMG), BYTEIMG)
 
+    def test_douban_medium_poster_rewritten_to_small(self):
+        u = "https://img3.doubanio.com/view/photo/m_ratio_poster/public/p1.webp?x=1"
+        self.assertEqual(
+            appmod._normalize_poster_url(u),
+            "https://img3.doubanio.com/view/photo/s_ratio_poster/public/p1.webp?x=1")
+        # 非豆瓣图床上的同名路径不能误改。
+        other = "https://example.com/view/photo/m_ratio_poster/public/p1.webp"
+        self.assertEqual(appmod._normalize_poster_url(other), other)
+
+    def test_douban_small_and_large_unchanged(self):
+        for u in ("https://img3.doubanio.com/view/photo/s_ratio_poster/public/p1.webp",
+                  "https://img3.doubanio.com/view/photo/l_ratio_poster/public/p1.webp"):
+            self.assertEqual(appmod._normalize_poster_url(u), u)
+
     def test_other_hosts_unchanged(self):
-        for u in ("https://img3.doubanio.com/view/photo/m_ratio_poster/public/p1.webp",
-                  "https://image.tmdb.org/t/p/w1280/abc.jpg",
+        for u in ("https://image.tmdb.org/t/p/w1280/abc.jpg",
                   "https://example.com/cover.png"):
             self.assertEqual(appmod._normalize_poster_url(u), u)
 
@@ -95,6 +108,18 @@ class ServeOnlinePosterNormalizationTests(unittest.TestCase):
             fetched_url,
             "https://p3-novel.byteimg.com/novel-pic/"
             "263a36941b6075493785aeff4a2c14c8~tplv-shrink:640:0.image")
+
+    def test_serve_rewrites_douban_medium_before_fetch(self):
+        jpeg = b"\xff\xd8\xff\xe0" + b"\x00" * 32
+        fetch = AsyncMock(return_value=httpx.Response(
+            200, content=jpeg, headers={"content-type": "image/jpeg"}))
+        u = "https://img3.doubanio.com/view/photo/m_ratio_poster/public/p1.jpg"
+        with patch.object(appmod, "_poster_fetch", fetch):
+            resp = asyncio.run(appmod._serve_online_poster(_tok(u) + ".jpg", _request()))
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(
+            fetch.await_args.args[1],
+            "https://img3.doubanio.com/view/photo/s_ratio_poster/public/p1.jpg")
 
     def test_serve_byteimg_token_fetches_original(self):
         jpeg = b"\xff\xd8\xff\xe0" + b"\x00" * 32

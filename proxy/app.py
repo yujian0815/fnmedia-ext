@@ -2708,10 +2708,14 @@ async def lifespan(app: FastAPI):
         timeout=httpx.Timeout(30), trust_env=False, follow_redirects=True)
     # 海报专用客户端：与预热/播放的 ext 连接池隔离，避免全量预热等后台任务耗尽连接
     # 或污染 keepalive 后海报请求被拖到几十秒。限制并发连接，读超时单独收窄。
+    # keepalive 与并发同宽、存活 300s：海报墙翻页/二次打开/隔几分钟再浏览
+    # 都能复用图床 TLS 连接，省掉每个图床 0.6~1.6s 的 TCP+TLS 重建；仍是
+    # 纯透传，不做任何服务端缓存。
     app.state.poster_http = httpx.AsyncClient(
         timeout=httpx.Timeout(connect=8.0, read=15.0, write=10.0, pool=5.0),
         trust_env=False, follow_redirects=True,
-        limits=httpx.Limits(max_connections=32, max_keepalive_connections=16))
+        limits=httpx.Limits(max_connections=32, max_keepalive_connections=32,
+                            keepalive_expiry=300.0))
     app.state.stop_hot = asyncio.Event()
     app.state.hot_task = asyncio.create_task(_hot_worker(app))
     # 重启后后台预热热门四库首屏（纯 CMS 冠军线），消除冷启动首批片慢/无线路
@@ -2901,6 +2905,7 @@ async def _access(request: Request, call_next):
     try:
         if request.url.path.startswith(("/v/api/v1/play/", "/v/api/v1/item/",
                                         "/v/api/v1/play", "/v/api/v1/media/",
+                                        "/v/api/v1/favorite",
                                         "/v/media/online", "/v/api/ext/skip-marks")):
             _u = fnusers.resolve(request)
             if _u.get("known"):
@@ -3431,6 +3436,9 @@ def _dm_stamp_payload(obj: dict, request: Request, guid_hint: str = "") -> bool:
                   episode, guid[:40])
     except Exception:
         pass
+    # 开播即预热：play/info 一解析出片名就在后台生成 ASS，用户打开字幕菜单时
+    # 往往已经就绪（play/record 也会预热，两处互补；同片 10 分钟只跑一次）。
+    _dm_warm(title, season, episode)
     return True
 
 
@@ -4521,10 +4529,11 @@ def _chart_rows_all(body: dict, cat: str) -> list[dict]:
 
 def _fine_category_cards(coarse: str, client, ancestor_guid: str = "",
                          ancestor_name: str = "") -> list[dict]:
-    """库内嵌套的视频分类目录卡：热门/海量四库第一页顶部展示本大类的细分类
-    （动作片/国产剧/短剧…），点入才是资源列表→线路墙。不单独占用媒体库 L1，
-    避免一级列表膨胀成上百张卡。卡片走与资源目录卡同一构造器，保证 Web/App
-    必需字段齐全（缺字段会让客户端解析失败报「网络异常」）。"""
+    """库内嵌套的视频分类目录卡：仅海量四库第一页顶部展示本大类的细分类
+    （动作片/国产剧/短剧…），点入才是资源列表→线路墙；热门四库已改为直接
+    平铺榜单影片，不再调用本函数。不单独占用媒体库 L1，避免一级列表膨胀成
+    上百张卡。卡片走与资源目录卡同一构造器，保证 Web/App 必需字段齐全
+    （缺字段会让客户端解析失败报「网络异常」）。"""
     ag = ancestor_guid or CATALOG_LIB_GUIDS.get(coarse, "")
     an = ancestor_name or catalogmod.catalog_title(coarse)
     cards = []
@@ -4629,6 +4638,52 @@ def _remember_catalog_brief(guid: str) -> dict | None:
     return cb
 
 
+# 安卓分类「批次」游标（#127）：App 对 Directory 节点不发 page2，只能靠用户
+# 下拉刷新触发新的 page=1。这里把同设备同分类连续的 page=1 视为“刷新”，每次
+# 推给下一批，300 条滑完后下拉一次就换新的一批，不会卡死在同一段。
+_MOBILE_BATCH: dict = {}
+_MOBILE_BATCH_RESET = 5 * 60.0   # 超过 5 分钟视为重新进入 → 从第一批开始
+
+
+def _mb_key(request, cat: str) -> tuple:
+    ip = ""
+    try:
+        ip = request.client.host if request.client else ""
+    except Exception:  # noqa: BLE001
+        pass
+    ua = ""
+    try:
+        ua = (request.headers.get("user-agent", "") or "")[:48]
+    except Exception:  # noqa: BLE001
+        pass
+    return (ip, ua, cat)
+
+
+def _mobile_batch_begin(request, cat: str) -> int:
+    """返回本批起始偏移。同一设备/分类在 5 分钟内再次 page=1 → 下一批。"""
+    try:
+        key = _mb_key(request, cat)
+        st = _MOBILE_BATCH.get(key)
+        if st and (time.time() - st.get("ts", 0)) < _MOBILE_BATCH_RESET:
+            return int(st.get("next") or 0)
+        return 0
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _mobile_batch_commit(request, cat: str, start: int, served: int) -> None:
+    """记下本批实际给了多少，下一批从 start+served 开始。"""
+    try:
+        key = _mb_key(request, cat)
+        _MOBILE_BATCH[key] = {"ts": time.time(),
+                              "next": int(start) + int(served)}
+        if len(_MOBILE_BATCH) > 200:
+            for k in list(_MOBILE_BATCH)[:100]:
+                _MOBILE_BATCH.pop(k, None)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _catalog_filter(rows: list[dict], body: dict) -> list[dict]:
     tags = body.get("tags")
     if isinstance(tags, dict):
@@ -4687,6 +4742,64 @@ async def _json_from_upstream(upstream: Response) -> dict | None:
         return None
 
 
+# 官方 mediadb/sum 偶尔要 2~3 秒（鉴权/汇总抖动）。媒体库首屏会等它，
+# 用户看到的就是“转圈”。这里缓存上一份官方成功响应，最多等 1.2 秒：
+# 超时直接回快照 + 虚拟库计数，后台不用阻塞首屏。键按 Authorization，
+# 不同账号的官方库计数不能串。
+_MEDIADB_SUM_CACHE: dict[str, tuple[float, dict]] = {}
+# 官方「收藏」媒体库 guid（mediadb/list 里发现：标题为收藏/我的收藏/收藏夹）。
+# 官方库只统计自己的数据库，在线收藏写不进去，卡片计数会一直是 0/空。
+_FAV_LIB_GUIDS: set[str] = set()
+_FAV_LIB_TITLES = ("收藏", "我的收藏", "收藏夹", "Favorites")
+_MEDIADB_SUM_TTL = 120.0
+_MEDIADB_SUM_WAIT = 1.2
+
+
+def _reset_mediadb_sum_cache() -> None:
+    _MEDIADB_SUM_CACHE.clear()
+
+
+# 管理端关闭/恢复某张虚拟库后，下一次客户端轮询必须看到与库列表一致的计数。
+# 这里只做“补热”：清掉首屏计数缓存，并按需补一次榜单/分类数据；单飞 + 延迟，
+# 不阻塞 toggle 请求，也不改变播放、选线、竞速和分片路径。
+_LIB_REFRESH_TASK: asyncio.Task | None = None
+_LIB_REFRESH_PENDING: set[str] = set()
+
+
+def _schedule_lib_refresh(key: str) -> None:
+    global _LIB_REFRESH_TASK
+    _LIB_REFRESH_PENDING.add(key)
+    if _LIB_REFRESH_TASK is None or _LIB_REFRESH_TASK.done():
+        _LIB_REFRESH_TASK = asyncio.create_task(_refresh_libs_after_visibility())
+
+
+async def _refresh_libs_after_visibility() -> None:
+    global _LIB_REFRESH_TASK
+    try:
+        await asyncio.sleep(0.8)
+        keys = set(_LIB_REFRESH_PENDING)
+        _LIB_REFRESH_PENDING.clear()
+        _reset_mediadb_sum_cache()
+        if charts_enabled() and any(k.startswith("chart:") for k in keys):
+            cats = [c for c, _t, _c in chartmod.CHART_CATEGORIES
+                    if not vlibs.is_hidden(vlibs.make_key(vlibs.K_CHART, c))]
+            if cats:
+                await asyncio.wait_for(chart_cache.refresh(force=True), timeout=60)
+        if catalog_enabled() and any(k.startswith("catalog:") for k in keys):
+            cats = [c for c, _t, _c in catalogmod.CATALOG_CATEGORIES
+                    if not vlibs.is_hidden(vlibs.make_key(vlibs.K_CATALOG, c))]
+            # 只有可见分类真的缺路由时才重建，避免每次隐藏都全量深翻资源站。
+            if cats and any(not catalog.available(c) for c in cats):
+                await asyncio.wait_for(
+                    catalog.refresh_routes(config.enabled_sources()), timeout=90)
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("refresh libs after visibility change failed: %s", exc)
+    finally:
+        _LIB_REFRESH_TASK = None
+        if _LIB_REFRESH_PENDING:
+            _schedule_lib_refresh("")
+
+
 
 
 @app.post("/v/api/v1/user/getData")
@@ -4725,6 +4838,14 @@ async def mediadb_list(request: Request):
     # 始终由插件重建虚拟库列表：需要按账号授权 / 手动隐藏 / 自定义顺序过滤，不能直接
     # 透传可能已含“旧虚拟库”的上游响应。先剥掉上游里残留的我们自己的虚拟库，再统一注入。
     if isinstance(dbs, list):
+        # 官方「收藏」库只统计官方数据库，在线收藏写不进去 → 卡片永远无数字。
+        # 发现它的 guid，mediadb/sum 里用插件本地收藏数补齐（见 mediadb_sum）。
+        for _d in dbs:
+            try:
+                if str(_d.get("title") or "").strip() in _FAV_LIB_TITLES:
+                    _FAV_LIB_GUIDS.add(str(_d.get("guid") or ""))
+            except Exception:
+                pass
         dbs = [d for d in dbs if d.get("guid") not in vlib_guids]
     synthetic = not isinstance(dbs, list)
     if synthetic:
@@ -5004,34 +5125,76 @@ async def mdb_detail(guid: str, request: Request):
 
 @app.api_route("/v/api/v1/mediadb/sum", methods=["GET", "POST"])
 async def mediadb_sum(request: Request):
-    upstream = await forward_upstream(request)
     if not any_virtual_lib_enabled():
-        return upstream
-    payload = await _json_from_upstream(upstream)
-    synthetic = (not payload or not isinstance(payload.get("data"), dict)
-                 or payload.get("code") != 0)
-    # 官方鉴权失败（invalid sign）或返回非对象时不能原样透传：客户端轮询本接口
-    # 拿不到 code=0 会一直重试/显示媒体库加载失败。这里补空对象后继续注入虚拟库计数。
-    if not payload:
-        payload = {"code": 0, "msg": "", "data": {}}
-    elif not isinstance(payload.get("data"), dict):
+        return await forward_upstream(request)
+    # 首屏计数走短缓存：官方成功响应最多等 1.2s，超时/鉴权失败就回上一份
+    # 成功快照；下面再叠加本插件的虚拟库计数。缓存只存“官方原始响应”，
+    # 不存注入后的结果，避免 total 每次重复累加。
+    ckey = (request.headers.get("authorization")
+            or request.headers.get("x-authx") or "anon")
+    now = time.monotonic()
+    cached = _MEDIADB_SUM_CACHE.get(ckey)
+    payload = None
+    synthetic = True
+    if cached and now - cached[0] < _MEDIADB_SUM_TTL:
+        payload = {"code": 0, "msg": "",
+                   "data": dict(cached[1].get("data") or {})}
+        synthetic = False
+    else:
+        got = None
+        try:
+            upstream = await asyncio.wait_for(
+                forward_upstream(request), timeout=_MEDIADB_SUM_WAIT)
+            got = await _json_from_upstream(upstream)
+        except Exception:
+            got = None
+        if got and got.get("code") == 0 and isinstance(got.get("data"), dict):
+            payload = got
+            synthetic = False
+            _MEDIADB_SUM_CACHE[ckey] = (
+                now, {"code": 0, "msg": "",
+                      "data": dict(got.get("data") or {})})
+            if len(_MEDIADB_SUM_CACHE) > 64:
+                oldest = min(_MEDIADB_SUM_CACHE,
+                             key=lambda k: _MEDIADB_SUM_CACHE[k][0])
+                _MEDIADB_SUM_CACHE.pop(oldest, None)
+        elif cached:
+            payload = {"code": 0, "msg": "",
+                       "data": dict(cached[1].get("data") or {})}
+            synthetic = False
+        else:
+            payload = {"code": 0, "msg": "", "data": {}}
+    if not isinstance(payload.get("data"), dict):
         payload["data"] = {}
-    if payload.get("code") != 0:
-        payload["code"] = 0
-        payload["msg"] = ""
+    # 计数与收藏夹读取共用同一账号分区（收藏按飞牛账号隔离，issue #121）
+    _vtokens = None
+    try:
+        _vu = fnusers.resolve(request)
+        if _vu.get("known"):
+            _vtokens = histmod.set_current_user(
+                _vu.get("guid"), bool(_vu.get("is_admin")))
+    except Exception:
+        _vtokens = None
     total_added = 0
-    if _t4_sources() and _viewer_can_open_lib(request, T4_LIB_GUID):
+    # 计数必须和 mediadb/list 使用同一套显隐语义：管理员关掉的库不能再报数，
+    # 否则客户端按计数找卡片会落空（关闭海量后热门空白即由此放大）。
+    if _t4_sources() and not vlibs.is_hidden(vlibs.K_T4) and \
+            _viewer_can_open_lib(request, T4_LIB_GUID):
         count = len(_t4_sources())
         payload["data"][T4_LIB_GUID] = count
         total_added += count
     if charts_enabled():
         for cat, _t, _c in chartmod.CHART_CATEGORIES:
+            if vlibs.is_hidden(vlibs.make_key(vlibs.K_CHART, cat)):
+                continue
             n = len(chart_cache.items(cat))
             if n:
                 payload["data"][CHART_LIB_GUIDS[cat]] = n
                 total_added += n
     if catalog_enabled():
         for cat, _t, _c in catalogmod.CATALOG_CATEGORIES:
+            if vlibs.is_hidden(vlibs.make_key(vlibs.K_CATALOG, cat)):
+                continue
             if catalog.available(cat):
                 n = catalog.total(cat)
                 if n:
@@ -5039,6 +5202,8 @@ async def mediadb_sum(request: Request):
                     total_added += n
     for s in standalone_sources_active():
         scope = s["id"]
+        if vlibs.is_hidden(vlibs.make_key(vlibs.K_STANDALONE, scope)):
+            continue
         if catalog.standalone_available(scope):
             pool = list(catalogmod.CATALOG_CATEGORIES)
             if features.ADULT and s.get("adult"):
@@ -5047,10 +5212,27 @@ async def mediadb_sum(request: Request):
             if n:
                 payload["data"][standalone_lib_guid(scope)] = n
                 total_added += n
+    # 官方「收藏」卡：官方计数只覆盖它自己的数据库，这里补上插件本地收藏，
+    # 卡片才能显示真实条数（issue #121）。
+    try:
+        _nfav = len(marks.favorite_records())
+        if _nfav:
+            for _fg in list(_FAV_LIB_GUIDS):
+                cur = int(payload["data"].get(_fg) or 0)
+                if _nfav > cur:
+                    payload["data"][_fg] = _nfav
+                    total_added += _nfav - cur
+    except Exception:
+        pass
     if total_added:
         payload["data"]["total"] = int(payload["data"].get("total", 0)) + total_added
     if synthetic:
         payload.pop("message", None)
+    if _vtokens is not None:
+        try:
+            histmod.reset_current_user(_vtokens)
+        except Exception:
+            pass
     return JSONResponse(payload)
 
 
@@ -6493,6 +6675,29 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
         headers=_resp_headers)
 
 
+def _item_list_guids(body: dict) -> tuple[str, str]:
+    """归一化各端 item/list 的库根/父目录 guid。
+
+    飞牛 Web、App、TV 的字段名并不统一：老请求带 ancestor_guid + parent_guid，
+    新版客户端有的只带 parent_guid，有的把库 guid 放在 guid / lib_guid 里。
+    这里只在值确实能反查到虚拟库时补 ancestor，避免把普通影片 guid 当成库根。
+    """
+    aguid = str(body.get("ancestor_guid") or "").strip()
+    parent = str(body.get("parent_guid") or "").strip()
+    hint = str(body.get("lib_guid") or body.get("library_guid")
+               or body.get("guid") or "").strip()
+    if hint and _vkey_for_guid(hint):
+        if not aguid:
+            aguid = hint
+        if not parent:
+            parent = hint
+    # 只带 parent_guid 的客户端：若 parent 本身就是虚拟库，补 ancestor，
+    # 独立库（黄果/红果）、T4、加固专区等按 ancestor 判定的分支才不会落回官方。
+    if parent and not aguid and _vkey_for_guid(parent):
+        aguid = parent
+    return aguid, parent
+
+
 @app.post("/v/api/v1/item/list")
 async def item_list(request: Request):
     raw = await request.body()
@@ -6500,11 +6705,12 @@ async def item_list(request: Request):
         body = json.loads(raw or b"{}")
     except Exception:
         body = {}
-    aguid = body.get("ancestor_guid")
+    aguid, parent = _item_list_guids(body)
     client = _client_of(request)
 
     # 子账号无权限 / 被隐藏的虚拟库：直接透传官方（官方不认识该 guid → 库不存在）
-    parent = body.get("parent_guid") or aguid
+    if not parent:
+        parent = aguid
     return await _item_list_impl(request, body, aguid, client, parent)
 
 
@@ -6586,7 +6792,7 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
             rows.append(_vod_directory_card(row))
         rows = clientmod.normalize_cards(rows, client)
         if offset == 0:
-            warm_catalog_briefs(briefs[:18])
+            _bg_task(warm_catalog_briefs_bg(briefs[:18]))
             # 独立库首屏只预绑前 2 部（原先 8 部）：8 路全源聚合并发会把事件
             # 循环占满，反而拖慢首屏与用户最先点的那张卡（实测预绑定补轮被
             # 推迟 1.4s）。单飞复用保证点进只 join 同一任务。
@@ -6636,29 +6842,78 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
             else (page - 1) * page_size
         total = catalog.total(ccat)
         offset = max(0, min(offset, total))
-        briefs = await catalog.get_window(ccat, offset, page_size)
+        # 库根一级目录：只展示分类卡（沿用既有产品决定：分类在库内二级目录，
+        # Web 与 App 同形状，一级不平铺资源）。分类卡数量只影响本页 total。
+        _fc_cards = []
+        if not _fine and not _all and offset == 0:
+            try:
+                _fc_cards = _fine_category_cards(
+                    ccat, client, _fguid, mdb_name) or []
+            except Exception:  # noqa: BLE001
+                _fc_cards = []
+        _is_mob = bool(getattr(client, "is_mobile", False))
+        _mob_fine = _is_mob and bool(_fine) and not _all
+        # #127：Android App 对 type=Directory 节点**不做滚动翻页**（实测只发
+        # page1，之后永不发 page2）。这类节点必须“一屏给足”：首屏直接给
+        # _BIG 条（内存快照零等待 + 后台补），下拉刷新（再次 page=1）换下一批。
+        _BIG = 300
+        _MOBILE_MIN = 40      # 低于这个数至少要等到有得看
+        _MOBILE_WAIT = 1.5    # 首屏最多等多久（秒）
+        briefs: list = []
+        _batch_start = 0
+        if _mob_fine:
+            if offset == 0:
+                _batch_start = _mobile_batch_begin(request, ccat)
+                briefs = catalog.peek_window(ccat, _batch_start, _BIG)
+                if len(briefs) < _BIG:
+                    # 不在请求线程里同步跨源抓 300 条（会超时）：先排后台
+                    # 补数，再轮询内存，最多等 _MOBILE_WAIT 秒。
+                    catalog.prefetch_to(ccat, _batch_start + _BIG)
+                    _deadline = time.monotonic() + _MOBILE_WAIT
+                    _last_n, _last_ts = len(briefs), time.monotonic()
+                    while time.monotonic() < _deadline:
+                        await asyncio.sleep(0.15)
+                        briefs = catalog.peek_window(ccat, _batch_start, _BIG)
+                        if len(briefs) >= _BIG:
+                            break
+                        if len(briefs) > _last_n:
+                            _last_n, _last_ts = len(briefs), time.monotonic()
+                        elif len(briefs) >= _MOBILE_MIN and \
+                                time.monotonic() - _last_ts > 0.6:
+                            # 源站已无更多（或到底），别干等
+                            break
+                if not briefs and _batch_start > 0:
+                    # 已翻到尾部：回到第一批
+                    _batch_start = 0
+                    briefs = catalog.peek_window(ccat, 0, _BIG)
+                _mobile_batch_commit(request, ccat, _batch_start, len(briefs))
+            else:
+                # 显式翻页（非 App 客户端）按原语义取，跳过已给过的大首窗
+                _film_off = max(offset, _BIG)
+                briefs = await catalog.get_window(ccat, _film_off, page_size)
+        else:
+            briefs = await catalog.get_window(ccat, offset, page_size)
+        # 后台把下一批备好：滑完本批下拉刷新即秒开。
+        try:
+            if _mob_fine:
+                catalog.prefetch_to(ccat, _batch_start + _BIG * 2)
+            elif not _is_mob:
+                catalog.prefetch_to(ccat, offset + page_size * 2)
+        except Exception:  # noqa: BLE001
+            pass
         rows = _catalog_filter([_catalog_card(b, ccat) for b in briefs], body)
         rows = clientmod.normalize_cards(rows, client)
-        if offset == 0 and not _fine and not _all:
-            # 库根第一页顶部嵌套视频分类目录；分类路由未就绪（冷启动重建中）
-            # 时自然为空，资源列表照常展示，绝不让库根/分类变空。
-            _fc_cards = _fine_category_cards(ccat, client, _fguid, mdb_name)
-            if _fc_cards:
-                # 一级目录纯分类：分类就绪后不再平铺未分类资源尾段。
-                rows = _fc_cards
-                total = len(_fc_cards)
+        if _fc_cards and offset == 0:
+            # 一级目录纯分类：分类就绪后不再平铺未分类资源尾段。
+            rows = _fc_cards
+            total = len(_fc_cards)
+
         if offset == 0:
-            warm_catalog_briefs(briefs[:18])
-            # 分类页首屏只预绑前 2 张可见线路卡：用户从分类点进影片时墙已
-            # 有 1~2s 的搜索提前量，不必每次冷吃 3~4s。上限刻意压到 2，
-            # 避免像独立库那样一次排队 8 部稀释源站/播放资源。
-            # 只预绑第一张卡：两张并发全源聚合会互相抢事件循环，导致用户
-            # 7s 后点进来仍在等补轮（实测 1.9s）。第二张按点击即时绑定。
+            _bg_task(warm_catalog_briefs_bg(briefs[:18]))
+            # 分类页首屏只预绑前 1 张可见线路卡：用户从分类点进影片时墙已有
+            # 搜索提前量，不必每次冷吃 3~4s；上限压到 1，避免抢源拖慢首屏。
             _warm_visible_folder_binds(briefs, 1)
-            # 下一页在首屏渲染后延迟单页预热：分类 p2 冷开实测 725ms，预取后
-            # 命中 `_page_cache`，滚到第二屏不再等一整轮跨源翻页。延迟 1s
-            # 是为了不与上面 2 张首卡的线路预绑定同时抢源（实测冷片首轮
-            # 只拿到 0 条，聚合缓存稍后才落地）。
+            # 下一页在首屏渲染后延迟单页预热：滚到第二屏不再等一整轮跨源翻页。
             if int(total) > int(page_size):
                 try:
                     _bg_task(_prefetch_catalog_page2(ccat))
@@ -6694,22 +6949,27 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
             _bg_task(chart_cache.refresh(force=True))
     except Exception:
         pass
-    all_rows = _chart_rows_all(body, cat)
+    # 部分客户端在库根也把 parent_guid 填成库 guid；_chart_rows_all 把
+    # 非空 parent 当作“已下钻”并返回空。这里已确认是热门库根，清掉 parent
+    # 再取榜单，避免热门四库在 App/TV 根目录显示为空。
+    all_rows = _chart_rows_all({**body, "parent_guid": ""}, cat)
     page_size, start, end = _page_args(body, len(all_rows))
+    # 榜单库只有 140~160 条，安卓端一次给完最省事：一次 200 条（不足就全给）。
+    # 榜单是本地缓存不联网，给 200 条几乎不增加耗时，反而减少 App 反复
+    # 请求 page2/3；Web/TV 仍按自己的 page_size 分页（#127）。
+    if getattr(client, "is_mobile", False):
+        end = min(len(all_rows), start + max(page_size, 200))
     out_rows = all_rows[start:end]
     out_rows = clientmod.normalize_cards(out_rows, client)
-    _hot_fc = _fine_category_cards(cat, client, _hg, mdb_name) \
-        if start == 0 else []
-    if _hot_fc:
-        # 一级目录只陈列分类目录（含全部资源入口），不再平铺未分类榜单尾段。
-        out_rows = _hot_fc
+    # 热门四库直接平铺榜单影片（不再插影视分类目录）；分类目录只保留在
+    # 海量四库（见上面 catalog 分支），两类库的浏览模型互不影响。
     # 浏览海报墙不启动搜源/播放预热；仅显式详情或播放请求按需 join 本片任务。
     _payload = {"code": 0, "msg": "", "data": {
         "mdb_name": mdb_name,
         "mdb_category": mdb_cat,
         "top_dir": "",
         "dir": "",
-        "total": len(_hot_fc) if _hot_fc else len(all_rows),
+        "total": len(all_rows),
         "list": out_rows,
         "jump_list": None,
     }}
@@ -14104,42 +14364,63 @@ def _warm_visible_folder_binds(briefs: list, limit: int = 2) -> None:
             _FOLDER_WARM_RETRIES.discard(g)
 
 
-def warm_catalog_briefs(briefs: list) -> None:
-    """海量(catalog)库首屏：把目录片并入 store，随后与热门库同等对待——后台按片名
-    全网补全 CMS 线路 + 本片最快线预热并预建冠军清单，用户点进即秒播。
+def _warm_catalog_store(briefs: list) -> list:
+    """线程池内执行：只做 SQLite 查重/落库，绝不碰事件循环。
 
-    catalog 片渲染时只活在目录窗口里、尚未进 store，直接调 schedule_prewarm_title 会
-    因 get_title_by_guid 为空而静默跳过（实测海量库首屏零预热、每次点击冷竞速 2s、
-    前几条慢线占满预算时还会误回占位）。这里先 remember_merged 落库再预热。"""
+    首屏 18 条目录片逐条 get_title_by_guid + remember_merged，在库大/写锁
+    争用时同步执行会把事件循环卡住数秒（实测首次进入分类 3.8~15.3s，
+    之后命中 store 才变 20ms）。"""
+    if not briefs or not bool(config.get().get("linepredict_enabled", True)):
+        return []
+    # 批量大小由调用方控制（首屏渲染/后台全量预热各自分批），这里不再硬截断
+    items = []
+    known = []
+    for b in briefs:
+        g = b.get("guid")
+        if not g or store.get_title_by_guid(g):
+            if g:
+                known.append(b)
+            continue
+        items.append(b)
+    if items:
+        try:
+            store.remember_merged(items)
+        except Exception:
+            pass
+    return items or known
+
+
+def _warm_catalog_after(items: list) -> None:
+    """回到事件循环后再做轻量预热/补线调度。"""
+    for b in items:
+        g = b.get("guid")
+        if not g:
+            continue
+        try:
+            # 浏览期批量补线默认关闭（避免首屏 18 部片排队跨源搜索拖慢二级菜单）；
+            # 起播路径仍会单独补当前影片，线路菜单完整性不受影响。
+            if bool(config.get().get("browse_fill_lines_enabled", False)):
+                start_fill_lines(g)        # 后台补齐全网同名 CMS 线路
+        except Exception:
+            pass
+        schedule_prewarm_title(g, 0)   # 用目录片既有线路先预热，补全后再自然更新
+
+
+def warm_catalog_briefs(briefs: list) -> None:
+    """海量(catalog)库首屏：把目录片并入 store，再预热线路（同步兼容入口）。
+
+    渲染路径请用 warm_catalog_briefs_bg，避免 SQLite 落库阻塞事件循环。"""
     try:
-        if not briefs or not bool(config.get().get("linepredict_enabled", True)):
-            return
-        # 批量大小由调用方控制（首屏渲染/后台全量预热各自分批），这里不再硬截断
-        items = []
-        for b in briefs:
-            g = b.get("guid")
-            if not g or store.get_title_by_guid(g):
-                if g:
-                    schedule_prewarm_title(g, 0)
-                continue
-            items.append(b)
-        if items:
-            try:
-                store.remember_merged(items)
-            except Exception:
-                pass
-        for b in (items or briefs):
-            g = b.get("guid")
-            if not g:
-                continue
-            try:
-                # 浏览期批量补线默认关闭（避免首屏 18 部片排队跨源搜索拖慢二级菜单）；
-                # 起播路径仍会单独补当前影片，线路菜单完整性不受影响。
-                if bool(config.get().get("browse_fill_lines_enabled", False)):
-                    start_fill_lines(g)        # 后台补齐全网同名 CMS 线路
-            except Exception:
-                pass
-            schedule_prewarm_title(g, 0)   # 用目录片既有线路先预热，补全后再自然更新
+        _warm_catalog_after(_warm_catalog_store(briefs))
+    except Exception:
+        pass
+
+
+async def warm_catalog_briefs_bg(briefs: list) -> None:
+    """后台预热：SQLite 查重/落库放进线程池，响应先返回。"""
+    try:
+        items = await asyncio.to_thread(_warm_catalog_store, briefs)
+        _warm_catalog_after(items)
     except Exception:
         pass
 
@@ -14197,6 +14478,19 @@ async def startup_prewarm_hot() -> None:
                 _log.info("startup standalone home prewarmed")
             except Exception:
                 _log.info("startup standalone prewarm partial", exc_info=True)
+            # 细分类首屏补齐：只补 dense 里还没有首屏的分类（已有快照直接跳过），
+            # 每个分类最多 22 条。用户点一级分类目录时不再现场跨源深翻 3~5s。
+            # 有界任务：sem=6、总预算 120s，不做影片级/全量预热。
+            if catalog_enabled():
+                try:
+                    await asyncio.wait_for(
+                        catalog._prewarm_fine(include_standalone=False,
+                                              depth=22),
+                        timeout=120)
+                    _log.info("startup catalog fine prewarmed")
+                except Exception:
+                    _log.info("startup catalog fine prewarm partial",
+                              exc_info=True)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -16925,17 +17219,28 @@ _FQNOVEL_PIC_RE = re.compile(
 
 
 def _normalize_poster_url(url: str) -> str:
-    """把签名 HEIC 的 novel-pic 封面改写为无签名 byteimg JPEG；其它图床原样返回。
+    """海报回源前的图床 URL 规范化：改签名 HEIC、豆瓣中图降为小图。
 
-    在海报回源前调用，故已缓存 brief（token 内仍是旧 fqnovelpic URL）也立即生效，
+    1. 签名 HEIC 的 novel-pic 封面改写为无签名 byteimg JPEG；
+    2. 豆瓣 m_ratio_poster（540x799，单张约 108KB）改为同图床的
+       s_ratio_poster（270x399，单张约 25KB）。海报墙卡片宽度通常不超过
+       270 CSS px，用 270px 源图足够，且少传 75% 字节；图片内容仍由豆瓣
+       原始图床提供，不是服务端缓存或二次转码。
+
+    在海报回源前调用，故已缓存 brief（token 内仍是旧 URL）也立即生效，
     无需等页缓存过期，且对 Web/iOS/TV 统一。"""
-    if not url or "fqnovelpic.com" not in url:
+    if not url:
         return url
-    m = _FQNOVEL_PIC_RE.match(url)
-    if not m:
-        return url
-    return (f"https://p3-novel.byteimg.com/novel-pic/{m.group(1)}"
-            "~tplv-shrink:640:0.image")
+    if "fqnovelpic.com" in url:
+        m = _FQNOVEL_PIC_RE.match(url)
+        if m:
+            return (f"https://p3-novel.byteimg.com/novel-pic/{m.group(1)}"
+                    "~tplv-shrink:640:0.image")
+    if "/m_ratio_poster/" in url:
+        host = urllib.parse.urlsplit(url).netloc.lower()
+        if host.endswith("doubanio.com"):
+            return url.replace("/m_ratio_poster/", "/s_ratio_poster/", 1)
+    return url
 
 
 def _poster_fallback() -> Response:
@@ -17428,6 +17733,357 @@ async def _status_no_store(request: Request, call_next):
     return response
 
 
+# --------------------------------------------------------------- 问题反馈池
+# 管理页首页实时展示 GitHub 反馈池。公开 API 未认证限额 60 次/小时，
+# 因此服务端缓存 90 秒，管理页每 60 秒轮询只会命中缓存；拉取失败时
+# 回退上一次成功结果并标记 stale，避免反馈卡整块消失。
+_FEEDBACK_POOL_ISSUE = 131
+_FEEDBACK_SUBMIT_API = ("https://api.github.com/repos/yujian0815/"
+                        "fnmedia-ext/issues")
+_FEEDBACK_API = ("https://api.github.com/repos/yujian0815/fnmedia-ext/"
+                 "issues?state=all&labels=feedback&per_page=20"
+                 "&sort=updated&direction=desc")
+_FEEDBACK_TTL = 90.0
+_FEEDBACK_CACHE: dict = {"at": 0.0, "issues": [], "error": ""}
+_FEEDBACK_LOCK = asyncio.Lock()
+_FEEDBACK_REFRESH_TASK = None
+_FEEDBACK_TOKEN_CACHE: dict = {"token": "", "at": 0.0}
+_FEEDBACK_TOKEN_TTL = 1800.0
+_FEEDBACK_TOKEN_FILE = Path(__file__).resolve().parents[1] / "state" / "github_feedback_token"
+_FEEDBACK_SUBMIT_LOCK = asyncio.Lock()
+_FEEDBACK_SUBMIT_LAST: dict[str, float] = {}
+_FEEDBACK_SUBMIT_INTERVAL = 30.0
+
+
+def _feedback_read_token_file(path: Path) -> str:
+    try:
+        if path.is_file():
+            tok = path.read_text(encoding="utf-8").strip()
+            if len(tok) > 20 and not any(c.isspace() for c in tok):
+                return tok
+    except OSError:
+        pass
+    return ""
+
+
+def _feedback_parse_hosts(raw: str) -> str:
+    for line in raw.splitlines():
+        key, _, val = line.strip().partition(":")
+        if key in ("oauth_token", "token") and val.strip():
+            tok = val.strip().strip('"').strip("'")
+            if len(tok) > 20 and not any(c.isspace() for c in tok):
+                return tok
+    return ""
+
+
+def _feedback_gh_hosts_token() -> str:
+    paths = []
+    cfg = os.environ.get("GH_CONFIG_DIR")
+    if cfg:
+        paths.append(Path(cfg) / "hosts.yml")
+    paths.append(Path.home() / ".config" / "gh" / "hosts.yml")
+    for path in paths:
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        tok = _feedback_parse_hosts(raw)
+        if tok:
+            return tok
+    return ""
+
+
+def _feedback_token() -> str:
+    """GitHub token（只读用途）。未配置时回退匿名 API（共享 IP 易触发限流）。"""
+    cached = _FEEDBACK_TOKEN_CACHE
+    now = time.time()
+    if cached["token"] and now - cached["at"] < _FEEDBACK_TOKEN_TTL:
+        return cached["token"]
+    cached.update(token="", at=0.0)
+    tok = (os.environ.get("FNM_GITHUB_TOKEN")
+           or os.environ.get("GITHUB_TOKEN")
+           or os.environ.get("GH_TOKEN") or "").strip()
+    if not tok:
+        tok = _feedback_read_token_file(_FEEDBACK_TOKEN_FILE)
+    if not tok:
+        tok = _feedback_gh_hosts_token()
+    if tok and not any(c.isspace() for c in tok):
+        cached.update(token=tok, at=now)
+        return tok
+    return ""
+
+
+def _feedback_api_call(token: str) -> list[dict]:
+    cmd = ["curl", "-4", "-sS", "--connect-timeout", "3", "--max-time", "7",
+           "-H", "Accept: application/vnd.github+json",
+           "-H", "User-Agent: fnmedia-ext-admin"]
+    cfg = None
+    if token:
+        cmd += ["--config", "-"]
+        cfg = f'header = "Authorization: Bearer {token}"\n'
+    cmd.append(_FEEDBACK_API)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=9,
+                          check=False, input=cfg)
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or "curl failed").strip()[:200])
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError as exc:
+        raise RuntimeError(f"feedback api returned invalid json: {exc}") from exc
+    if not isinstance(data, list):
+        msg = ""
+        if isinstance(data, dict):
+            msg = str(data.get("message") or "")
+        raise RuntimeError(f"feedback api returned non-list: {msg[:160]}")
+    return data
+
+
+def _feedback_fetch_sync() -> list[dict]:
+    """用 curl -4 拉取反馈 Issue 列表（Python TLS 在本机 IPv6 下易超时）。
+
+    优先带 GitHub token，避免共享出口 IP 的匿名 60 次/小时限流；token
+    通过 curl 标准输入配置传入，不出现在进程 argv / 日志中。
+    """
+    token = _feedback_token()
+    try:
+        data = _feedback_api_call(token)
+    except RuntimeError as exc:
+        if token and "Bad credentials" in str(exc):
+            _FEEDBACK_TOKEN_CACHE.update(token="", at=0.0)
+            data = _feedback_api_call("")
+        else:
+            raise
+    out = []
+    for it in data:
+        if not isinstance(it, dict) or it.get("pull_request"):
+            continue
+        try:
+            num = int(it.get("number") or 0)
+        except (TypeError, ValueError):
+            continue
+        if num <= 0 or num == _FEEDBACK_POOL_ISSUE:
+            continue
+        labels = [str(x.get("name")) for x in (it.get("labels") or [])
+                  if isinstance(x, dict) and x.get("name")]
+        user = it.get("user") if isinstance(it.get("user"), dict) else {}
+        out.append({
+            "number": num,
+            "title": str(it.get("title") or "")[:200],
+            "state": str(it.get("state") or "open"),
+            "comments": int(it.get("comments") or 0),
+            "user": str(user.get("login") or ""),
+            "labels": labels,
+            "updated_at": str(it.get("updated_at") or ""),
+            "html_url": str(it.get("html_url") or ""),
+        })
+    return out
+
+
+def _feedback_create_issue_sync(title: str, body: str) -> dict:
+    """通过 GitHub REST 创建反馈 Issue。
+
+    token 走 curl 标准输入配置，正文走临时文件，二者都不进入 argv。
+    """
+    token = _feedback_token()
+    if not token:
+        raise RuntimeError("管理端未配置 GitHub 写入令牌，暂时无法提交")
+    payload = {"title": title, "body": body, "labels": ["feedback"]}
+    tmp_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(
+                "w", encoding="utf-8", suffix=".json", prefix="fnmedia-feedback-",
+                delete=False) as fh:
+            fh.write(json.dumps(payload, ensure_ascii=False))
+            tmp_path = fh.name
+        cmd = ["curl", "-4", "-sS", "--connect-timeout", "3",
+               "--max-time", "12", "-X", "POST",
+               "-H", "Accept: application/vnd.github+json",
+               "-H", "Content-Type: application/json",
+               "-H", "User-Agent: fnmedia-ext-admin",
+               "--config", "-", "--data-binary", "@" + tmp_path,
+               _FEEDBACK_SUBMIT_API]
+        cfg = f'header = "Authorization: Bearer {token}"\n'
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15,
+                              check=False, input=cfg)
+        if proc.returncode != 0:
+            raise RuntimeError((proc.stderr or "curl failed").strip()[:200])
+        try:
+            data = json.loads(proc.stdout)
+        except ValueError as exc:
+            raise RuntimeError(f"GitHub 返回了无效响应：{exc}") from exc
+        if not isinstance(data, dict):
+            raise RuntimeError("GitHub 返回了无效响应")
+        html_url = str(data.get("html_url") or "")
+        try:
+            num = int(data.get("number") or 0)
+        except (TypeError, ValueError):
+            num = 0
+        if num > 0 and html_url:
+            return {"number": num, "url": html_url}
+        msg = str(data.get("message") or "").strip()
+        if "Bad credentials" in msg:
+            _FEEDBACK_TOKEN_CACHE.update(token="", at=0.0)
+            msg = "GitHub 令牌无效或已过期"
+        elif "not accessible" in msg or "Resource not accessible" in msg:
+            msg = "GitHub 令牌没有创建 Issue 权限"
+        elif not msg:
+            msg = "GitHub 未返回 Issue 地址"
+        raise RuntimeError(msg[:200])
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _feedback_payload(issues: list[dict], fetched_at: float,
+                      stale: bool) -> dict:
+    pending = sum(1 for x in issues if x.get("state") == "open")
+    return {"code": 0, "msg": "", "data": {
+        "issues": issues, "fetched_at": fetched_at, "pending": pending,
+        "stale": bool(stale), "pool": (
+            "https://github.com/yujian0815/fnmedia-ext/issues/"
+            f"{_FEEDBACK_POOL_ISSUE}")}}
+
+
+async def _feedback_refresh_bg() -> None:
+    """后台刷新反馈池；旧缓存先返回，避免管理页首页被 GitHub 网络拖住。"""
+    global _FEEDBACK_REFRESH_TASK
+    cached = _FEEDBACK_CACHE
+    try:
+        async with _FEEDBACK_LOCK:
+            if cached["at"] and time.time() - cached["at"] < _FEEDBACK_TTL:
+                return
+            try:
+                issues = await asyncio.wait_for(
+                    asyncio.to_thread(_feedback_fetch_sync), timeout=12)
+            except Exception as exc:  # noqa: BLE001
+                cached["error"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+                return
+            cached.update(at=time.time(), issues=issues, error="")
+    finally:
+        _FEEDBACK_REFRESH_TASK = None
+
+
+def _feedback_kick_refresh() -> None:
+    global _FEEDBACK_REFRESH_TASK
+    if _FEEDBACK_REFRESH_TASK is None or _FEEDBACK_REFRESH_TASK.done():
+        _FEEDBACK_REFRESH_TASK = asyncio.create_task(_feedback_refresh_bg())
+
+
+@app.get("/v/api/ext/feedback/list")
+async def ext_feedback_list(request: Request):
+    force = request.query_params.get("force") in ("1", "true", "yes")
+    cached = _FEEDBACK_CACHE
+    now = time.time()
+    if not force and cached["at"]:
+        if now - cached["at"] < _FEEDBACK_TTL:
+            return _feedback_payload(cached["issues"], cached["at"], False)
+        # stale-while-revalidate：先给上次结果，后台再拉，首页不被网络阻塞。
+        _feedback_kick_refresh()
+        return _feedback_payload(cached["issues"], cached["at"],
+                                 bool(cached["error"]))
+    async with _FEEDBACK_LOCK:
+        now = time.time()
+        if not force and cached["at"] and now - cached["at"] < _FEEDBACK_TTL:
+            return _feedback_payload(cached["issues"], cached["at"], False)
+        try:
+            issues = await asyncio.wait_for(
+                asyncio.to_thread(_feedback_fetch_sync), timeout=12)
+        except Exception as exc:  # noqa: BLE001
+            cached["error"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+            if cached["at"]:
+                return _feedback_payload(cached["issues"], cached["at"], True)
+            return {"code": 1, "msg": "反馈池暂时不可达",
+                    "data": {"issues": [], "fetched_at": 0.0, "pending": 0,
+                             "stale": True,
+                             "pool": ("https://github.com/yujian0815/"
+                                      f"fnmedia-ext/issues/"
+                                      f"{_FEEDBACK_POOL_ISSUE}")}}
+        cached.update(at=time.time(), issues=issues, error="")
+        return _feedback_payload(issues, cached["at"], False)
+
+
+@app.post("/v/api/ext/feedback/submit")
+async def ext_feedback_submit(request: Request):
+    """管理台直接提交反馈，由服务端创建 GitHub Issue（管理页不跳转 GitHub）。"""
+    try:
+        length = int(request.headers.get("content-length") or 0)
+    except ValueError:
+        length = 0
+    if length > 20000:
+        return {"code": 1, "msg": "反馈内容过长"}
+    try:
+        raw = await request.json()
+    except Exception:  # noqa: BLE001
+        return {"code": 1, "msg": "请求格式不正确"}
+    if not isinstance(raw, dict):
+        return {"code": 1, "msg": "请求格式不正确"}
+    title = " ".join(str(raw.get("title") or "").split()).strip()
+    detail = str(raw.get("body") or "").strip()
+    kind = str(raw.get("kind") or "").strip()[:40]
+    if len(title) < 4:
+        return {"code": 1, "msg": "请填写至少 4 个字的标题"}
+    if len(title) > 100:
+        title = title[:100]
+    if len(detail) < 10:
+        return {"code": 1, "msg": "请填写至少 10 个字的详细描述"}
+    if len(detail) > 6000:
+        return {"code": 1, "msg": "详细描述最多 6000 字"}
+
+    client = (request.client.host if request.client else "unknown")[:64]
+    now = time.time()
+    async with _FEEDBACK_SUBMIT_LOCK:
+        last = _FEEDBACK_SUBMIT_LAST.get(client, 0.0)
+        if now - last < _FEEDBACK_SUBMIT_INTERVAL:
+            wait = int(_FEEDBACK_SUBMIT_INTERVAL - (now - last)) + 1
+            return {"code": 1, "msg": f"提交太频繁，请 {wait} 秒后再试"}
+        _FEEDBACK_SUBMIT_LAST[client] = now
+        if len(_FEEDBACK_SUBMIT_LAST) > 512:
+            for key, ts in list(_FEEDBACK_SUBMIT_LAST.items()):
+                if now - ts > 3600:
+                    _FEEDBACK_SUBMIT_LAST.pop(key, None)
+
+    meta = ("\n\n---\n**管理台自动附加**\n"
+            f"- 类型：{kind or '未选择'}\n"
+            f"- 服务版本：v{updater.current_version()}\n"
+            f"- 提交时间：{time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+            "- 来源：管理后台首页")
+    body = detail + meta
+    try:
+        created = await asyncio.wait_for(
+            asyncio.to_thread(_feedback_create_issue_sync,
+                              "[管理台] " + title, body), timeout=18)
+    except Exception as exc:  # noqa: BLE001
+        async with _FEEDBACK_SUBMIT_LOCK:
+            if _FEEDBACK_SUBMIT_LAST.get(client) == now:
+                _FEEDBACK_SUBMIT_LAST.pop(client, None)
+        msg = str(exc) or type(exc).__name__
+        if "timed out" in msg.lower() or "timeout" in msg.lower():
+            msg = "GitHub 暂时不可达，请稍后重试"
+        return {"code": 1, "msg": msg[:200]}
+
+    # 直接并入缓存，前端刷新时无需再等 GitHub；下一轮轮询会自然校正。
+    issue = {
+        "number": created["number"],
+        "title": "[管理台] " + title,
+        "state": "open",
+        "comments": 0,
+        "user": "",
+        "labels": ["feedback"],
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "html_url": created["url"],
+    }
+    cached = _FEEDBACK_CACHE
+    cached["issues"] = [issue] + [
+        x for x in (cached.get("issues") or [])
+        if x.get("number") != issue["number"]]
+    cached["at"] = time.time()
+    cached["error"] = ""
+    return {"code": 0, "msg": "", "data": created}
+
+
 @app.get("/v/api/ext/status")
 async def ext_status(request: Request):
     overrides = config.get().get("source_priority") or {}
@@ -17435,6 +18091,7 @@ async def ext_status(request: Request):
                   for s in config.all_sources()}
     payload = {"ok": True,
                "takeover_active": True,
+               "version": updater.current_version(),
                "config": _status_config_dto(config.get(), _guard_jar_hints()),
                "source_priority": priorities,
                "cached_titles": len(store._titles),
@@ -17597,7 +18254,11 @@ async def ext_lib_visibility(request: Request):
     key = str(body.get("key") or "").strip()
     if not key:
         return JSONResponse({"code": 400, "msg": "缺少 key", "data": None})
-    vlibs.set_hidden(key, bool(body.get("hidden")))
+    hidden = bool(body.get("hidden"))
+    vlibs.set_hidden(key, hidden)
+    # 立即失效首屏计数（下一轮轮询按新的显隐重建），再后台补一次数据。
+    _reset_mediadb_sum_cache()
+    _schedule_lib_refresh(key)
     return {"code": 0, "msg": "",
             "data": {"hidden": sorted(vlibs.hidden_libs())}}
 
@@ -19387,35 +20048,26 @@ def _dm_ass_cache_path(title: str, season: int, episode: int, offset: float = 0.
         return None
 
 
-def _dm_ass_notice(title: str, offset: float = 0.0) -> Response:
+def _dm_ass_notice(title: str, offset: float = 0.0,
+                   reason: str = "本片弹幕库暂无数据（换一部或稍后重试）") -> Response:
     """没有弹幕数据时返回一条可见提示，而不是空字幕文件。"""
     text = danmaku.ass_for([], offset=offset, title=title).rstrip("\n") + (
         "\nDialogue: 0,0:00:00.00,0:00:08.00,DM,,0,0,0,,"
-        "{\\an8\\pos(960,72)\\c&H00FFFFFF&}本片弹幕库暂无数据（换一部或稍后重试）\n")
+        "{\\an8\\pos(960,72)\\c&H00FFFFFF&}" + reason + "\n")
     return Response(content=text, media_type="text/x-ass; charset=utf-8",
                     headers={"Content-Disposition": 'inline; filename="danmaku.ass"',
                              "Cache-Control": "no-store",
                              "Access-Control-Allow-Origin": "*"})
 
 
-async def _dm_ass_response(title: str, season: int, episode: int) -> Response:
-    """按片名+季集取弹幕，生成 ASS 字幕轨（滚动用 \\move）。"""
-    offset = _dm_sub_offset()
-    _nd_key = f"{title}|{season}|{episode}"
-    _nd_at = float(_DM_NODATA.get(_nd_key) or 0)
-    if _nd_at and time.time() - _nd_at < _DM_NODATA_TTL:
-        return _dm_ass_notice(title, offset)
-    cache = _dm_ass_cache_path(title, season, episode, offset)
-    if cache is not None:
-        try:
-            if cache.stat().st_size > 64 and (time.time() - cache.stat().st_mtime) < _DM_ASS_TTL:
-                return Response(content=cache.read_bytes(),
-                                media_type="text/x-ass; charset=utf-8",
-                                headers={"Content-Disposition": 'inline; filename="danmaku.ass"',
-                                         "Cache-Control": "no-store",
-                                         "Access-Control-Allow-Origin": "*"})
-        except Exception:  # noqa: BLE001
-            pass
+_DM_ASS_INFLIGHT: dict = {}
+_DM_ASS_TIMEOUT = 9.0          # 单次生成最多等这么久，超时先给提示，后台继续生成
+_DM_SLOW: dict = {}
+_DM_SLOW_TTL = 120
+
+
+async def _dm_ass_build(title: str, season: int, episode: int, offset: float,
+                        cache) -> Response:
     res = await danmaku.for_title(title, season, episode)
     if not (res.get("items") or []):
         # 组件刚启动/缓存冷时首次抓评论可能超时：等一拍再试一次
@@ -19432,20 +20084,19 @@ async def _dm_ass_response(title: str, season: int, episode: int) -> Response:
                   title, season, episode, res.get("matched"),
                   res.get("reason") or "", res.get("count"),
                   res.get("episode_id"))
-    except Exception:
+    except Exception:  # noqa: BLE001
         pass
-    empty = not (res.get("items") or [])
-    if empty:
+    if not (res.get("items") or []):
         # 弹幕库没有这部片的数据时，给用户一句明确提示（App 的字幕菜单里能直接看到），
         # 而不是一条什么都没有的空字幕让人以为功能坏了。不写正缓存，等数据上线会自动重取。
         if len(_DM_NODATA) > 500:
             _DM_NODATA.clear()
-        _DM_NODATA[_nd_key] = time.time()
+        _DM_NODATA[f"{title}|{season}|{episode}"] = time.time()
         return _dm_ass_notice(title, offset)
     text = danmaku.ass_for(res.get("items") or [], offset=offset,
                            title=f"{title} S{season:02d}E{episode:02d}"
                            if season and episode else title)
-    if cache is not None and not empty and "Dialogue:" in text:
+    if cache is not None and "Dialogue:" in text:
         try:
             tmp = cache.with_suffix(".tmp")
             tmp.write_text(text, encoding="utf-8")
@@ -19457,6 +20108,60 @@ async def _dm_ass_response(title: str, season: int, episode: int) -> Response:
         headers={"Content-Disposition": 'inline; filename="danmaku.ass"',
                  "Cache-Control": "no-store",
                  "Access-Control-Allow-Origin": "*"})
+
+
+async def _dm_ass_response(title: str, season: int, episode: int) -> Response:
+    """按片名+季集取弹幕，生成 ASS 字幕轨（滚动用 \\move）。
+
+    同一片名并发生成只跑一次（App 会连开多个字幕请求），并且最多等
+    `_DM_ASS_TIMEOUT` 秒：慢源超时先给「载入中」提示，后台继续生成落缓存，
+    用户下次进/重开字幕就是完整弹幕，不会把播放页挂住。
+    """
+    offset = _dm_sub_offset()
+    _nd_key = f"{title}|{season}|{episode}"
+    _nd_at = float(_DM_NODATA.get(_nd_key) or 0)
+    if _nd_at and time.time() - _nd_at < _DM_NODATA_TTL:
+        return _dm_ass_notice(title, offset)
+    cache = _dm_ass_cache_path(title, season, episode, offset)
+    if cache is not None:
+        try:
+            if cache.stat().st_size > 64 and (time.time() - cache.stat().st_mtime) < _DM_ASS_TTL:
+                return Response(content=cache.read_bytes(),
+                                media_type="text/x-ass; charset=utf-8",
+                                headers={"Content-Disposition": 'inline; filename="danmaku.ass"',
+                                         "Cache-Control": "no-store",
+                                         "Access-Control-Allow-Origin": "*"})
+        except Exception:  # noqa: BLE001
+            pass
+    # 后台补完的缓存优先：之前超时给过「生成较慢」，但生成其实已完成时
+    # 用户重开字幕应立即看到完整弹幕，而不是继续吃 120 秒的提示占位。
+    _slow_at = float(_DM_SLOW.get(_nd_key) or 0)
+    if _slow_at and time.time() - _slow_at < _DM_SLOW_TTL:
+        return _dm_ass_notice(title, offset, reason="生成较慢，已在后台继续，稍后重开字幕即可")
+    key = f"{title}|{season}|{episode}|{offset}"
+    task = _DM_ASS_INFLIGHT.get(key)
+    if task is None or task.done():
+        task = asyncio.ensure_future(_dm_ass_build(title, season, episode, offset, cache))
+        _DM_ASS_INFLIGHT[key] = task
+
+        def _cleanup(t, _k=key):
+            if _DM_ASS_INFLIGHT.get(_k) is t:
+                _DM_ASS_INFLIGHT.pop(_k, None)
+
+        task.add_done_callback(_cleanup)
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), timeout=_DM_ASS_TIMEOUT)
+    except asyncio.TimeoutError:
+        if len(_DM_SLOW) > 500:
+            _DM_SLOW.clear()
+        _DM_SLOW[_nd_key] = time.time()
+        return _dm_ass_notice(title, offset,
+                              reason="生成较慢，已在后台继续，稍后重开字幕即可")
+    except Exception:  # noqa: BLE001
+        if len(_DM_NODATA) > 500:
+            _DM_NODATA.clear()
+        _DM_NODATA[_nd_key] = time.time()
+        return _dm_ass_notice(title, offset)
 
 
 @app.get("/v/api/v1/subtitle/dl/{guid}")

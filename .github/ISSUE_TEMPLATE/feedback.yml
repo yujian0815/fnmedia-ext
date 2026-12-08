@@ -1,0 +1,74 @@
+name: 问题反馈
+description: 播放、媒体库、管理页或安装更新问题；请附版本与诊断信息
+title: "[反馈] "
+labels: ["feedback"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。请尽量填写完整，**版本号**和**复现步骤**是定位问题的关键。
+        管理后台首页「问题反馈」卡片可一键复制版本与诊断信息，并实时查看反馈池处理状态。
+  - type: dropdown
+    id: kind
+    attributes:
+      label: 问题类型
+      options:
+        - 播放失败 / 起播慢 / 转圈
+        - 在线媒体库加载不出片源
+        - 海报墙加载慢 / 海报缺失
+        - 管理页操作卡顿
+        - 安装 / 更新 / 服务启动
+        - 其他
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 当前版本
+      description: 管理页「关于与更新」或应用中心显示的版本号
+      placeholder: "例如 1.4.7"
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: 设备与播放端
+      description: 飞牛版本、电视/手机型号、播放器（Web / iOS / Android TV / TVBox）
+      placeholder: "例如 fnOS 0.9.x / 小米电视 / 飞牛影视 Android TV"
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: 问题描述
+      description: 发生了什么，预期是什么；有报错请贴原文
+      placeholder: "播放某部影片时…"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 打开…
+        2. 点击…
+        3. 出现…
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志 / 截图 / 诊断信息
+      description: 可粘贴管理页复制的诊断信息；大文件请用链接
+      placeholder: "版本：…
+页面：…
+UA：…"
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 已尝试重启服务/重新播放，问题仍可复现
+          required: false
+        - label: 已搜索现有 issue，没有重复反馈
+          required: false

@@ -164,6 +164,8 @@ class BrowseParentPriorityTests(unittest.IsolatedAsyncioTestCase):
                    "remarks": "", "pic": "", "type_name": "电影"}]
         with mock.patch.object(a, "catalog_enabled", lambda: True), \
                 mock.patch.object(a, "warm_catalog_briefs", lambda *x, **k: None), \
+                mock.patch.object(a, "warm_catalog_briefs_bg",
+                                  new=mock.AsyncMock(return_value=None)), \
                 mock.patch.object(cat, "available", lambda c: True), \
                 mock.patch.object(cat, "total", lambda c: 1), \
                 mock.patch.object(cat, "get_window",

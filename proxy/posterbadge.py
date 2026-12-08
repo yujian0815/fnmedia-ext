@@ -29,10 +29,34 @@ _CACHE_MAX = 400
 _LOCK = threading.Lock()
 # 海报装饰（解码/裁切/绘制/重编码）是 CPU 阻塞任务。绝不能占用 asyncio 默认
 # 线程池：那个池同时承担 httpx 的 DNS/连接工作，整面海报墙并发烧角标时会反把
-# 回源请求拖成排队，表现为“海报越刷越慢”。这里用独立小池，最多 2 路并行。
-_DECOR_EXECUTOR = ThreadPoolExecutor(max_workers=2,
+# 回源请求拖成排队，表现为“海报越刷越慢”。这里用独立小池。海报墙一次会并发
+# 十几张角标图，2 路会排到 4s 以上；4 路在 20 核机器上 CPU 占用可忽略，墙明显更快。
+_DECOR_EXECUTOR = ThreadPoolExecutor(max_workers=4,
                                      thread_name_prefix="poster-decor")
 atexit.register(_DECOR_EXECUTOR.shutdown, wait=False)
+
+# 海报墙卡片实际显示宽度约 300px，4K 客户端也远小于 640px。角标只需在这个
+# 尺寸下清晰，没必要对 1000–2000px 原图做全尺寸解码、绘制和重编码：那会把
+# 每张图的 CPU 与输出字节放大 4–10 倍。先让 JPEG draft 按 DCT 降采样，再在
+# 必要时 thumbnail 到 640px 上限，最后才裁切/画角标。
+_MAX_SIDE = 640
+
+
+def _open_rgb(data: bytes):
+    """解码为 RGB，并把最长边限制在 _MAX_SIDE，避免全尺寸装饰开销。"""
+    im = Image.open(io.BytesIO(data))
+    try:
+        w, h = im.size
+        if max(w, h) > _MAX_SIDE:
+            # draft 只对 JPEG 有效，但没有副作用；让解码器直接按 1/2、1/4…
+            # 缩放，省掉整张原图的解码与内存拷贝。
+            im.draft("RGB", (_MAX_SIDE, _MAX_SIDE))
+    except Exception:  # noqa: BLE001
+        pass
+    im = im.convert("RGB")
+    if max(im.size) > _MAX_SIDE:
+        im.thumbnail((_MAX_SIDE, _MAX_SIDE), Image.LANCZOS)
+    return im
 
 
 def _digest(data: bytes) -> bytes:
@@ -142,7 +166,7 @@ def landscape(poster_bytes: bytes, ratio: float = 16 / 9) -> bytes | None:
         if hit is not None:
             return hit
     try:
-        im = Image.open(io.BytesIO(poster_bytes)).convert("RGB")
+        im = _open_rgb(poster_bytes)
     except Exception:  # noqa: BLE001
         return None
     data = _encode_jpeg(_center_crop(im, ratio))
@@ -177,7 +201,7 @@ def decorate(poster_bytes: bytes, pan_label: str = "",
         if hit is not None:
             return hit
     try:
-        im = Image.open(io.BytesIO(poster_bytes)).convert("RGB")
+        im = _open_rgb(poster_bytes)
     except Exception:  # noqa: BLE001
         return None
     if crop_key is not None:

@@ -90,6 +90,51 @@ class IngressTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(expected.issubset(set(payload["data"])))
                 self.assertGreaterEqual(payload["data"]["total"], len(expected))
 
+    async def test_mediadb_sum_uses_short_cache_for_official_payload(self):
+        # 官方 sum 偶发 2~3s；首屏必须走短缓存，不能每次阻塞客户端。
+        self.official_body = {"code": 0, "data": {"official": 1, "total": 1}}
+        appmod._reset_mediadb_sum_cache()
+        headers = {"Authorization": "cache-test-session"}
+        totals = []
+        for _ in range(3):
+            response = await self.client.get("/v/api/v1/mediadb/sum",
+                                             headers=headers)
+            self.assertEqual(response.status_code, 200)
+            payload = response.json()
+            self.assertEqual(payload["code"], 0)
+            self.assertEqual(payload["data"]["official"], 1)
+            totals.append(payload["data"]["total"])
+        # 官方只请求一次，后续命中缓存；total 不能每次重复累加。
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(len(set(totals)), 1)
+
+    async def test_mediadb_sum_skips_hidden_libraries(self):
+        # 关闭某张库后，sum 不能再上报它的计数；否则客户端按计数找卡片会落空。
+        self.official_body = {"code": 0, "data": {"official": 1, "total": 1}}
+        appmod._reset_mediadb_sum_cache()
+        hidden = {"chart:movie"}
+        with patch.object(appmod.vlibs, "is_hidden",
+                          side_effect=lambda key: key in hidden):
+            response = await self.client.get("/v/api/v1/mediadb/sum")
+        payload = response.json()
+        self.assertEqual(payload["code"], 0)
+        self.assertNotIn(appmod.CHART_LIB_GUIDS["movie"], payload["data"])
+        for cat in ("tv", "anime", "variety"):
+            self.assertIn(appmod.CHART_LIB_GUIDS[cat], payload["data"])
+        self.assertEqual(payload["data"]["total"], 4)
+
+    async def test_lib_visibility_invalidates_sum_and_schedules_refresh(self):
+        appmod._MEDIADB_SUM_CACHE["viewer"] = (1.0, {"code": 0, "data": {}})
+        with patch.object(appmod.vlibs, "set_hidden") as set_hidden, \
+                patch.object(appmod, "_schedule_lib_refresh") as schedule:
+            response = await self.client.post(
+                "/v/api/ext/lib/visibility",
+                json={"key": "chart:movie", "hidden": True})
+        self.assertEqual(response.json()["code"], 0)
+        set_hidden.assert_called_once_with("chart:movie", True)
+        schedule.assert_called_once_with("chart:movie")
+        self.assertEqual(appmod._MEDIADB_SUM_CACHE, {})
+
     async def test_proxy_preserves_signature_path_query_and_authentication(self):
         path = "/v/api/v1/mediadb/list"
         params = {"type": "Movie", "page": 1}

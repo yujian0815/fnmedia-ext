@@ -36,6 +36,13 @@ class LandscapeCropTests(unittest.TestCase):
             w, h = im.size
             self.assertAlmostEqual(w / h, 16 / 9, places=2)
 
+    def test_large_poster_downscaled_to_cap(self):
+        # 海报墙卡片远小于 640px：大图必须先降采样，避免全尺寸解码/重编码。
+        out = posterbadge.landscape(_jpeg(1600, 2400))
+        with Image.open(io.BytesIO(out)) as im:
+            self.assertLessEqual(max(im.size), posterbadge._MAX_SIDE)
+            self.assertAlmostEqual(im.width / im.height, 16 / 9, places=2)
+
     def test_result_cached_and_consistent(self):
         src = _jpeg(300, 400)
         a = posterbadge.landscape(src)

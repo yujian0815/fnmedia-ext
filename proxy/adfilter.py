@@ -56,7 +56,7 @@ _EXTINF_DUR = re.compile(r"#EXTINF:([\d.]+)")
 def enabled() -> bool:
     """总开关，默认开启；可在管理页关闭。"""
     try:
-        return bool(_cfg.config.get().get(_ENABLE_KEY, True))
+        return bool(_cfg.config.peek().get(_ENABLE_KEY, True))
     except Exception:
         return True
 

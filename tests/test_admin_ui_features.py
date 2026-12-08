@@ -39,7 +39,11 @@ class AdminUiFeatureTests(unittest.TestCase):
             end = html.find('<section class="page', start + 1)
             return html[start:end if end >= 0 else len(html)]
 
-        for element, page in (("prioRows", "sources"), ("healthRows", "sources"),
+        for element, page in (("feedbackCard", "overview"), ("fbList", "overview"),
+                              ("fbRefresh", "overview"), ("fbNew", "overview"),
+                              ("fbForm", "overview"), ("fbSend", "overview"),
+                              ("fbCancel", "overview"),
+                              ("prioRows", "sources"), ("healthRows", "sources"),
                               ("engCleanBtn", "engine"), ("nodePill", "engine"),
                               ("guardNativeCard", "engine"), ("gnJars", "engine"),
                               ("engRows", "engine"), ("subTypeBar", "importsub"),

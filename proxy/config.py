@@ -503,6 +503,16 @@ class Config:
         with _LOCK:
             return json.loads(json.dumps(self._cfg))
 
+    def peek(self):
+        """只读快照（不复制）：给每次映射都会调用的热路径读开关用。
+
+        调用方不得修改返回值；需要改配置一律走 save()/get()。深拷贝整份
+        配置在高频路径（每集选集的广告过滤）里会占满事件循环，实测
+        is_ad_episode -> get() 的 JSON dumps/loads 是媒体库首屏卡顿主因。
+        """
+        with _LOCK:
+            return self._cfg
+
     def enabled_sources(self):
         self.maybe_reload()
         with _LOCK:

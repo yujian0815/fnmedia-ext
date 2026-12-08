@@ -44,6 +44,13 @@ class PosterDecorateTests(unittest.TestCase):
         b = posterbadge.decorate(src, "夸克", 1, 16 / 9)
         self.assertEqual(a, b)
 
+    def test_large_image_badge_is_downscaled(self):
+        out = posterbadge.decorate(_jpeg(1600, 2400), "夸克", 0, 16 / 9)
+        self.assertIsNotNone(out)
+        with Image.open(io.BytesIO(out)) as im:
+            self.assertLessEqual(max(im.size), posterbadge._MAX_SIDE)
+            self.assertAlmostEqual(im.width / im.height, 16 / 9, places=2)
+
     def test_invalid_bytes_return_none(self):
         self.assertIsNone(posterbadge.decorate(b"not-an-image", "夸克", 0, 16 / 9))
 

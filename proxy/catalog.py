@@ -284,6 +284,10 @@ _ADULT_CATEGORY_KW = (
     "写真", "午夜", "性爱", "性交", "女优", "乱伦", "熟女", "少妇",
     "人妻", "强奸", "迷奸", "偷拍", "淫", "巨乳", "探花", "调教",
     "车震", "近亲", "鬼父",
+    # 动漫侧成人标签：里番/无修正等源站分类此前不含任何关键词，
+    # 会被 classify 归入「动漫」，再顺着细分类目录漏进「海量动漫」。
+    "里番", "無修正", "无修正", "無碼", "无码", "工口", "触手", "觸手",
+    "痴汉", "痴漢", "轮奸", "輪姦", "兽交", "獸交", "成人向",
 )
 
 
@@ -496,6 +500,16 @@ class Catalog:
         # "scope:cat" 已把源站分页翻到底（真实尾页）的标记；
         # 独立库用它判断“固定条数”是否该收敛为真实条数。
         self._dense_done: set[str] = set()
+        # 移动端一次要 300 条：并发 _extend_dense 会互相踩 _scanned_page 游标，
+        # 必须按 "scope:cat" 串行化（旧版踩踏表现为 dense 只补到几十条）。
+        self._extend_locks: dict[str, asyncio.Lock] = {}
+        # "scope:cat" -> (dense_len, ts)：上次补数无新增（源站到底），冷却 6h
+        self._dense_stall: dict[str, tuple[int, float]] = {}
+        # "scope:cat" -> 已在后台预取的目标条数（防重复排队）
+        self._prefetch_pending: dict[str, int] = {}
+        # _save_dense 节流时间戳：移动端密集缓冲变大后整包落盘很重，
+        # 必须限频，否则每次翻页后 2s 都写几十 MB。
+        self._dense_saved = 0.0
         # (sid, cat) -> [备用叶子 route...]（首选分类探测失败时 rescue 得到）
         self._fallbacks: dict[tuple[str, str], list[dict]] = {}
         # standalone 独立库窗口的短时结果缓存：key=(scope, offset, limit)，
@@ -508,6 +522,9 @@ class Catalog:
         # 首屏快照落盘节流时间戳；缺省必须在 __init__ 初始化，否则全新
         # 安装/升级后第一次 _save_pages_state 会 AttributeError 丢快照。
         self._pages_saved = 0.0
+        # dense 快照落盘单飞：几十个分类同时补首屏时，避免每次补页都
+        # 在主线程序列化/写 60MB+ 快照，把事件循环卡成数秒。
+        self._dense_save_busy = False
         # 线路墙首屏原始快照（stream/list 复用，避免重复深翻）
         self._stream_raws: dict | None = None
         # 快照加载必须在全部缓冲字典初始化之后：此前放在 __init__ 前段，
@@ -1048,6 +1065,11 @@ class Catalog:
             # 快照必须在路由提交之后落盘（否则冷启动 routes 为空→beta.17 式空壳），
             # 但磁盘 IO 移到锁外：_save_fine_meta 内部自取锁内快照，不阻塞事件循环。
             self._save_fine_meta()
+            # 路由已提交=建库成功：标记完成并清掉上一次残留的“超时/取消”错误，
+            # 否则管理台即使 done=total 也一直显示“建库未完成”。
+            self._prog_done_stage(
+                sum(1 for c in CATS
+                    if self._routes.get(self._scope_key(AGG_SCOPE, c))))
             try:
                 _bg_task(self._prewarm_fine())
             except Exception:
@@ -1154,6 +1176,37 @@ class Catalog:
         except Exception:
             return None
 
+    def _live_routes(self, scope: str, cat: str) -> list[dict]:
+        """读取路由时按【当前】配置做一次过滤（自愈，不等 6h 重建）。
+
+        历史快照 routes.json/fine_meta.json 里可能残留「当时还没勾选 18+」
+        的资源站路由，或残留成人分类（里番/伦理片）。重启后若路由仍在刷新
+        周期内，旧实现会照单全收，表现为：把源改成独立库、关了扩展分类，
+        海量四库仍然混进成人片，且要等一整轮重建才消失。
+        这里在读取口统一裁决——成人源/drpy 源永不进跨源聚合，成人分类在
+        开关关闭时整条路由不可见。写路径（refresh）逻辑保持不变。
+        """
+        with self._lock:
+            routes = list(self._routes.get(self._scope_key(scope, cat)) or [])
+        if scope != AGG_SCOPE or not routes:
+            return routes
+        if _is_adult_category(self._fine_title_locked(cat)) and not _adult_on():
+            return []
+        out = []
+        for r in routes:
+            src = self._source_by_id(r.get("source_id")) or {}
+            if src.get("adult") or src.get("drpy"):
+                continue
+            out.append(r)
+        return out
+
+    def _fine_title_locked(self, cat: str) -> str:
+        """分类显示名：细分类取元数据标题，粗分类直接就是名字（需在锁内调用）。"""
+        if cat in CATS or cat in (SHORT_CAT, ADULT_CAT):
+            return cat
+        with self._lock:
+            return (self._fine_meta.get(cat) or {}).get("title") or cat
+
     # ---- 建库进度（只读快照，供管理台展示“还需多久”） ----
     # 单次建库整体受调用侧 wait_for 的 90 秒硬超时约束，ETA 以此为上限。
     _REFRESH_BUDGET_SEC = 90
@@ -1189,6 +1242,7 @@ class Catalog:
             self._refresh_phase = "save"
             self._refresh_done = self._refresh_total = 1
             self._refresh_ok_cats = int(ok_cats)
+            self._refresh_error = ""
             self._refresh_finished = True
 
     def _prog_fail(self, msg: str) -> None:
@@ -1260,7 +1314,7 @@ class Catalog:
         with self._lock:
             if scope == AGG_SCOPE and cat in self._fine_dead:
                 return False
-            return bool(self._routes.get(self._scope_key(scope, cat)))
+        return bool(self._live_routes(scope, cat))
 
     def _note_fine_result(self, cat: str, briefs: list) -> None:
         """首页连续三次为空才隐藏该细分类：一次慢源抖动不误删目录。
@@ -1291,11 +1345,21 @@ class Catalog:
                     self._fine_dead.add(cat)
                     changed = True
         if changed:
+            # 没有运行中的事件循环时先建协程会得到 "never awaited" 警告，
+            # 这里先探测 loop 再决定后台线程落盘还是同步落盘。
             try:
                 import asyncio
-                _bg_task(asyncio.to_thread(self._save_fine_meta))
-            except Exception:
-                pass
+                asyncio.get_running_loop()
+            except RuntimeError:
+                try:
+                    self._save_fine_meta()
+                except Exception:
+                    pass
+            else:
+                try:
+                    _bg_task(asyncio.to_thread(self._save_fine_meta))
+                except Exception:
+                    pass
 
     def fine_categories(self) -> list[dict]:
         """一级细分类目录（跨源归一）：key/title/粗类/源数/估算总量，按粗类序+总量降序。"""
@@ -1304,7 +1368,7 @@ class Catalog:
             for fk, m in self._fine_meta.items():
                 if fk in self._fine_dead:
                     continue
-                if not self._routes.get(self._scope_key(AGG_SCOPE, fk)):
+                if not self._live_routes(AGG_SCOPE, fk):
                     continue
                 out.append({"key": fk, "title": m["title"], "cat": m["cat"],
                             "sources": m["sources"], "total": self.total(fk)})
@@ -1346,11 +1410,10 @@ class Catalog:
         return None
 
     def pagecount(self, cat: str, scope: str = AGG_SCOPE) -> int:
-        with self._lock:
-            routes = self._routes.get(self._scope_key(scope, cat)) or []
-            if not routes:
-                return 0
-            return min(int(routes[0].get("pagecount") or 0), MAX_PAGES)
+        routes = self._live_routes(scope, cat)
+        if not routes:
+            return 0
+        return min(int(routes[0].get("pagecount") or 0), MAX_PAGES)
 
     def total(self, cat: str, scope: str = AGG_SCOPE) -> int:
         # 独立库：卡片/库根节点显示的总条数必须和库内真实可翻条数一致，
@@ -1479,7 +1542,14 @@ class Catalog:
         pc = self.pagecount(cat, scope)
         seen = self._seen_guids.setdefault(sk, set())
         dense = self._dense.setdefault(sk, [])
-        pg = self._scanned_page.get(sk, 0) + 1
+        # 旧版遗留的自愈：历史 state 里 `scanned` 可能被并发预取顶到末页，
+        # 而 dense 只有几十/几百条。此时从 scanned+1 开始翻永远拿空页，
+        # 必须按 dense 实际长度回退游标。
+        _pg0 = int(self._scanned_page.get(sk, 0) or 0)
+        if _pg0 and len(dense) < _pg0 * PAGE_SIZE * 0.5:
+            _pg0 = max(0, len(dense) // max(1, PAGE_SIZE))
+            self._scanned_page[sk] = _pg0
+        pg = _pg0 + 1
         empty_streak = 0
         # 批宽3并发翻页（get_page 单飞/缓存复用）：22条首窗常需2页，
         # 串行两次跨源竞速=1.5~2s，并发后≈单页耗时。
@@ -1514,17 +1584,16 @@ class Catalog:
             empty_streak = 0
             pg = batch[-1] + 1
         self._dense_count[sk] = len(dense)
-        try:
-            asyncio.get_event_loop().call_later(2.0, self._save_dense)
-        except Exception:
-            pass
+        self._schedule_dense_save()
         return len(dense)
 
     async def get_window(self, cat: str, offset: int, limit: int,
                          scope: str = AGG_SCOPE) -> list[dict]:
         """按“去重后的全局偏移”取一窗 brief，自动顺序跨 CMS 页，密集无重复。"""
         offset = max(0, int(offset))
-        limit = max(1, min(int(limit), 100))
+        # 上限放到 300：移动端细分类首屏一次给一大窗（#127，App 不翻页），
+        # 普通调用方仍按自己的 page_size（≤100）请求，行为不变。
+        limit = max(1, min(int(limit), 300))
         sk = self._scope_key(scope, cat)
         dense = self._dense.setdefault(sk, [])
         if len(dense) < offset + limit:
@@ -1535,6 +1604,76 @@ class Catalog:
         except Exception:
             pass
         return dense[offset:offset + limit]
+
+    # -------------------------------------------------- 移动端大批量首屏
+    # 安卓 App 对 type=Directory 节点只发 page1、永不发 page2（实测），
+    # 所以分类页必须“一屏给足 + 下拉换下一批”。以下方法由 app.py 的
+    # 移动端批次逻辑调用，不改变 Web/TV 既有的逐页行为。
+    def peek_window(self, cat: str, offset: int, limit: int,
+                    scope: str = AGG_SCOPE) -> list[dict]:
+        """纯内存切片：不触发任何上游抓取，供移动端首屏零等待返回。"""
+        offset = max(0, int(offset))
+        limit = max(1, min(int(limit), 400))
+        dense = self._dense.get(self._scope_key(scope, cat)) or []
+        return dense[offset:offset + limit]
+
+    async def ensure_dense(self, cat: str, need_count: int,
+                           scope: str = AGG_SCOPE) -> int:
+        """把去重密集缓冲补到 need_count 条（按 (scope,cat) 串行化）。
+
+        并发调用会各自翻页并互相覆盖 `_scanned_page` 游标，这里加锁并二次
+        检查；上次补数无新增（源站到底）则冷却 6 小时，避免每次空转到上限。
+        """
+        sk = self._scope_key(scope, cat)
+        need_count = max(1, int(need_count))
+        lock = self._extend_locks.get(sk)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._extend_locks[sk] = lock
+        async with lock:
+            dense = self._dense.get(sk) or []
+            if len(dense) >= need_count:
+                return len(dense)
+            stall = self._dense_stall.get(sk)
+            if stall and stall[0] <= len(dense) \
+                    and (time.time() - stall[1]) < 6 * 3600:
+                return len(dense)
+            before = len(dense)
+            try:
+                n = await self._extend_dense(scope, cat, need_count)
+            except Exception:
+                n = len(self._dense.get(sk) or [])
+            if n <= before:
+                self._dense_stall[sk] = (n, time.time())
+            else:
+                self._dense_stall.pop(sk, None)
+            return n
+
+    def prefetch_to(self, cat: str, target: int,
+                    scope: str = AGG_SCOPE) -> None:
+        """后台把密集缓冲补到 target 条（非阻塞，失败静默）。
+
+        用户滑完本批前把下一批备好，下拉刷新即秒开；同一 key 只排一个更大的
+        目标，防止每次请求都堆一个后台任务抢源站。
+        """
+        try:
+            sk = self._scope_key(scope, cat)
+            target = max(1, int(target))
+            if len(self._dense.get(sk) or []) >= target:
+                return
+            if int(self._prefetch_pending.get(sk) or 0) >= target:
+                return
+            self._prefetch_pending[sk] = target
+
+            async def _run():
+                try:
+                    await self.ensure_dense(cat, target, scope)
+                finally:
+                    if self._prefetch_pending.get(sk) == target:
+                        self._prefetch_pending.pop(sk, None)
+            _bg_task(_run())
+        except Exception:
+            pass
 
     async def get_page(self, cat: str, page: int, scope: str = AGG_SCOPE) -> list[dict]:
         """取某作用域某大类第 page 页（1 起）的可播放 brief 列表（已入库）。"""
@@ -1691,6 +1830,37 @@ class Catalog:
             "state")
         return _os.path.join(d, "catalog_dense.json")
 
+    def _schedule_dense_save(self, delay: float = 2.0) -> None:
+        """延迟把 dense 快照交给线程池落盘，绝不阻塞事件循环。
+
+        翻页后每批都会触发一次落盘；整包快照写盘很重（移动端密集缓冲可到
+        300 条/类），这里做 20s 节流：不足 20s 的下一次顺延到窗口结束，不丢弃
+        （否则冷重启会丢掉最后一次翻页的成果）。
+        """
+        try:
+            _since = time.monotonic() - self._dense_saved
+            if _since < 20:
+                delay = max(delay, 20 - _since)
+            asyncio.get_running_loop().call_later(delay, self._launch_dense_save)
+        except Exception:
+            pass
+
+    def _launch_dense_save(self) -> None:
+        if self._dense_save_busy:
+            return
+        self._dense_save_busy = True
+        self._dense_saved = time.monotonic()
+
+        async def _run() -> None:
+            try:
+                await asyncio.to_thread(self._save_dense)
+            finally:
+                self._dense_save_busy = False
+        try:
+            asyncio.create_task(_run())
+        except Exception:
+            self._dense_save_busy = False
+
     def _save_dense(self) -> None:
         """密集缓冲快照（每类前200条）：冷重启首窗/深页秒回，不必等跨源翻页。
 
@@ -1755,18 +1925,24 @@ class Catalog:
         except Exception:
             pass
 
-    async def _prewarm_fine(self) -> None:
-        """路由提交后后台预热：只为多源分类取首页，点到分类时不至于空白。
+    async def _prewarm_fine(self, include_standalone: bool = True,
+                            depth: int = 20) -> None:
+        """路由提交/启动后后台预热：只为有缺口的分类取首屏，点开即秒回。
 
-        单源/冷门分类不做全量预热——62 个细分类逐窗预热会与真实列表/搜索
-        长时间抢源（用户反馈的“加载慢”），单源分类等用户点开时按需取页。
+        只补 `_dense` 里还没有首屏的分类，不重复抓已有快照；每个分类最多
+        取 `depth` 条（默认 20=一页），有界、非全量影片预热。单源/冷门分类
+        也补一页，避免一级目录出现空白入口。
         """
         sem = asyncio.Semaphore(6)
 
         async def one(cat):
             async with sem:
                 try:
-                    await self.get_page(cat, 1)
+                    sk = self._scope_key(AGG_SCOPE, cat)
+                    with self._lock:
+                        if len(self._dense.get(sk) or []) >= int(depth):
+                            return
+                    await self.get_window(cat, 0, max(1, int(depth)))
                 except Exception:
                     pass
         # 单源分类（26 个）没有并发兜底，最易出现“空目录”，一并轻量预热：
@@ -1776,6 +1952,9 @@ class Catalog:
                 if int(f.get("sources") or 0) >= 3
                 or int(f.get("sources") or 0) in (1, 2)] + list(CATS)
         await asyncio.gather(*[one(c) for c in cats], return_exceptions=True)
+
+        if not include_standalone:
+            return
 
         async def one_lib(scope):
             async with sem:
@@ -1964,8 +2143,7 @@ class Catalog:
 
     async def _load_page(self, scope: str, cat: str, page: int) -> list[dict]:
         from store import store
-        with self._lock:
-            routes = list(self._routes.get(self._scope_key(scope, cat)) or [])
+        routes = self._live_routes(scope, cat)
         if scope == AGG_SCOPE:
             # 首轮取最深的 4 条；全部无有效片时再向后取 4 条。单批空页常是
             # 某源该分类下线/抖动，直接返回空会让分类看起来“没有内容”。

@@ -5,10 +5,13 @@ guid 编码、play/info 注入与 /v/api/v1/subtitle/dl/ 路由，不联网、�
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
+import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
@@ -483,3 +486,100 @@ class WarmUpTests(unittest.IsolatedAsyncioTestCase):
             appmod._dm_capture_play("guid-1", {"ts": 15, "duration": 600})
             await asyncio.sleep(0.05)
         self.assertEqual(seen, [("捕风追影", 0, 0)])
+
+class PlayInfoWarmTests(unittest.TestCase):
+    """play/info 解析出片名时就预热弹幕（不等 play/record）。"""
+
+    def test_stamp_calls_warm(self):
+        appmod._DM_WARM.clear()
+        rec = {"title": "捕风追影", "type_name": "电影",
+               "lines": {"x": [{"name": "正片"}]}}
+        warmed = []
+        req = SimpleNamespace(url=SimpleNamespace(path="/v/api/v1/play/info"),
+                              headers={"user-agent": "okhttp/4.9.0 Android"},
+                              method="POST", query_params={})
+        obj = {"code": 0, "data": {"item": {"tv_title": "捕风追影",
+                                            "season_number": 0,
+                                            "episode_number": 0}}}
+        with patch.object(appmod.config, "get",
+                          lambda: {"danmaku_native_sub": True}), \
+             patch.object(appmod, "_client_of",
+                          lambda r: SimpleNamespace(kind="ANDROID", label="Android")), \
+             patch.object(appmod, "_dm_origin", lambda r: "http://x"), \
+             patch.object(appmod, "_dm_rec_is_movie", lambda r: True), \
+             patch.object(appmod, "_dm_warm",
+                          lambda t, s, e: warmed.append((t, s, e))):
+            ok = appmod._dm_stamp_payload(obj, req)
+        self.assertTrue(ok)
+        self.assertEqual(warmed, [("捕风追影", 0, 0)])
+
+
+
+class AssInflightTests(unittest.IsolatedAsyncioTestCase):
+    """同一片名并发生成只跑一次；慢源超时先给提示，不挂住播放页。"""
+
+    async def asyncSetUp(self):
+        appmod._DM_ASS_INFLIGHT.clear()
+        appmod._DM_NODATA.clear()
+        appmod._DM_SLOW.clear()
+
+    async def test_concurrent_requests_share_one_build(self):
+        calls = []
+
+        async def fake_for_title(title, season=1, episode=1, refresh=False):
+            calls.append(1)
+            await asyncio.sleep(0.15)
+            return {"matched": True, "items": ITEMS}
+
+        async def fake_cache(*a, **k):
+            return None
+
+        with patch.object(appmod.config, "get", lambda: {}), \
+             patch.object(appmod.danmaku, "for_title", fake_for_title), \
+             patch.object(appmod, "_dm_ass_cache_path", fake_cache):
+            r1, r2 = await asyncio.gather(
+                appmod._dm_ass_response("捕风追影", 0, 0),
+                appmod._dm_ass_response("捕风追影", 0, 0))
+        self.assertEqual(len(calls), 1)
+        self.assertIn(b"Dialogue:", bytes(r1.body))
+        self.assertIn(b"Dialogue:", bytes(r2.body))
+
+    async def test_timeout_returns_slow_notice_then_cached(self):
+        async def slow_for_title(title, season=1, episode=1, refresh=False):
+            await asyncio.sleep(0.6)
+            return {"matched": True, "items": ITEMS}
+
+        async def fake_cache(*a, **k):
+            return None
+
+        with patch.object(appmod.config, "get", lambda: {}), \
+             patch.object(appmod, "_DM_ASS_TIMEOUT", 0.05), \
+             patch.object(appmod.danmaku, "for_title", slow_for_title), \
+             patch.object(appmod, "_dm_ass_cache_path", fake_cache):
+            r = await appmod._dm_ass_response("慢片", 1, 1)
+            self.assertIn("生成较慢".encode(), bytes(r.body))
+            t0 = time.time()
+            r2 = await appmod._dm_ass_response("慢片", 1, 1)
+            self.assertLess(time.time() - t0, 0.2)
+            self.assertIn("生成较慢".encode(), bytes(r2.body))
+
+
+class AssSlowThenCacheTests(unittest.IsolatedAsyncioTestCase):
+    """超时给过「生成较慢」后，后台补完的缓存要能立刻生效。"""
+
+    async def test_cache_wins_over_slow_marker(self, tmp=None):
+        appmod._DM_ASS_INFLIGHT.clear()
+        appmod._DM_NODATA.clear()
+        appmod._DM_SLOW.clear()
+        text = danmaku.ass_for(ITEMS, title="慢片")
+        with patch.object(appmod.config, "get", lambda: {}), \
+             patch.object(appmod, "_dm_sub_offset", lambda: 0.0):
+            cache = appmod._dm_ass_cache_path("慢片2", 0, 0, 0.0)
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_text(text, encoding="utf-8")
+            appmod._DM_SLOW["慢片2|0|0"] = time.time()
+            r = await appmod._dm_ass_response("慢片2", 0, 0)
+        body = bytes(r.body)
+        self.assertIn(b"Dialogue:", body)
+        self.assertNotIn("生成较慢".encode(), body)
+        appmod._DM_SLOW.clear()

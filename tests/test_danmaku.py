@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import unittest
 from pathlib import Path
 
 import pytest
@@ -319,3 +320,50 @@ def test_for_title_uses_alias_when_candidates_empty(monkeypatch, tmp_path):
     assert r["matched"] is True and r["episode_id"] == 777
     assert r["alias"] == "Mission: Impossible - The Final Reckoning"
     assert len(r["items"]) == 2
+
+
+def test_for_title_stops_after_deadline(monkeypatch, tmp_path):
+    """候选太多时不无限试：超过 6s 预算就带着空结果返回。"""
+    monkeypatch.setattr(danmaku, "_external", lambda: True)
+    monkeypatch.setattr(danmaku, "ensure_running", _always_true)
+    monkeypatch.setattr(danmaku, "_cache_dir", lambda: tmp_path)
+    tried = []
+
+    async def fake_get(path, params=None, timeout=40.0):
+        tried.append((params or {}).get("anime"))
+        return {"animes": [{"animeTitle": "别的片", "episodes": [{"episodeId": 9, "episodeTitle": "第1集"}]}]}
+
+    async def fake_comments(eid):
+        return {"count": 0, "items": []}
+
+    async def no_aliases(t):
+        return []
+
+    async def no_post(path, body, timeout=20.0):
+        return {}
+
+    clock = {"t": 0.0}
+    real = danmaku.time.monotonic
+    monkeypatch.setattr(danmaku.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(danmaku, "_get", fake_get)
+    monkeypatch.setattr(danmaku, "comments", fake_comments)
+    monkeypatch.setattr(danmaku, "aliases", no_aliases)
+    monkeypatch.setattr(danmaku, "_post", no_post)
+
+    async def run():
+        # 每次取片名候选后把时钟推过 6s 预算
+        task = asyncio.ensure_future(danmaku.for_title("甲：乙：丙：丁", 1, 1, refresh=True))
+        return await task
+
+    # 让 fake_get 推进时钟，模拟每个候选都很慢
+    orig_get = fake_get
+
+    async def slow_get(path, params=None, timeout=40.0):
+        clock["t"] += 7.0
+        return await orig_get(path, params, timeout)
+
+    monkeypatch.setattr(danmaku, "_get", slow_get)
+    r = asyncio.run(run())
+    assert r["items"] == [] and len(tried) <= 2, tried
+    monkeypatch.setattr(danmaku.time, "monotonic", real)
+

@@ -36,6 +36,40 @@
     });
   }
 
+  /* 复用播放器页面已加载的官方请求客户端，拿到与播放器完全一致的 authx 签名。
+   * 直接 fetch /v/api/v1/play/info 在飞牛 Web 0.9.9 会 200 + invalid sign，
+   * 片名一直为空，弹幕注入就静默退出。这里从 /v/assets/*.js 里动态找导出
+   * o.play.info 的模块，不硬编码带 hash 的文件名，也不复制签名算法。 */
+  var officialApiPromise = null;
+
+  function officialApi() {
+    if (officialApiPromise) return officialApiPromise;
+    var urls = Array.from(new Set(Array.from(
+      document.querySelectorAll("script[src],link[rel=modulepreload][href]")
+    ).map(function (el) { return el.src || el.href; }).filter(function (url) {
+      return url.indexOf("/v/assets/") !== -1 && url.split("?")[0].endsWith(".js");
+    })));
+    officialApiPromise = (async function () {
+      for (var i = 0; i < urls.length; i++) {
+        try {
+          var m = await import(urls[i]);
+          if (m && m.o && m.o.play && typeof m.o.play.info === "function") return m.o;
+        } catch (e) {}
+      }
+      throw new Error("official play api unavailable");
+    })();
+    return officialApiPromise;
+  }
+
+  function loadPlayInfo(guid) {
+    return officialApi().then(function (client) {
+      return client.play.info({ item_guid: guid });
+    }).catch(function () {
+      /* 老版本/非官方壳没有可复用的模块时保留原兜底；签名失败会静默。 */
+      return api("/v/api/v1/play/info", { item_guid: guid });
+    });
+  }
+
   function guidFromLocation() {
     var m = /^\/v\/video\/([0-9A-Za-z:_-]+)/.exec(location.pathname);
     if (m) return decodeURIComponent(m[1]);
@@ -202,7 +236,7 @@
     var guid = guidFromLocation();
     if (!guid) return;
     ST.guid = guid;
-    api("/v/api/v1/play/info", { item_guid: guid }).then(function (r) {
+    loadPlayInfo(guid).then(function (r) {
       var d = (r && r.data) || {}, it = d.item || {};
       ST.mediaGuid = d.media_guid || it.media_guid || guid;
       ST.title = it.tv_title || it.title || "";

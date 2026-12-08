@@ -92,6 +92,10 @@ class InjectRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("__fnmediaDanmaku", r.text)
         self.assertIn("/v/api/ext/danmaku/status", r.text)
         self.assertIn("/v/api/ext/danmaku/comments", r.text)
+        # play/info 必须走页面已加载的官方客户端签名，不能裸 fetch（会 invalid sign）。
+        self.assertIn("function officialApi", r.text)
+        self.assertIn("client.play.info", r.text)
+        self.assertIn("loadPlayInfo(guid)", r.text)
 
     async def test_inject_js_is_not_cacheable(self):
         r = await self.client.get("/v/danmaku/inject.js")

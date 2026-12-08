@@ -742,6 +742,10 @@ async def for_title(title: str, season: int = 1, episode: int = 1,
         return {"matched": False, "episode_id": 0, "count": 0, "items": [],
                 "reason": "service_unavailable"}
     empties: list[str] = []
+    # 限时：冷门/不存在片名要试多个候选+别名+文件名匹配，最坏曾拖到 8s。
+    # 超过 6s 就带着已有结果返回，App 侧表现为「稍等即出」或「暂无数据」，
+    # 不会把字幕请求挂在那里。
+    deadline = time.monotonic() + 6.0
     for cand in _title_candidates(title):
         try:
             d = await _get("/api/v2/search/episodes", {"anime": cand})
@@ -760,8 +764,10 @@ async def for_title(title: str, season: int = 1, episode: int = 1,
             _cache_write(title, season, episode, out)
             return dict(out, count=c.get("count", 0), items=c.get("items", []))
         empties.append(f"{eid}:0")
+        if time.monotonic() > deadline:
+            break
     # 片名候选都没评论：拿豆瓣别名（原名/译名）再搜一轮，覆盖只有外文条目的片子
-    for alias in await aliases(title):
+    for alias in (await aliases(title) if time.monotonic() < deadline else []):
         try:
             d = await _get("/api/v2/search/episodes", {"anime": alias})
             picked = _pick_episode(d.get("animes") or [], alias, season, episode,

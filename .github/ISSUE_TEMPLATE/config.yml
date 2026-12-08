@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 最新版本与更新说明
+    url: https://github.com/yujian0815/fnmedia-ext/releases
+    about: 下载最新安装包，查看每个版本的修复内容
+  - name: 使用文档
+    url: https://github.com/yujian0815/fnmedia-ext#readme
+    about: 安装、升级、线路与媒体库说明

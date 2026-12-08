@@ -1359,11 +1359,20 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
             await fut
         self.assertEqual(scheduled, ["chart-og"])
         # 真实调度函数应可去重（同一 guid 不重复入队）
+        # 去重靠 _CHART_FULL_FALLBACK 里先占位：任务一旦跑起来（resolve_chart 是 mock，
+        # 立刻完成）占位就会被 finally 清掉，所以这里截住 _bg_task，只验证「只入队一次 +
+        # 占位存在于在途期」，避免全量跑时的调度时序竞争。
         appmod._CHART_FULL_FALLBACK.clear()
-        with patch.object(appmod, "resolve_chart", new=AsyncMock()):
+        spawned = []
+        with patch.object(appmod, "resolve_chart", new=AsyncMock()), \
+                patch.object(appmod, "_bg_task",
+                             side_effect=lambda coro: spawned.append(coro)):
             appmod._schedule_full_fallback("g1")
             appmod._schedule_full_fallback("g1")
         self.assertEqual(appmod._CHART_FULL_FALLBACK, {"g1"})
+        self.assertEqual(len(spawned), 1)
+        for coro in spawned:
+            coro.close()
         appmod._CHART_FULL_FALLBACK.clear()
 
     async def test_fixed_line_tv_exposes_seasons_and_line_scoped_episodes(self):

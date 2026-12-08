@@ -209,7 +209,7 @@ class WebFineLibsAndPureRootTests(unittest.TestCase):
         cards = appmod._fine_category_cards(
             "movie", appmod._client_of(self._req(
                 "Mozilla/5.0 (Windows NT 10.0) Chrome/158.0.0.0")),
-            appmod.CHART_LIB_GUIDS["movie"], "热门电影")
+            appmod.CATALOG_LIB_GUIDS["movie"], "海量电影")
         self.assertTrue(cards)
         self.assertTrue(all(c["type"] == "Directory" for c in cards))
         self.assertTrue(all(c["guid"] == appmod.fine_lib_guid("动作片")
@@ -272,6 +272,45 @@ class WebFineLibsAndPureRootTests(unittest.TestCase):
                         catalogmod.AGG_SCOPE, "动作片")),
                     saved_routes[self.cat._scope_key(
                         catalogmod.AGG_SCOPE, "动作片")])
+
+    def test_hot_lib_root_flat_without_category_cards(self):
+        """热门四库直接平铺榜单影片；影视分类目录只属于海量四库。"""
+        import asyncio
+        from starlette.requests import Request
+
+        hot_guid = appmod.CHART_LIB_GUIDS["movie"]
+        rows = [{"guid": "hot-1", "title": "热门片一", "type": "Movie"},
+                {"guid": "hot-2", "title": "热门片二", "type": "Movie"}]
+        captured = {}
+
+        def fake_rows(body, cat):
+            captured.update(body)
+            return list(rows)
+
+        async def run():
+            scope = {"type": "http", "method": "POST",
+                     "path": "/v/api/v1/item/list", "headers": [],
+                     "query_string": b""}
+            req = Request(scope)
+            req._body = json.dumps({
+                "parent_guid": hot_guid, "ancestor_guid": hot_guid,
+                "page": 1, "page_size": 6}).encode()
+            return await appmod.item_list(req)
+
+        with mock.patch.object(appmod, "charts_enabled", lambda: True), \
+                mock.patch.object(appmod, "_chart_rows_all", fake_rows), \
+                mock.patch.object(appmod.chart_cache, "stale",
+                                  lambda interval: False), \
+                mock.patch.object(appmod, "_fine_category_cards",
+                                  side_effect=AssertionError(
+                                      "hot lib must not render category cards")):
+            resp = asyncio.run(run())
+        data = json.loads(resp.body)["data"]
+        self.assertEqual([r["guid"] for r in data["list"]],
+                         ["hot-1", "hot-2"])
+        self.assertEqual(data["total"], 2)
+        # 库根即使把 parent_guid 填成库 guid，也必须按榜单平铺而不是空列表。
+        self.assertEqual(captured.get("parent_guid"), "")
 
     def test_root_pure_categories_both_clients(self):
         import asyncio
