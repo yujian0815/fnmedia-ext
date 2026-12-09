@@ -5,6 +5,8 @@
 完整版专属区块用可剥离标记包裹，公开构建会被打包脚本整块移除。
 """
 
+import gzip
+
 ADMIN_HTML = r"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -1406,7 +1408,7 @@ html.ui-smooth{scroll-behavior:auto}
       <button class="nav-item" data-page="library"><svg class="icon" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="1"/><path d="M8 5v14M16 5v14M4 9h4M4 15h4M16 9h4M16 15h4"/></svg>媒体库</button>
       <div class="nav-group-label">片源与解析</div>
       <button class="nav-item" data-page="sources"><svg class="icon" viewBox="0 0 24 24"><path d="M4 18a8 8 0 0 1 16 0M7 18a5 5 0 0 1 10 0M10 18a2 2 0 0 1 4 0M12 18v3"/></svg>CMS 源列表</button>
-      <button class="nav-item" data-page="importsub"><svg class="icon" viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg>订阅与解析</button>
+      <button class="nav-item" data-page="driver"><svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M4.2 7.2l2.1 2.1M17.7 14.7l2.1 2.1M3 12h3M18 12h3M4.2 16.8l2.1-2.1M17.7 9.3l2.1-2.1"/></svg>驱动</button>
       <div class="nav-group-label">播放与搜索</div>
       <button class="nav-item" data-page="playback"><svg class="icon" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="m10 9 5 3-5 3zM8 22h8"/></svg>播放设置</button>
       <button class="nav-item" data-page="search"><svg class="icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>搜索设置</button>
@@ -1728,7 +1730,7 @@ html.ui-smooth{scroll-behavior:auto}
           </label>
         </div>
         <div class="hint">「独立库」= 该站单独生成一张媒体库卡片；「非过滤」= 不按标题/备注过滤解说/预告/花絮；
-          删除内置源仅隐藏，可恢复。批量导入 TVBox 订阅请用左侧「导入订阅」。</div>
+          删除内置源仅隐藏，可恢复。批量导入 TVBox 订阅请在「引擎管理」页顶部「订阅导入」完成。</div>
       </div>
 
       <div class="card">
@@ -1773,64 +1775,72 @@ html.ui-smooth{scroll-behavior:auto}
     </section>
 
     <!-- ============ 导入 TVBox 订阅（独立页） ============ -->
-    <section class="page" id="page-importsub">
-      <h2 class="page-title">订阅与解析</h2>
-      <p class="page-desc">导入 TVBox / 影视仓 / OK影视 订阅，统一管理远程 DRPY JavaScript 源与 Guard 原生解析引擎；支持苹果 CMS、T4 与 DRPY；Guard 源在原生引擎已安装且有适配层时随订阅启用，普通 csp_ 仅报告不导入。</p>
-      <div class="card">
-        <div class="card-title">TVBox / 影视仓 / OK影视 订阅</div>
-        <p class="card-sub">自动识别并分类：标准苹果CMS影视站（type 0/1）、T4 选片源
-          能直接播放的<strong>自动启用</strong>；DRPY 脚本暂未就绪的源导入后默认关闭，可稍后重试；
-          Guard 源命中原生适配层（引擎已安装）时随订阅启用并携带 ext；无适配层或需登录态配置的 Guard 源与普通 csp_ 仅列出识别结果、不导入；网盘/直播/无法识别的源跳过并说明原因。</p>
-        <div class="hint sm" id="subPanState">网盘统一登录态读取中…</div>
-        <div class="row"><input type="text" id="subUrl" placeholder="配置订阅 URL（支持 base64 与多订阅聚合）" style="flex:2"/>
-          <button class="primary small" onclick="importSubscription('url')">按 URL 导入</button>
+    <!-- 订阅导入与订阅源管理已并入「引擎管理」页，见 page-engine。 -->
+
+
+
+    <!-- ============ 驱动（独立页） ============ -->
+    <section class="page" id="page-driver">
+      <h2 class="page-title">驱动</h2>
+      <p class="page-desc">把独立解析引擎（黄果 dx150、苹果CMS 站点等）作为远程驱动接入：输入发行者提供的授权口令解锁本页，启用时从远程拉取驱动/站点配置包（JSON），校验通过后自动登记为 CMS 源。</p>
+
+      <div class="card" id="driverGate">
+        <div class="card-title">授权口令 <span class="pill off" id="driverGatePill">未解锁</span></div>
+        <p class="card-sub" id="driverGateSub">安装远程解析驱动需要发行者提供的授权口令。口令只做哈希校验，不显示、不保存明文，也不能在本页设置或修改。</p>
+        <div class="row" id="driverUnlockRow" style="margin:8px 0">
+          <input type="password" id="driverPass" autocomplete="off" placeholder="输入授权口令" style="flex:1;min-width:200px"/>
+          <button class="primary small" id="driverUnlockBtn" onclick="driverUnlock()">解锁</button>
         </div>
-        <label class="field"><textarea id="subText" rows="7" placeholder="或直接粘贴配置 JSON（含 sites 数组）…"></textarea></label>
-        <div class="btn-row">
-          <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer">
-            <input type="checkbox" id="subStandalone" style="width:15px;height:15px;accent-color:var(--accent)"/>
-            苹果CMS源同时「作为独立媒体库」</label>
-          <label style="display:flex;align-items:center;gap:5px;font-size:12px">自动刷新
-            <input type="number" id="subRefreshDays" value="1" min="0" max="365" title="0=纯手动；1–365 天，连续失败 3 次暂停" style="width:58px"/> 天
-          </label>
-          <button class="primary small" onclick="importSubscription('text')">解析并导入</button>
-        </div>
-        <div id="subResult"></div>
+        <div class="hint" id="driverGateMsg">连续输错会被暂时锁定。没有口令时请向分享者索取。</div>
       </div>
 
-      <div class="card" style="margin-top:14px">
-        <div class="card-title" style="flex-wrap:wrap;gap:8px">订阅源管理 <span class="badge" id="subMgCount"></span>
-          <span class="grow" style="flex:1"></span>
-          <button class="small" style="margin-left:auto" onclick="loadSubMgmt()">刷新列表</button>
+      <div class="card" id="driverPanel" style="display:none">
+        <div class="card-title">远程驱动 <span class="pill off" id="driverPill">未启用</span>
+          <span class="muted sm" id="driverVersion" style="margin-left:auto"></span></div>
+        <p class="card-sub">启用时需要再次输入授权口令。配置包从「配置包地址」拉取；留空则使用引擎自带的 /admin/bundle.json。只接受 http(s)、不超过 2MB、且不含内网地址（引擎自身主机除外）。</p>
+        <label class="field"><span>引擎地址</span>
+          <input type="text" id="driverEngine" placeholder="http://127.0.0.1:18831" autocomplete="off"/></label>
+        <label class="field"><span>配置包地址（可选）</span>
+          <input type="text" id="driverBundle" placeholder="留空 = 引擎地址 + /admin/bundle.json" autocomplete="off"/></label>
+        <label class="field"><span>引擎管理令牌（可选）</span>
+          <input type="password" id="driverEngineToken" placeholder="引擎设置了 HGE_ADMIN_TOKEN 时填写；留空保持不变" autocomplete="off"/></label>
+        <div class="hint" id="driverTokenState">—</div>
+        <div class="row" style="margin:8px 0">
+          <button class="small" onclick="driverSaveCfg()">保存地址</button>
         </div>
-        <p class="card-sub">每个订阅下列出本次解析到的线路及格式；支持立即更新、修改名称/刷新周期、删除订阅（默认同时移除该订阅导入的线路）。</p>
-        <div class="chip-row" id="subTypeBar" style="margin:8px 0 0"></div>
-        <div class="toolbar" style="margin:10px 0">
-          <input type="text" id="subMgFilter" placeholder="搜索订阅名称 / URL / 线路…" oninput="renderSubMgmt()"/>
-          <select id="subMgFmt" onchange="renderSubMgmt()" aria-label="按线路格式筛选">
-            <option value="all">全部格式</option><option value="cms">苹果CMS</option><option value="t4">T4</option>
-            <option value="guard">Guard/csp</option><option value="drpy">DRPY JS</option><option value="csp">csp(dex)</option><option value="python">Python</option>
-          </select>
-          <label class="sm" style="display:flex;align-items:center;gap:4px;cursor:pointer">
-            <input type="checkbox" id="subMgOk" onchange="renderSubMgmt()" style="width:15px;height:15px;accent-color:var(--accent)"/>仅看可用
-          </label>
-          <label class="sm" style="display:flex;align-items:center;gap:4px;cursor:pointer">
-            <input type="checkbox" id="subMgBad" onchange="renderSubMgmt()" style="width:15px;height:15px;accent-color:var(--accent)"/>只看异常/未启用
-          </label>
-          <span class="grow"></span>
-          <button class="small" id="subCheckBtn" onclick="checkSubs()">一键检测</button>
-          <button class="small danger" id="subPruneBtn" onclick="pruneDeadSubs()" disabled>清除失效</button>
-          <button class="small ghost" id="subMgToggleAll" onclick="toggleAllSubs()">全部展开</button>
+        <div class="subgrp">
+          <div class="subrow"><span>上次拉取</span><span id="driverLastPull">尚未拉取</span></div>
+          <div class="subrow"><span>站点 / 已登记源</span><span id="driverCounts">—</span></div>
+          <div class="subrow"><span>最近错误</span><span id="driverError">—</span></div>
         </div>
-        <div class="hint" id="subCheckMsg" style="display:none"></div>
-        <div id="subMgmt"><div class="muted sm">加载中…</div></div>
+        <div class="row" style="margin:10px 0;gap:8px;flex-wrap:wrap;align-items:center">
+          <input type="password" id="driverEnablePass" autocomplete="off" placeholder="再次输入授权口令以启用" style="flex:1;min-width:200px"/>
+          <button class="primary small" id="driverEnableBtn" onclick="driverEnable()">启用并拉取</button>
+          <button class="small" id="driverPullBtn" onclick="driverPull()">立即拉取</button>
+          <button class="small ghost" id="driverDisableBtn" onclick="driverDisable()">停用</button>
+        </div>
+        <div class="hint" id="driverMsg"></div>
+        <div class="subgrp" style="margin-top:12px">
+          <div class="subrow"><span>站点管理</span><span class="hint sm">修改地址会重新探测并校验，校验不通过会自动停用</span></div>
+          <div id="driverSites" style="margin-top:6px"></div>
+        </div>
+        <div class="row" style="margin-top:10px;display:grid;grid-template-columns:150px 1fr 1fr auto;gap:10px" id="driverAddRow">
+          <input type="text" id="driverAddName" placeholder="名称（可选）" autocomplete="off"/>
+          <input type="text" id="driverAddUrl" placeholder="影视网站地址，如 https://example.com/"/>
+          <input type="text" id="driverAddId" placeholder="站点 id（可选）" autocomplete="off"/>
+          <button class="primary small" id="driverAddBtn" style="justify-content:center" onclick="driverSiteAdd()">添加并校验</button>
+        </div>
+        <div class="hint" id="driverAddMsg">支持苹果CMS API、黄果 dx150、普通影视网页；添加后自动探测协议、校验可播并登记为 CMS 源。探测通常需要几十秒，首次接入可能 2 分钟，请勿关闭页面。</div>
+        <div class="row" style="margin-top:8px;display:none;grid-template-columns:150px 1fr 1fr auto auto;gap:10px" id="driverEditRow">
+          <input type="text" id="driverEditName" placeholder="名称" autocomplete="off"/>
+          <input type="text" id="driverEditUrl" placeholder="新地址（留空不改）" autocomplete="off"/>
+          <span class="hint" id="driverEditWho"></span>
+          <button class="primary small" onclick="driverSiteSaveEdit()">保存修改</button>
+          <button class="small ghost" onclick="driverSiteCancelEdit()">取消</button>
+        </div>
       </div>
-
-
 
     </section>
-
-
 
 
     <!-- ============ 播放设置 ============ -->
@@ -1943,8 +1953,10 @@ html.ui-smooth{scroll-behavior:auto}
         <div class="btn-row">
           <button class="small" onclick="dmBurnStart()">为当前播放生成弹幕版</button>
           <button class="small ghost" onclick="dmBurnRefresh(true)">刷新进度</button>
+          <button class="small ghost" onclick="dmBurnClean()">清理烧录缓存</button>
           <span class="hint" id="dmBurnHint">先在任意客户端播放该片一集，再点生成</span>
         </div>
+        <div class="hint" id="dmBurnCache" style="margin-top:6px">缓存统计中…</div>
         <pre class="dm-log" id="dmBurnLog" hidden></pre>
         <pre class="dm-log" id="dmLog" hidden></pre>
       </div>
@@ -2195,7 +2207,7 @@ html.ui-smooth{scroll-behavior:auto}
 </div>
 
 <div class="more-menu" id="moreNav">
-  <button class="nav-item" data-page="importsub"><svg class="icon" viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg>订阅与解析</button>
+  <button class="nav-item" data-page="driver"><svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M4.2 7.2l2.1 2.1M17.7 14.7l2.1 2.1M3 12h3M18 12h3M4.2 16.8l2.1-2.1M17.7 9.3l2.1-2.1"/></svg>驱动</button>
   <button class="nav-item" data-page="search"><svg class="icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>搜索设置</button>
   <button class="nav-item" data-page="network"><svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/></svg>网络与代理</button>
   <button class="nav-item" data-page="access"><svg class="icon" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3"/><path d="M3 20a6 6 0 0 1 12 0M16 5a3 3 0 0 1 0 6M18 20a5 5 0 0 0-2-4"/></svg>访问与权限</button>
@@ -2370,6 +2382,7 @@ async function toggleTakeover(el){
 
 /* ---------- 页面切换 ---------- */
 async function switchPage(page){
+  if(page==="importsub")page="engine"; // 订阅入口已并入引擎管理
   $$(".page").forEach(el=>el.classList.toggle("active",el.id==="page-"+page));
   $$("[data-page]").forEach(el=>el.classList.toggle("active",el.dataset.page===page));
   const navItem=$$("#nav [data-page]").find(el=>el.dataset.page===page);
@@ -2389,15 +2402,14 @@ async function switchPage(page){
   }
   if(page==="access"){try{await loadAccounts();}catch(e){}}
   if(page==="sources"){try{await refreshSources();}catch(e){}try{loadHealth();}catch(e){}try{renderQuality();}catch(e){}}
+  if(page==="driver"){try{await loadDriverPage();}catch(e){}}
   if(page==="data"){try{loadCacheStatus();}catch(e){}try{loadOnline();}catch(e){}}
   if(page==="network"){try{if(typeof initSubProxy==="function")initSubProxy();}catch(e){}try{initSrcProxy();}catch(e){}renderUpdateProxyState(CFG||{});}
   if(page==="playback"){try{loadAdfilter();}catch(e){}}
-  if(page==="importsub"){try{if(!CFG)await loadStatus();}catch(e){}try{if(typeof loadSubMgmt==="function")loadSubMgmt();}catch(e){}try{if(typeof loadDrpyMgmt==="function")loadDrpyMgmt();}catch(e){}
-  }
   if(page==="about"){loadUpdate(false);}
   const more=$("moreNav"),moreBtn=$("moreNavBtn");
   if(more)more.classList.remove("show");
-  if(moreBtn){moreBtn.classList.toggle("active",["importsub","engine","hongguo","pan","search","network","access","data","about"].includes(page));moreBtn.setAttribute("aria-expanded","false");}
+  if(moreBtn){moreBtn.classList.toggle("active",["engine","hongguo","pan","search","network","access","data","about"].includes(page));moreBtn.setAttribute("aria-expanded","false");}
 }
 function toggleMoreNav(){const m=$("moreNav");if(!m)return;const show=m.classList.toggle("show");const b=$("moreNavBtn");if(b)b.setAttribute("aria-expanded",show?"true":"false");}
 $$("[data-page]").forEach(b=>b.addEventListener("click",()=>switchPage(b.dataset.page)));
@@ -3313,6 +3325,239 @@ async function cleanDeadSources(){
   }catch(e){toast("清除失败："+e,"fail");}
   finally{updateSrcCleanBtn();}
 }
+/* ---------- 驱动（授权口令 + 远程拉取） ---------- */
+let DRV_TOKEN="",DRV_DATA={},DRV_EDIT="";
+function _drvHeaders(extra){
+  const h=Object.assign({},extra||{});
+  if(DRV_TOKEN)h["X-Driver-Token"]=DRV_TOKEN;
+  return h;
+}
+async function _drvPost(p,b){
+  const r=await fetch(p,{method:"POST",headers:_drvHeaders({"Content-Type":"application/json"}),body:JSON.stringify(b||{})});
+  let j=null;
+  try{j=await r.json();}catch(e){throw new Error("HTTP "+r.status);}
+  if(!r.ok||!j||j.code!==0)throw new Error((j&&j.msg)||("HTTP "+r.status));
+  return (j&&j.data)||{};
+}
+function _drvFmt(ts){return ts?new Date(ts*1000).toLocaleString():"—";}
+function _drvSiteBtn(id,act,label,cls){
+  return '<button class="small'+(cls?(" "+cls):"")+'" onclick="driverSiteAction(\''+esc(id)+'\',\''+act+'\')">'+label+'</button>';
+}
+function _drvRenderSites(rows){
+  const box=$("driverSites");if(!box)return;
+  rows=Array.isArray(rows)?rows:[];
+  if(!rows.length){box.innerHTML='<div class="hint">暂无站点；启用驱动后会从配置包同步，也可以在下方直接添加。</div>';return;}
+  let html='<table><thead><tr><th>站点</th><th>驱动</th><th>状态</th><th>媒体域白名单</th><th style="width:210px">操作</th></tr></thead><tbody>';
+  rows.forEach(function(s){
+    const on=s.enabled!==false;
+    html+="<tr><td>"+esc(s.name||s.id)+'<div class="hint sm">'+esc(s.id)+"</div></td>"+
+      "<td>"+esc(s.driver||"—")+"</td>"+
+      "<td>"+(on?"启用":"停用")+(s.verified?" · 已验证":"")+"</td>"+
+      '<td class="hint sm">'+esc((s.media_origin_suffixes||[]).join("、")||"—")+"</td>"+
+      '<td><div class="row" style="gap:4px;flex-wrap:wrap">'+
+        _drvSiteBtn(s.id,"verify","校验","ghost")+
+        _drvSiteBtn(s.id,"toggle",on?"停用":"启用","ghost")+
+        _drvSiteBtn(s.id,"edit","修改","ghost")+
+        _drvSiteBtn(s.id,"remove","删除","ghost danger")+
+      "</div></td></tr>";
+  });
+  html+="</tbody></table>";
+  box.innerHTML=html;
+}
+function _drvRender(data){
+  DRV_DATA=data||{};
+  const sealed=data.sealed!==false,locked=data.locked!==false;
+  const gate=$("driverGate"),panel=$("driverPanel"),row=$("driverUnlockRow");
+  if(row)row.style.display=sealed?"":"none";
+  const gp=$("driverGatePill");
+  if(gp){gp.textContent=!sealed?"未配置":(locked?"未解锁":"已解锁");gp.className="pill "+((sealed&&!locked)?"on":"off");}
+  if(!sealed&&$("driverGateMsg"))$("driverGateMsg").textContent="本版本未配置授权口令，驱动安装不可用。";
+  if(locked){if(gate)gate.style.display="";if(panel)panel.style.display="none";return;}
+  if(gate)gate.style.display="none";
+  if(panel)panel.style.display="";
+  if($("driverEngine"))$("driverEngine").value=data.engine_url||"";
+  if($("driverBundle"))$("driverBundle").value=data.bundle_url||"";
+  if($("driverEngineToken"))$("driverEngineToken").value="";
+  if($("driverTokenState"))$("driverTokenState").textContent=data.has_engine_token?"引擎管理令牌：已设置（留空保持不变）":"引擎管理令牌：未设置";
+  const pill=$("driverPill");
+  if(pill){pill.textContent=data.enabled?"已启用":"未启用";pill.className="pill "+(data.enabled?"on":"off");}
+  if($("driverVersion"))$("driverVersion").textContent=data.version?("配置包 v"+data.version):"";
+  if($("driverLastPull"))$("driverLastPull").textContent=data.last_pull_at?((data.last_pull_ok?"成功 · ":"失败 · ")+_drvFmt(data.last_pull_at)):"尚未拉取";
+  if($("driverCounts"))$("driverCounts").textContent=(data.sites||[]).length+" 个站点 / "+(data.source_ids||[]).length+" 个已登记源";
+  if($("driverError"))$("driverError").textContent=data.last_error||"—";
+  _drvRenderSites(data.sites||[]);
+}
+async function loadDriverPage(){
+  try{
+    const qs=DRV_TOKEN?("?token="+encodeURIComponent(DRV_TOKEN)):"";
+    const r=await jget("/v/api/ext/driver/status"+qs);
+    _drvRender((r&&r.data)||{});
+  }catch(e){
+    if($("driverGateMsg"))$("driverGateMsg").textContent="读取驱动状态失败："+e.message;
+  }
+}
+async function driverUnlock(){
+  const pass=($("driverPass")&&$("driverPass").value)||"";
+  if(!pass){toast("请输入授权口令","fail");return;}
+  const btn=$("driverUnlockBtn");if(btn)btn.disabled=true;
+  try{
+    const d=await _drvPost("/v/api/ext/driver/unlock",{pass:pass});
+    DRV_TOKEN=d.token||"";
+    if($("driverPass"))$("driverPass").value="";
+    if($("driverGateMsg"))$("driverGateMsg").textContent="";
+    _drvRender(d.status||{});
+    toast("驱动管理已解锁");
+  }catch(e){
+    if($("driverGateMsg"))$("driverGateMsg").textContent=e.message;
+    toast(e.message,"fail");
+  }finally{if(btn)btn.disabled=false;}
+}
+async function driverSaveCfg(){
+  try{
+    const d=await _drvPost("/v/api/ext/driver/config",Object.assign({
+      engine_url:($("driverEngine")&&$("driverEngine").value.trim())||"",
+      bundle_url:($("driverBundle")&&$("driverBundle").value.trim())||""},_drvEngineFields()));
+    _drvRender((d&&d.status)||{});
+    toast("地址已保存");
+  }catch(e){toast(e.message,"fail");}
+}
+async function driverEnable(){
+  const pass=($("driverEnablePass")&&$("driverEnablePass").value)||"";
+  if(!pass){toast("请输入授权口令","fail");return;}
+  const btn=$("driverEnableBtn");if(btn)btn.disabled=true;
+  try{
+    const d=await _drvPost("/v/api/ext/driver/enable",Object.assign({
+      pass:pass,
+      engine_url:($("driverEngine")&&$("driverEngine").value.trim())||"",
+      bundle_url:($("driverBundle")&&$("driverBundle").value.trim())||""},_drvEngineFields()));
+    if($("driverEnablePass"))$("driverEnablePass").value="";
+    const warn=((d&&d.warnings)||[]).join("；");
+    if($("driverMsg"))$("driverMsg").textContent="已启用："+((d&&d.sites)||[]).length+" 个站点，登记 "+(d&&d.registered||0)+" 个片源"+(warn?("；"+warn):"");
+    toast("驱动已启用并拉取配置");
+    await loadDriverPage();
+    try{if(typeof refreshSources==="function")await refreshSources();}catch(e){}
+  }catch(e){
+    if($("driverMsg"))$("driverMsg").textContent="启用失败："+e.message;
+    toast(e.message,"fail");
+  }finally{if(btn)btn.disabled=false;}
+}
+async function driverPull(){
+  const btn=$("driverPullBtn");if(btn)btn.disabled=true;
+  try{
+    const d=await _drvPost("/v/api/ext/driver/pull",{});
+    const warn=((d&&d.warnings)||[]).join("；");
+    if($("driverMsg"))$("driverMsg").textContent="已拉取配置包："+((d&&d.sites)||[]).length+" 个站点，登记 "+(d&&d.registered||0)+" 个片源"+(warn?("；"+warn):"");
+    toast("已拉取配置包");
+    await loadDriverPage();
+  }catch(e){
+    if($("driverMsg"))$("driverMsg").textContent="拉取失败："+e.message;
+    toast(e.message,"fail");
+  }finally{if(btn)btn.disabled=false;}
+}
+async function driverDisable(){
+  if(!await uiConfirm({title:"停用驱动",body:"停用只会把本驱动登记的片源设为停用，站点配置与授权口令校验都会保留，之后可以重新启用。"}))return;
+  const btn=$("driverDisableBtn");if(btn)btn.disabled=true;
+  try{
+    const d=await _drvPost("/v/api/ext/driver/disable",{});
+    if($("driverMsg"))$("driverMsg").textContent="已停用，停用片源 "+(d&&d.disabled||0)+" 个";
+    toast("驱动已停用");
+    await loadDriverPage();
+    try{if(typeof refreshSources==="function")await refreshSources();}catch(e){}
+  }catch(e){toast(e.message,"fail");}
+  finally{if(btn)btn.disabled=false;}
+}
+function _drvEngineFields(){
+  const out={engine_url:(($("driverEngine")||{}).value||"").trim()};
+  const tok=(($("driverEngineToken")||{}).value||"").trim();
+  if(tok)out.engine_token=tok;
+  return out;
+}
+function _drvSiteRow(id){
+  const rows=(DRV_DATA&&DRV_DATA.sites)||[];
+  for(let i=0;i<rows.length;i++){if(rows[i]&&rows[i].id===id)return rows[i];}
+  return {};
+}
+async function _drvAfterSiteChange(msg){
+  if($("driverEngineToken"))$("driverEngineToken").value="";
+  if($("driverAddMsg"))$("driverAddMsg").textContent=msg;
+  toast(msg);
+  await loadDriverPage();
+  try{if(typeof refreshSources==="function")await refreshSources();}catch(e){}
+}
+async function driverSiteAdd(){
+  const url=(($("driverAddUrl")||{}).value||"").trim();
+  const name=(($("driverAddName")||{}).value||"").trim();
+  const id=(($("driverAddId")||{}).value||"").trim();
+  if(!url){toast("请输入影视网站地址","fail");return;}
+  const btn=$("driverAddBtn");if(btn)btn.disabled=true;
+  if($("driverAddMsg"))$("driverAddMsg").textContent="正在探测并校验站点（首次可能约 2 分钟，请勿关闭页面）…";
+  try{
+    const body=Object.assign({url:url,name:name,id:id},_drvEngineFields());
+    await _drvPost("/v/api/ext/driver/site/add",body);
+    if($("driverAddUrl"))$("driverAddUrl").value="";
+    if($("driverAddName"))$("driverAddName").value="";
+    if($("driverAddId"))$("driverAddId").value="";
+    await _drvAfterSiteChange("站点已添加，已登记为 CMS 源");
+  }catch(e){
+    if($("driverAddMsg"))$("driverAddMsg").textContent="添加失败："+e.message;
+    toast(e.message,"fail");
+  }finally{if(btn)btn.disabled=false;}
+}
+async function driverSiteAction(id,act){
+  if(act==="verify")return driverSiteVerify(id);
+  if(act==="toggle")return driverSiteToggle(id);
+  if(act==="edit")return driverSiteEdit(id);
+  if(act==="remove")return driverSiteRemove(id);
+}
+async function driverSiteVerify(id){
+  if($("driverMsg"))$("driverMsg").textContent="正在校验站点…";
+  try{
+    await _drvPost("/v/api/ext/driver/site/verify",Object.assign({id:id},_drvEngineFields()));
+    await _drvAfterSiteChange("站点校验通过，白名单已刷新");
+  }catch(e){
+    if($("driverMsg"))$("driverMsg").textContent="校验失败："+e.message;
+    toast(e.message,"fail");
+    await loadDriverPage();
+  }
+}
+async function driverSiteToggle(id){
+  const s=_drvSiteRow(id),on=s.enabled!==false;
+  try{
+    await _drvPost("/v/api/ext/driver/site/update",Object.assign({id:id,enabled:!on},_drvEngineFields()));
+    await _drvAfterSiteChange(on?"站点已停用，对应片源已停用":"站点已启用，对应片源已恢复");
+  }catch(e){toast(e.message,"fail");}
+}
+function driverSiteEdit(id){
+  const s=_drvSiteRow(id);DRV_EDIT=id;
+  if($("driverEditName"))$("driverEditName").value=s.name||"";
+  if($("driverEditUrl"))$("driverEditUrl").value="";
+  if($("driverEditWho"))$("driverEditWho").textContent="正在修改："+(s.name||id);
+  if($("driverEditRow"))$("driverEditRow").style.display="grid";
+}
+function driverSiteCancelEdit(){
+  DRV_EDIT="";
+  if($("driverEditRow"))$("driverEditRow").style.display="none";
+}
+async function driverSiteSaveEdit(){
+  if(!DRV_EDIT)return;
+  const name=(($("driverEditName")||{}).value||"").trim();
+  const url=(($("driverEditUrl")||{}).value||"").trim();
+  try{
+    const body=Object.assign({id:DRV_EDIT,name:name,url:url,verify:true},_drvEngineFields());
+    await _drvPost("/v/api/ext/driver/site/update",body);
+    driverSiteCancelEdit();
+    await _drvAfterSiteChange(url?"站点已更新并重新校验":"站点信息已更新");
+  }catch(e){toast("更新失败："+e.message,"fail");}
+}
+async function driverSiteRemove(id){
+  const s=_drvSiteRow(id),name=s.name||id;
+  if(!await uiConfirm({title:"删除站点",body:"从引擎删除站点「"+name+"」？\n\n该站点的解析配置会被移除，它登记的 CMS 源也会从片源列表删除，正在使用该源的历史播放记录会保留。",danger:true}))return;
+  try{
+    await _drvPost("/v/api/ext/driver/site/remove",Object.assign({id:id},_drvEngineFields()));
+    await _drvAfterSiteChange("站点已删除，对应片源已移除");
+  }catch(e){toast(e.message,"fail");}
+}
+
 async function loadHealth(){
   const box=$("healthRows");if(!box)return;box.innerHTML='<tr><td colspan="6" class="muted">加载中…</td></tr>';
   try{
@@ -3622,6 +3867,12 @@ async function subDelete(i){
     else toast(r.msg||"删除失败","fail");
   }catch(e){toast(String(e),"fail");}
 }
+function subJumpImport(){
+  const card=$("subImportCard");if(!card)return;
+  card.scrollIntoView({behavior:"smooth",block:"center"});
+  const u=$("subUrl");
+  if(u&&window.matchMedia&&window.matchMedia("(min-width:761px)").matches)setTimeout(()=>{try{u.focus({preventScroll:true});}catch(err){}},350);
+}
 async function importSubscription(kind){
   const standalone=$("subStandalone").checked;
   const payload={standalone:standalone};
@@ -3629,9 +3880,10 @@ async function importSubscription(kind){
   if(kind==="url"){
     payload.url=$("subUrl").value.trim();
     if(!payload.url){toast("请填写订阅 URL","fail");return;}
-    payload.guard_async=true;
   }
   else{payload.text=$("subText").value.trim();if(!payload.text){toast("请粘贴配置 JSON","fail");return;}}
+  // Guard 站点探测可能冷启多个 JVM，统一走后台上报，避免网关 30s 超时中断。
+  payload.guard_async=true;
   const out=$("subResult");out.innerHTML='<div class="muted sm">正在解析订阅并探测源，请稍候…</div>';
   try{
     const r=await jpost("/v/api/ext/source/import-subscription",payload);
@@ -3675,10 +3927,12 @@ function renderSubResult(d){
   // 汇总：新增 CMS/T4 与 DRPY 当前就绪分开计数，避免把旧更新项误称“新增”。
   const cmsOk=cms.added||0, t4=d.t4||{}, t4Ok=t4.added||0, dr=d.drpy||{};
   const drOk=(dr.items||[]).filter(x=>x.enabled).length;
-  const androidN=((d.guard&&d.guard.items)||[]).length+((d.csp&&d.csp.items)||[]).length;
+  const guardItems=(d.guard&&d.guard.items)||[], cspN=((d.csp&&d.csp.items)||[]).length;
+  const guardOk=guardItems.filter(x=>x.enabled).length;
   h+='<div style="margin:8px 0;font-weight:600">共扫描 '+(d.scanned||0)+' 个站点'
     +(d.subscriptions?('（含 '+d.subscriptions+' 个子订阅）'):'')+'，CMS/T4 新增 <b style="color:var(--ok,#3a9)">'+(cmsOk+t4Ok)+'</b> 个，DRPY 当前就绪 <b style="color:var(--ok,#3a9)">'+drOk+'</b> 个。'
-    +(androidN?'<span class="muted" style="font-weight:400">另有 '+androidN+' 个安卓依赖源未导入。</span>':'')+'</div>';
+    +(guardItems.length?'<span class="muted" style="font-weight:400">Guard 原生已启用 '+guardOk+' / '+guardItems.length+' 个。</span>':'')
+    +(cspN?'<span class="muted" style="font-weight:400">另有 '+cspN+' 个 csp 安卓依赖源未导入。</span>':'')+'</div>';
   // 苹果CMS
   if(cms.candidates||cms.added||cms.duplicate){
     h+='<div class="subgrp"><div class="subgrp-t">苹果CMS影视站　新增 '+cmsOk+' · 已存在 '+(cms.duplicate||0)+'</div>';
@@ -4978,6 +5232,9 @@ else boot();
     mask.setAttribute("aria-hidden","false");
     mask.classList.add("show");
     opened=true;
+    if(typeof opts.onOpen==="function"){
+      try{opts.onOpen({panel,bodyEl,okBtn,cancelBtn});}catch(e){}
+    }
 
     return new Promise(res=>{
       resolver=res;
@@ -5514,6 +5771,7 @@ else boot();
     const au=$("dmAssUrl"); if(au){ au.textContent=dmAssUrl(); }
     dmRefresh();
     dmBurnRefresh();
+    dmBurnCacheRefresh();
   }
   let dmTimer=0;
   async function dmRefresh(){
@@ -5600,6 +5858,28 @@ else boot();
     }catch(e){
       if(manual){const h=$("dmBurnHint");if(h)h.textContent="读取进度失败："+((e&&e.message)||e);}
     }
+  };
+  window.dmBurnCacheRefresh=async function(){
+    const el=$("dmBurnCache"); if(!el)return;
+    try{
+      const r=await fetch(API+"danmaku/burn/cache",{cache:"no-store"});
+      const j=await r.json(); const d=(j&&j.data)||{};
+      const n=Number(d.bytes)||0;
+      const txt=n>=1073741824?(n/1073741824).toFixed(2)+" GB":
+        (n>=1048576?(n/1048576).toFixed(1)+" MB":
+          (n>=1024?(n/1024).toFixed(0)+" KB":n+" B"));
+      el.textContent=n?("烧录缓存 "+txt+" · "+(d.series||0)+" 部 / "+(d.episodes||0)+" 集"):"无烧录缓存";
+    }catch(e){el.textContent="读取缓存统计失败";}
+  };
+  window.dmBurnClean=async function(){
+    if(!await uiConfirm({title:"清理烧录缓存",body:"删除所有已生成的弹幕版视频，不影响源视频、播放记录和线路。正在生成/排队的任务会保留。",danger:true}))return;
+    try{
+      const r=await jpost("/v/api/ext/danmaku/burn/cache/clean",{});
+      if(r.code!==0){toast(r.msg||"清理失败","fail");return;}
+      const d=r.data||{};
+      toast("已清理 "+(d.removed_series||0)+" 部 · "+Math.round((d.bytes||0)/1048576)+" MB");
+      dmBurnCacheRefresh();
+    }catch(e){toast("清理失败","fail");}
   };
   window.dmBurnStart=async function(){
     const h=$("dmBurnHint");
@@ -5711,3 +5991,7 @@ else boot();
 </body>
 </html>
 """
+
+# 管理页是单文件内联 HTML（约 490KB），启动时预压缩一次；
+# 仅对接受 gzip 的客户端返回，避免每次请求重复压缩。
+ADMIN_HTML_GZ = gzip.compress(ADMIN_HTML.encode("utf-8"), 6)

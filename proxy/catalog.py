@@ -555,7 +555,7 @@ class Catalog:
                                  if isinstance(v, list) and v}
                 self._routes = {str(k): v for k, v in routes.items()
                                 if isinstance(v, list) and v}
-                if self._routes:
+                if any(self._routes.values()):
                     self._updated = updated
         except Exception:
             pass
@@ -563,7 +563,7 @@ class Catalog:
     def _save_routes_state(self) -> None:
         try:
             with self._lock:
-                if not self._routes or not self._updated:
+                if not any(self._routes.values()) or not self._updated:
                     return
                 data = {"updated": float(self._updated),
                         "classes": self._classes, "routes": self._routes}
@@ -1047,6 +1047,13 @@ class Catalog:
                 for k, v in self._routes.items():
                     if k.startswith(AGG_SCOPE + ":") and k not in new_routes:
                         new_routes[k] = v
+            has_new_routes = any(new_routes.values())
+            if not has_new_routes and any(self._routes.values()):
+                # 完全没有新路由（源站全挂/无源）时保留上一份可用快照，
+                # 不能把能播的旧目录清空。
+                new_routes = dict(self._routes)
+                fine_meta = {k: dict(v) for k, v in self._fine_meta.items()}
+                has_new_routes = True
             with self._lock:
                 self._fine_dead.clear()
                 self._fine_empty.clear()
@@ -1061,25 +1068,40 @@ class Catalog:
                 for k in list(self._dense_done):
                     if k not in valid_keys:
                         self._dense_done.discard(k)
-                self._updated = time.time()
+                if has_new_routes:
+                    self._updated = time.time()
             # 快照必须在路由提交之后落盘（否则冷启动 routes 为空→beta.17 式空壳），
             # 但磁盘 IO 移到锁外：_save_fine_meta 内部自取锁内快照，不阻塞事件循环。
-            self._save_fine_meta()
+            if has_new_routes:
+                self._save_fine_meta()
+            # 独立库路由（单源 scope）不写进 fine_meta（那里只存聚合细分类），
+            # 必须随全量刷新一起落盘 catalog_routes.json；否则清缓存/换机后
+            # 重启只剩聚合路由，所有 standalone 库根一律 total=0（黄果这类
+            # 无人点“修复”的库会一直空）。_save_routes_state 内部自带锁快照。
+            if has_new_routes:
+                self._save_routes_state()
             # 路由已提交=建库成功：标记完成并清掉上一次残留的“超时/取消”错误，
             # 否则管理台即使 done=total 也一直显示“建库未完成”。
-            self._prog_done_stage(
-                sum(1 for c in CATS
-                    if self._routes.get(self._scope_key(AGG_SCOPE, c))))
-            try:
-                _bg_task(self._prewarm_fine())
-            except Exception:
-                pass
-            warm_scopes = [sid for sid in self.standalone_scopes()
-                           if any(self.available(c, sid)
-                                  for c in self._standalone_pool(
-                                      self._source_by_id(sid)))]
-            for sid in warm_scopes:
-                _bg_task(self.warm_standalone(sid))
+            if has_new_routes:
+                self._prog_done_stage(
+                    sum(1 for c in CATS
+                        if self._routes.get(self._scope_key(AGG_SCOPE, c))))
+                try:
+                    _bg_task(self._prewarm_fine())
+                except Exception:
+                    pass
+                warm_scopes = [sid for sid in self.standalone_scopes()
+                               if any(self.available(c, sid)
+                                      for c in self._standalone_pool(
+                                          self._source_by_id(sid)))]
+                for sid in warm_scopes:
+                    _bg_task(self.warm_standalone(sid))
+            else:
+                # 无源/源全失败时不能显示“分类就绪 0/24”，否则用户只会看到
+                # 永远建不完的库；明确提示添加/启用资源站，且不更新 _updated，
+                # 下次启动/刷新会继续重试。
+                self._prog_done_stage(0)
+                self._prog_fail("未获取到可用分类：请添加或启用资源站")
         finally:
             with self._lock:
                 self._refreshing = False
@@ -2288,8 +2310,21 @@ class Catalog:
         return []
 
     async def warm_standalone(self, scope: str):
-        """建库后后台预热独立库各分类首页，缓解慢源首屏空白。"""
+        """建库后后台预热独立库各分类首页，缓解慢源首屏空白。
+
+        启动/清缓存后 catalog_routes.json 可能缺失，独立库路由只剩聚合部分，
+        standalone_available 为假——此时先做一次单源轻量建路由（只拉该源
+        分类表，不探全量聚合），避免库根永远 total=0 且无人触发修复。
+        """
         try:
+            if not self.standalone_available(scope):
+                try:
+                    await asyncio.wait_for(
+                        self.refresh_scope_routes(scope), timeout=20)
+                except Exception:
+                    return
+            if not self.standalone_available(scope):
+                return
             src = self._source_by_id(scope)
             pool = self._filter_pool(scope, self._standalone_pool(src))
             # 已有持久化交错流（JS/PY 源建过的库）时无需预热：窗口直接从流里

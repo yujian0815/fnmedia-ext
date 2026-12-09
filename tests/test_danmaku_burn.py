@@ -86,6 +86,27 @@ class BurnModuleTests(unittest.TestCase):
         self.assertEqual(list(rows[0]["episodes"]), [2])
         self.assertEqual(dm_burn.series_for("other"), [])
 
+    def test_cache_stats_and_clean_keeps_active_series(self):
+        skey = dm_burn.series_key("og-1", 0)
+        other = dm_burn.series_key("og-2", 0)
+        self._make(skey, 0)
+        self._make(skey, 1)
+        self._make(other, 0)
+        stats = dm_burn.cache_stats()
+        self.assertEqual(stats["series"], 2)
+        self.assertEqual(stats["episodes"], 3)
+        self.assertGreater(stats["bytes"], 0)
+        with patch.dict(dm_burn._JOBS, {
+                "active": {"state": "running", "series_key": skey, "index": 1}},
+                clear=True):
+            out = dm_burn.clean_cache()
+        self.assertEqual(out["kept_active"], 1)
+        self.assertEqual(out["removed_series"], 1)
+        self.assertGreater(out["bytes"], 0)
+        self.assertTrue(dm_burn.ep_dir(skey, 0).is_dir())
+        self.assertTrue(dm_burn.ep_dir(skey, 1).is_dir())
+        self.assertFalse(dm_burn.ep_dir(other, 0).exists())
+
 
 class BurnPlaybackTests(unittest.TestCase):
     def test_rewrite_burn_playlist_makes_segments_local(self):
@@ -181,6 +202,21 @@ class BurnRouteTests(unittest.IsolatedAsyncioTestCase):
         body = r.json()
         self.assertEqual(body["code"], 0)
         self.assertIn("jobs", body["data"])
+
+    async def test_cache_endpoint_and_clean(self):
+        r = await self.client.get("/v/api/ext/danmaku/burn/cache")
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertEqual(body["code"], 0)
+        self.assertGreaterEqual(body["data"]["series"], 1)
+        self.assertGreater(body["data"]["bytes"], 0)
+
+        r = await self.client.post("/v/api/ext/danmaku/burn/cache/clean", json={})
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertEqual(body["code"], 0)
+        self.assertEqual(body["data"]["removed_series"], 1)
+        self.assertFalse(dm_burn.ep_dir(self.skey, 0).exists())
 
     async def test_start_without_playing_is_rejected(self):
         appmod._DM_NOW.clear()

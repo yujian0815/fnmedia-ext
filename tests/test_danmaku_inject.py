@@ -96,6 +96,17 @@ class InjectRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("function officialApi", r.text)
         self.assertIn("client.play.info", r.text)
         self.assertIn("loadPlayInfo(guid)", r.text)
+        # issue #133 增强版设置面板：持久化、密度/上限、屏蔽、快捷键与全屏重挂。
+        for token in (
+            "fnmedia-danmaku-settings-v1",
+            "setSetting",
+            "rebuildComments",
+            "mergeDuplicates",
+            "subtitleAvoid",
+            "fullscreenchange",
+            "window.__fnmediaDanmakuTest",
+        ):
+            self.assertIn(token, r.text)
 
     async def test_inject_js_is_not_cacheable(self):
         r = await self.client.get("/v/danmaku/inject.js")

@@ -46,6 +46,16 @@ class IsTvClassificationTests(unittest.TestCase):
             with self.subTest(type_name=tn):
                 self.assertFalse(inject.is_tv(_brief(tn, 1)))
 
+    def test_documentary_typos_never_become_tv(self):
+        # 源站把“纪录片”写成“记录片”，且某条线路有 2 集；这类单片电影
+        # 必须始终是 Movie，否则详情页会出现“季 1 集 1”的选集按钮。
+        for tn in ("纪录片", "记录片", "紀錄片", "記錄片"):
+            with self.subTest(type_name=tn):
+                b = _brief(tn, 12)
+                self.assertFalse(inject.is_tv(b))
+                self.assertEqual(inject.fnos_type(b), "Movie")
+                self.assertEqual(inject.hot_category(b), "movie")
+
     def test_history_movie_card_uses_backdrop_and_movie_type(self):
         from urllib.parse import urlsplit, parse_qs
         brief = _brief("动画片", 1)

@@ -245,6 +245,63 @@ async def _worker_loop() -> None:
                 pass
 
 
+def _dir_bytes(path: Path) -> int:
+    total = 0
+    for base, _dirs, files in os.walk(path, followlinks=False):
+        for name in files:
+            try:
+                total += os.stat(os.path.join(base, name), follow_symlinks=False).st_size
+            except OSError:
+                pass
+    return total
+
+
+def cache_stats() -> dict:
+    """烧录缓存体积与集数；只读目录，不加载分片。"""
+    base = _root()
+    series = episodes = total = 0
+    for d in base.iterdir():
+        if d.is_symlink() or not d.is_dir():
+            continue
+        series += 1
+        for ep in d.iterdir():
+            if ep.is_symlink() or not ep.is_dir() or not ep.name.startswith("ep"):
+                continue
+            episodes += 1
+            total += _dir_bytes(ep)
+    return {"series": series, "episodes": episodes, "bytes": total}
+
+
+def active_keys() -> set[tuple[str, int]]:
+    keys: set[tuple[str, int]] = set()
+    for job in _JOBS.values():
+        if job.get("state") in ("queued", "running"):
+            keys.add((str(job.get("series_key") or ""), int(job.get("index") or 0)))
+    return keys
+
+
+def clean_cache(keep_active: bool = True) -> dict:
+    """删除所有已生成的烧录产物；默认保留正在生成/排队的集。"""
+    base = _root()
+    active = active_keys() if keep_active else set()
+    removed_series = removed_bytes = kept_active = 0
+    for d in list(base.iterdir()):
+        if d.is_symlink() or not d.is_dir():
+            continue
+        if any(skey == d.name for skey, _idx in active):
+            kept_active += 1
+            continue
+        size = _dir_bytes(d)
+        shutil.rmtree(d, ignore_errors=True)
+        if not d.exists():
+            removed_series += 1
+            removed_bytes += size
+    _log.info("burn cache cleaned series=%s bytes=%s kept_active=%s",
+              removed_series, removed_bytes, kept_active)
+    return {"removed_series": removed_series, "bytes": removed_bytes,
+            "kept_active": kept_active}
+
+
 def _prune() -> None:
     base = _root()
     dirs = [d for d in base.iterdir() if d.is_dir()]

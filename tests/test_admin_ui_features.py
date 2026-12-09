@@ -17,7 +17,7 @@ class AdminUiFeatureTests(unittest.TestCase):
         html = admin_ui.ADMIN_HTML
         ids = re.findall(r'id="([A-Za-z0-9_]+)"', html)
         self.assertEqual({k: v for k, v in Counter(ids).items() if v > 1}, {})
-        expected = {"overview", "library", "sources", "importsub", "engine", "hongguo", "pan",
+        expected = {"overview", "library", "sources", "engine", "hongguo", "driver", "pan",
                     "playback", "search", "network", "access", "data", "about"}
         sections = set(re.findall(r'<section class="page[^>]*id="page-([^"]+)"', html))
         self.assertEqual(sections, expected)
@@ -46,8 +46,9 @@ class AdminUiFeatureTests(unittest.TestCase):
                               ("prioRows", "sources"), ("healthRows", "sources"),
                               ("engCleanBtn", "engine"), ("nodePill", "engine"),
                               ("guardNativeCard", "engine"), ("gnJars", "engine"),
-                              ("engRows", "engine"), ("subTypeBar", "importsub"),
-                              ("subMgBad", "importsub"), ("hongguoCard", "hongguo"),
+                              ("engRows", "engine"), ("subTypeBar", "engine"),
+                              ("subMgBad", "engine"), ("subImportCard", "engine"),
+                              ("hongguoCard", "hongguo"),
                               ("panCard-quark", "pan"), ("jvmPill", "pan"),
                               ("panLibEnabled", "pan"),
                               ("lineFastest", "playback"), ("adfEnable", "playback"),
@@ -128,7 +129,8 @@ class AdminUiFeatureTests(unittest.TestCase):
         for token in ('function renderAndroidSubGroup(', '主线无安卓 · 不导入',
                       '未写入源列表', 'Guard 加固源', '普通 csp_ 爬虫',
                       '安卓源不可用', 'runtime_unavailable', 'target.spider_src',
-                      '另有 \'+androidN+\' 个安卓依赖源未导入'):
+                      '另有 \'+cspN+\' 个 csp 安卓依赖源未导入',
+                      'Guard 原生已启用 '):
             self.assertIn(token, html)
         self.assertIn('CMS/T4 新增', html)
         self.assertIn('T4 选片源', html)

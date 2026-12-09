@@ -3618,6 +3618,9 @@ _SEARCH_FINAL_WAIT = 10.0
 # 只剩少数快 Guard 线。首屏/搜索等待仍用 _SEARCH_FINAL_WAIT，不额外变慢。
 _SEARCH_FULL_WAIT = 24.0
 _SEARCH_FIRST_SCREEN_WAIT = 2.0
+# 在线搜索首屏后若仍缺目标片名，再等一个短窗口把慢源结果并进同一响应。
+# 只用于搜索（目录/线路墙仍走各自的首屏预算），且外层的 6s 超时不变。
+_SEARCH_LATE_GRACE = 2.0
 # 目录全源补全在后台跑，必须等 producer 真正 final 才能把该片标记 DONE；
 # 与首屏共用 10s 预算会正好卡在 producer 收尾之前，导致墙永远 refreshing。
 _SEARCH_FULL_COMMIT_WAIT = 30.0
@@ -3970,6 +3973,22 @@ def _soft_timeout_snapshot(keyword: str, key: tuple[str, int, str],
     return res
 
 
+def _query_title_hit(keyword: str, items: list[dict]) -> bool:
+    """查询词是否已被某条结果的片名覆盖（不要求完全相等）。
+
+    用于搜索首屏的慢源补发判定：像「爱情」这种宽词，结果片名里都带目标词，
+    已经能满足用户，不必再为慢源多等；只有片名完全没有出现时才值得补发。
+    """
+    want = _norm_title(keyword)
+    if not want:
+        return False
+    for item in items:
+        title = _norm_title(str(item.get("title") or ""))
+        if want in title:
+            return True
+    return False
+
+
 def _exact_query_hit(keyword: str, items: list[dict]) -> bool:
     want = _norm_title(keyword)
     match = re.search(r"(?:19|20)\d{2}", keyword or "")
@@ -3993,6 +4012,7 @@ async def _aggregate_briefs(keyword: str, maxn: int | None = None,
                             early_min_wait: float | None = None,
                             early_min_results: int | None = None,
                             wait_complete: bool = False,
+                            late_grace: float = 0.0,
                             progress_out: dict | None = None) -> SearchResult:
     """Return a partial first screen or join the one final source generation."""
     del early_min_wait, early_min_results  # result counts never cancel producers
@@ -4057,6 +4077,7 @@ async def _aggregate_briefs(keyword: str, maxn: int | None = None,
         budget = min(_SEARCH_FIRST_SCREEN_WAIT,
                      max(0.05, soft_timeout or _SEARCH_FIRST_SCREEN_WAIT))
     deadline = _clock.monotonic() + budget
+    grace_used = False
     while True:
         snapshot = _aggregate_snapshot(keyword, key, progress, maxn=maxn,
                                        fast_only=fast_only, include_t4=include_t4)
@@ -4067,6 +4088,18 @@ async def _aggregate_briefs(keyword: str, maxn: int | None = None,
             return _commit_first_screen(snapshot, progress)
         left = deadline - _clock.monotonic()
         if left <= 0:
+            # 搜索首屏后最痛的是“目标片名还没到、先返回一堆无关片”。只在
+            # 目标片名尚未出现在任何结果里且仍有源在跑时多等一小段；命中/已收口
+            # 立即返回。「爱情」这类宽词只要片名包含查询词就算已覆盖，不再多等。
+            if (not wait_full and not grace_used and late_grace > 0
+                    and snapshot.get("pending_count")
+                    and not _query_title_hit(keyword, snapshot["items"])):
+                grace_used = True
+                deadline = _clock.monotonic() + max(0.05, float(late_grace))
+                _log.info("search late grace keyword=%s pending=%s items=%s",
+                          keyword, snapshot.get("pending_count"),
+                          len(snapshot["items"]))
+                continue
             if wait_complete and soft_timeout is not None:
                 _shadow = _soft_timeout_snapshot(
                     keyword, key, progress, snapshot, maxn=maxn,
@@ -4238,7 +4271,8 @@ async def online_search(keyword: str, client: httpx.AsyncClient,
     if cached and now - cached[0] < CACHE_TTL:
         return cached[1]
     raw_result = await _aggregate_briefs(
-        keyword, fast_only=fast_only, soft_timeout=_SEARCH_FIRST_SCREEN_WAIT)
+        keyword, fast_only=fast_only, soft_timeout=_SEARCH_FIRST_SCREEN_WAIT,
+        late_grace=_SEARCH_LATE_GRACE)
     if isinstance(raw_result, dict):
         result = raw_result
     else:
@@ -6768,6 +6802,21 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
         src = next((s for s in config.all_sources() if s["id"] == sscope), {})
         lib_name = standalone_lib_name(src)
         if not catalog.standalone_available(sscope):
+            # 请求路径自愈：只补这一个源的路由（不触发全量探测），30 秒
+            # 节流，避免源站故障时每次点击都重复联网。本次仍返回空，
+            # 建好后下一次进入即正常。
+            _now_heal = _clock.monotonic()
+            if _now_heal - _SCOPE_HEAL_TS.get(sscope, 0.0) >= 30.0:
+                _SCOPE_HEAL_TS[sscope] = _now_heal
+
+                async def _heal_scope(_sid=sscope):
+                    try:
+                        await asyncio.wait_for(
+                            catalog.refresh_scope_routes(_sid), timeout=20)
+                        await catalog.warm_standalone(_sid)
+                    except Exception:
+                        pass
+                _bg_task(_heal_scope())
             if catalog.routes_stale() and not catalog._refreshing:
                 _bg_task(
                     catalog.refresh_routes(config.enabled_sources()))
@@ -12670,6 +12719,16 @@ async def ext_danmaku_burn_status():
     }})
 
 
+@app.get("/v/api/ext/danmaku/burn/cache")
+async def ext_danmaku_burn_cache():
+    return JSONResponse({"code": 0, "msg": "", "data": dm_burn.cache_stats()})
+
+
+@app.post("/v/api/ext/danmaku/burn/cache/clean")
+async def ext_danmaku_burn_cache_clean():
+    return JSONResponse({"code": 0, "msg": "", "data": dm_burn.clean_cache()})
+
+
 @app.get("/v/danmaku/burn/{skey}/{index}/{name}")
 async def danmaku_burn_file(skey: str, index: int, name: str):
     """烧录产物：只读已生成完成的集，视频分片按 HLS 常规播放。"""
@@ -14466,6 +14525,9 @@ async def startup_prewarm_hot() -> None:
             # （1~5s），与二级目录冷片搜索争抢连接池。预热后命中短时缓存，秒回。
             async def _warm_standalone(sid):
                 try:
+                    # 路由缺失时先单源轻量补建（catalog_routes.json 丢失/换机
+                    # 后重启的常见形态），否则独立库会一直空且不报错。
+                    await catalog.warm_standalone(sid)
                     if catalog.standalone_available(sid):
                         await catalog.standalone_window(sid, 0, 72, with_details=False)
                 except Exception:
@@ -17243,6 +17305,44 @@ def _normalize_poster_url(url: str) -> str:
     return url
 
 
+# 红果/图床会签发带过期时间的封面地址（auth_key=<unix>-...）。数据快照
+# 一旦超过有效期，地址必然失效；继续回源只会卡在 DNS/TLS 超时（实测 7.7s）
+# 后拿到一段 JSON 错误，再回退占位图。这里在回源前直接识别无效地址，
+# 立即返回占位图，避免坏封面拖慢整面海报墙。仅影响海报展示，不涉及播放。
+_AUTH_KEY_EXP_RE = re.compile(r"^(\d{9,13})(?:-|$)")
+
+
+def _poster_url_unusable(url: str, depth: int = 0) -> bool:
+    if not url or depth > 3:
+        return False
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except Exception:
+        return False
+    query = urllib.parse.parse_qs(parts.query)
+    # 图床代理包装：/img/<site>?u=<原图地址> 或 ?url=<原图地址>。
+    # 原图只剩域名根（没有路径/查询）时是源站占位符，回源没有意义。
+    for key in ("u", "url"):
+        vals = query.get(key) or []
+        if vals and vals[0].startswith(("http://", "https://")):
+            inner = vals[0]
+            try:
+                inner_parts = urllib.parse.urlsplit(inner)
+            except Exception:
+                continue
+            if inner_parts.path in ("", "/") and not inner_parts.query:
+                return True
+            if _poster_url_unusable(inner, depth + 1):
+                return True
+    for key in ("auth_key", "auth-key"):
+        vals = query.get(key) or []
+        if vals:
+            m = _AUTH_KEY_EXP_RE.match(vals[0])
+            if m and int(m.group(1)) < time.time() - 60:
+                return True
+    return False
+
+
 def _poster_fallback() -> Response:
     svg = """<svg xmlns="http://www.w3.org/2000/svg" width="300" height="450" viewBox="0 0 300 450">
   <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
@@ -17327,6 +17427,9 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
         return _poster_fallback()
     # 签名 HEIC 封面（红果 human/comic/ai）→ 无签名 byteimg JPEG，Web 可渲染且不过期。
     u = _normalize_poster_url(u)
+    # 已过期的签名地址 / 只剩域名根的占位封面：立即占位，不等回源超时。
+    if _poster_url_unusable(u):
+        return _poster_fallback()
     want_badge = bool(pan_label) or health_grade is not None
     headers = {"User-Agent": "Mozilla/5.0"}
     host = urllib.parse.urlsplit(u).netloc.lower()
@@ -18696,7 +18799,9 @@ async def ext_source_add(request: Request):
     if not ok:
         return JSONResponse({"code": 400, "msg": info}, status_code=400)
     _search_cache.clear(); _AGG_CACHE.clear()
-    if body.get("standalone"):
+    # 普通 CMS 新增后必须立即重建海量库路由：此前只有独立库才刷新，用户
+    # 加完资源站仍看到“建库中”，要等 6 小时或重启（issue #130）。
+    if body.get("enabled", True):
         _schedule_routes_refresh()
     return {"code": 0, "msg": "added", "data": {"id": info}}
 
@@ -18764,6 +18869,198 @@ async def ext_source_loose(request: Request):
     return {"code": 0, "msg": "ok"}
 
 
+
+
+# ===== 通用驱动：口令解锁 + 远程拉取站点配置包（独立于红果）=====
+def _driver_token(request: Request) -> str:
+    """口令解锁后的会话令牌；管理接口只认请求头或 query 里的令牌。"""
+    return str(request.headers.get("X-Driver-Token")
+               or request.query_params.get("token") or "").strip()
+
+
+def _driver_reply(exc) -> JSONResponse:
+    status = int(getattr(exc, "status", 400) or 400)
+    return JSONResponse({"code": status, "msg": str(exc)}, status_code=status)
+
+
+async def _driver_body(request: Request) -> dict:
+    try:
+        body = await request.json()
+    except Exception:
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+def _driver_ip(request: Request) -> str:
+    """限流按来源 IP 分桶；取反代头的最左值，取不到就用连接地址。"""
+    raw = str(request.headers.get("X-Real-IP")
+              or request.headers.get("X-Forwarded-For") or "").strip()
+    if raw:
+        return raw.split(",")[0].strip()[:64]
+    client = getattr(request, "client", None)
+    return str(getattr(client, "host", "") or "")[:64]
+
+
+@app.get("/v/api/ext/driver/status")
+async def ext_driver_status(request: Request):
+    import driver_admin as _drv
+    return {"code": 0, "msg": "", "data": _drv.status(_driver_token(request))}
+
+
+@app.post("/v/api/ext/driver/unlock")
+async def ext_driver_unlock(request: Request):
+    import driver_admin as _drv
+    body = await _driver_body(request)
+    try:
+        data = await netutil.run_blocking_source(
+            lambda: _drv.unlock(str(body.get("pass") or ""),
+                                 _driver_ip(request)))
+    except _drv.DriverAdminError as exc:
+        return _driver_reply(exc)
+    return {"code": 0, "msg": "已解锁", "data": data}
+
+
+@app.post("/v/api/ext/driver/pass")
+async def ext_driver_pass(request: Request):
+    import driver_admin as _drv
+    body = await _driver_body(request)
+    try:
+        data = await netutil.run_blocking_source(
+            lambda: _drv.set_pass(_driver_token(request),
+                                  str(body.get("old") or ""),
+                                  str(body.get("new") or ""),
+                                  str(body.get("setup") or ""),
+                                  _driver_ip(request)))
+    except _drv.DriverAdminError as exc:
+        return _driver_reply(exc)
+    return {"code": 0, "msg": "口令已更新", "data": data}
+
+
+@app.post("/v/api/ext/driver/config")
+async def ext_driver_config(request: Request):
+    import driver_admin as _drv
+    body = await _driver_body(request)
+    try:
+        data = await netutil.run_blocking_source(
+            lambda: _drv.save_config(_driver_token(request),
+                                     str(body.get("engine_url") or ""),
+                                     str(body.get("bundle_url") or ""),
+                                     body.get("engine_token")))
+    except _drv.DriverAdminError as exc:
+        return _driver_reply(exc)
+    return {"code": 0, "msg": "已保存", "data": data}
+
+
+@app.post("/v/api/ext/driver/enable")
+async def ext_driver_enable(request: Request):
+    import driver_admin as _drv
+    body = await _driver_body(request)
+    try:
+        data = await netutil.run_blocking_source(
+            lambda: _drv.enable(_driver_token(request),
+                                str(body.get("pass") or ""),
+                                str(body.get("engine_url") or ""),
+                                str(body.get("bundle_url") or ""),
+                                ip=_driver_ip(request)))
+    except _drv.DriverAdminError as exc:
+        return _driver_reply(exc)
+    return {"code": 0, "msg": "驱动已启用", "data": data}
+
+
+@app.post("/v/api/ext/driver/pull")
+async def ext_driver_pull(request: Request):
+    import driver_admin as _drv
+    try:
+        data = await netutil.run_blocking_source(
+            lambda: _drv.pull(_driver_token(request)))
+    except _drv.DriverAdminError as exc:
+        return _driver_reply(exc)
+    return {"code": 0, "msg": "已拉取配置包", "data": data}
+
+
+@app.post("/v/api/ext/driver/disable")
+async def ext_driver_disable(request: Request):
+    import driver_admin as _drv
+    try:
+        data = await netutil.run_blocking_source(
+            lambda: _drv.disable(_driver_token(request)))
+    except _drv.DriverAdminError as exc:
+        return _driver_reply(exc)
+    return {"code": 0, "msg": "驱动已停用", "data": data}
+
+
+@app.post("/v/api/ext/driver/site/add")
+async def ext_driver_site_add(request: Request):
+    import driver_admin as _drv
+    body = await _driver_body(request)
+    try:
+        data = await netutil.run_blocking_source(
+            lambda: _drv.site_add(
+                _driver_token(request), str(body.get("url") or ""),
+                name=str(body.get("name") or ""),
+                site_id=str(body.get("id") or body.get("site_id") or ""),
+                engine_url=str(body.get("engine_url") or ""),
+                engine_token=(body.get("engine_token")
+                              if "engine_token" in body else None)))
+    except _drv.DriverAdminError as exc:
+        return _driver_reply(exc)
+    return {"code": 0, "msg": "站点已添加", "data": data}
+
+
+@app.post("/v/api/ext/driver/site/update")
+async def ext_driver_site_update(request: Request):
+    import driver_admin as _drv
+    body = await _driver_body(request)
+    enabled = body.get("enabled")
+    try:
+        data = await netutil.run_blocking_source(
+            lambda: _drv.site_update(
+                _driver_token(request),
+                str(body.get("id") or body.get("site_id") or ""),
+                name=(body.get("name") if "name" in body else None),
+                enabled=(None if enabled is None else bool(enabled)),
+                url=str(body.get("url") or ""),
+                verify=bool(body.get("verify", True)),
+                engine_url=str(body.get("engine_url") or ""),
+                engine_token=(body.get("engine_token")
+                              if "engine_token" in body else None)))
+    except _drv.DriverAdminError as exc:
+        return _driver_reply(exc)
+    return {"code": 0, "msg": "站点已更新", "data": data}
+
+
+@app.post("/v/api/ext/driver/site/remove")
+async def ext_driver_site_remove(request: Request):
+    import driver_admin as _drv
+    body = await _driver_body(request)
+    try:
+        data = await netutil.run_blocking_source(
+            lambda: _drv.site_remove(
+                _driver_token(request),
+                str(body.get("id") or body.get("site_id") or ""),
+                engine_url=str(body.get("engine_url") or ""),
+                engine_token=(body.get("engine_token")
+                              if "engine_token" in body else None)))
+    except _drv.DriverAdminError as exc:
+        return _driver_reply(exc)
+    return {"code": 0, "msg": "站点已删除", "data": data}
+
+
+@app.post("/v/api/ext/driver/site/verify")
+async def ext_driver_site_verify(request: Request):
+    import driver_admin as _drv
+    body = await _driver_body(request)
+    try:
+        data = await netutil.run_blocking_source(
+            lambda: _drv.site_verify(
+                _driver_token(request),
+                str(body.get("id") or body.get("site_id") or ""),
+                engine_url=str(body.get("engine_url") or ""),
+                engine_token=(body.get("engine_token")
+                              if "engine_token" in body else None)))
+    except _drv.DriverAdminError as exc:
+        return _driver_reply(exc)
+    return {"code": 0, "msg": "站点已校验", "data": data}
 
 
 
@@ -19784,13 +20081,22 @@ async def ext_adfilter_replace_rules(request: Request):
 
 
 @app.get("/v/online-admin")
-async def admin_page():
-    from admin_ui import ADMIN_HTML
+async def admin_page(request: Request):
+    from admin_ui import ADMIN_HTML, ADMIN_HTML_GZ
+    headers = {"Cache-Control": "no-store, no-cache, must-revalidate",
+               "Pragma": "no-cache", "Expires": "0",
+               "Vary": "Accept-Encoding"}
+    _ae = request.headers.get("accept-encoding", "").lower()
+    if ("gzip" in _ae
+            and not re.search(r"gzip\s*;\s*q=0(?:\.0*)?", _ae)):
+        headers["Content-Encoding"] = "gzip"
+        return Response(ADMIN_HTML_GZ,
+                        media_type="text/html; charset=utf-8",
+                        headers=headers)
     return Response(
         ADMIN_HTML,
         media_type="text/html; charset=utf-8",
-        headers={"Cache-Control": "no-store, no-cache, must-revalidate",
-                 "Pragma": "no-cache", "Expires": "0"})
+        headers=headers)
 
 
 @app.get("/v/ext/alipay-qr")

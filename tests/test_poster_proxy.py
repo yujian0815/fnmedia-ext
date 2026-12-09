@@ -11,6 +11,7 @@ import asyncio
 import base64
 import sys
 import unittest
+import urllib.parse
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -90,6 +91,45 @@ class NormalizePosterUrlTests(unittest.TestCase):
     def test_empty_and_non_http_unchanged(self):
         self.assertEqual(appmod._normalize_poster_url(""), "")
         self.assertEqual(appmod._normalize_poster_url("/local/cover.jpg"), "/local/cover.jpg")
+
+
+class PosterUnusableUrlTests(unittest.TestCase):
+    """过期签名 / 占位封面必须在回源前被识别，不能再等 7.7s 超时。"""
+
+    @staticmethod
+    def _wrapped(inner: str) -> str:
+        return ("http://192.168.31.168:18821/img/hghub?u="
+                + urllib.parse.quote(inner, safe=""))
+
+    def _assert_fallback_without_fetch(self, url: str):
+        fetch = AsyncMock()
+        with patch.object(appmod, "_poster_fetch", fetch):
+            resp = asyncio.run(appmod._serve_online_poster(_tok(url) + ".jpg", _request()))
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.headers["content-type"].startswith("image/svg+xml"))
+        fetch.assert_not_awaited()
+
+    def test_expired_auth_key_falls_back_without_fetch(self):
+        self._assert_fallback_without_fetch(
+            "https://pic.adjykj.com/upload/1.jpg?auth_key=1000000000-0-0-deadbeef")
+
+    def test_expired_nested_auth_key_falls_back_without_fetch(self):
+        self._assert_fallback_without_fetch(self._wrapped(
+            "https://pic.adjykj.com/upload/1.jpg?auth_key=1796644585-0-0-deadbeef"))
+
+    def test_bare_origin_cover_falls_back_without_fetch(self):
+        self._assert_fallback_without_fetch(self._wrapped("https://pic.adjykj.com/"))
+
+    def test_future_auth_key_still_fetches(self):
+        jpeg = b"\xff\xd8\xff\xe0" + b"\x00" * 32
+        fetch = AsyncMock(return_value=httpx.Response(
+            200, content=jpeg, headers={"content-type": "image/jpeg"}))
+        u = self._wrapped("https://pic.adjykj.com/upload/1.jpg?auth_key=9999999999-0-0-ok")
+        with patch.object(appmod, "_poster_fetch", fetch):
+            resp = asyncio.run(appmod._serve_online_poster(_tok(u) + ".jpg", _request()))
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.body, jpeg)
+        fetch.assert_awaited_once()
 
 
 class ServeOnlinePosterNormalizationTests(unittest.TestCase):

@@ -567,9 +567,18 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
     async def test_status_and_admin_entry(self):
         response = await self.client.get("/v/api/ext/status")
         self.assertEqual(response.status_code, 200)
-        response = await self.client.get("/v/online-admin")
+        response = await self.client.get(
+            "/v/online-admin", headers={"Accept-Encoding": "identity"})
         self.assertEqual(response.status_code, 200)
+        self.assertNotIn("content-encoding",
+                         {k.lower() for k in response.headers})
         # 管理页回归 v0.2.42 版本，断言其稳定包含的 TVBox 功能文字
+        self.assertIn("TVBox", response.text)
+        # 490KB 单文件 HTML 仅在客户端接受 gzip 时压缩返回
+        response = await self.client.get(
+            "/v/online-admin", headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers.get("content-encoding"), "gzip")
         self.assertIn("TVBox", response.text)
 
     async def test_season_episode_and_play_info_retain_title_metadata_all_clients(self):

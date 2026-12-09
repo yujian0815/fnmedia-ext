@@ -12,7 +12,8 @@ import threading
 from pathlib import Path
 
 import features
-from providers import DEFAULT_SOURCES, RETIRED_BUILTIN_IDS
+from providers import (BOOTSTRAP_SOURCES, DEFAULT_SOURCES,
+                       RETIRED_BUILTIN_IDS)
 
 _STATE = Path(__file__).resolve().parent.parent / "state" / "config.json"
 _LOCK = threading.RLock()
@@ -317,6 +318,21 @@ _BUILTIN_IDS = {s["id"] for s in DEFAULT_SOURCES}
 # （builtin=True 且 id 在退休名单内）在加载时丢弃；用户自行添加的同名自定义
 # 源（builtin=False）保留不动。
 _RETIRED_BUILTIN_IDS = set(RETIRED_BUILTIN_IDS)
+_BOOTSTRAP_BY_ID = {s["id"]: dict(s) for s in BOOTSTRAP_SOURCES}
+
+
+def _is_plain_cms_source(source: dict) -> bool:
+    """普通苹果 CMS 采集源（不含小雅/Guard/DRPY/T4/网盘等扩展源）。"""
+    if not isinstance(source, dict):
+        return False
+    if source.get("xsrc") or source.get("catvod") or source.get("drpy"):
+        return False
+    if source.get("guard") or source.get("guard_native") or source.get("spider_src"):
+        return False
+    if source.get("kind") in ("t4", "py") or source.get("pyspider"):
+        return False
+    api = str(source.get("api") or "").strip().lower()
+    return api.startswith(("http://", "https://"))
 
 
 def _is_android_source(source: dict) -> bool:
@@ -444,6 +460,21 @@ class Config:
                     if key in s:
                         m[key] = s[key]
                 merged.append(m)
+            # issue #130：全新安装/升级后如果一条普通 CMS 都没有，聚合海量库
+            # 没有路由可建，管理台与客户端只能一直显示“建库中”。此时补两条
+            # 实测可用的公共源作引导；已有任意普通 CMS 的用户不注入。
+            if not any(_is_plain_cms_source(s) for s in merged):
+                for _b in BOOTSTRAP_SOURCES:
+                    _sid = _b["id"]
+                    if _sid in removed or any(
+                            s.get("id") == _sid for s in merged):
+                        continue
+                    _cur = saved_by_id.get(_sid, {})
+                    _row = dict(_b)
+                    _row.update({k: _cur[k] for k in ("enabled", "name", "api")
+                                 if k in _cur})
+                    _row["builtin"] = True
+                    merged.append(_row)
             # 历史 Guard/普通 csp 记录保留但不再进入可用源集合；加载时不主动
             # 回写旧文件，后续正常保存配置会把统一的停用状态一并落盘。
             cfg["sources"] = merged
@@ -911,6 +942,12 @@ class Config:
                 if sid not in cfg.get("removed_ids", []):
                     return False, "该源未被隐藏"
                 cfg["removed_ids"] = [x for x in cfg["removed_ids"] if x != sid]
+                # 引导源不在 DEFAULT_SOURCES 里，恢复时需要显式放回；否则另一条
+                # 引导源还在时注入条件不成立，被隐藏的那条永远回不来。
+                if sid in _BOOTSTRAP_BY_ID and not any(
+                        s.get("id") == sid for s in cfg["sources"]):
+                    cfg["sources"].append(dict(_BOOTSTRAP_BY_ID[sid],
+                                               builtin=True))
             else:
                 cfg["removed_ids"] = []
             self._persist(cfg)

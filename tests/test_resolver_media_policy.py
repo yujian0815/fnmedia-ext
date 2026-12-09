@@ -180,7 +180,11 @@ class BaseDriverPolicyTests(unittest.TestCase):
             self.skipTest(f"dx150 依赖不可用: {exc}")
 
         self.assertTrue(Dx150Driver.media_cross_origin)
-        self.assertEqual(Dx150Driver.media_origin_suffixes, ("qnlycc.cn", "tjyyjk.cn"))
+        # gwvoos.com：2026-12 起上游密钥/分片 CDN（tp{N}.gwvoos.com），与清单域 tjyyjk.cn 跨源
+        self.assertEqual(
+            Dx150Driver.media_origin_suffixes,
+            ("qnlycc.cn", "tjyyjk.cn", "gwvoos.com"),
+        )
         # hongguo_web 仍是严格同源，不受 dx150 声明影响
         from resolver.drivers.hongguo_web import HongguoWebDriver
 

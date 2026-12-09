@@ -71,6 +71,8 @@ _BASE_DIR = Path("/tmp/fnmedia-update")
 _SAFE_UPDATE_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
 # installing 看门狗：脚本启动后超过该秒数仍无结果且瞬态单元已不在 → 判失败。
 _INSTALL_WATCHDOG_SEC = 600
+# “安装完成”只作为短暂提示；过期后回到 idle，避免管理页永久显示“正在重启”。
+_DONE_TTL = 180
 
 
 def _check_update_name(name: str, kind: str) -> str:
@@ -196,8 +198,26 @@ _restore()
 
 # --------------------------------------------------------------- 版本
 
+def _known_installed_version() -> str:
+    """VERSION 文件短暂缺失（热替换窗口）时的兜底版本。
+
+    绝不能在这段时间返回 0.0.0：旧逻辑会让管理页误判“有更新”，用户反复
+    下载同一个包，形成 100% 后仍提示更新的死循环。
+    """
+    for key in ("updated_version",):
+        v = str(_STATE.get(key) or "").strip()
+        if v and v != "0.0.0":
+            return v
+    info = _STATE.get("info")
+    if isinstance(info, dict):
+        v = str(info.get("current_version") or "").strip()
+        if v and v != "0.0.0":
+            return v
+    return ""
+
+
 def current_version() -> str:
-    """读取打包/仓库根目录 VERSION；读不到返回 '0.0.0'。"""
+    """读取打包/仓库根目录 VERSION；文件暂缺时回退到已知安装版本。"""
     for cand in (_ROOT / "VERSION", Path(__file__).resolve().parent / "VERSION"):
         try:
             v = cand.read_text(encoding="utf-8").strip()
@@ -205,7 +225,7 @@ def current_version() -> str:
                 return v
         except OSError:
             continue
-    return "0.0.0"
+    return _known_installed_version() or "0.0.0"
 
 
 def _vtuple(v: str) -> tuple:
@@ -215,6 +235,28 @@ def _vtuple(v: str) -> tuple:
 
 def is_newer(latest: str, current: str | None = None) -> bool:
     return _version_key(latest) > _version_key(current or current_version())
+
+
+def _reconcile_info(info: dict | None, current: str | None = None) -> bool:
+    """让缓存里的 update_available 与当前真实版本保持一致。
+
+    检查结果有 30 分钟缓存；安装完成后 VERSION 已经变成新版本，但缓存仍可能
+    带着旧的 update_available=True，导致页面继续提示更新。每次读取状态都按
+    当前版本重算，返回是否有变化（调用方负责持久化）。
+    """
+    if not isinstance(info, dict):
+        return False
+    cur = str(current or current_version())
+    changed = False
+    if str(info.get("current_version") or "") != cur:
+        info["current_version"] = cur
+        changed = True
+    available = is_newer(info.get("version") or "", cur)
+    if bool(info.get("update_available")) != available:
+        info["update_available"] = available
+        changed = True
+    return changed
+
 
 
 def edition_full() -> bool:
@@ -354,6 +396,9 @@ def check_sync(force: bool = False) -> dict:
     with _LOCK:
         if (not force and _STATE["info"]
                 and now - _STATE["last_check"] < CHECK_TTL):
+            # 缓存命中也按当前 VERSION 重算，避免升级完成后还提示可更新。
+            if _reconcile_info(_STATE["info"], current_version()):
+                _persist()
             return _snapshot()
         if _STATE["status"] in ("checking", "downloading", "installing"):
             return _snapshot()
@@ -388,10 +433,13 @@ async def check(force: bool = False) -> dict:
 
 def _snapshot() -> dict:
     """组装状态视图（不加锁；调用方需自行确保不在写竞争中或已持锁）。"""
+    cur = current_version()
     info = dict(_STATE["info"]) if _STATE["info"] else None
+    # 只修正返回给页面的副本；需要持久化的调用方会显式 _reconcile_info。
+    _reconcile_info(info, cur)
     return {
         "code": 0,
-        "current_version": current_version(),
+        "current_version": cur,
         "edition": "standard",
         "channel": _get_channel(),
         "status": _STATE["status"],
@@ -408,7 +456,13 @@ def _view() -> dict:
     with _LOCK:
         # 安装由独立脚本执行；每次读状态时核对其真实结果，绝不提前报成功。
         result = _apply_result_text()
-        changed = False
+        changed = _reconcile_info(_STATE.get("info"), current_version())
+        # “安装完成”只短暂展示；否则管理页会永远停在“服务正在重启”。
+        if _STATE["status"] == "done":
+            finished = float(_STATE.get("finished_at") or 0.0)
+            if not finished or time.time() - finished > _DONE_TTL:
+                _STATE.update(status="idle", progress="")
+                changed = True
         if _STATE["status"] in ("installing", "done"):
             if result.startswith("OK "):
                 ver = result[3:].strip()
@@ -451,8 +505,17 @@ async def start_update() -> dict:
         if _STATE["status"] in ("checking", "downloading", "installing"):
             return {"code": 409, "msg": "已有更新任务在进行中", "data": _snapshot()}
         info = dict(_STATE["info"]) if _STATE["info"] else None
+        if info and _reconcile_info(info, current_version()):
+            _STATE["info"] = info
+            _persist()
         if not info or not info.get("update_available"):
-            return {"code": 400, "msg": "当前没有可安装的更新", "data": _snapshot()}
+            return {"code": 400, "msg": "当前已是最新版本，无需更新", "data": _snapshot()}
+        # 双保险：即使缓存标记异常，目标版本也必须严格新于当前版本。
+        if not is_newer(info.get("version") or "", current_version()):
+            info["update_available"] = False
+            _STATE["info"] = info
+            _persist()
+            return {"code": 400, "msg": "当前已是最新版本，无需更新", "data": _snapshot()}
         if not info.get("asset"):
             return {"code": 400, "msg": "该版本未提供对应安装包", "data": _snapshot()}
         # 自更新走 systemd-run 瞬态单元热替换，无需应用中心 CLI。

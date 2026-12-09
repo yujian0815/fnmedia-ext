@@ -103,11 +103,13 @@
 | Guard 原生 | csp_*Guard、订阅自带 jar | 独立分发引擎；支持 DASH 转 HLS、交互登录 |
 | DRPY / Node | drpy2 JS 站点 | 本机 Node 执行 |
 | Python Spider | base.spider.Spider 脚本 | 隔离子进程执行，带兼容垫片 |
+| 红果 Web 内核 | 红果短剧容器 | systemd 直接运行 Node（原生）或 Docker 容器，可在管理页切换 |
 
 - **Guard 原生**：仅当站点 api 为 <code>csp_*Guard</code> 且用户显式导入订阅时下载/校验 jar；逐站报告网盘/需登录态、无适配层、jar 校验失败、探测无内容等原因。支持订阅 jar 的列出、启用、移除，移除时同步停用绑定源。
 - **Guard DASH**：源返回 DASH 清单时自动选最高分辨率，交本机 ffmpeg 以 <code>-c copy</code> 转封装为 HLS，不重编码；起播只等首个分片，普通 HLS/CMS 的选线、竞速、首片语义不变。
 - **交互登录**：Guard 卡片可打开站点登录页，查看截图、坐标点击、输入账号/验证码/扫码后提交，保存 Cookie 并按域名注入该源后续请求。登录会话按 profile 复用，不把 Cookie 写到其他站点。
 - **DRPY / Python**：远程 JS 与 <code>base.spider.Spider</code> 脚本经探测通过后才登记；缺第三方库、超时、无内容逐站报告，不因单站失败拖垮整次导入。
+- **红果 Web 内核**：默认 Docker；也可在管理页「红果短剧」卡片切换为原生内核，由 systemd 直接运行宿主 Node.js，Python SDK 依赖装在独立 venv，ffmpeg 使用宿主机，不拉取/运行镜像。原生运行时来自 <a href="https://github.com/kiroswu/hongguo-shortdramabox">kiroswu/hongguo-shortdramabox</a>（GPL-3.0），插件内置的运行时资产附有完整许可证，源码与许可证见 <code>proxy/assets/hongguo-web/</code>；切回 Docker 即回滚，两边数据目录互不覆盖。
 
 > Guard 原生引擎是独立分发组件，公开源码不包含其二进制；发布安装包通过远程清单按 SHA-256 校验安装。公开源码与完整 FPK 的能力集合不是同一概念，详见文末「已知限制」。
 
@@ -173,6 +175,7 @@
 | 内容 | 网盘与小雅 | PanSou、四种网盘登录、转存缓存、小雅分类库与小雅对接 |
 | 片源与解析 | 资源站 | 资源站列表、质量策略、质量权重、源健康画像 |
 | 片源与解析 | 订阅与解析 | TVBox 订阅、订阅源管理、DRPY、Guard 原生引擎与 jar 订阅 |
+| 片源与解析 | 驱动 | 输入发行者提供的授权口令解锁（发行版只带 PBKDF2 哈希，页面不能设置/修改口令）、远程拉取驱动/站点配置包、登记 CMS 源；解锁后可在站点表里新增/修改/删除/校验站点（就是解析引擎的站点配置），改地址会重新探测并校验，失败的站点自动停用 |
 | 播放与搜索 | 播放设置 | 播放线路、播放去广告 |
 | 播放与搜索 | 搜索设置 | 在线优先、注入条数、噪音词 |
 | 系统 | 网络与代理 | 订阅抓取代理、资源站取源代理、版本更新代理 |
@@ -310,6 +313,13 @@
     python -m unittest tests.test_playback_baseline_242 -v
 
 播放基线、公开剥离和页面静态回归是发布前必跑项；构建与测试临时文件请留在工作区，不要写系统盘 <code>/tmp</code>。
+
+发布检查会生成 12-13 GiB 的 public/strip 整树副本。清理工具只匹配 <code>.work/tmp</code> 下超期的这类生成目录，默认预演、不碰运行态与备份：
+
+    python3 tools/clean-work-tmp.py --days 7          # 预演
+    python3 tools/clean-work-tmp.py --days 7 --apply  # 真删
+
+<code>tools/run-gate.sh</code> 每次运行会自动清掉 7 天前的同类副本，避免临时目录再次膨胀。
 
 ## 已知限制
 

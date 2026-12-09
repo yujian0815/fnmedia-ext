@@ -36,6 +36,20 @@ RETIRED_BUILTIN_IDS = (
     "ruyi", "jisu", "xinlang", "dytt", "s360",
 )
 
+# issue #130：全新安装不再内置任何 CMS，用户又没有手动加源时，海量库
+# 没有可用路由，客户端只看到“建库中”。这里放两条 2026-12 实测可用的
+# 公共苹果CMS 作为“空白配置引导源”：只在配置里一个普通 CMS 都没有时
+# 注入，已有资源站（含小雅/Guard/自定义源）的用户不受影响；用户删除后
+# 记入 removed_ids，不再复活。
+BOOTSTRAP_SOURCES: list[dict] = [
+    {"id": "guangsu", "name": "光速资源",
+     "api": "https://api.guangsuapi.com/api.php/provide/vod/at/json",
+     "enabled": True, "builtin": True},
+    {"id": "s360", "name": "360资源",
+     "api": "https://360zy.com/api.php/provide/vod/at/json",
+     "enabled": True, "builtin": True},
+]
+
 
 
 # 源质量默认权重（越高越优先；未列出取 0）。基于国内直连可达性、直链率与片单质量

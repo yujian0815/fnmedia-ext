@@ -268,6 +268,52 @@ class AggregateTaskTests(unittest.IsolatedAsyncioTestCase):
         # exists for either key - a partial generation must never be cached.
         self.assertEqual(state.cache, {})
 
+    async def test_search_waits_late_grace_for_missing_exact_title(self):
+        """首屏没有目标片名时，多等一小段让慢源结果并入同一次搜索。"""
+        sources = [_source("fast"), _source("slow", heavy=True)]
+
+        async def search(_client, source, _keyword, **_kwargs):
+            if source["id"] == "fast":
+                return [_title(source, "other", name="Other")]
+            await asyncio.sleep(0.2)
+            return [_title(source, "target", name="Target Show")]
+
+        with _aggregate_state(sources, final_wait=0.6) as _state, \
+                patch.object(appmod, "_SEARCH_FIRST_SCREEN_WAIT", 0.05), \
+                patch.object(appmod, "_SEARCH_LATE_GRACE", 0.5), \
+                patch.object(providers, "search_source", side_effect=search):
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            result = await appmod.online_search("Target Show", None)
+            elapsed = loop.time() - started
+
+        self.assertGreaterEqual(elapsed, 0.1)
+        self.assertTrue(any("Target Show" in str(item.get("title") or "")
+                            for item in result["items"]))
+
+    async def test_search_skips_late_grace_when_title_already_covered(self):
+        """宽词结果片名里已包含目标词时，不再为慢源多等。"""
+        sources = [_source("fast"), _source("slow", heavy=True)]
+
+        async def search(_client, source, _keyword, **_kwargs):
+            if source["id"] == "fast":
+                return [_title(source, "target", name="Target Show")]
+            await asyncio.sleep(0.5)
+            return [_title(source, "late", name="Late Result")]
+
+        with _aggregate_state(sources, final_wait=0.6) as _state, \
+                patch.object(appmod, "_SEARCH_FIRST_SCREEN_WAIT", 0.05), \
+                patch.object(appmod, "_SEARCH_LATE_GRACE", 0.5), \
+                patch.object(providers, "search_source", side_effect=search):
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            result = await appmod.online_search("Target", None)
+            elapsed = loop.time() - started
+
+        self.assertLess(elapsed, 0.3)
+        self.assertTrue(any("Target Show" in str(item.get("title") or "")
+                            for item in result["items"]))
+
     async def test_online_search_only_caches_complete_payload(self):
         partial = appmod.SearchResult({
             "items": [], "complete": False, "partial": True, "final": True,

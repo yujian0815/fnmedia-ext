@@ -113,4 +113,7 @@ def test_admin_ui_exposes_subscription_manager():
                   "/v/api/ext/subscriptions/prune",
                   "function checkSubs(", "function pruneDeadSubs("):
         assert token in src, token
-    assert 'if(page==="importsub")' in src and "loadSubMgmt()" in src
+    # 订阅入口已并入引擎管理页：旧地址重定向，引擎页加载订阅列表。
+    assert 'if(page==="importsub")page="engine"' in src
+    engine = src[src.index('if(page==="engine")'):]
+    assert "loadSubMgmt()" in engine[:400]
