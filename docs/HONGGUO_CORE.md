@@ -28,7 +28,7 @@ Web（默认，浏览器 hls.js 只吃清单）：
         → 驱动 /api/detail 取真实 vid、/api/play?mode=hls 取播放描述
         → compat 返回 /api/tc/<vid>/auto/index.m3u8?d=<时长>
         → compat-tc 直接给【静态 VOD 清单】：每片 2.000 秒、共 ceil(时长/2) 片、
-          #EXT-X-INDEPENDENT-SEGMENTS、片间 #EXT-X-DISCONTINUITY、末尾 #EXT-X-ENDLIST
+          #EXT-X-INDEPENDENT-SEGMENTS、末尾 #EXT-X-ENDLIST（不声明 DISCONTINUITY）
         → app 抓清单，把分片改写成 /v/media/online/<mg>/seg?u=... 代理
         → 客户端请求第 i 片时才起 ffmpeg（-ss i*2 -t 2，QSV/VAAPI 优先，回退 libx264）
         → 单线程 2 路并发，产出后原子改名，同片命中缓存
@@ -56,9 +56,15 @@ MP4 喂给它，`main.m3u8 → 302 → /direct 206` 连试三次后报「直接�
 真机播放卡顿：每次独立编码都要重新探测/重播种，片与片的帧节奏不连续，播放器每 2 秒撞一次
 断点。现在的规则：
 
-- 同一 `vid+quality` 只有一个 `ffmpeg -ss <起始片>*2 -i <内核 /stream> -f hls -hls_time 2 -start_number <起始片>` 会话，
-  持续把 `seg_%05d.ts` 写到 `tc-cache`；
-- 播放器按清单顺序取片，未产出的位置最多等 15 秒（落后超过 30 片或向后跳才会重启会话）；
+- 同一 `vid+quality` 只有一个 `ffmpeg -ss <起始片>*2 -i <内核 /stream> -output_ts_offset <起始片*2>
+  -f hls -hls_time 2 -start_number <起始片>` 会话，持续把 `seg_%05d.ts` 写到 `tc-cache`；
+  `-output_ts_offset` 保证拖动重启后 PTS 仍接在绝对时间轴上（实测 seg40 = 81.400s），整条清单才是连续时间线；
+  GOP 按**源帧率**算（`-g round(fps*2)`，25fps 的剧用 50、30fps 用 60）——写死 60 会让 25fps 的剧
+  出现 2.4 秒关键帧间隔、切出 2.42s 分片而清单仍写 `#EXTINF:2.000`，播放器时间轴与媒体对不上、
+  真机隔一会儿卡一下；
+- 播放器按清单顺序取片，未产出的位置最多等 15 秒（落后超过 60 片或向后跳才会重启会话）；
+  已产出位置用 `_worker.m3u8` 里的最大分片序号回填（`publishedMax`）——**不回填的话 curIdx 永远停在起点，
+  播到第 30 片就会被误判成「跳转」而重启，用户看到的现象是每分钟卡一下**；
 - 判「这一片写完了」看 `_worker.m3u8` 里是否已出现该分片名（hls muxer 写完一片才进清单），
   避免把半截 TS 发给播放器；
 - 全局最多 2 个产出器，超了淘汰最久没被请求的那个；
@@ -67,9 +73,9 @@ MP4 喂给它，`main.m3u8 → 302 → /direct 206` 连试三次后报「直接�
   默认 `--unhandled-rejections=throw`，2026-12-09 就因为 `withKeyLock` 里对链尾 Promise 调了
   `.finally()`，一次分片超时把整个内核打挂、播放器连接被重置（已改成 `then(done, done)`）。
 
-分片仍是「可独立定位的 TS」，因此清单里每片之间声明 `#EXT-X-DISCONTINUITY`：会话内时间戳本来
-连续，但拖动重启会话后 PTS 会重新开始，声明 discontinuity 让播放器明确重置时间轴，不会把两段
-压到同一时间轴上卡住（本仓库 `xyhls` 段对《疯狂的麦克斯2》踩过同样的坑）。
+清单**不再声明 `#EXT-X-DISCONTINUITY`**（2026-12-09 真机反馈后修正）：分片由同一会话连续产出、
+重启会话也用 `-output_ts_offset` 接回绝对时间轴，整条清单是一条连续时间线；一旦声明 discontinuity，
+hls.js 会在每个 2 秒边界重置时间轴与解码器，真机表现就是周期性卡顿。
 
 **强制任一侧的开关**（优先级从高到低，都是显式覆盖，缺省按客户端类型）：
 
@@ -94,7 +100,7 @@ MP4 喂给它，`main.m3u8 → 302 → /direct 206` 连试三次后报「直接�
 | `GET /api/detail?id=` | `Client.getEpisodes` | `lines:[{flag:'hg',episodes[]}]`、`episodes[{id,name}]`（title 为空时补「第 N 集」） |
 | `GET /api/play?flag=hg&id=<vid>` | `/stream` | `type:'native'`、`url:'/stream?vid=..&quality=..'`、`quality.options[auto,1080p,720p,540p]`、`hls:false` |
 | `GET /api/play?...&mode=hls` | compat-tc | `type:'hls'`、`url:'/api/tc/<vid>/auto/index.m3u8?d=<时长>'`、`options[].transcode=true`、`codec:'h264'` |
-| `GET /api/tc/<vid>/<q>/index.m3u8` | compat-tc | 静态 VOD 清单（2 秒/片、`#EXT-X-DISCONTINUITY`、`#EXT-X-ENDLIST`） |
+| `GET /api/tc/<vid>/<q>/index.m3u8` | compat-tc | 静态 VOD 清单（2 秒/片、连续时间轴、`#EXT-X-ENDLIST`） |
 | `GET /api/tc/<vid>/<q>/seg_XXXXX.ts` | compat-tc | 该片字节（支持 Range；未产出等待，超时 503 + `Retry-After`） |
 
 类别别名保留旧 id（`human→short`、`rank_human→rank_hot`、`rank_comic→rank_recommend`、`rank_ai→ai`），老订阅不会死链。
@@ -137,7 +143,7 @@ curl -s -o /dev/null -D - 'http://127.0.0.1:18821/s/hongguo_web/play/<series_id>
 
 # Web 转码链路（浏览器：应返回 #EXTM3U，静态 VOD、2 秒/片、ENDLIST）
 curl -s 'http://127.0.0.1:18821/s/hongguo_web/play/<series_id>/1.m3u8?mode=hls' | head -8
-curl -s 'http://127.0.0.1:18821/s/hongguo_web/play/<series_id>/1.m3u8?mode=hls' | grep -c '#EXT-X-DISCONTINUITY'
+curl -s 'http://127.0.0.1:18821/s/hongguo_web/play/<series_id>/1.m3u8?mode=hls' | grep -c '#EXT-X-DISCONTINUITY'   # 期望 0
 curl -s -o /dev/null -D - 'http://127.0.0.1:8787/api/tc/<vid>/auto/index.m3u8'
 curl -s -o /dev/null -D - 'http://127.0.0.1:8787/health'   # 期望 transcode.enabled=true、encoder=qsv|x264
 ```

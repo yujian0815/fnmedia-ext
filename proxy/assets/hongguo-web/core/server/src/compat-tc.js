@@ -45,6 +45,7 @@ const SEG_NAME_RE = /^seg_(\d{5})\.ts$/;
 const VAAPI_DEVICE = process.env.VAAPI_DEVICE || '/dev/dri/renderD128';
 
 const durations = new Map();     // vid -> 秒
+const fpsCache = new Map();      // vid -> 源帧率（用于算 GOP 长度）
 const STATS = { started: 0, done: 0, failed: 0, cancelled: 0, encoder: '', lastError: '' };
 
 const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
@@ -106,19 +107,64 @@ function encoderInfo() {
   return encCache;
 }
 
-function videoArgs(enc) {
-  // 硬编（QSV/VAAPI）不吃 -force_key_frames，所以用定长 GOP（30fps×2s=60 帧）
-  // 让 segment muxer 能在 2 秒处切；libx264 用 -force_key_frames 精确对齐。
+function videoArgs(enc, gop) {
+  // 硬编（QSV/VAAPI）不吃 -force_key_frames，所以只能靠定长 GOP 让 segment muxer
+  // 在 2 秒处切。**GOP 必须按源帧率算**：红果有不少 25fps 的剧，写死 60 帧会变成
+  // 2.4 秒一个关键帧，切出来的分片 2.42s 而清单仍写 #EXTINF:2.000，播放器时间轴
+  // 与真实媒体对不上，真机就表现为隔一会儿卡一下。gop = round(fps * SEG_SEC)。
+  const g = String(Math.max(SEG_SEC, Math.round(Number(gop) || 30 * SEG_SEC)));
   if (enc === 'qsv') {
     return ['-c:v', 'h264_qsv', '-global_quality', '24', '-preset', 'veryfast',
-      '-forced_idr', '1', '-g', '60'];
+      '-forced_idr', '1', '-g', g];
   }
   if (enc === 'vaapi') {
     return ['-vaapi_device', VAAPI_DEVICE, '-vf', 'format=nv12,hwupload',
-      '-c:v', 'h264_vaapi', '-qp', '24', '-g', '60'];
+      '-c:v', 'h264_vaapi', '-qp', '24', '-g', g];
   }
   return ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p',
     '-force_key_frames', 'expr:gte(t,n_forced*' + SEG_SEC + ')'];
+}
+
+/**
+ * 源帧率（30 或 25 居多）。gop = round(fps * SEG_SEC)，写死 60 帧会让 25fps 的剧
+ * 变成 2.4 秒一个关键帧，切出来的分片 2.42s 而清单写 2.000，真机就隔一会儿卡一下。
+ * 注意必须用**异步** spawn：同步 spawnSync 会把 Node 事件循环卡住，而这里探测的正是
+ * 自己的 /stream（同一个进程），同步调用只会等到超时、永远拿不到帧率。
+ */
+function probeFps(vid) {
+  const v = String(vid || '').trim();
+  if (v === '') return Promise.resolve(30);
+  const hit = fpsCache.get(v);
+  if (hit) return Promise.resolve(hit);
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (fps) => {
+      if (done) return;
+      done = true;
+      let f = Number(fps);
+      if (!Number.isFinite(f) || f < 5 || f > 120) f = 30;
+      f = Math.round(f * 100) / 100;
+      fpsCache.set(v, f);
+      resolve(f);
+    };
+    let out = '';
+    let child;
+    try {
+      child = spawn(FFPROBE, ['-v', 'error', '-select_streams', 'v:0',
+        '-show_entries', 'stream=r_frame_rate', '-read_intervals', '%+2',
+        '-of', 'default=nw=1:nk=1', streamUrl(v)], { stdio: ['ignore', 'pipe', 'ignore'] });
+    } catch (e) { finish(30); return; }
+    const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch (e) { /* ignore */ } finish(30); }, 4000);
+    child.stdout.on('data', (c) => { out += c.toString(); });
+    child.on('error', () => { clearTimeout(timer); finish(30); });
+    child.on('exit', () => {
+      clearTimeout(timer);
+      const first = out.trim().split('\n')[0] || '';
+      const m = /^(\d+)\/(\d+)$/.exec(first);
+      if (m && Number(m[2]) > 0) finish(Number(m[1]) / Number(m[2]));
+      else finish(first);
+    });
+  });
 }
 
 function corePort() {
@@ -144,22 +190,49 @@ function noteDuration(vid, seconds) {
   durations.set(v, d);
 }
 
+/**
+ * 读整集时长（ffprobe 读 moov，几百毫秒）。**必须异步**：它请求的是本进程自己的
+ * /stream，spawnSync 会把事件循环卡死，只能等到 10s 超时、永远拿不到时长
+ * （之前清单因此退化成兜底 600s，播放器以为有 10 分钟，末尾取片全 503）。
+ */
 function probeDuration(vid) {
-  try {
-    const r = spawnSync(FFPROBE, ['-v', 'error', '-show_entries', 'format=duration',
-      '-of', 'default=nw=1:nk=1', streamUrl(vid)], { timeout: 10000, encoding: 'utf8' });
-    const d = Number(String(r.stdout || '').trim());
-    if (Number.isFinite(d) && d > 0 && d < 24 * 3600) return d;
-  } catch (e) { /* 读不到就用兜底时长 */ }
-  return 0;
+  const v = String(vid || '').trim();
+  if (v === '') return Promise.resolve(0);
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (d) => {
+      if (done) return;
+      done = true;
+      const n = Number(d);
+      resolve(Number.isFinite(n) && n > 0 && n < 24 * 3600 ? n : 0);
+    };
+    let out = '';
+    let child;
+    try {
+      child = spawn(FFPROBE, ['-v', 'error', '-show_entries', 'format=duration',
+        '-of', 'default=nw=1:nk=1', streamUrl(v)], { stdio: ['ignore', 'pipe', 'ignore'] });
+    } catch (e) { finish(0); return; }
+    const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch (e) { /* ignore */ } finish(0); }, 10000);
+    child.stdout.on('data', (c) => { out += c.toString(); });
+    child.on('error', () => { clearTimeout(timer); finish(0); });
+    child.on('exit', () => { clearTimeout(timer); finish(String(out).trim()); });
+  });
 }
 
+/** 只读缓存（同步，供 /api/play 等快速路径用；未知返回 0）。 */
 function durationOf(vid) {
   const v = String(vid || '').trim();
-  if (durations.has(v)) return durations.get(v);
-  const d = probeDuration(v);
-  if (d > 0) { durations.set(v, d); return d; }
-  return 0;
+  return durations.get(v) || 0;
+}
+
+/** 缓存没有就异步探测一次（清单总片数依赖它）。 */
+async function ensureDuration(vid) {
+  const v = String(vid || '').trim();
+  const hit = durations.get(v);
+  if (hit) return hit;
+  const d = await probeDuration(v);
+  if (d > 0) durations.set(v, d);
+  return d;
 }
 
 // ---------------- 分片按需转码 ----------------
@@ -209,6 +282,7 @@ function segReady(file) {
 
 function killWorker(w, why) {
   if (!w) return;
+  w.intentional = true;   // 主动停（拖动/淘汰/超时）不算失败
   workers.delete(w.key);
   try { w.proc.kill('SIGTERM'); } catch (e) { /* ignore */ }
   const t = setTimeout(() => { try { w.proc.kill('SIGKILL'); } catch (e) { /* ignore */ } }, 1500);
@@ -221,8 +295,9 @@ function workerAlive(w) {
   return !!w && w.proc.exitCode === null && w.proc.signalCode === null;
 }
 
-function startWorker(vid, quality, startIdx) {
+async function startWorker(vid, quality, startIdx) {
   const key = keyOf(vid, quality);
+  const gop = (await probeFps(vid)) * SEG_SEC;
   const dir = jobDir(vid, quality);
   fs.mkdirSync(dir, { recursive: true });
   // 清掉上一轮的清单，避免「新位置的分片名恰好和旧清单一模一样」时误判已产出
@@ -232,9 +307,12 @@ function startWorker(vid, quality, startIdx) {
     '-ss', String((startIdx * SEG_SEC).toFixed(3)),
     '-i', streamUrl(vid),
     '-map', '0:v:0', '-map', '0:a:0?',
-    ...videoArgs(enc),
+    ...videoArgs(enc, gop),
     '-c:a', 'aac', '-b:a', '128k', '-ac', '2',
     '-max_muxing_queue_size', '1024',
+    // 输出侧：把本段的时间轴接回绝对位置，重启会话（拖动）后 PTS 也保持单调，
+    // 整条清单因此可以是一条连续时间线（不需要 EXT-X-DISCONTINUITY）。
+    '-output_ts_offset', String((startIdx * SEG_SEC).toFixed(3)),
     '-f', 'hls',
     '-hls_time', String(SEG_SEC),
     '-hls_list_size', '0',
@@ -259,6 +337,7 @@ function startWorker(vid, quality, startIdx) {
   proc.on('exit', (code) => {
     if (workers.get(key) === w) workers.delete(key);
     if (code === 0) { STATS.done += 1; w.curIdx = Number.MAX_SAFE_INTEGER; return; }
+    if (w.intentional) return;
     STATS.failed += 1;
     STATS.lastError = (stderr || ('ffmpeg 退出码 ' + code)).slice(-400);
     if (code !== null) Log.warn && Log.warn('[tc] 转码退出（' + code + '）：' + STATS.lastError);
@@ -271,6 +350,20 @@ function startWorker(vid, quality, startIdx) {
  * 只看文件存在会把正在写的半片发给播放器（TS 截断 → 播放器解码报错/卡顿），
  * 所以要求 _worker.m3u8 里已经出现该分片名。
  */
+/** 读 worker 自己的清单，返回已完整产出的最大分片序号（-1 表示还没产出）。 */
+function publishedMax(dir) {
+  let text;
+  try { text = fs.readFileSync(path.join(dir, '_worker.m3u8'), 'utf8'); } catch (e) { return -1; }
+  let max = -1;
+  const re = /seg_(\d{5})\.ts/g;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const v = parseInt(m[1], 10);
+    if (v > max) max = v;
+  }
+  return max;
+}
+
 function segPublished(dir, idx) {
   const name = 'seg_' + String(idx).padStart(5, '0') + '.ts';
   try {
@@ -285,11 +378,17 @@ function segPublished(dir, idx) {
 async function waitForSeg(w, idx, timeoutMs) {
   const file = segPathOf(w.dir, idx);
   const deadline = Date.now() + timeoutMs;
+  const track = () => {
+    const pm = publishedMax(w.dir);
+    if (pm > w.curIdx) w.curIdx = pm;
+  };
   while (Date.now() < deadline) {
+    track();
     if (segPublished(w.dir, idx) && segReady(file)) return true;
     if (!workerAlive(w)) return segPublished(w.dir, idx) && segReady(file);
     await sleep(60);
   }
+  track();
   return segPublished(w.dir, idx) && segReady(file);
 }
 
@@ -326,11 +425,15 @@ async function buildSegment(vid, quality, idx) {
 
     let w = workers.get(key);
     const ahead = w ? idx - w.curIdx : Number.MAX_SAFE_INTEGER;
-    // 已有产出器且目标没跑太远（<= 30 片 ≈ 60s）就等它顺序产出；
+    // 已有产出器且目标没跑太远（<= 60 片 ≈ 120s）就等它顺序产出；
     // 否则（首次请求 / 大步前跳 / 向后跳）重启到目标位置。
-    if (!w || !workerAlive(w) || ahead > 30 || idx < w.startIdx) {
-      if (w) killWorker(w, '请求位置跳转');
-      w = startWorker(vid, quality, idx);
+    if (!w || !workerAlive(w) || ahead > 60 || idx < w.startIdx) {
+      if (w) {
+        Log.warn && Log.warn('[tc] 重启产出器 ' + key + ' idx=' + idx + ' start=' + w.startIdx
+          + ' cur=' + w.curIdx + ' ahead=' + ahead + ' alive=' + workerAlive(w));
+        killWorker(w, '请求位置跳转');
+      }
+      w = await startWorker(vid, quality, idx);
     }
     w.lastReq = Date.now();
     const ok = await waitForSeg(w, idx, WAIT_SEG_MS);
@@ -373,10 +476,10 @@ function playlistText(vid, quality, total) {
   const count = Math.max(1, Math.ceil(total / SEG_SEC));
   for (let i = 0; i < count; i += 1) {
     const last = Math.min(SEG_SEC, total - i * SEG_SEC);
-    // 每个分片都是独立的 ffmpeg -ss/-t 输出，PTS 从同一基准重新开始（实测每片
-    // start_time≈1.46s）。不声明 discontinuity 时 hls.js 会把后段压到同一时间轴、
-    // 缓冲区卡住（本仓库 xyhls 对《疯狂的麦克斯2》踩过同样的坑）。
-    if (i > 0) lines.push('#EXT-X-DISCONTINUITY');
+    // 分片由同一个 ffmpeg 会话连续写出（PTS 实测 1.466/3.466/5.466… 每片精确 +2s），
+    // 拖动重启会话时也用 -output_ts_offset 把 PTS 接回绝对时间轴。整条清单是一条
+    // 连续时间线，**不能**声明 #EXT-X-DISCONTINUITY：那会让 hls.js 在每个 2 秒边界
+    // 重置时间轴与解码器，真机表现就是周期性卡顿（2026-12-09 真机反馈确认）。
     lines.push('#EXTINF:' + last.toFixed(3) + ',');
     lines.push('/api/tc/' + encodeURIComponent(vid) + '/' + String(quality)
       + '/seg_' + String(i).padStart(5, '0') + '.ts?d=' + total);
@@ -422,9 +525,11 @@ function sendEmpty(res, status, extra) {
 }
 
 /** GET /api/tc/<vid>/<q>/index.m3u8[?d=秒]：静态 VOD 清单，立刻返回。 */
-function servePlaylist(req, res, vid, quality, qs) {
+async function servePlaylist(req, res, vid, quality, qs) {
   let total = Number(qs && qs.d);
   if (!Number.isFinite(total) || total <= 0) total = durationOf(vid);
+  // 时长未知时异步读一次（不能同步读，原因见 probeDuration 注释）；仍失败才兜底。
+  if (!Number.isFinite(total) || total <= 0) total = await ensureDuration(vid);
   if (!Number.isFinite(total) || total <= 0) total = DEFAULT_DURATION;
   sendText(res, 200, playlistText(vid, quality, total), { 'X-Stream-Transcode': '1' });
   // 播放器拿到清单后会立刻要第 0 片；这里先把产出器起起来，把「冷启动 1.4s」
@@ -519,6 +624,6 @@ if (sweepTimer.unref) sweepTimer.unref();
 
 module.exports = {
   servePlaylist, serveSegment, hlsOptions, rewritePlaylist, noteDuration,
-  durationOf, stats, encoderInfo, startJob: buildSegment, segPath, TC_ROOT, SEG_SEC,
+  durationOf, ensureDuration, stats, encoderInfo, startJob: buildSegment, segPath, TC_ROOT, SEG_SEC,
   playlistText,
 };

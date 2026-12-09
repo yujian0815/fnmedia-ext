@@ -52,13 +52,19 @@ _GLOBAL_FAIL_LIMIT = 20   # 全站：20 次 / 5 分钟（限制分布式轮询�
 _ID_RE = re.compile(r"^[A-Za-z0-9_\-]{1,64}$")
 _SUFFIX_RE = re.compile(r"^[a-z0-9](?:[a-z0-9\-]{0,62}\.)+[a-z]{2,24}$")
 
-# 引擎地址与授权服务地址由发行版内置：管理页不提供输入框，值封印在代码里。
-# 私有部署/调试可用环境变量覆盖（安装位的 systemd 单元也可写入），
-# 使用者不能在页面把引擎或授权服务指到别处。
+# 引擎地址内置为本机回环；授权服务地址**不写进发行物**（公开构建里没有任何
+# 可被扫描/抓取的服务器地址），只从本机环境读取。授权服务与本应用同机，
+# 校验走 127.0.0.1，不经过公网域名或 DNS。
 BUILTIN_ENGINE_URL = (os.environ.get("FNM_DRIVER_ENGINE_URL")
                       or "http://127.0.0.1:18831").strip()
-BUILTIN_LICENSE_URL = (os.environ.get("FNM_DRIVER_LICENSE_URL")
-                       or "https://souquan.feinas.cn:6688").strip()
+BUILTIN_LICENSE_URL = (os.environ.get("FNM_DRIVER_LICENSE_URL") or "").strip()
+# 授权服务所在机器的本机密钥文件（0600，只有 root/fnmedia-license 可读），
+# 用它证明校验请求来自本机驱动进程，而不是公网上的任意扫描器。
+LICENSE_ENV_FILE = (os.environ.get("FNM_DRIVER_LICENSE_ENV_FILE")
+                    or "/vol2/@appdata/fnmedia-license/state/engine.env").strip()
+LICENSE_VERIFY_HEADER = "X-FNM-Verify-Key"
+# 授权服务判定为「终态」的拒绝原因：这类口令已作废，不能再回退封印校验。
+_LICENSE_TERMINAL = ("口令已被使用", "口令已吊销", "口令已过期")
 
 DEFAULTS = {
     "engine_url": BUILTIN_ENGINE_URL,
@@ -208,6 +214,25 @@ def _license_base(state: dict) -> str:
     return _public_url(raw, "授权服务地址").rstrip("/")
 
 
+def _license_verify_key() -> str:
+    """本机授权服务的校验密钥；只从环境或 0600 文件读取，绝不下发页面。"""
+    key = str(os.environ.get("FNM_DRIVER_LICENSE_KEY") or "").strip()
+    if key:
+        return key
+    try:
+        with open(LICENSE_ENV_FILE, "r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                name, _, value = line.partition("=")
+                if name.strip() == "FNM_LICENSE_VERIFY_KEY":
+                    return value.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return ""
+
+
 def _license_verify(state: dict, passphrase: str) -> bool:
     """向本地授权服务校验口令。
 
@@ -222,10 +247,13 @@ def _license_verify(state: dict, passphrase: str) -> bool:
         "code": _norm_code(passphrase),
         "client": socket.gethostname(),
     }).encode("utf-8")
+    headers = {"Content-Type": "application/json",
+               "User-Agent": "fnmedia-driver/1.0"}
+    verify_key = _license_verify_key()
+    if verify_key:
+        headers[LICENSE_VERIFY_HEADER] = verify_key
     req = urllib.request.Request(
-        base + "/api/verify", data=payload, method="POST",
-        headers={"Content-Type": "application/json",
-                 "User-Agent": "fnmedia-driver/1.0"})
+        base + "/api/verify", data=payload, method="POST", headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=_LICENSE_TIMEOUT) as resp:
             raw = resp.read(65536)
@@ -253,6 +281,10 @@ def _license_verify(state: dict, passphrase: str) -> bool:
     if obj.get("ok"):
         state["license_ok_at"] = int(time.time())
         return True
+    message = str(obj.get("error") or "").strip()
+    if message in _LICENSE_TERMINAL:
+        # 一次性口令用过即失效：如实告知，别退化成「口令不正确」或回退封印。
+        raise DriverAdminError(message + "，请向分享者索取新的授权口令", 403)
     return False
 
 
@@ -284,8 +316,9 @@ def _authorize(passphrase: str, state: dict) -> bool:
         if _license_verify(state, passphrase):
             return True
     except DriverAdminError as exc:
-        # 限流要如实告诉用户，否则会被当成「口令不正确」反复重试。
-        if getattr(exc, "status", 0) == 429:
+        # 限流与终态（已使用/已吊销/已过期）要如实告诉用户，
+        # 否则会被当成「口令不正确」反复重试，或错误地回退封印校验。
+        if getattr(exc, "status", 0) in (403, 429):
             raise
     return _verify_code(passphrase)
 
@@ -744,9 +777,10 @@ def status(token: str = "") -> dict:
     if locked:
         return data
     data.update({
-        "engine_url": state.get("engine_url", ""),
+        # 引擎/授权服务地址一律不回传浏览器：页面不需要它，泄露只会被用来扫服务器。
+        "engine_ready": bool(state.get("engine_url")),
+        "license_ready": bool(license_url),
         "bundle_url": state.get("bundle_url", ""),
-        "license_url": license_url,
         "license_ok_at": int(state.get("license_ok_at") or 0),
         "has_engine_token": bool(state.get("engine_token")),
         "sites": state.get("sites") or [],
@@ -762,8 +796,8 @@ def unlock(passphrase: str, ip: str = "") -> dict:
     state = _read()
     if not (sealed() or _license_base(state)):
         raise DriverAdminError(
-            "本版本未配置授权口令（未设置授权服务地址，proxy/driver_license.py "
-            "也没有封印哈希），驱动安装不可用", 503)
+            "本版本未配置授权口令（proxy/driver_license.py 没有封印哈希，"
+            "也没有内置授权服务），驱动安装不可用", 503)
     _check_throttle(state, ip)
     if not _authorize(passphrase, state):
         _note_fail(state, ip)
@@ -813,10 +847,10 @@ def license_test(token: str = "", license_url: str = "") -> dict:
     state = _read()
     raw = str(license_url or "").strip() or str(state.get("license_url") or "").strip()
     if not raw:
-        raise DriverAdminError("请先填写授权服务地址，例如 http://127.0.0.1:18845", 400)
+        raise DriverAdminError("本版本未内置授权服务地址，请联系发行者", 400)
     base = _public_url(raw, "授权服务地址").rstrip("/")
     health = _license_health(base)
-    return {"ok": True, "url": base, "health": health}
+    return {"ok": True, "health": health}
 
 
 def enable(token: str, passphrase: str, engine_url: str = "",
@@ -826,8 +860,8 @@ def enable(token: str, passphrase: str, engine_url: str = "",
     state = _read()
     if not (sealed() or _license_base(state)):
         raise DriverAdminError(
-            "本版本未配置授权口令（未设置授权服务地址，proxy/driver_license.py "
-            "也没有封印哈希），驱动安装不可用", 503)
+            "本版本未配置授权口令（proxy/driver_license.py 没有封印哈希，"
+            "也没有内置授权服务），驱动安装不可用", 503)
     _check_throttle(state, ip)
     if not _authorize(passphrase, state):
         _note_fail(state, ip)

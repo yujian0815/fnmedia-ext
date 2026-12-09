@@ -30,6 +30,34 @@ def _run_node(script: str) -> dict:
     return json.loads(proc.stdout)
 
 
+TC_SRC = ROOT / "proxy" / "assets" / "hongguo-web" / "core" / "server" / "src" / "compat-tc.js"
+
+
+class TranscodeSourceGuards(unittest.TestCase):
+    """转码器的几个「真机踩过」的约束，用源码守卫固定住（跑真转码太重）。"""
+
+    def setUp(self):
+        self.text = TC_SRC.read_text(encoding="utf-8")
+
+    def test_gop_follows_source_fps(self):
+        # 25fps 的剧写死 -g 60 会切成 2.4s 分片，清单却写 EXTINF 2.000，真机周期性卡顿。
+        self.assertIn("probeFps", self.text)
+        self.assertIn("videoArgs(enc, gop)", self.text)
+        self.assertNotIn("'-g', '60'", self.text)
+
+    def test_fps_and_duration_probes_are_async(self):
+        # 这两个探测请求的是本进程自己的 /stream：用 spawnSync 会把事件循环卡死，
+        # 只能等到超时（曾导致帧率恒为 30、清单退化成兜底 600s）。
+        self.assertIn("await probeFps(vid)", self.text)
+        self.assertIn("await ensureDuration(vid)", self.text)
+        self.assertNotIn("spawnSync(FFPROBE, ['-show_entries', 'format=duration'", self.text)
+
+    def test_segments_carry_absolute_timestamps(self):
+        # 拖动重启会话后 PTS 要接回绝对时间轴，清单才能是一条连续时间线。
+        self.assertIn("'-output_ts_offset'", self.text)
+        self.assertNotIn("#EXT-X-DISCONTINUITY'", self.text)
+
+
 @unittest.skipUnless(NODE, "需要 node")
 class CompatContractTests(unittest.TestCase):
     def test_asset_present(self):
@@ -125,8 +153,8 @@ console.log(JSON.stringify({out: t.rewritePlaylist(src, 'abc', 'auto'),
         self.assertIn("/api/tc/abc/auto/seg_00001.m4s", out)
 
     def test_vod_playlist_is_seekable(self):
-        # 静态 VOD 清单：每片 2 秒、总片数由时长决定、片间有 DISCONTINUITY
-        # （每片独立 ffmpeg 编码，PTS 都从 ~1.46s 重来，不声明会让 hls.js 卡住），
+        # 静态 VOD 清单：每片 2 秒、总片数由时长决定、整条清单是一条连续时间轴
+        # （不能声明 DISCONTINUITY，否则播放器每个分片边界都会重置时间轴）
         # 末尾必须有 ENDLIST —— 没有 ENDLIST 时 #EXT-X-START 续播注入不进去。
         data = _run_node("""
 const t = require(%r);
@@ -143,7 +171,7 @@ console.log(JSON.stringify({txt, lines: lines.length,
         self.assertIn("#EXT-X-INDEPENDENT-SEGMENTS", txt)
         self.assertTrue(txt.rstrip().endswith("#EXT-X-ENDLIST"))
         self.assertEqual(data["segs"], 10)
-        self.assertEqual(data["disc"], 9)
+        self.assertEqual(data["disc"], 0, "连续时间轴，不应再声明 DISCONTINUITY")
         self.assertEqual(len(data["infs"]), 10)
         self.assertIn("/api/tc/abc/auto/seg_00000.ts?d=20", txt)
         self.assertTrue(all(i == "#EXTINF:2.000," for i in data["infs"]))

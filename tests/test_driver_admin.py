@@ -105,7 +105,7 @@ class DriverAdminTests(unittest.TestCase):
         patcher = mock.patch.dict(os.environ, env)
         patcher.start()
         self.addCleanup(patcher.stop)
-        # 用例必须离线：内置授权服务地址指向发行者的线上服务，
+        # 用例必须离线：发行版可在本机环境内置授权服务地址，
         # 不屏蔽会真的发请求（还会把线上限流打满、断言跟着飘）。
         builtin = mock.patch.object(da, "BUILTIN_LICENSE_URL", "")
         builtin.start()
@@ -137,7 +137,9 @@ class DriverAdminTests(unittest.TestCase):
         self.assertTrue(data["token"])
         self.assertFalse(data["status"]["locked"])
         self.assertEqual(data["status"]["sites"], [])
-        self.assertIn("engine_url", da.status(data["token"]))
+        unlocked = da.status(data["token"])
+        self.assertTrue(unlocked["engine_ready"])
+        self.assertNotIn("engine_url", unlocked)
 
     def test_wrong_code_rejected_then_throttled(self):
         with self.assertRaises(da.DriverAdminError) as ctx:
@@ -791,13 +793,15 @@ class DriverLicenseTests(DriverAdminTests):
         da.save_config(token, ENGINE, "", None, self.LICENSE)
         return token
 
-    def test_license_url_is_saved_and_exposed(self):
+    def test_license_url_is_never_exposed(self):
         token = self._with_license()
         data = da.status(token)
         self.assertTrue(data["has_license"])
-        self.assertEqual(data["license_url"], self.LICENSE)
+        self.assertTrue(data["license_ready"])
+        self.assertNotIn("license_url", data)
+        self.assertNotIn("engine_url", data)
         raw = (Path(self.tmp.name) / "driver" / "driver_admin.json").read_text("utf-8")
-        self.assertIn("license_url", raw)
+        self.assertIn("license_url", raw)   # 只落本机私有状态，不回浏览器
         self.assertNotIn(TEST_CODE, raw)
 
     def test_license_url_can_be_cleared(self):
@@ -939,17 +943,75 @@ class DriverStepsUiTests(unittest.TestCase):
         self.assertIn("drvspin", html)
         self.assertIn("info.steps", html)
 
-    def test_driver_page_has_builtin_addresses_without_inputs(self):
-        """引擎地址 / 授权服务地址内置：页面只读展示，不提供输入框。"""
+    def test_driver_page_hides_builtin_addresses(self):
+        """引擎 / 授权服务地址内置且彻底隐藏：页面不显示、不回填、无输入框。"""
         import admin_ui
         html = admin_ui.ADMIN_HTML
-        self.assertIn('id="driverEngineText"', html)
-        self.assertIn('id="driverLicenseText"', html)
+        self.assertNotIn('id="driverEngineText"', html)
+        self.assertNotIn('id="driverLicenseText"', html)
+        self.assertNotIn("license_url", html)
+        self.assertNotIn("souquan", html)
         self.assertIn('id="driverLicenseTestBtn"', html)
         self.assertIn("async function driverLicenseTest()", html)
         self.assertIn("/v/api/ext/driver/license/test", html)
         self.assertNotIn('id="driverEngine"', html)
         self.assertNotIn('id="driverLicense"', html)
+
+
+class UsedCodeTests(unittest.TestCase):
+    """一次性授权口令：用过即失效，且不能被当成普通错误静默回退。"""
+
+    def test_license_terminal_message_becomes_403(self):
+        import json as _json
+
+        raw = _json.dumps({"ok": False, "error": "口令已被使用"},
+                          ensure_ascii=False).encode("utf-8")
+
+        class FakeResp(object):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, n=-1):
+                return raw
+
+        with mock.patch.object(da.urllib.request, "urlopen", return_value=FakeResp()):
+            with self.assertRaises(da.DriverAdminError) as ctx:
+                da._license_verify({"license_url": "http://127.0.0.1:18845"},
+                                   "ABCD-EFGH-IJKL")
+        self.assertEqual(ctx.exception.status, 403)
+        self.assertIn("口令已被使用", str(ctx.exception))
+
+    def test_license_invalid_message_still_allows_seal_fallback(self):
+        import json as _json
+
+        raw = _json.dumps({"ok": False, "error": "口令无效"},
+                          ensure_ascii=False).encode("utf-8")
+
+        class FakeResp(object):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, n=-1):
+                return raw
+
+        with mock.patch.object(da.urllib.request, "urlopen", return_value=FakeResp()):
+            self.assertFalse(da._license_verify(
+                {"license_url": "http://127.0.0.1:18845"}, "ABCD-EFGH-IJKL"))
+
+    def test_authorize_propagates_terminal_403(self):
+        with mock.patch.object(da, "_license_verify",
+                               side_effect=da.DriverAdminError(
+                                   "口令已被使用，请向分享者索取新的授权口令", 403)):
+            with self.assertRaises(da.DriverAdminError) as ctx:
+                da._authorize("ABCD-EFGH-IJKL",
+                              {"license_url": "http://127.0.0.1:18845"})
+        self.assertEqual(ctx.exception.status, 403)
 
 
 if __name__ == "__main__":

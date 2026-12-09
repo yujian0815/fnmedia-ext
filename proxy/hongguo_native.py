@@ -35,6 +35,7 @@ APP = HOME / "app"
 DATA = HOME / "data"
 CACHE = DATA / "stream-cache"
 DOWNLOAD = DATA / "download"
+TC_CACHE = DATA / "tc-cache"
 UNIT_PATH = Path(os.environ.get("HONGGUO_SYSTEMD_DIR", "/etc/systemd/system")) / UNIT_NAME
 ASSET_DIR = Path(__file__).resolve().parent / "assets" / "hongguo-web"
 CORE = ASSET_DIR / "core"
@@ -180,6 +181,7 @@ def _unit_text() -> str:
         f"Environment=HONGGUO_DATA_DIR={DATA}",
         f"Environment=HONGGUO_STREAM_CACHE={CACHE}",
         f"Environment=HONGGUO_DOWNLOAD_DIR={DOWNLOAD}",
+        f"Environment=HONGGUO_TC_DIR={TC_CACHE}",
         "Environment=HONGGUO_CACHE_MAX_FILES=30",
         "Environment=HG_OPEN_BROWSER=0",
     ]
@@ -189,7 +191,7 @@ def _unit_text() -> str:
         "[Service]\nType=simple\n"
         f"WorkingDirectory={APP}\n"
         + "\n".join(env) + "\n"
-        f"ExecStartPre=/bin/mkdir -p {DATA} {CACHE} {DOWNLOAD}\n"
+        f"ExecStartPre=/bin/mkdir -p {DATA} {CACHE} {DOWNLOAD} {TC_CACHE}\n"
         f"ExecStart={node} {APP / ENTRY}\n"
         "Restart=always\nRestartSec=3\n"
         "MemoryMax=768M\nNoNewPrivileges=true\nPrivateTmp=true\n\n"

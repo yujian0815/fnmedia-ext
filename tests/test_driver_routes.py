@@ -126,7 +126,8 @@ class DriverRouteTests(unittest.IsolatedAsyncioTestCase):
             path="/v/api/ext/driver/status", token=token))
         unlocked_body = await payload(unlocked)
         self.assertFalse(unlocked_body["data"]["locked"])
-        self.assertIn("engine_url", unlocked_body["data"])
+        self.assertTrue(unlocked_body["data"]["engine_ready"])
+        self.assertNotIn("engine_url", unlocked_body["data"])
 
         via_query = await appmod.ext_driver_status(make_request(
             path="/v/api/ext/driver/status",
@@ -193,8 +194,11 @@ class DriverRouteTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(body["code"], 0, body)
             status = body["data"]["status"]
             self.assertTrue(status["has_license"])
-            self.assertEqual(status["engine_url"], da.BUILTIN_ENGINE_URL)
-            self.assertEqual(status["license_url"], builtin)
+            self.assertTrue(status["license_ready"])
+            self.assertTrue(status["engine_ready"])
+            # 地址不进浏览器：状态接口只回布尔与时间戳。
+            self.assertNotIn("engine_url", status)
+            self.assertNotIn("license_url", status)
 
     async def test_license_test_route_requires_token(self):
         with self._patch_blocking():
@@ -230,6 +234,7 @@ class DriverRouteTests(unittest.IsolatedAsyncioTestCase):
             body = await payload(response)
             self.assertEqual(body["code"], 0, body)
             self.assertEqual(body["data"]["health"]["codes"], 2)
+            self.assertNotIn("url", body["data"])
 
     async def test_js_import_route_requires_token_and_returns_steps(self):
         import features as features_mod

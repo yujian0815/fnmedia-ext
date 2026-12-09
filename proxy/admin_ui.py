@@ -1786,7 +1786,7 @@ html.ui-smooth{scroll-behavior:auto}
 
       <div class="card" id="driverGate">
         <div class="card-title">授权口令 <span class="pill off" id="driverGatePill">未解锁</span></div>
-        <p class="card-sub" id="driverGateSub">安装远程解析驱动需要发行者签发的授权口令。口令由「授权服务地址」对应的口令授权服务（fnmedia-license）校验，吊销或过期即时生效。口令只做校验，不显示、不保存明文，也不能在本页设置或修改。</p>
+        <p class="card-sub" id="driverGateSub">安装远程解析驱动需要发行者签发的授权口令。口令由发行版内置的授权服务在本机校验：一次性口令，输入成功即作废，无法重复使用；吊销或过期即时生效。口令与授权服务地址都不在本页显示：口令只做校验、不保存明文，也不能在本页设置或修改。</p>
         <div class="row" id="driverUnlockRow" style="margin:8px 0">
           <input type="password" id="driverPass" autocomplete="off" placeholder="输入授权口令（授权码）" style="flex:1;min-width:200px"/>
           <button class="primary small" id="driverUnlockBtn" onclick="driverUnlock()">解锁</button>
@@ -1798,11 +1798,7 @@ html.ui-smooth{scroll-behavior:auto}
         <div class="card-title">远程驱动 <span class="pill off" id="driverPill">未启用</span>
           <span class="muted sm" id="driverVersion" style="margin-left:auto"></span>
           <button class="small ghost" id="driverLockBtn" onclick="driverLock()" style="margin-left:8px">锁定</button></div>
-        <p class="card-sub">引擎地址与授权服务地址由发行版内置，不在这里显示或修改。配置包留空则使用引擎自带的 /admin/bundle.json；只接受 http(s)、不超过 2MB、且不含内网地址（引擎自身主机除外）。</p>
-        <div class="subgrp">
-          <div class="subrow"><span>引擎地址（内置）</span><span class="hint sm" id="driverEngineText">—</span></div>
-          <div class="subrow"><span>授权服务地址（内置）</span><span class="hint sm" id="driverLicenseText">—</span></div>
-        </div>
+        <p class="card-sub">引擎与授权服务由发行版内置并在本机直连，地址不在页面显示、也没有修改入口（避免地址被扫描利用）。配置包留空则使用引擎自带的 /admin/bundle.json；只接受 http(s)、不超过 2MB、且不含内网地址（引擎自身主机除外）。</p>
         <label class="field"><span>配置包地址（可选）</span>
           <input type="text" id="driverBundle" placeholder="留空 = 内置引擎地址 + /admin/bundle.json" autocomplete="off"/></label>
         <label class="field"><span>引擎管理令牌（可选）</span>
@@ -3406,15 +3402,14 @@ function _drvRender(data){
   if(locked){if(gate)gate.style.display="";if(panel)panel.style.display="none";return;}
   if(gate)gate.style.display="none";
   if(panel)panel.style.display="";
-  if($("driverEngineText"))$("driverEngineText").textContent=data.engine_url||"内置";
+  // 地址不回显：状态接口也不再返回引擎/授权服务地址。
   if($("driverBundle"))$("driverBundle").value=data.bundle_url||"";
   if($("driverEngineToken"))$("driverEngineToken").value="";
   if($("driverTokenState"))$("driverTokenState").textContent=data.has_engine_token?"引擎管理令牌：已设置（留空保持不变）":"引擎管理令牌：未设置";
-  if($("driverLicenseText"))$("driverLicenseText").textContent=data.license_url||"内置（未配置）";
   if($("driverLicenseState")){
     $("driverLicenseState").textContent=data.has_license
-      ?("授权服务："+(data.license_url||"已配置")+(data.license_ok_at?("（最近校验 "+_drvFmt(data.license_ok_at)+"）"):"（尚未校验）"))
-      :"未配置授权服务：请先填写授权服务地址";
+      ?("授权服务：已内置并在本机直连"+(data.license_ok_at?("（最近校验 "+_drvFmt(data.license_ok_at)+"）"):"（尚未校验）"))
+      :"授权服务：未内置";
   }
   const pill=$("driverPill");
   if(pill){pill.textContent=data.enabled?"已启用":"未启用";pill.className="pill "+(data.enabled?"on":"off");}
