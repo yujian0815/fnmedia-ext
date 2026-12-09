@@ -13,11 +13,14 @@ PARTIAL = ("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:4\n"
 FULL = PARTIAL + "#EXTINF:4.0,\nseg?u=aB\n#EXT-X-ENDLIST\n"
 
 
-def _req(ua):
+def _req(ua, extra_query=""):
     from starlette.requests import Request
+    qs = "line=%E7%BA%A2%E6%9E%9C&index=0"
+    if extra_query:
+        qs += "&" + extra_query
     scope = {"type": "http", "method": "GET", "path": "/v/media/online/m/main.m3u8",
              "headers": [(b"user-agent", ua.encode())],
-             "query_string": b"line=%E7%BA%A2%E6%9E%9C&index=0"}
+             "query_string": qs.encode()}
     return Request(scope)
 
 
@@ -97,7 +100,8 @@ class HongguoWebPartialTests(unittest.TestCase):
         with mock.patch.object(appmod, "_resolve_if_needed", fake_resolve), \
                 mock.patch.object(appmod, "_hongguo_url_is_direct_mp4", fake_probe):
             body, base = asyncio.run(
-                appmod._build_playlist_body("m", picked, _req("Mozilla/5.0")))
+                appmod._build_playlist_body("m", picked,
+                                            _req("fnOS/1.0 Android/14", "mode=mp4")))
         self.assertIs(body, appmod._NOT_HLS)
         self.assertIsNone(base)
         self.assertTrue(picked["_direct_mp4"])
@@ -110,6 +114,7 @@ class HongguoWebPartialTests(unittest.TestCase):
         self.assertEqual(appmod._guess_wrapper(picked), ("MP4", False))
 
     def test_apply_hongguo_wrapper_probes_and_caches_on_target(self):
+        """显式直出（?mode=mp4）时，探测结果按 target 缓存、不重复探测。"""
         picked = {"line": "红果短剧(Web容器)", "index": 0, "headers": {},
                   "url": "http://127.0.0.1:8080/s/hongguo_web/play/1/1.m3u8"}
         calls = {"n": 0}
@@ -123,15 +128,88 @@ class HongguoWebPartialTests(unittest.TestCase):
 
         async def run():
             with mock.patch.object(appmod, "_hongguo_url_is_direct_mp4", fake_probe):
-                await appmod._apply_hongguo_wrapper(picked, _req("Mozilla/5.0"))
-                await appmod._apply_hongguo_wrapper(picked, _req("Mozilla/5.0"))
-                await appmod._apply_hongguo_wrapper(other, _req("Mozilla/5.0"))
+                q = "mode=mp4"
+                await appmod._apply_hongguo_wrapper(picked, _req("fnOS/1.0 Android/14", q))
+                await appmod._apply_hongguo_wrapper(picked, _req("fnOS/1.0 Android/14", q))
+                await appmod._apply_hongguo_wrapper(other, _req("fnOS/1.0 Android/14", q))
 
         asyncio.run(run())
         self.assertEqual(calls["n"], 1)
         self.assertTrue(picked["_direct_mp4"])
         self.assertTrue(other["_direct_mp4"])
         self.assertEqual(appmod._guess_wrapper(picked), ("MP4", False))
+
+    def test_web_ua_defaults_to_transcode_without_probe(self):
+        """默认分流：Web 不探测直出 MP4，直接改请求转码清单（wrapper=HLS）。
+
+        飞牛 Web 播放器是 hls.js 管线，喂它 /direct 的 MP4 会重试后报错，所以 Web
+        默认转码；探测只对 App/TV 等原生客户端做。
+        """
+        picked = {"line": "红果短剧(Web容器)", "index": 0, "headers": {},
+                  "url": "http://127.0.0.1:8080/s/hongguo_web/play/1/1.m3u8"}
+        calls = {"n": 0}
+
+        async def fake_probe(request, url, headers):
+            calls["n"] += 1
+            return True
+
+        async def run():
+            with mock.patch.dict(os.environ, {}, clear=False), \
+                    mock.patch.object(appmod, "_hongguo_url_is_direct_mp4", fake_probe):
+                os.environ.pop(appmod._HONGGUO_DIRECT_ENV, None)
+                await appmod._apply_hongguo_wrapper(
+                    picked, _req("Mozilla/5.0 (Windows NT 10.0) Chrome/158.0.0.0"))
+
+        asyncio.run(run())
+        self.assertEqual(calls["n"], 0, "Web 默认转码，不该探测直出 MP4")
+        self.assertFalse(picked["_direct_mp4"])
+        self.assertTrue(picked.get("_hongguo_mode_hls"))
+        self.assertIn("mode=hls", picked["url"])
+        self.assertEqual(appmod._guess_wrapper(picked), ("HLS", True))
+
+    def test_web_ua_direct_switch_probes_mp4(self):
+        """显式直出开关（?mode=mp4 / FNM_HONGGUO_WEB_DIRECT=1）下 Web 也探测 MP4。"""
+        picked = {"line": "红果短剧(Web容器)", "index": 0, "headers": {},
+                  "url": "http://127.0.0.1:8080/s/hongguo_web/play/1/1.m3u8"}
+        calls = {"n": 0}
+
+        async def fake_probe(request, url, headers):
+            calls["n"] += 1
+            return True
+
+        async def run():
+            with mock.patch.object(appmod, "_hongguo_url_is_direct_mp4", fake_probe):
+                await appmod._apply_hongguo_wrapper(
+                    picked, _req("Mozilla/5.0 (Windows NT 10.0) Chrome/158.0.0.0",
+                                 "mode=mp4"))
+
+        asyncio.run(run())
+        self.assertEqual(calls["n"], 1)
+        self.assertTrue(picked["_direct_mp4"])
+        self.assertEqual(appmod._guess_wrapper(picked), ("MP4", False))
+
+    def test_web_ua_opt_in_switch_skips_probe_and_uses_hls(self):
+        """显式开关（FNM_HONGGUO_WEB_HLS=1）让原生端也跳过探测、改请求转码清单。"""
+        picked = {"line": "红果短剧(Web容器)", "index": 0, "headers": {},
+                  "url": "http://127.0.0.1:8080/s/hongguo_web/play/1/1.m3u8"}
+        calls = {"n": 0}
+
+        async def fake_probe(request, url, headers):
+            calls["n"] += 1
+            return True
+
+        async def run():
+            with mock.patch.dict(os.environ, {appmod._HONGGUO_HLS_ENV: "1"}), \
+                    mock.patch.object(appmod, "_hongguo_url_is_direct_mp4", fake_probe):
+                await appmod._apply_hongguo_wrapper(
+                    picked, _req("fnOS/1.0 Android/14"))
+
+        asyncio.run(run())
+        self.assertEqual(calls["n"], 0, "转码模式不需要探测直出 MP4")
+        self.assertFalse(picked["_direct_mp4"])
+        self.assertTrue(picked.get("_hongguo_mode_hls"))
+        self.assertIn("mode=hls", picked["url"])
+        self.assertEqual(appmod._guess_wrapper(picked), ("HLS", True))
 
     def test_apply_hongguo_wrapper_keeps_hls_when_upstream_is_hls(self):
         picked = {"line": "红果短剧(Web容器)", "index": 0, "headers": {},

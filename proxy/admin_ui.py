@@ -1786,10 +1786,11 @@ html.ui-smooth{scroll-behavior:auto}
 
       <div class="card" id="driverGate">
         <div class="card-title">授权口令 <span class="pill off" id="driverGatePill">未解锁</span></div>
-        <p class="card-sub" id="driverGateSub">安装远程解析驱动需要发行者提供的授权口令。口令只做哈希校验，不显示、不保存明文，也不能在本页设置或修改。</p>
+        <p class="card-sub" id="driverGateSub">安装远程解析驱动需要发行者签发的授权口令。口令由「授权服务地址」对应的口令授权服务（fnmedia-license）校验，吊销或过期即时生效。口令只做校验，不显示、不保存明文，也不能在本页设置或修改。</p>
         <div class="row" id="driverUnlockRow" style="margin:8px 0">
-          <input type="password" id="driverPass" autocomplete="off" placeholder="输入授权口令" style="flex:1;min-width:200px"/>
+          <input type="password" id="driverPass" autocomplete="off" placeholder="输入授权口令（授权码）" style="flex:1;min-width:200px"/>
           <button class="primary small" id="driverUnlockBtn" onclick="driverUnlock()">解锁</button>
+          <button class="small ghost" id="driverLockBtn" onclick="driverLock()" style="display:none">锁定</button>
         </div>
         <div class="hint" id="driverGateMsg">连续输错会被暂时锁定。没有口令时请向分享者索取。</div>
       </div>
@@ -1797,16 +1798,22 @@ html.ui-smooth{scroll-behavior:auto}
       <div class="card" id="driverPanel" style="display:none">
         <div class="card-title">远程驱动 <span class="pill off" id="driverPill">未启用</span>
           <span class="muted sm" id="driverVersion" style="margin-left:auto"></span></div>
-        <p class="card-sub">启用时需要再次输入授权口令。配置包从「配置包地址」拉取；留空则使用引擎自带的 /admin/bundle.json。只接受 http(s)、不超过 2MB、且不含内网地址（引擎自身主机除外）。</p>
-        <label class="field"><span>引擎地址</span>
-          <input type="text" id="driverEngine" placeholder="http://127.0.0.1:18831" autocomplete="off"/></label>
+        <p class="card-sub">引擎地址与授权服务地址由发行版内置，不在这里显示或修改。配置包留空则使用引擎自带的 /admin/bundle.json；只接受 http(s)、不超过 2MB、且不含内网地址（引擎自身主机除外）。</p>
+        <div class="subgrp">
+          <div class="subrow"><span>引擎地址（内置）</span><span class="hint sm" id="driverEngineText">—</span></div>
+          <div class="subrow"><span>授权服务地址（内置）</span><span class="hint sm" id="driverLicenseText">—</span></div>
+        </div>
         <label class="field"><span>配置包地址（可选）</span>
-          <input type="text" id="driverBundle" placeholder="留空 = 引擎地址 + /admin/bundle.json" autocomplete="off"/></label>
+          <input type="text" id="driverBundle" placeholder="留空 = 内置引擎地址 + /admin/bundle.json" autocomplete="off"/></label>
         <label class="field"><span>引擎管理令牌（可选）</span>
           <input type="password" id="driverEngineToken" placeholder="引擎设置了 HGE_ADMIN_TOKEN 时填写；留空保持不变" autocomplete="off"/></label>
         <div class="hint" id="driverTokenState">—</div>
+        <div class="row" style="margin:0 0 8px;gap:8px;align-items:center">
+          <button class="small ghost" id="driverLicenseTestBtn" onclick="driverLicenseTest()">测试授权服务</button>
+          <span class="hint sm" id="driverLicenseState">—</span>
+        </div>
         <div class="row" style="margin:8px 0">
-          <button class="small" onclick="driverSaveCfg()">保存地址</button>
+          <button class="small" onclick="driverSaveCfg()">保存配置</button>
         </div>
         <div class="subgrp">
           <div class="subrow"><span>上次拉取</span><span id="driverLastPull">尚未拉取</span></div>
@@ -1824,12 +1831,33 @@ html.ui-smooth{scroll-behavior:auto}
           <div class="subrow"><span>站点管理</span><span class="hint sm">修改地址会重新探测并校验，校验不通过会自动停用</span></div>
           <div id="driverSites" style="margin-top:6px"></div>
         </div>
-        <div class="row" style="margin-top:10px;display:grid;grid-template-columns:150px 1fr 1fr auto;gap:10px" id="driverAddRow">
+        <div class="row" style="margin-top:10px;display:grid;grid-template-columns:150px 1fr 1fr auto auto;gap:10px" id="driverAddRow">
           <input type="text" id="driverAddName" placeholder="名称（可选）" autocomplete="off"/>
           <input type="text" id="driverAddUrl" placeholder="影视网站地址，如 https://example.com/"/>
           <input type="text" id="driverAddId" placeholder="站点 id（可选）" autocomplete="off"/>
+          <button class="small ghost" id="driverDetectBtn" style="justify-content:center" onclick="driverSiteDetect()">探测</button>
           <button class="primary small" id="driverAddBtn" style="justify-content:center" onclick="driverSiteAdd()">添加并校验</button>
         </div>
+        <style>
+          #driverSteps{margin-top:10px}
+          .drv-card{border:1px solid var(--line,rgba(127,127,127,.28));border-radius:10px;padding:10px 12px;background:rgba(127,127,127,.06)}
+          .drv-head{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;margin-bottom:4px}
+          .drv-badge{margin-left:auto;font-size:11px;font-weight:500;padding:1px 8px;border-radius:999px;background:rgba(127,127,127,.18);font-variant-numeric:tabular-nums}
+          .drv-step{display:grid;grid-template-columns:16px 1fr auto;gap:8px;align-items:start;padding:5px 0 5px 0;font-size:13px;line-height:1.5;border-top:1px dashed rgba(127,127,127,.16)}
+          .drv-step:first-of-type{border-top:none}
+          .drv-ic{width:16px;height:16px;line-height:16px;text-align:center;border-radius:50%;font-size:11px;margin-top:2px;flex:none}
+          .drv-step.ok .drv-ic{background:rgba(46,204,113,.18);color:#2ecc71}
+          .drv-step.fail .drv-ic{background:rgba(231,76,60,.2);color:#e74c3c}
+          .drv-step.wait .drv-ic{background:rgba(127,127,127,.16);position:relative}
+          .drv-step.wait .drv-ic::after{content:"";position:absolute;inset:2px;border-radius:50%;border:2px solid rgba(127,127,127,.55);border-top-color:transparent;animation:drvspin .8s linear infinite}
+          @keyframes drvspin{to{transform:rotate(360deg)}}
+          .drv-step.wait .drv-name{opacity:.7}
+          .drv-step.fail .drv-name{color:#e74c3c}
+          .drv-detail{opacity:.72;font-size:12px;margin-top:1px;word-break:break-all}
+          .drv-ms{font-size:11px;opacity:.6;font-variant-numeric:tabular-nums;margin-top:2px}
+        </style>
+        <div id="driverSteps" style="display:none"></div>
+        <div class="hint" id="driverDetectBox" style="display:none;white-space:pre-wrap;margin-top:6px;padding:8px 10px;border:1px solid var(--line,#3333);border-radius:8px"></div>
         <div class="hint" id="driverAddMsg">支持苹果CMS API、黄果 dx150、普通影视网页；添加后自动探测协议、校验可播并登记为 CMS 源。探测通常需要几十秒，首次接入可能 2 分钟，请勿关闭页面。</div>
         <div class="row" style="margin-top:8px;display:none;grid-template-columns:150px 1fr 1fr auto auto;gap:10px" id="driverEditRow">
           <input type="text" id="driverEditName" placeholder="名称" autocomplete="off"/>
@@ -3326,7 +3354,10 @@ async function cleanDeadSources(){
   finally{updateSrcCleanBtn();}
 }
 /* ---------- 驱动（授权口令 + 远程拉取） ---------- */
-let DRV_TOKEN="",DRV_DATA={},DRV_EDIT="";
+const DRV_STORE_KEY="fnmedia-driver-token";
+function _drvStoredToken(){try{return localStorage.getItem(DRV_STORE_KEY)||"";}catch(e){return "";}}
+function _drvStoreToken(t){try{if(t)localStorage.setItem(DRV_STORE_KEY,t);else localStorage.removeItem(DRV_STORE_KEY);}catch(e){}}
+let DRV_TOKEN=_drvStoredToken(),DRV_DATA={},DRV_EDIT="";
 function _drvHeaders(extra){
   const h=Object.assign({},extra||{});
   if(DRV_TOKEN)h["X-Driver-Token"]=DRV_TOKEN;
@@ -3372,13 +3403,23 @@ function _drvRender(data){
   const gp=$("driverGatePill");
   if(gp){gp.textContent=!sealed?"未配置":(locked?"未解锁":"已解锁");gp.className="pill "+((sealed&&!locked)?"on":"off");}
   if(!sealed&&$("driverGateMsg"))$("driverGateMsg").textContent="本版本未配置授权口令，驱动安装不可用。";
-  if(locked){if(gate)gate.style.display="";if(panel)panel.style.display="none";return;}
+  if(locked){
+    if($("driverLockBtn"))$("driverLockBtn").style.display="none";
+    if(gate)gate.style.display="";if(panel)panel.style.display="none";return;
+  }
+  if($("driverLockBtn"))$("driverLockBtn").style.display="";
   if(gate)gate.style.display="none";
   if(panel)panel.style.display="";
-  if($("driverEngine"))$("driverEngine").value=data.engine_url||"";
+  if($("driverEngineText"))$("driverEngineText").textContent=data.engine_url||"内置";
   if($("driverBundle"))$("driverBundle").value=data.bundle_url||"";
   if($("driverEngineToken"))$("driverEngineToken").value="";
   if($("driverTokenState"))$("driverTokenState").textContent=data.has_engine_token?"引擎管理令牌：已设置（留空保持不变）":"引擎管理令牌：未设置";
+  if($("driverLicenseText"))$("driverLicenseText").textContent=data.license_url||"内置（未配置）";
+  if($("driverLicenseState")){
+    $("driverLicenseState").textContent=data.has_license
+      ?("授权服务："+(data.license_url||"已配置")+(data.license_ok_at?("（最近校验 "+_drvFmt(data.license_ok_at)+"）"):"（尚未校验）"))
+      :"未配置授权服务：请先填写授权服务地址";
+  }
   const pill=$("driverPill");
   if(pill){pill.textContent=data.enabled?"已启用":"未启用";pill.className="pill "+(data.enabled?"on":"off");}
   if($("driverVersion"))$("driverVersion").textContent=data.version?("配置包 v"+data.version):"";
@@ -3391,7 +3432,12 @@ async function loadDriverPage(){
   try{
     const qs=DRV_TOKEN?("?token="+encodeURIComponent(DRV_TOKEN)):"";
     const r=await jget("/v/api/ext/driver/status"+qs);
-    _drvRender((r&&r.data)||{});
+    const d=(r&&r.data)||{};
+    if(DRV_TOKEN&&d.locked){
+      DRV_TOKEN="";_drvStoreToken("");
+      if($("driverGateMsg"))$("driverGateMsg").textContent="解锁状态已过期，请重新输入授权口令。";
+    }
+    _drvRender(d);
   }catch(e){
     if($("driverGateMsg"))$("driverGateMsg").textContent="读取驱动状态失败："+e.message;
   }
@@ -3403,6 +3449,7 @@ async function driverUnlock(){
   try{
     const d=await _drvPost("/v/api/ext/driver/unlock",{pass:pass});
     DRV_TOKEN=d.token||"";
+    _drvStoreToken(DRV_TOKEN);
     if($("driverPass"))$("driverPass").value="";
     if($("driverGateMsg"))$("driverGateMsg").textContent="";
     _drvRender(d.status||{});
@@ -3412,14 +3459,36 @@ async function driverUnlock(){
     toast(e.message,"fail");
   }finally{if(btn)btn.disabled=false;}
 }
+async function driverLock(){
+  const t=DRV_TOKEN;
+  DRV_TOKEN="";_drvStoreToken("");
+  try{if(t)await _drvPost("/v/api/ext/driver/lock",{});}catch(e){}
+  if($("driverPass"))$("driverPass").value="";
+  if($("driverGateMsg"))$("driverGateMsg").textContent="已锁定。下次进入需要重新输入授权口令。";
+  await loadDriverPage();
+  toast("已锁定");
+}
 async function driverSaveCfg(){
   try{
     const d=await _drvPost("/v/api/ext/driver/config",Object.assign({
-      engine_url:($("driverEngine")&&$("driverEngine").value.trim())||"",
       bundle_url:($("driverBundle")&&$("driverBundle").value.trim())||""},_drvEngineFields()));
     _drvRender((d&&d.status)||{});
-    toast("地址已保存");
+    toast("配置已保存");
   }catch(e){toast(e.message,"fail");}
+}
+async function driverLicenseTest(){
+  const btn=$("driverLicenseTestBtn");if(btn)btn.disabled=true;
+  try{
+    const d=await _drvPost("/v/api/ext/driver/license/test",Object.assign({},_drvEngineFields()));
+    const h=(d&&d.health)||{};
+    const txt="授权服务可用 · 版本 "+(h.version||"?")+" · 授权码 "+(h.codes!=null?h.codes:"?")+" 个"+
+      (h.initialized===false?"（尚未设置管理员口令）":"");
+    if($("driverLicenseState"))$("driverLicenseState").textContent=txt;
+    toast("授权服务连接正常");
+  }catch(e){
+    if($("driverLicenseState"))$("driverLicenseState").textContent="连接失败："+e.message;
+    toast(e.message,"fail");
+  }finally{if(btn)btn.disabled=false;}
 }
 async function driverEnable(){
   const pass=($("driverEnablePass")&&$("driverEnablePass").value)||"";
@@ -3428,7 +3497,6 @@ async function driverEnable(){
   try{
     const d=await _drvPost("/v/api/ext/driver/enable",Object.assign({
       pass:pass,
-      engine_url:($("driverEngine")&&$("driverEngine").value.trim())||"",
       bundle_url:($("driverBundle")&&$("driverBundle").value.trim())||""},_drvEngineFields()));
     if($("driverEnablePass"))$("driverEnablePass").value="";
     const warn=((d&&d.warnings)||[]).join("；");
@@ -3467,7 +3535,8 @@ async function driverDisable(){
   finally{if(btn)btn.disabled=false;}
 }
 function _drvEngineFields(){
-  const out={engine_url:(($("driverEngine")||{}).value||"").trim()};
+  // 引擎地址与授权服务地址已内置，前端不再提交；这里只带可选的管理令牌。
+  const out={};
   const tok=(($("driverEngineToken")||{}).value||"").trim();
   if(tok)out.engine_token=tok;
   return out;
@@ -3484,6 +3553,59 @@ async function _drvAfterSiteChange(msg){
   await loadDriverPage();
   try{if(typeof refreshSources==="function")await refreshSources();}catch(e){}
 }
+/* ---------- 解析/校验过程可视化 ---------- */
+const DRV_DETECT_STAGES=["解析站点地址","抓取首页","发现接口候选","苹果CMS 接口","黄果 dx150 握手","网页结构解析","取流与清单","完成"];
+const DRV_VERIFY_STAGES=["读取站点驱动","分类列表","首页条目","详情分集","播放取流","清单与媒体域"];
+let DRV_STEP_TICK=null,DRV_STEP_T0=0;
+function _drvStepsStop(){
+  if(DRV_STEP_TICK){clearInterval(DRV_STEP_TICK);DRV_STEP_TICK=null;}
+}
+function _drvStepsRender(title,steps,pending,boxId){
+  boxId=boxId||"driverSteps";
+  const box=$(boxId);if(!box)return;
+  steps=Array.isArray(steps)?steps:[];
+  let okN=0,failN=0;
+  const rows=[];
+  steps.forEach(function(s,i){
+    s=s||{};
+    const wait=!!pending||s.wait===true;
+    const ok=s.ok===true;
+    if(!wait){if(ok)okN++;else failN++;}
+    const ms=(s.ms!=null&&!wait)?(Math.max(1,Math.round(s.ms))+"ms"):"";
+    rows.push('<div class="drv-step '+(wait?"wait":(ok?"ok":"fail"))+'"><span class="drv-ic">'+(wait?"":(ok?"✓":"✗"))+
+      '</span><span class="drv-name">'+esc(String(s.name||s.step||("步骤 "+(i+1))))+
+      (s.detail?'<div class="drv-detail">'+esc(String(s.detail))+'</div>':'')+'</span><span class="drv-ms">'+ms+'</span></div>');
+  });
+  let html='<div class="drv-card"><div class="drv-head"><span>'+esc(title)+'</span><span class="drv-badge">'+
+    (pending?"进行中…":(okN+"/"+steps.length))+'</span></div>'+rows.join("");
+  if(!pending)html+='<div class="hint sm" style="margin-top:6px">'+okN+' 步成功'+(failN?("，"+failN+" 步失败"):"")+'</div>';
+  html+='</div>';
+  box.innerHTML=html;box.style.display="block";
+  if(pending){
+    DRV_STEP_T0=Date.now();
+    _drvStepsStop();
+    DRV_STEP_TICK=setInterval(function(){
+      const b=document.querySelector("#"+boxId+" .drv-badge");
+      if(b)b.textContent="进行中… "+((Date.now()-DRV_STEP_T0)/1000).toFixed(1)+"s";
+    },100);
+  }else{_drvStepsStop();}
+  return {ok:okN,fail:failN};
+}
+function _drvStepsSkeleton(title,stages,boxId){
+  _drvStepsRender(title,(stages||[]).map(function(n){return {name:n,wait:true};}),true,boxId);
+}
+function _drvVerifyLines(v){
+  const out=[];
+  if(!v)return out;
+  const s=v.sample||{};
+  if(s.title)out.push("示例影片："+s.title);
+  if(s.episodes)out.push("示例集数："+s.episodes);
+  if(s.kind)out.push("播放类型："+(s.kind==="hls"?"HLS 清单":"直链"));
+  const m=s.manifest||{};
+  if(m&&m.lines)out.push("播放清单："+m.lines+" 行 / "+(m.segments||0)+" 个分片 / "+((m.hosts||[]).length)+" 个主机");
+  if((v.policy_suffixes||[]).length)out.push("媒体域白名单："+v.policy_suffixes.join("、"));
+  return out;
+}
 async function driverSiteAdd(){
   const url=(($("driverAddUrl")||{}).value||"").trim();
   const name=(($("driverAddName")||{}).value||"").trim();
@@ -3491,15 +3613,60 @@ async function driverSiteAdd(){
   if(!url){toast("请输入影视网站地址","fail");return;}
   const btn=$("driverAddBtn");if(btn)btn.disabled=true;
   if($("driverAddMsg"))$("driverAddMsg").textContent="正在探测并校验站点（首次可能约 2 分钟，请勿关闭页面）…";
+  if($("driverDetectBox"))$("driverDetectBox").style.display="none";
+  _drvStepsSkeleton("接入校验过程：自动探测协议 → 校验列表 / 详情 / 播放 / 清单",DRV_VERIFY_STAGES);
   try{
     const body=Object.assign({url:url,name:name,id:id},_drvEngineFields());
-    await _drvPost("/v/api/ext/driver/site/add",body);
+    const d=await _drvPost("/v/api/ext/driver/site/add",body);
+    const v=(d&&d.verify)||{};
+    const steps=((d&&d.steps)||(v&&v.steps)||[]);
+    if(steps.length)_drvStepsRender("接入校验过程",steps,false);
+    else _drvStepsRender("接入校验过程",[{name:(v&&v.ok===false)?"校验未通过":"站点已接入并登记",ok:(v&&v.ok!==false),detail:""}],false);
     if($("driverAddUrl"))$("driverAddUrl").value="";
     if($("driverAddName"))$("driverAddName").value="";
     if($("driverAddId"))$("driverAddId").value="";
-    await _drvAfterSiteChange("站点已添加，已登记为 CMS 源");
+    const extra=_drvVerifyLines(v);
+    await _drvAfterSiteChange("站点已添加，已登记为 CMS 源"+(extra.length?("；"+extra.join("；")):""));
   }catch(e){
+    _drvStepsRender("接入校验失败",[{name:"站点未接入",ok:false,detail:e.message}],false);
     if($("driverAddMsg"))$("driverAddMsg").textContent="添加失败："+e.message;
+    toast(e.message,"fail");
+  }finally{if(btn)btn.disabled=false;}
+}
+async function driverSiteDetect(){
+  const url=(($("driverAddUrl")||{}).value||"").trim();
+  const box=$("driverDetectBox");
+  if(!url){toast("请输入影视网站地址","fail");return;}
+  if(box){box.style.display="block";box.textContent="正在探测站点，自动尝试苹果CMS / dx150 / 普通网页（约 10-60 秒）…";}
+  _drvStepsSkeleton("解析过程：自动尝试站点接口",DRV_DETECT_STAGES);
+  const btn=$("driverDetectBtn");if(btn)btn.disabled=true;
+  try{
+    const d=await _drvPost("/v/api/ext/driver/site/detect",Object.assign({url:url},_drvEngineFields()));
+    const info=(d&&d.detect)||{};
+    const steps=info.steps||[];
+    if(steps.length)_drvStepsRender(info.ok?"解析过程":"解析过程（未识别）",steps,false);
+    else _drvStepsRender(info.ok?"解析过程":"解析过程（未识别）",[{name:info.ok?"识别成功":"未识别",ok:!!info.ok,detail:info.note||info.error||""}],false);
+    if(!(d&&d.detected)){
+      if(box)box.textContent="未能识别该站点："+(info.error||"未知原因")+"。\n建议填主页地址（含 https://），或确认站点可公开访问。";
+      toast("未识别该站点","fail");
+      return;
+    }
+    const conf=info.conf||{};
+    const proto=info.protocol==="maccms"?"苹果CMS API":(info.protocol==="dx150"?"黄果 dx150":"普通网页");
+    const lines=["识别结果："+proto];
+    if(info.name)lines.push("站点名称："+info.name);
+    if(conf.api)lines.push("接口地址："+conf.api);
+    if(conf.detail)lines.push("详情模板："+conf.detail);
+    if(info.detail_url)lines.push("详情示例："+info.detail_url);
+    if(info.sample)lines.push("示例影片："+info.sample);
+    if(info.episodes)lines.push("示例集数："+info.episodes);
+    lines.push("清单可播："+(info.manifest?"是":"否（仍可添加，添加时会再完整校验）"));
+    if(info.note)lines.push("提示："+info.note);
+    if(box)box.textContent=lines.join("\n");
+    if($("driverAddName")&&!$("driverAddName").value&&info.name)$("driverAddName").value=String(info.name).slice(0,30);
+    toast("已识别："+proto);
+  }catch(e){
+    if(box)box.textContent="探测失败："+e.message;
     toast(e.message,"fail");
   }finally{if(btn)btn.disabled=false;}
 }

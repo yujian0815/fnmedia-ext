@@ -411,11 +411,16 @@ class _LogCapture(logging.Handler):
             self.records.append(str(record.msg))
 
     def __enter__(self):
+        # pytest 会把 root logger 提到 WARNING，INFO 级 folder merge 会在到达
+        # handler 之前被过滤；显式放开本模块级别，unittest/pytest 两种跑法一致。
+        self._old_level = storemod._log.level
+        storemod._log.setLevel(logging.DEBUG)
         storemod._log.addHandler(self)
         return self
 
     def __exit__(self, *exc):
         storemod._log.removeHandler(self)
+        storemod._log.setLevel(self._old_level)
         return False
 
 

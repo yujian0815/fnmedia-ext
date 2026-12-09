@@ -1,7 +1,5 @@
-import io
 import os
 import sys
-import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,95 +11,129 @@ sys.path.insert(0, str(ROOT / "proxy"))
 import hongguo_native as hn  # noqa: E402
 
 
-def _make_asset(path: Path, *, malicious: bool = False) -> None:
-    with tarfile.open(path, "w:gz") as tf:
-        data = b"console.log('ok')\n"
-        info = tarfile.TarInfo("server/index.mjs")
-        info.size = len(data)
-        tf.addfile(info, io.BytesIO(data))
-        real = b"real"
-        info = tarfile.TarInfo("server/real.txt")
-        info.size = len(real)
-        tf.addfile(info, io.BytesIO(real))
-        link = tarfile.TarInfo("server/node_modules/link")
-        link.type = tarfile.SYMTYPE
-        link.linkname = "../real.txt"
-        tf.addfile(link)
-        if malicious:
-            bad = tarfile.TarInfo("../escape.txt")
-            bad.size = 1
-            tf.addfile(bad, io.BytesIO(b"x"))
+def _make_core(root: Path, *, with_compat: bool = True) -> Path:
+    """造一个最小内核目录：server/src/main.js + compat.js + config.json。"""
+    core = root / "core"
+    (core / "server" / "src").mkdir(parents=True)
+    (core / "server" / "config").mkdir(parents=True)
+    (core / "server" / "src" / "main.js").write_text("//entry\n", encoding="utf-8")
+    if with_compat:
+        (core / "server" / "src" / "compat.js").write_text("//compat\n", encoding="utf-8")
+    (core / "server" / "config" / "config.json").write_text("{}", encoding="utf-8")
+    # 运行期目录不该被复制进 APP
+    (core / "server" / "stream-cache").mkdir()
+    (core / "server" / "stream-cache" / "junk.mp4").write_bytes(b"x")
+    (core / "__pycache__").mkdir()
+    (core / "__pycache__" / "x.pyc").write_bytes(b"x")
+    (core / "web").mkdir()
+    (core / "web" / "index.html").write_text("x", encoding="utf-8")
+    return core
 
 
 class NativePreflightTests(unittest.TestCase):
-    def _preflight(self, versions: dict[str, str]):
-        with tempfile.TemporaryDirectory() as td:
-            asset = Path(td) / "runtime.tar.gz"
-            asset.write_bytes(b"x")
-            with mock.patch.object(hn, "ASSET", asset), \
-                    mock.patch.object(hn, "_node", return_value="/usr/bin/node"), \
-                    mock.patch.object(hn, "_python", return_value="/usr/bin/python3"), \
-                    mock.patch.object(hn, "_ffmpeg", return_value=""), \
-                    mock.patch.object(hn, "_binary_version", side_effect=lambda b, *a: versions.get(b, "")):
-                return hn.preflight()
+    def _preflight(self, core: Path | None, node_version: str = "v24.22.3"):
+        with mock.patch.object(hn, "CORE", core if core is not None else Path("/nonexistent/core")), \
+                mock.patch.object(hn, "_node", return_value="/usr/bin/node"), \
+                mock.patch.object(hn, "_python", return_value=""), \
+                mock.patch.object(hn, "_ffmpeg", return_value=""), \
+                mock.patch.object(hn, "_binary_version", return_value=node_version):
+            return hn.preflight()
 
-    def test_old_node_is_rejected(self):
-        pre = self._preflight({"/usr/bin/node": "v22.12.0", "/usr/bin/python3": "Python 3.11.2"})
-        self.assertFalse(pre["ok"])
-        self.assertEqual(pre["stage"], "node_too_old")
-
-    def test_ready_without_ffmpeg_warns_only(self):
-        pre = self._preflight({"/usr/bin/node": "v24.22.3", "/usr/bin/python3": "Python 3.11.2"})
-        self.assertTrue(pre["ok"])
-        self.assertIn("ffmpeg", pre["warning"])
-
-    def test_missing_asset_blocks_deploy(self):
-        with mock.patch.object(hn, "ASSET", Path("/nonexistent/runtime.tar.gz")):
-            pre = hn.preflight()
+    def test_missing_core_blocks_deploy(self):
+        pre = self._preflight(None)
         self.assertFalse(pre["ok"])
         self.assertEqual(pre["stage"], "asset_missing")
 
+    def test_incomplete_core_blocks_deploy(self):
+        with tempfile.TemporaryDirectory() as td:
+            core = _make_core(Path(td), with_compat=False)
+            pre = self._preflight(core)
+        self.assertFalse(pre["ok"])
+        self.assertEqual(pre["stage"], "asset_incomplete")
+
+    def test_old_node_is_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            core = _make_core(Path(td))
+            pre = self._preflight(core, node_version="v18.20.0")
+        self.assertFalse(pre["ok"])
+        self.assertEqual(pre["stage"], "node_too_old")
+
+    def test_ready_without_python_or_ffmpeg(self):
+        with tempfile.TemporaryDirectory() as td:
+            core = _make_core(Path(td))
+            pre = self._preflight(core)
+        self.assertTrue(pre["ok"])
+        self.assertEqual(pre["stage"], "ready")
+        self.assertFalse(pre["python"])
+        self.assertFalse(pre["ffmpeg"])
+        self.assertIn("1.4.1", pre["message"])
+
 
 class NativeRuntimeTests(unittest.TestCase):
-    def test_install_extracts_runtime_and_symlinks(self):
+    def _install(self, root: Path, core: Path):
+        home = root / "home"
+        with mock.patch.object(hn, "CORE", core), \
+                mock.patch.object(hn, "HOME", home), \
+                mock.patch.object(hn, "APP", home / "app"), \
+                mock.patch.object(hn, "DATA", home / "data"), \
+                mock.patch.object(hn, "CACHE", home / "data" / "stream-cache"), \
+                mock.patch.object(hn, "DOWNLOAD", home / "data" / "download"):
+            hn.install_runtime()
+        return home
+
+    def test_install_copies_core_and_makes_runtime_dirs(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            asset = root / "runtime.tar.gz"
-            _make_asset(asset)
-            home = root / "home"
-            with mock.patch.object(hn, "ASSET", asset), \
-                    mock.patch.object(hn, "HOME", home), \
-                    mock.patch.object(hn, "APP", home / "app"), \
-                    mock.patch.object(hn, "DATA", home / "data"):
-                hn.install_runtime()
-                self.assertTrue((home / "app" / "server" / "index.mjs").is_file())
-                self.assertEqual((home / "app" / "server" / "node_modules" / "link").read_text(), "real")
-                self.assertTrue((home / "data" / "sdk-cache").is_dir())
+            core = _make_core(root)
+            home = self._install(root, core)
+            self.assertTrue((home / "app" / "server" / "src" / "main.js").is_file())
+            self.assertTrue((home / "app" / "server" / "src" / "compat.js").is_file())
+            self.assertTrue((home / "app" / "server" / "config" / "config.json").is_file())
+            self.assertTrue((home / "app" / "web" / "index.html").is_file())
+            # 运行期产物不复制
+            self.assertFalse((home / "app" / "__pycache__").exists())
+            self.assertFalse((home / "app" / "server" / "stream-cache" / "junk.mp4").exists())
+            # 数据目录建好
+            self.assertTrue((home / "data" / "stream-cache").is_dir())
+            self.assertTrue((home / "data" / "download").is_dir())
 
-    def test_install_rejects_path_traversal(self):
+    def test_install_rejects_incomplete_core(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            asset = root / "runtime.tar.gz"
-            _make_asset(asset, malicious=True)
-            home = root / "home"
-            with mock.patch.object(hn, "ASSET", asset), \
-                    mock.patch.object(hn, "HOME", home), \
-                    mock.patch.object(hn, "APP", home / "app"), \
-                    mock.patch.object(hn, "DATA", home / "data"):
-                with self.assertRaises(RuntimeError):
-                    hn.install_runtime()
+            core = _make_core(root, with_compat=False)
+            with self.assertRaises(RuntimeError):
+                self._install(root, core)
 
-    def test_unit_has_native_exec_and_no_docker(self):
+    def test_install_keeps_existing_api_keys(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            core = _make_core(root)
+            old = root / "home" / "app" / "server" / "config"
+            old.mkdir(parents=True)
+            (old / "apikeys.json").write_text('{"keys": []}', encoding="utf-8")
+            home = self._install(root, core)
+            kept = (home / "app" / "server" / "config" / "apikeys.json")
+            self.assertTrue(kept.is_file())
+            self.assertEqual(kept.read_text(encoding="utf-8"), '{"keys": []}')
+
+    def test_unit_runs_core_entry_without_venv(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             with mock.patch.object(hn, "APP", root / "app"), \
                     mock.patch.object(hn, "DATA", root / "data"), \
-                    mock.patch.object(hn, "VENV", root / "venv"), \
-                    mock.patch.object(hn, "_node", return_value="/usr/bin/node"), \
-                    mock.patch.object(hn, "_ffmpeg", return_value="/usr/bin/ffmpeg"):
+                    mock.patch.object(hn, "CACHE", root / "data" / "stream-cache"), \
+                    mock.patch.object(hn, "DOWNLOAD", root / "data" / "download"), \
+                    mock.patch.object(hn, "_node", return_value="/usr/bin/node"):
                 text = hn._unit_text()
         self.assertIn("ExecStart=/usr/bin/node", text)
+        self.assertIn("server/src/main.js", text)
         self.assertIn("PORT=8787", text)
+        self.assertIn("HONGGUO_STREAM_CACHE=", text)
+        self.assertIn("HONGGUO_DOWNLOAD_DIR=", text)
+        self.assertIn("HG_OPEN_BROWSER=0", text)
+        self.assertNotIn("venv", text)
+        self.assertNotIn("HONGGUO_PYTHON", text)
+        self.assertNotIn("index.mjs", text)
         exec_line = next(line for line in text.splitlines() if line.startswith("ExecStart="))
         self.assertNotIn("docker", exec_line.lower())
 
@@ -113,20 +145,33 @@ class NativeRuntimeTests(unittest.TestCase):
                     mock.patch.object(hn, "_systemctl",
                                       return_value=mock.Mock(returncode=0, stdout="active\n")), \
                     mock.patch.object(hn, "health",
-                                      return_value=(True, "HTTP 200", {"version": "0.14.33"})):
+                                      return_value=(True, "HTTP 200", {"version": "1.4.1"})):
                 status = hn.status()
         self.assertTrue(status["running"])
         self.assertTrue(status["healthy"])
-        self.assertIn("0.14.33", status["status"])
+        self.assertIn("1.4.1", status["status"])
+
+    def test_ensure_venv_is_noop(self):
+        self.assertIsNone(hn.ensure_venv())
 
 
 class RuntimeModeTests(unittest.TestCase):
-    def test_default_is_docker(self):
+    def test_default_is_native(self):
+        # 原生内核是目标形态；Docker 只在用户显式切换后作为回滚路径。
         import hongguo_deploy as hg
         with tempfile.TemporaryDirectory() as td, \
                 mock.patch.dict(os.environ, {}, clear=False), \
                 mock.patch.object(hg, "RUNTIME_FILE", Path(td) / "hongguo-runtime.txt"):
             os.environ.pop("HONGGUO_RUNTIME", None)
+            self.assertEqual(hg._runtime_mode(), "native")
+
+    def test_saved_docker_mode_is_honoured(self):
+        import hongguo_deploy as hg
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.dict(os.environ, {}, clear=False), \
+                mock.patch.object(hg, "RUNTIME_FILE", Path(td) / "hongguo-runtime.txt"):
+            os.environ.pop("HONGGUO_RUNTIME", None)
+            self.assertEqual(hg.set_runtime_mode("docker"), "docker")
             self.assertEqual(hg._runtime_mode(), "docker")
 
     def test_saved_native_mode_is_read(self):
@@ -157,7 +202,7 @@ class NativeDeployDispatchTests(unittest.TestCase):
         import hongguo_deploy as hg
         fake = mock.Mock()
         fake.preflight.return_value = {"ok": True, "message": ""}
-        fake.RUNTIME_VERSION = "0.14.33"
+        fake.RUNTIME_VERSION = "1.4.1"
         fake.HOME = "/tmp/native"
         fake.status.return_value = {"exists": True, "running": True, "healthy": True,
                                     "status": "原生 active", "health_message": ""}
@@ -171,7 +216,7 @@ class NativeDeployDispatchTests(unittest.TestCase):
         self.assertEqual(data["runtime"], "native")
         self.assertTrue(data["available"])
         self.assertTrue(data["healthy"])
-        self.assertEqual(data["image"], "native:0.14.33")
+        self.assertEqual(data["image"], "native:1.4.1")
 
     def test_native_deploy_stops_docker_when_not_running(self):
         import hongguo_deploy as hg
@@ -207,32 +252,14 @@ class NativeDeployDispatchTests(unittest.TestCase):
 
 
 class DockerDataMigrationTests(unittest.TestCase):
-    def test_copies_volume_once(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td); src = root / "volume"; data = root / "native-data"
-            src.mkdir(); (src / "config.json").write_text("{}")
-            (src / "sources-state.json").write_text("{}")
-            (src / "hongguo.db").write_bytes(b"db")
-            (src / "sdk-cache").mkdir(); (src / "sdk-cache" / "lib.so").write_bytes(b"x")
-            with mock.patch.object(hn, "DATA", data), \
-                    mock.patch.object(hn, "_docker_data_dir", return_value=src):
-                result = hn.migrate_docker_data()
-            self.assertTrue(result["ok"])
-            self.assertIn("sdk-cache/", result["copied"])
-            self.assertEqual((data / "sources-state.json").read_text(), "{}")
-            self.assertTrue((data / "sdk-cache" / "lib.so").is_file())
-            with mock.patch.object(hn, "DATA", data), \
-                    mock.patch.object(hn, "_docker_data_dir") as again:
-                skipped = hn.migrate_docker_data()
-            self.assertEqual(skipped["skipped"], "already_initialized")
-            again.assert_not_called()
-
-    def test_no_volume_is_not_an_error(self):
+    def test_legacy_migration_is_disabled_for_core_1_4_0(self):
         with tempfile.TemporaryDirectory() as td:
             with mock.patch.object(hn, "DATA", Path(td) / "data"), \
-                    mock.patch.object(hn, "_docker_data_dir", return_value=None):
+                    mock.patch.object(hn, "_docker_data_dir") as probe:
                 result = hn.migrate_docker_data()
-            self.assertEqual(result["skipped"], "no_docker_volume")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["skipped"], "core_1_4_0_no_legacy_state")
+        probe.assert_not_called()
 
 
 if __name__ == "__main__":

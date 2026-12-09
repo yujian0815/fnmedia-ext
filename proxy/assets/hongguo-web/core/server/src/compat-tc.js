@@ -1,0 +1,524 @@
+'use strict';
+/**
+ * FNM 兼容层 · 按需分段转码（compat transcode，静态 VOD 清单）。
+ *
+ * 背景：内核 1.4.x 直出的是片源原编码，红果整库基本只有 HEVC（bytevc1）。
+ * 飞牛 Web 播放器（hls.js 管线）只吃 HLS 清单，既播不了直链 MP4，也播不了
+ * HEVC：直接 302 到 /direct 会让播放器反复重试后报错。旧 0.14.33 是服务端
+ * 整集 ffmpeg 转 H.264 HLS，所以 Web 一直能播，但「起播要等首片」而且清单是
+ * EVENT 类型（没有 EXT-X-ENDLIST），播放器只能从头播、拖不动、续播标签也注入
+ * 不进去。
+ *
+ * 这里改成「静态 VOD 清单 + 分片按需转码」：
+ *  1. 先按整集时长生成一份**完整 VOD 清单**（全部 #EXTINF + #EXT-X-ENDLIST），
+ *     播放器立刻拿到总长度，可任意拖动，app 侧也能正常注入 #EXT-X-START 续播；
+ *  2. 某个分片被请求时，才起一个 ffmpeg 从该分片的起点开始顺序产出 TS 分片
+ *     （-ss 输入定位 + segment muxer + -segment_start_number），已经产出的分片
+ *     直接从磁盘服务，支持 Range；
+ *  3. 顺序播放时同一个任务继续往下产，拖动到别处再按需起第二个任务（最多 2 个
+ *     并发，空闲 90s 自杀，目录 30 分钟回收），NAS 上不会被转码占满；
+ *  4. 时长优先用 /api/detail 带回来的集时长，缺失时用一次 ffprobe（读 moov，
+ *     几百毫秒）兜底并缓存。
+ *
+ * 只用 mpegts 分片（每片自带 SPS/PPS，可独立解码 / 独立定位），不用 fMP4：
+ * 独立起转的任务各有一份 init 段，fMP4 的 #EXT-X-MAP 对不上，会导致拖回来黑屏。
+ */
+
+const { spawn, spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const Config = require('./util/config');
+const Log = require('./util/log');
+
+const FFMPEG = process.env.FFMPEG_PATH || 'ffmpeg';
+const FFPROBE = process.env.FFPROBE_PATH || 'ffprobe';
+// 默认落在系统临时目录（fd 由 TTL 回收）；部署可用 HONGGUO_TC_DIR 指到数据盘。
+const TC_ROOT = process.env.HONGGUO_TC_DIR || path.join(os.tmpdir(), 'hg-tc');
+const SEG_SEC = 2;
+const MAX_JOBS = 2;
+const WAIT_SEG_MS = 15000;
+const IDLE_KILL_MS = 90 * 1000;
+const TTL_MS = 30 * 60 * 1000;
+const DEFAULT_DURATION = 600;
+const SEG_NAME_RE = /^seg_(\d{5})\.ts$/;
+const VAAPI_DEVICE = process.env.VAAPI_DEVICE || '/dev/dri/renderD128';
+
+const durations = new Map();     // vid -> 秒
+const STATS = { started: 0, done: 0, failed: 0, cancelled: 0, encoder: '', lastError: '' };
+
+const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+
+// ---------------- 编码器探测 ----------------
+
+let encCache = { at: 0, active: 'x264', reason: '' };
+
+function ffmpegEncoders() {
+  try {
+    const r = spawnSync(FFMPEG, ['-hide_banner', '-encoders'], { timeout: 5000, encoding: 'utf8' });
+    return String(r.stdout || '');
+  } catch (e) {
+    return '';
+  }
+}
+
+function probeEncoder(name) {
+  const encoders = ffmpegEncoders();
+  if (encoders === '') return '未找到 ffmpeg';
+  const codec = name === 'qsv' ? 'h264_qsv' : 'h264_vaapi';
+  if (!new RegExp('(^|\\s)' + codec + '(\\s|$)', 'm').test(encoders)) return '当前 ffmpeg 未包含 ' + codec;
+  if (process.platform === 'linux' && !fs.existsSync('/dev/dri')) return '未检测到 /dev/dri';
+  if (name === 'vaapi' && !fs.existsSync(VAAPI_DEVICE)) return '未检测到 ' + VAAPI_DEVICE;
+  const args = ['-hide_banner', '-v', 'error'];
+  if (name === 'vaapi') args.push('-vaapi_device', VAAPI_DEVICE);
+  args.push('-f', 'lavfi', '-i', 'testsrc=size=128x72:rate=5:duration=0.2');
+  if (name === 'vaapi') args.push('-vf', 'format=nv12,hwupload', '-c:v', 'h264_vaapi', '-qp', '23');
+  else args.push('-c:v', 'h264_qsv', '-global_quality', '23');
+  args.push('-f', 'null', '-');
+  try {
+    const r = spawnSync(FFMPEG, args, { timeout: 20000, encoding: 'utf8' });
+    if (r.status === 0) return '';
+    return codec + ' 试编失败：' + String(r.stderr || '').split('\n')[0].slice(0, 160);
+  } catch (e) {
+    return codec + ' 试编失败：' + String((e && e.message) || e).slice(0, 160);
+  }
+}
+
+/** 当前可用编码器：x264 / qsv / vaapi（探测结果缓存 60s，失败可自愈）。 */
+function encoderInfo() {
+  if (encCache.at !== 0 && Date.now() - encCache.at < 60 * 1000) return encCache;
+  const configured = String(process.env.TRANSCODE_ENCODER || 'auto').toLowerCase();
+  let active = 'x264';
+  let reason = '';
+  if (configured === 'qsv' || configured === 'auto') {
+    const why = probeEncoder('qsv');
+    if (why === '') active = 'qsv';
+    else reason = why;
+  }
+  if (active === 'x264' && (configured === 'vaapi' || configured === 'auto')) {
+    const why = probeEncoder('vaapi');
+    if (why === '') active = 'vaapi';
+    else if (reason === '') reason = why;
+  }
+  if (!['x264', 'qsv', 'vaapi', 'auto'].includes(configured)) reason = '未知 TRANSCODE_ENCODER=' + configured;
+  encCache = { at: Date.now(), active, reason };
+  STATS.encoder = active;
+  return encCache;
+}
+
+function videoArgs(enc) {
+  // 硬编（QSV/VAAPI）不吃 -force_key_frames，所以用定长 GOP（30fps×2s=60 帧）
+  // 让 segment muxer 能在 2 秒处切；libx264 用 -force_key_frames 精确对齐。
+  if (enc === 'qsv') {
+    return ['-c:v', 'h264_qsv', '-global_quality', '24', '-preset', 'veryfast',
+      '-forced_idr', '1', '-g', '60'];
+  }
+  if (enc === 'vaapi') {
+    return ['-vaapi_device', VAAPI_DEVICE, '-vf', 'format=nv12,hwupload',
+      '-c:v', 'h264_vaapi', '-qp', '24', '-g', '60'];
+  }
+  return ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p',
+    '-force_key_frames', 'expr:gte(t,n_forced*' + SEG_SEC + ')'];
+}
+
+function corePort() {
+  // Config.num 会按 ENV_OF 先读 PORT（systemd 单元里就是 PORT=8787），
+  // 再回落到 server/config/config.json 的 api.port。
+  const p = Number(Config.num('api.port', 8787));
+  return Number.isFinite(p) && p > 0 ? Math.trunc(p) : 8787;
+}
+
+function streamUrl(vid) {
+  return 'http://127.0.0.1:' + corePort() + '/stream?vid=' + encodeURIComponent(vid)
+    + '&quality=auto';
+}
+
+// ---------------- 时长 ----------------
+
+/** /api/detail 带回来的集时长（秒），命中就省掉 ffprobe。 */
+function noteDuration(vid, seconds) {
+  const v = String(vid || '').trim();
+  const d = Number(seconds);
+  if (v === '' || !Number.isFinite(d) || d <= 0) return;
+  if (d > 24 * 3600) return;
+  durations.set(v, d);
+}
+
+function probeDuration(vid) {
+  try {
+    const r = spawnSync(FFPROBE, ['-v', 'error', '-show_entries', 'format=duration',
+      '-of', 'default=nw=1:nk=1', streamUrl(vid)], { timeout: 10000, encoding: 'utf8' });
+    const d = Number(String(r.stdout || '').trim());
+    if (Number.isFinite(d) && d > 0 && d < 24 * 3600) return d;
+  } catch (e) { /* 读不到就用兜底时长 */ }
+  return 0;
+}
+
+function durationOf(vid) {
+  const v = String(vid || '').trim();
+  if (durations.has(v)) return durations.get(v);
+  const d = probeDuration(v);
+  if (d > 0) { durations.set(v, d); return d; }
+  return 0;
+}
+
+// ---------------- 分片按需转码 ----------------
+
+// 每个分片独立转码（-ss 精确定位 + -t 2 秒），产出即精确 2 秒，清单里的
+// EXTINF 与真实时长一致，索引 i 就对应视频第 2i 秒，拖动不会累积漂移。
+// 先写 .tmp 再原子改名：播放器永远拿不到写了一半的分片。
+
+
+
+function segPath(vid, quality, idx) {
+  const name = 'seg_' + String(idx).padStart(5, '0') + '.ts';
+  return path.join(jobDir(vid, quality), name);
+}
+
+function jobDir(vid, quality) {
+  return path.join(TC_ROOT, (String(vid) + '-' + String(quality)).replace(/[^0-9A-Za-z_-]/g, '_'));
+}
+
+function segNameRe() { return SEG_NAME_RE; }
+
+/**
+ * 顺序产出器：一次 ffmpeg 从 startIdx 起连续写 TS 分片（segment muxer）。
+ *
+ * 早期版本是「每个分片起一次 ffmpeg -ss/-t」，实测真机播放会卡顿：每次独立
+ * 编码都要重新探测/重播种，分片之间的时间戳与帧节奏不连续，播放器每 2 秒就
+ * 遇到一次断点。改成同一个 ffmpeg 会话连续产出——分片边界由 segment muxer 在
+ * 关键帧处切，帧与帧之间完全连续；只有拖动到尚未产出的位置才重启一次。
+ */
+const workers = new Map();   // key -> { proc, startIdx, curIdx, dir, lastReq, pid }
+const keyLocks = new Map();  // key -> Promise（串行化同一视频的启停）
+
+function keyOf(vid, quality) { return String(vid) + '|' + String(quality); }
+
+function segPathOf(dir, idx) {
+  return path.join(dir, 'seg_' + String(idx).padStart(5, '0') + '.ts');
+}
+
+function segReady(file) {
+  try {
+    const st = fs.statSync(file);
+    return st.size > 0;
+  } catch (e) {
+    return false;
+  }
+}
+
+function killWorker(w, why) {
+  if (!w) return;
+  workers.delete(w.key);
+  try { w.proc.kill('SIGTERM'); } catch (e) { /* ignore */ }
+  const t = setTimeout(() => { try { w.proc.kill('SIGKILL'); } catch (e) { /* ignore */ } }, 1500);
+  if (t.unref) t.unref();
+  STATS.cancelled += 1;
+  if (why) Log.info && Log.info('[tc] 停止转码 ' + w.key + '：' + why);
+}
+
+function workerAlive(w) {
+  return !!w && w.proc.exitCode === null && w.proc.signalCode === null;
+}
+
+function startWorker(vid, quality, startIdx) {
+  const key = keyOf(vid, quality);
+  const dir = jobDir(vid, quality);
+  fs.mkdirSync(dir, { recursive: true });
+  // 清掉上一轮的清单，避免「新位置的分片名恰好和旧清单一模一样」时误判已产出
+  try { fs.rmSync(path.join(dir, '_worker.m3u8'), { force: true }); } catch (e) { /* ignore */ }
+  const enc = encoderInfo().active;
+  const args = ['-hide_banner', '-v', 'error', '-nostdin',
+    '-ss', String((startIdx * SEG_SEC).toFixed(3)),
+    '-i', streamUrl(vid),
+    '-map', '0:v:0', '-map', '0:a:0?',
+    ...videoArgs(enc),
+    '-c:a', 'aac', '-b:a', '128k', '-ac', '2',
+    '-max_muxing_queue_size', '1024',
+    '-f', 'hls',
+    '-hls_time', String(SEG_SEC),
+    '-hls_list_size', '0',
+    '-hls_flags', 'independent_segments',
+    '-hls_segment_type', 'mpegts',
+    '-hls_segment_filename', path.join(dir, 'seg_%05d.ts'),
+    '-start_number', String(startIdx),
+    path.join(dir, '_worker.m3u8')];
+  let proc;
+  try {
+    proc = spawn(FFMPEG, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+  } catch (e) {
+    const err = new Error('转码进程启动失败：' + String((e && e.message) || e));
+    err.status = 503;
+    throw err;
+  }
+  const w = { key, proc, startIdx, curIdx: startIdx - 1, dir, lastReq: Date.now() };
+  workers.set(key, w);
+  STATS.started += 1;
+  let stderr = '';
+  proc.stderr.on('data', (c) => { stderr = (stderr + c.toString()).slice(-2000); });
+  proc.on('exit', (code) => {
+    if (workers.get(key) === w) workers.delete(key);
+    if (code === 0) { STATS.done += 1; w.curIdx = Number.MAX_SAFE_INTEGER; return; }
+    STATS.failed += 1;
+    STATS.lastError = (stderr || ('ffmpeg 退出码 ' + code)).slice(-400);
+    if (code !== null) Log.warn && Log.warn('[tc] 转码退出（' + code + '）：' + STATS.lastError);
+  });
+  return w;
+}
+
+/**
+ * 分片「写完」的判据：ffmpeg 的 hls muxer 是「写完一片、才往自己清单里加一行」。
+ * 只看文件存在会把正在写的半片发给播放器（TS 截断 → 播放器解码报错/卡顿），
+ * 所以要求 _worker.m3u8 里已经出现该分片名。
+ */
+function segPublished(dir, idx) {
+  const name = 'seg_' + String(idx).padStart(5, '0') + '.ts';
+  try {
+    const text = fs.readFileSync(path.join(dir, '_worker.m3u8'), 'utf8');
+    return text.indexOf(name) !== -1;
+  } catch (e) {
+    return false;
+  }
+}
+
+/** 等待 worker 产出到 idx。 */
+async function waitForSeg(w, idx, timeoutMs) {
+  const file = segPathOf(w.dir, idx);
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (segPublished(w.dir, idx) && segReady(file)) return true;
+    if (!workerAlive(w)) return segPublished(w.dir, idx) && segReady(file);
+    await sleep(60);
+  }
+  return segPublished(w.dir, idx) && segReady(file);
+}
+
+function withKeyLock(key, fn) {
+  const prev = keyLocks.get(key) || Promise.resolve();
+  const next = prev.then(fn, fn);
+  // 注意：不能再对 next 调 .finally()——那会派生一个可能 reject 的新 Promise，
+  // Node 24 默认 --unhandled-rejections=throw，分片一超时整个内核进程就被带崩
+  // （2026-12-09 生产实测：seg 超时 → process exit 1 → 播放器连接被重置）。
+  const done = () => { if (keyLocks.get(key) === next) keyLocks.delete(key); };
+  next.then(done, done);
+  keyLocks.set(key, next.catch(() => {}));
+  return next;
+}
+
+/** 确保分片存在：命中磁盘直接返回；否则让顺序产出器产出（必要时重启到该位置）。 */
+async function buildSegment(vid, quality, idx) {
+  const dir = jobDir(vid, quality);
+  const out = segPathOf(dir, idx);
+  if (segReady(out)) return out;
+
+  const key = keyOf(vid, quality);
+  return withKeyLock(key, async () => {
+    if (segReady(out)) return out;
+
+    // 同时只养最多 MAX_JOBS 个产出器：超了就淘汰最久没被请求的那个
+    if (workers.size >= MAX_JOBS && !workers.has(key)) {
+      let victim = null;
+      for (const w of workers.values()) {
+        if (!victim || w.lastReq < victim.lastReq) victim = w;
+      }
+      if (victim) killWorker(victim, '并发上限，淘汰最久未用的任务');
+    }
+
+    let w = workers.get(key);
+    const ahead = w ? idx - w.curIdx : Number.MAX_SAFE_INTEGER;
+    // 已有产出器且目标没跑太远（<= 30 片 ≈ 60s）就等它顺序产出；
+    // 否则（首次请求 / 大步前跳 / 向后跳）重启到目标位置。
+    if (!w || !workerAlive(w) || ahead > 30 || idx < w.startIdx) {
+      if (w) killWorker(w, '请求位置跳转');
+      w = startWorker(vid, quality, idx);
+    }
+    w.lastReq = Date.now();
+    const ok = await waitForSeg(w, idx, WAIT_SEG_MS);
+    if (!ok) {
+      killWorker(w, '分片超时');
+      const err = new Error('转码分片超时，请稍后重试');
+      err.status = 503;
+      throw err;
+    }
+    return out;
+  });
+}
+
+/** 把清单里的相对分片名改写成 /api/tc/<vid>/<q>/<name> 绝对路径（幂等）。 */
+function rewritePlaylist(text, vid, quality) {
+  const base = '/api/tc/' + encodeURIComponent(vid) + '/' + String(quality) + '/';
+  return String(text || '').split('\n').map((line) => {
+    const raw = line.trim();
+    if (raw === '') return line;
+    if (raw.charAt(0) === '#') {
+      return line.replace(/URI="([^"]+)"/g, (m, uri) => {
+        if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(uri) || uri.charAt(0) === '/') return m;
+        return 'URI="' + base + path.basename(uri) + '"';
+      });
+    }
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw) || raw.charAt(0) === '/') return line;
+    return base + path.basename(raw);
+  }).join('\n');
+}
+
+function playlistText(vid, quality, total) {
+  const lines = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:3',
+    '#EXT-X-TARGETDURATION:' + String(SEG_SEC),
+    '#EXT-X-MEDIA-SEQUENCE:0',
+    '#EXT-X-PLAYLIST-TYPE:VOD',
+    '#EXT-X-INDEPENDENT-SEGMENTS',
+  ];
+  const count = Math.max(1, Math.ceil(total / SEG_SEC));
+  for (let i = 0; i < count; i += 1) {
+    const last = Math.min(SEG_SEC, total - i * SEG_SEC);
+    // 每个分片都是独立的 ffmpeg -ss/-t 输出，PTS 从同一基准重新开始（实测每片
+    // start_time≈1.46s）。不声明 discontinuity 时 hls.js 会把后段压到同一时间轴、
+    // 缓冲区卡住（本仓库 xyhls 对《疯狂的麦克斯2》踩过同样的坑）。
+    if (i > 0) lines.push('#EXT-X-DISCONTINUITY');
+    lines.push('#EXTINF:' + last.toFixed(3) + ',');
+    lines.push('/api/tc/' + encodeURIComponent(vid) + '/' + String(quality)
+      + '/seg_' + String(i).padStart(5, '0') + '.ts?d=' + total);
+  }
+  lines.push('#EXT-X-ENDLIST');
+  return lines.join('\n') + '\n';
+}
+
+function hlsOptions(vid) {
+  const total = durationOf(vid);
+  const qs = total > 0 ? ('?d=' + total) : '';
+  const url = (q) => '/api/tc/' + encodeURIComponent(vid) + '/' + encodeURIComponent(q)
+    + '/index.m3u8' + qs;
+  const opt = (key, label, height) => ({
+    key, label, height, codec: 'h264', transcode: true, hls: true, url: url(key),
+  });
+  return [
+    opt('auto', '自动（最高）', 1080),
+    opt('1080p', '1080P', 1080),
+    opt('720p', '720P', 720),
+    opt('540p', '540P', 540),
+  ];
+}
+
+function sendText(res, status, text, extra) {
+  const body = Buffer.from(String(text), 'utf8');
+  const headers = {
+    'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
+    'Content-Length': String(body.length),
+    'Cache-Control': 'no-store',
+    'Access-Control-Allow-Origin': '*',
+  };
+  Object.assign(headers, extra || {});
+  res.writeHead(status, headers);
+  res.end(body);
+}
+
+function sendEmpty(res, status, extra) {
+  const headers = { 'Content-Length': '0', 'Access-Control-Allow-Origin': '*' };
+  Object.assign(headers, extra || {});
+  res.writeHead(status, headers);
+  res.end();
+}
+
+/** GET /api/tc/<vid>/<q>/index.m3u8[?d=秒]：静态 VOD 清单，立刻返回。 */
+function servePlaylist(req, res, vid, quality, qs) {
+  let total = Number(qs && qs.d);
+  if (!Number.isFinite(total) || total <= 0) total = durationOf(vid);
+  if (!Number.isFinite(total) || total <= 0) total = DEFAULT_DURATION;
+  sendText(res, 200, playlistText(vid, quality, total), { 'X-Stream-Transcode': '1' });
+  // 播放器拿到清单后会立刻要第 0 片；这里先把产出器起起来，把「冷启动 1.4s」
+  // 摊到清单请求之后的空档里（失败无所谓，真正取片时会重试）。
+  const first = segPathOf(jobDir(vid, quality), 0);
+  if (!segReady(first) && !workers.has(keyOf(vid, quality))) {
+    buildSegment(vid, quality, 0).catch(() => {});
+  }
+}
+
+/** GET /api/tc/<vid>/<q>/seg_XXXXX.ts[?d=秒]：按需转码该分片，失败给 Retry-After。 */
+async function serveSegment(req, res, vid, quality, name) {
+  const m = SEG_NAME_RE.exec(String(name || ''));
+  if (m === null) { sendEmpty(res, 404); return; }
+  const idx = parseInt(m[1], 10);
+  let file = null;
+  try {
+    file = await buildSegment(vid, quality, idx);
+  } catch (e) {
+    sendEmpty(res, (e && e.status) || 503, { 'Retry-After': '2' });
+    return;
+  }
+  sendFile(req, res, file);
+}
+
+function sendFile(req, res, file) {
+  let stat;
+  try { stat = fs.statSync(file); } catch (e) { sendEmpty(res, 404); return; }
+  const size = stat.size;
+  const headers = {
+    'Content-Type': 'video/mp2t',
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'no-store',
+    'Access-Control-Allow-Origin': '*',
+  };
+  const range = String((req && req.headers && req.headers.range) || '');
+  const m = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+  if (m !== null && (m[1] !== '' || m[2] !== '')) {
+    let start = m[1] === '' ? 0 : parseInt(m[1], 10);
+    let end = m[2] === '' ? size - 1 : parseInt(m[2], 10);
+    if (!Number.isFinite(start) || start < 0) start = 0;
+    if (!Number.isFinite(end) || end >= size) end = size - 1;
+    if (start > end) {
+      res.writeHead(416, { 'Content-Range': 'bytes */' + size, 'Content-Length': '0' });
+      res.end();
+      return;
+    }
+    headers['Content-Range'] = 'bytes ' + start + '-' + end + '/' + size;
+    headers['Content-Length'] = String(end - start + 1);
+    res.writeHead(206, headers);
+    fs.createReadStream(file, { start, end }).pipe(res);
+    return;
+  }
+  headers['Content-Length'] = String(size);
+  res.writeHead(200, headers);
+  fs.createReadStream(file).pipe(res);
+}
+
+function stats() {
+  const enc = encoderInfo();
+  return {
+    enabled: true,
+    encoder: enc.active,
+    reason: enc.reason,
+    active: workers.size,
+    limit: MAX_JOBS,
+    started: STATS.started,
+    done: STATS.done,
+    failed: STATS.failed,
+    cancelled: STATS.cancelled,
+    lastError: STATS.lastError,
+  };
+}
+
+// ---------------- 回收 ----------------
+
+function sweep() {
+  const now = Date.now();
+  let names = [];
+  try { names = fs.readdirSync(TC_ROOT); } catch (e) { return; }
+  for (const name of names) {
+    const dir = path.join(TC_ROOT, name);
+    try {
+      const st = fs.statSync(dir);
+      if (now - st.mtimeMs > TTL_MS) fs.rmSync(dir, { recursive: true, force: true });
+    } catch (e) { /* ignore */ }
+  }
+}
+
+const sweepTimer = setInterval(sweep, 60 * 1000);
+if (sweepTimer.unref) sweepTimer.unref();
+
+module.exports = {
+  servePlaylist, serveSegment, hlsOptions, rewritePlaylist, noteDuration,
+  durationOf, stats, encoderInfo, startJob: buildSegment, segPath, TC_ROOT, SEG_SEC,
+  playlistText,
+};

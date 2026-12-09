@@ -14,6 +14,8 @@
 from __future__ import annotations
 
 import asyncio
+import functools
+from concurrent.futures import ThreadPoolExecutor
 import base64
 import contextlib
 import gzip
@@ -2596,6 +2598,15 @@ async def _pan_cache_cleanup_once() -> dict:
 
 
 async def lifespan(app: FastAPI):
+    # 启动清扫写盘中断留下的 state/*.tmp 孤儿（发布/重启打断 dense 快照落盘），
+    # 只删 10 分钟前的临时文件，正在写的新 tmp 不受影响。
+    try:
+        _swept = catalogmod.sweep_stale_tmp()
+        if _swept.get("removed"):
+            _log.info("stale state tmp swept on startup: removed=%s bytes=%s",
+                      _swept["removed"], _swept["bytes"])
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("stale state tmp sweep failed: %r", exc)
     # 先从磁盘恢复榜单/热门缓存：重启后内存为空，若不 load，热门媒体库的
     # media_guid 无法反查到 chart_guid（chart_guid_by_media/_chart_guid_scan 都依赖
     # 这份缓存），hls_main 拿不到任何线路、只能一直回“加载中”占位；海量媒体库不依赖
@@ -2720,6 +2731,21 @@ async def lifespan(app: FastAPI):
     app.state.hot_task = asyncio.create_task(_hot_worker(app))
     # 重启后后台预热热门四库首屏（纯 CMS 冠军线），消除冷启动首批片慢/无线路
     app.state.startup_warm = asyncio.create_task(startup_prewarm_hot())
+
+    # 运行期也会留下 *.tmp 快照孤儿（启动清扫只能覆盖上一次运行留下的）：
+    # 首次 5 分钟后扫一遍，之后每 30 分钟一次，只删 10 分钟以上没动的文件。
+    async def _state_tmp_sweep_loop():
+        while True:
+            await asyncio.sleep(300 if not getattr(app.state, "_tmp_sweep_once", False) else 1800)
+            app.state._tmp_sweep_once = True
+            try:
+                res = await asyncio.to_thread(catalogmod.sweep_stale_tmp)
+                if res.get("removed"):
+                    _log.info("stale state tmp swept: removed=%s bytes=%s",
+                             res.get("removed"), res.get("bytes"))
+            except Exception:
+                pass
+    app.state.tmp_sweep_task = asyncio.create_task(_state_tmp_sweep_loop())
 
     # 源健康画像：每 5 分钟把内存统计落盘一次（热路径零 IO）
     async def _health_flush_loop():
@@ -3617,7 +3643,13 @@ _SEARCH_FINAL_WAIT = 10.0
 # heavy_sem 限制，随便一个都要 2–15s，10s 统一预算会把慢源整批取消，墙里
 # 只剩少数快 Guard 线。首屏/搜索等待仍用 _SEARCH_FINAL_WAIT，不额外变慢。
 _SEARCH_FULL_WAIT = 24.0
-_SEARCH_FIRST_SCREEN_WAIT = 2.0
+# 首屏等待预算可用环境变量调（A/B 与灰度用；默认 2.0 字节不变）。
+# 只影响搜索首屏等多久，不改慢源补发逻辑与外层 6s 上限。
+try:
+    _SEARCH_FIRST_SCREEN_WAIT = min(6.0, max(0.2, float(
+        os.environ.get("FNM_SEARCH_FIRST_SCREEN_WAIT") or 2.0)))
+except (TypeError, ValueError):
+    _SEARCH_FIRST_SCREEN_WAIT = 2.0
 # 在线搜索首屏后若仍缺目标片名，再等一个短窗口把慢源结果并进同一响应。
 # 只用于搜索（目录/线路墙仍走各自的首屏预算），且外层的 6s 超时不变。
 _SEARCH_LATE_GRACE = 2.0
@@ -14857,6 +14889,69 @@ def _is_hongguo_line(p: dict) -> bool:
         or "hongguo_web" in str(p.get("api") or "")
 
 
+# 红果 Web 端是否走内核转码（H.264 分片 HLS）。
+# 现状：飞牛 Web 播放器是 hls.js 管线，只吃 HLS 清单——拿到 /direct 的直链 MP4
+# 会反复重试后报「直接播放出错」（2026-12-09 实测日志：main.m3u8 → 302 /direct
+# → 206，播放器 4 秒内重试 3 次后失败）；何况红果整库是 HEVC，浏览器多数无硬解。
+# 所以 Web 默认走转码 HLS（静态 VOD 清单 + 分片按需转码，可拖动、可续播），
+# App/TV/iOS/鸿蒙原生播放器能解 HEVC 直链，保持直出（零 CPU、起播最快）。
+# 想强行让 Web 直出（例如浏览器自带 HEVC 硬解且播放器支持 MP4）：环境变量
+# FNM_HONGGUO_WEB_DIRECT=1 / 配置项 hongguo_web_direct=true / 地址带 ?mode=mp4。
+_HONGGUO_HLS_ENV = "FNM_HONGGUO_WEB_HLS"
+_HONGGUO_DIRECT_ENV = "FNM_HONGGUO_WEB_DIRECT"
+_HONGGUO_HLS_ON = ("1", "true", "yes", "on")
+
+
+def _hongguo_hls_mode(request: Request) -> bool:
+    """红果是否走转码 HLS：默认所有客户端都走，直出需显式开关。
+
+    2026-12-09 实测：Web 是 hls.js 管线，直链 MP4 会重试后报错；飞牛 App 的播放器
+    跟着 preset.m3u8 → main.m3u8 → 302 /direct 拿到 HEVC MP4 后同样播不出（日志里
+    同一 URL 连取四次）。红果整库都是 HEVC，索性默认全员 HLS（内核按 2 秒/片按需
+    转 H.264），只有明确知道客户端能解 HEVC 时才用 `?mode=mp4` /
+    `FNM_HONGGUO_WEB_DIRECT=1` / 配置项 `hongguo_web_direct` 切直出。
+    """
+    try:
+        q = request.query_params
+        mode = str(q.get("mode") or "").strip().lower()
+        if mode in ("hls", "tc") or mode == "mp4" or mode == "direct" \
+                or str(q.get("hls") or "").strip().lower() in _HONGGUO_HLS_ON:
+            return mode != "mp4" and mode != "direct"
+        # 显式关掉转码优先于打开（同一台机器两个开关都写时，直出更安全：
+        # 用户明确说“别转码”，就不要再占用 CPU）。
+        if str(os.environ.get(_HONGGUO_DIRECT_ENV) or "").strip().lower() in _HONGGUO_HLS_ON:
+            return False
+        if str(os.environ.get(_HONGGUO_HLS_ENV) or "").strip().lower() in _HONGGUO_HLS_ON:
+            return True
+        cfg = config.get() or {}
+        if cfg.get("hongguo_web_direct"):
+            return False
+        if cfg.get("hongguo_web_hls"):
+            return True
+        return True
+    except Exception:  # noqa: BLE001  客户端识别失败时按浏览器兜底（转码更不容易播不出）
+        try:
+            return "mozilla" in str(request.headers.get("user-agent") or "").lower()
+        except Exception:  # noqa: BLE001
+            return True
+
+
+def _hongguo_url_with_mode(url: str) -> str:
+    """给红果 resolver 播放地址补 mode=hls（幂等）。"""
+    raw = str(url or "")
+    if raw == "" or "mode=hls" in raw:
+        return raw
+    try:
+        parts = urllib.parse.urlsplit(raw)
+        q = urllib.parse.parse_qs(parts.query, keep_blank_values=True)
+        q["mode"] = ["hls"]
+        return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path,
+                                        urllib.parse.urlencode(q, doseq=True),
+                                        parts.fragment))
+    except Exception:  # noqa: BLE001  解析失败就原样返回
+        return raw
+
+
 async def _hongguo_url_is_direct_mp4(request: Request, url: str,
                                      headers: dict) -> bool:
     """红果 resolver 的 /play/<id>/<n>.m3u8 实际返回 MP4 字节。
@@ -14878,9 +14973,12 @@ async def _hongguo_url_is_direct_mp4(request: Request, url: str,
 
 
 def _hongguo_probe_key(target: dict) -> str:
-    return "%s|%s|%s" % (target.get("online_guid") or target.get("url") or "",
-                         target.get("line") or "",
-                         int(target.get("index", 0) or 0))
+    # 同一集在 Web（转码 HLS）与原生端（直出 MP4）之间探测结果相反，
+    # 缓存键必须带模式，否则一端把另一端带沟里（Web 黑屏）。
+    return "%s|%s|%s|%s" % (target.get("online_guid") or target.get("url") or "",
+                            target.get("line") or "",
+                            int(target.get("index", 0) or 0),
+                            "hls" if target.get("_hongguo_mode_hls") else "mp4")
 
 
 async def _apply_hongguo_wrapper(target: dict, request: Request) -> None:
@@ -14893,6 +14991,13 @@ async def _apply_hongguo_wrapper(target: dict, request: Request) -> None:
     if not isinstance(target, dict) or not _is_hongguo_line(target):
         return
     if "_direct_mp4" in target:
+        return
+    if _hongguo_hls_mode(request):
+        # Web：内核直出 HEVC 浏览器解不了，改请求转码清单，wrapper 走 HLS。
+        target["_hongguo_mode_hls"] = True
+        target["url"] = _hongguo_url_with_mode(target.get("url") or "")
+        target["_direct_mp4"] = False
+        _HONGGUO_PROBES[_hongguo_probe_key(target)] = (False, time.time())
         return
     key = _hongguo_probe_key(target)
     hit = _HONGGUO_PROBES.get(key)
@@ -15233,7 +15338,13 @@ async def _build_playlist_body(mg: str, picked: dict, request: Request):
     src_url = _self_url(picked["url"])
     # 红果 resolver 的 .m3u8 是伪 HLS：实测返回 video/mp4 + ftyp。先探测一次，
     # 是直出 MP4 就交调用方 302 /direct，绝不能进入清单/首片校验（必失败）。
-    if _is_hongguo_line(picked):
+    if _is_hongguo_line(picked) and _hongguo_hls_mode(request):
+        # Web 走转码 HLS：这里是真清单，继续往下走清单构建，不能判伪 HLS。
+        picked["_hongguo_mode_hls"] = True
+        picked["url"] = _hongguo_url_with_mode(picked.get("url") or "")
+        picked["_direct_mp4"] = False
+        src_url = _self_url(picked["url"])
+    elif _is_hongguo_line(picked):
         picked["_direct_mp4"] = await _hongguo_url_is_direct_mp4(
             request, src_url, headers)
         if len(_HONGGUO_PROBES) < 2048:
@@ -16352,13 +16463,31 @@ def _cached_sibling_playlist(picked: dict, *, prefer: str | None = None):
 
 @app.get(f"{ONLINE_PREFIX}/{{mg}}/main.m3u8")
 async def hls_main(mg: str, request: Request):
-    return await _hls_main_impl(mg, request)
+    # 冷起播逐阶段打点：只在总耗时 >= 800ms 时落一行，冷 main 的耗时分布靠它取证。
+    _t0 = time.time()
+    resp = await _hls_main_impl(mg, request)
+    _ms = int((time.time() - _t0) * 1000)
+    if _ms >= 800:
+        _marks = getattr(request.state, "_main_marks", None) or []
+        _log.info("main slow mg=%s ms=%d status=%s line=%s phases=%s",
+                  mg, _ms, getattr(resp, "status_code", 0),
+                  (getattr(request.state, "_play_line", "") or ""),
+                  " ".join("%s=%d" % (n, v) for n, v in _marks) or "-")
+    return resp
 
 
 async def _hls_main_impl(mg: str, request: Request):
     phwait = request.query_params.get("phwait") == "1"
     picked = None
     _req_t0 = time.time()
+    _marks: list = []
+    setattr(request.state, "_main_marks", _marks)
+
+    def _mark(name: str) -> None:
+        try:
+            _marks.append((name, int((time.time() - _req_t0) * 1000)))
+        except Exception:
+            pass
     # 首次 main 的总预算（低于客户端 ~3s 起播超时）：榜单【绑定等待】也必须算进这个
     # 总预算，否则冷榜单片“绑定等待 + 抓清单”两段叠加会顶过 3s（实测 3.3~3.6s），
     # 客户端在首个 main 返回前就判超时；海量库已绑定无此段故秒播。绑定没完成先回
@@ -16432,6 +16561,9 @@ async def _hls_main_impl(mg: str, request: Request):
     failed_g = await _await_pending_chart(mg)
     if not picked:
         picked = _pick_episode(mg, request)
+    if picked:
+        setattr(request.state, "_play_line", str(picked.get("line") or ""))
+        _mark("picked")
     if not picked:
         # v0.2.42：普通 main 不再用无限占位掩盖“未找到片源”；
         # 只有显式 phwait 的准备通道保留占位。
@@ -16538,6 +16670,7 @@ async def _hls_main_impl(mg: str, request: Request):
             return _m3u8_resp(body, request, {"Cache-Control": "no-cache"})
 
     async def _serve_normal(_p: dict):
+        _mark("serve")
         # 【自动起播秒播快路径】auto 起播时，先看本片本片是否已有预建好的真实清单：
         # 优先用预测/竞速冠军线；键错位（补线改名）时退而复用同片任一新鲜清单，直接秒播，
         # 不做任何上游竞速/抓取。用户显式选线(auto_play=False)绝不走这里。
@@ -16574,6 +16707,7 @@ async def _hls_main_impl(mg: str, request: Request):
         # 否则自动竞速慢源时首个 main 仍可能超过客户端~3s 超时。
         if _autofail_on():
             _p = await _ensure_playable(_p, request, auto=auto_play)
+            _mark("probe")
             # 若自动换到了别的线路，后续 _pick_episode 仍按 query 的旧线解析；用换好的目标
             request.state._failover_picked = _p
 
@@ -16588,6 +16722,7 @@ async def _hls_main_impl(mg: str, request: Request):
             return Response("fetch fail upstream", status_code=502)
         _PY_LINE_WAIT.pop((mg, str(_p.get("line") or "")), None)
         body = await _get_playlist_cached(mg, _p, request)
+        _mark("playlist")
         if body is not None and body is not _NOT_HLS and not _playlist_has_segment(body):
             # 200 空/畸形清单（上游冷返回、广告过滤后无分片等）：等同抓流失败处理，
             # 避免播放器拿到无分片清单直接判“播放失败”。
@@ -17085,7 +17220,12 @@ async def hls_seg(mg: str, request: Request):
                 hs["Content-Length"] = r.headers["content-length"]
         else:
             hs.pop("content-length", None)  # 旧 PNG 嗅探路径可能改变长度
-        hs.setdefault("Content-Type", "video/mp2t")
+        # 上游已给 content-type（httpx 归一为小写）时不能再 setdefault 出同名
+        # 第二个头：Starlette 会把两个头都发出去，客户端看到
+        # "video/mp4, video/mp2t" 这种非法值（严格播放器直接判 http error）。
+        # 红果换核后分片是 fMP4，上游是 video/mp4，正好该保留它。
+        if not any(_k.lower() == "content-type" for _k in hs):
+            hs["Content-Type"] = "video/mp2t"
         if r.status_code in _RETRY_STATUS:
             _log.warning("seg upstream %s %s", r.status_code,
                          urllib.parse.urlsplit(src_url).netloc)
@@ -17199,7 +17339,11 @@ async def hls_compact(mg: str, request: Request):
     h = _segment_response_headers(request, r.headers, drop)
     h["Access-Control-Allow-Origin"] = "*"
     h["Content-Length"] = str(len(body))
-    h.setdefault("Content-Type", ctype or "video/mp2t")
+    # 同名头只留一个（大小写不同也会被 Starlette 各发一遍，客户端读到
+    # "video/mp4, video/mp2t" 这种非法值判 http error）；红果 fMP4 分片上游
+    # 给的是 video/mp4，必须保留上游值而不是硬塞 mp2t。
+    if not any(_k.lower() == "content-type" for _k in h):
+        h["Content-Type"] = ctype or "video/mp2t"
     return Response(content=body, status_code=response_status, headers=h)
 
 
@@ -18920,6 +19064,12 @@ async def ext_driver_unlock(request: Request):
     return {"code": 0, "msg": "已解锁", "data": data}
 
 
+@app.post("/v/api/ext/driver/lock")
+async def ext_driver_lock(request: Request):
+    import driver_admin as _drv
+    return {"code": 0, "msg": "已锁定", "data": _drv.lock(_driver_token(request))}
+
+
 @app.post("/v/api/ext/driver/pass")
 async def ext_driver_pass(request: Request):
     import driver_admin as _drv
@@ -18945,10 +19095,24 @@ async def ext_driver_config(request: Request):
             lambda: _drv.save_config(_driver_token(request),
                                      str(body.get("engine_url") or ""),
                                      str(body.get("bundle_url") or ""),
-                                     body.get("engine_token")))
+                                     body.get("engine_token"),
+                                     body.get("license_url")))
     except _drv.DriverAdminError as exc:
         return _driver_reply(exc)
     return {"code": 0, "msg": "已保存", "data": data}
+
+
+@app.post("/v/api/ext/driver/license/test")
+async def ext_driver_license_test(request: Request):
+    import driver_admin as _drv
+    body = await _driver_body(request)
+    try:
+        data = await netutil.run_blocking_source(
+            lambda: _drv.license_test(_driver_token(request),
+                                      str(body.get("license_url") or "")))
+    except _drv.DriverAdminError as exc:
+        return _driver_reply(exc)
+    return {"code": 0, "msg": "授权服务可用", "data": data}
 
 
 @app.post("/v/api/ext/driver/enable")
@@ -18987,6 +19151,22 @@ async def ext_driver_disable(request: Request):
     except _drv.DriverAdminError as exc:
         return _driver_reply(exc)
     return {"code": 0, "msg": "驱动已停用", "data": data}
+
+
+@app.post("/v/api/ext/driver/site/detect")
+async def ext_driver_site_detect(request: Request):
+    import driver_admin as _drv
+    body = await _driver_body(request)
+    try:
+        data = await netutil.run_blocking_source(
+            lambda: _drv.site_detect(
+                _driver_token(request), str(body.get("url") or ""),
+                engine_url=str(body.get("engine_url") or ""),
+                engine_token=(body.get("engine_token")
+                              if "engine_token" in body else None)))
+    except _drv.DriverAdminError as exc:
+        return _driver_reply(exc)
+    return {"code": 0, "msg": "探测完成", "data": data}
 
 
 @app.post("/v/api/ext/driver/site/add")
@@ -19061,6 +19241,8 @@ async def ext_driver_site_verify(request: Request):
     except _drv.DriverAdminError as exc:
         return _driver_reply(exc)
     return {"code": 0, "msg": "站点已校验", "data": data}
+
+
 
 
 
@@ -20385,6 +20567,14 @@ async def _dm_ass_build(title: str, season: int, episode: int, offset: float,
         alt = await danmaku.for_title(title, 0, 0)
         if alt.get("items"):
             res = alt
+    elif not (res.get("items") or []):
+        # 反向不一致：电影常被弹幕库登记成 S01E01（实测「可能的爱」只有 1/1 命中，
+        # 播放器给 0/0），App 首次取字幕就会拿到空轨。对称补探 1/1 与 0/1 一次。
+        for _alt_s, _alt_e in ((1, 1), (0, 1)):
+            alt = await danmaku.for_title(title, _alt_s, _alt_e)
+            if alt.get("items"):
+                res = alt
+                break
     try:
         _log.info("danmaku ass title=%s s=%s e=%s matched=%s reason=%s count=%s file=%s",
                   title, season, episode, res.get("matched"),

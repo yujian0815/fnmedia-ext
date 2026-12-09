@@ -1,0 +1,8 @@
+红果web 1.4.0  ·  Linux-x64
+
+启动：
+  bash scripts/start.sh
+
+Node 运行时：已内置 Node.js v26.14.0（linux/x64），无需另行安装。
+如需查看生效配置：node server/src/main.js --config
+版本      ：1.4.0

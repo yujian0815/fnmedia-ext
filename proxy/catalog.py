@@ -20,6 +20,38 @@ import asyncio
 _BG_TASKS: set = set()
 
 
+def sweep_stale_tmp(max_age: float = 600.0) -> dict:
+    """清扫 state 目录下写盘中断留下的 *.tmp 快照孤儿。
+
+    重启/发布时 shutdown flush 可能正在写 80MB+ 的 dense/fine_meta 快照，
+    被 SIGTERM 打断后 mkstemp 文件不会走到 unlink，逐次累积（实测 30 个
+    211MB）。只删修改时间超过 max_age 秒的 *.tmp：正在写盘的临时文件
+    mtime 是新的，不会被误删。返回 {removed, bytes, skipped}。
+    """
+    import glob as _glob
+    import time as _time
+    d = os.environ.get("FNM_STATE_DIR") or os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "state")
+    out = {"removed": 0, "bytes": 0, "skipped": 0}
+    try:
+        names = _glob.glob(os.path.join(d, "*.tmp"))
+    except Exception:  # noqa: BLE001
+        return out
+    now = _time.time()
+    for path in names:
+        try:
+            st = os.stat(path)
+            if not os.path.isfile(path) or now - st.st_mtime < max_age:
+                out["skipped"] += 1
+                continue
+            os.unlink(path)
+            out["removed"] += 1
+            out["bytes"] += int(st.st_size)
+        except OSError:
+            out["skipped"] += 1
+    return out
+
+
 def _bg_done(t) -> None:
     _BG_TASKS.discard(t)
     if not t.cancelled():

@@ -925,6 +925,10 @@ class Store:
                         "last_known_good": True,
                         "line_count": owned_count,
                     }
+                    # 这里把 success_empty 抹平成 degraded_empty，必须留下可区分的
+                    # 固定枚举原因（与零行 success_rows 同一条可观测契约），否则
+                    # 事故复盘只能看到 degraded，分不清死源与撒谎。
+                    contradictions.append(source_id)
                     continue
                 if (phase == "provisional" and status == STATUS_DISABLED
                         and previous_rows):
@@ -939,6 +943,9 @@ class Store:
                         "last_known_good": owned_count > 0,
                         "line_count": owned_count,
                     }
+                    # 同理：provisional 的瞬时 disabled 被抹平成 degraded_empty，
+                    # 也要留下固定枚举原因，便于复盘区分瞬时抖动与真禁用。
+                    contradictions.append(source_id)
                     continue
                 if status == STATUS_DEGRADED_EMPTY:
                     # 上游"报成功但零行"：保留 last-known-good，任何 phase 都不删线。

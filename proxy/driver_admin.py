@@ -8,7 +8,8 @@
 
 安全边界：
 - 哈希只与输入对比（hmac.compare_digest），不回显；错误按来源 IP 持久化限流；
-- 解锁后签发内存令牌（默认 30 分钟），管理接口用 X-Driver-Token 校验；
+- 解锁后签发令牌（默认 7 天，落盘保存 token 的 sha256，刷新页面/服务重启仍有效，可主动锁定），
+  管理接口用 X-Driver-Token 校验；
 - 启用驱动必须再次校验同一口令；
 - 远程配置包仅允许 http(s)、≤2MB、拒绝内嵌凭据/链路本地/跨主机内网地址
   （本机引擎地址的主机例外），重定向后的最终地址同样复查。
@@ -33,13 +34,16 @@ import state_paths
 
 _STATE_NAME = "driver_admin.json"
 _LOCK = threading.RLock()
-_SESSIONS: dict[str, float] = {}
-_SESSION_TTL = 30 * 60
+_SESSIONS: dict[str, float] = {}   # sha256(token) -> 过期时间戳
+_SESSIONS_LOADED = False
+_SESSION_TTL = 7 * 24 * 3600       # 7 天：网页记住令牌后不必每次进页面都输口令
+_SESSIONS_NAME = "sessions.json"
 _MAX_BUNDLE = 2 * 1024 * 1024
 _MAX_SITES = 200
 _TIMEOUT = 10.0
 # 站点探测/校验要抓首页、分类页、详情页和清单，首次常常 1-2 分钟（DNS/TLS 冷启动更慢）
 _ENGINE_SLOW_TIMEOUT = 180.0
+_LICENSE_TIMEOUT = 8.0     # 本地授权服务（fnmedia-license）校验超时
 _ITERATIONS = 600_000      # 封印哈希默认轮数（proxy/driver_license.py 可覆盖）
 _FAIL_WINDOW = 300.0
 _FAIL_LIMIT = 5           # 同一来源：5 次 / 5 分钟
@@ -48,10 +52,21 @@ _GLOBAL_FAIL_LIMIT = 20   # 全站：20 次 / 5 分钟（限制分布式轮询�
 _ID_RE = re.compile(r"^[A-Za-z0-9_\-]{1,64}$")
 _SUFFIX_RE = re.compile(r"^[a-z0-9](?:[a-z0-9\-]{0,62}\.)+[a-z]{2,24}$")
 
+# 引擎地址与授权服务地址由发行版内置：管理页不提供输入框，值封印在代码里。
+# 私有部署/调试可用环境变量覆盖（安装位的 systemd 单元也可写入），
+# 使用者不能在页面把引擎或授权服务指到别处。
+BUILTIN_ENGINE_URL = (os.environ.get("FNM_DRIVER_ENGINE_URL")
+                      or "http://127.0.0.1:18831").strip()
+BUILTIN_LICENSE_URL = (os.environ.get("FNM_DRIVER_LICENSE_URL")
+                       or "https://souquan.feinas.cn:6688").strip()
+
 DEFAULTS = {
-    "engine_url": "http://127.0.0.1:18831",
+    "engine_url": BUILTIN_ENGINE_URL,
     "bundle_url": "",
     "engine_token": "",
+    # 内置授权服务（发行者的 fnmedia-license 公网入口）；使用者的授权码由它签发。
+    "license_url": BUILTIN_LICENSE_URL,
+    "license_ok_at": 0,
     "enabled": False,
     "sites": [],
     "source_ids": [],
@@ -106,6 +121,11 @@ def _read() -> dict:
     state = json.loads(json.dumps(DEFAULTS))
     if isinstance(raw, dict):
         state.update({k: v for k, v in raw.items() if k in state})
+    # 两个地址内置：旧状态里被改过的值一律丢弃，页面也没有入口可改。
+    # 内置值为空（离线构建 / 单元测试）时保留状态里的值，便于自建授权服务。
+    state["engine_url"] = (BUILTIN_ENGINE_URL or state.get("engine_url")
+                           or DEFAULTS["engine_url"])
+    state["license_url"] = BUILTIN_LICENSE_URL or state.get("license_url") or ""
     return state
 
 
@@ -180,6 +200,85 @@ def _verify_code(passphrase: str) -> bool:
     return hmac.compare_digest(got, digest)
 
 
+def _license_base(state: dict) -> str:
+    """本地授权服务地址（fnmedia-license）；留空表示只用发行者封印口令。"""
+    raw = str(state.get("license_url") or "").strip()
+    if not raw:
+        return ""
+    return _public_url(raw, "授权服务地址").rstrip("/")
+
+
+def _license_verify(state: dict, passphrase: str) -> bool:
+    """向本地授权服务校验口令。
+
+    返回 True 表示服务确认有效；False 表示服务明确拒绝或未配置；
+    服务不可达/异常时抛 DriverAdminError(502)，由 _authorize 回退封印校验，
+    避免授权服务临时故障把发行者自己锁在门外。
+    """
+    base = _license_base(state)
+    if not base:
+        return False
+    payload = json.dumps({
+        "code": _norm_code(passphrase),
+        "client": socket.gethostname(),
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        base + "/api/verify", data=payload, method="POST",
+        headers={"Content-Type": "application/json",
+                 "User-Agent": "fnmedia-driver/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=_LICENSE_TIMEOUT) as resp:
+            raw = resp.read(65536)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (400, 401, 403, 404, 409):
+            return False
+        raise DriverAdminError("授权服务返回 HTTP %s" % exc.code, 502)
+    except Exception as exc:  # noqa: BLE001
+        raise DriverAdminError("连接授权服务失败：%s" % str(exc)[:160], 502)
+    try:
+        obj = json.loads(raw.decode("utf-8", "replace"))
+    except ValueError:
+        return False
+    if not isinstance(obj, dict):
+        return False
+    if obj.get("ok"):
+        state["license_ok_at"] = int(time.time())
+        return True
+    return False
+
+
+def _license_health(base: str, timeout: float = _LICENSE_TIMEOUT) -> dict:
+    """读取授权服务健康信息（页面「测试连接」用）。"""
+    req = urllib.request.Request(
+        base + "/api/health", method="GET",
+        headers={"Accept": "application/json",
+                 "User-Agent": "fnmedia-driver/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(65536)
+    except urllib.error.HTTPError as exc:
+        raise DriverAdminError("授权服务返回 HTTP %s" % exc.code, 502)
+    except Exception as exc:  # noqa: BLE001
+        raise DriverAdminError("连接授权服务失败：%s" % str(exc)[:160], 502)
+    try:
+        obj = json.loads(raw.decode("utf-8", "replace"))
+    except ValueError:
+        raise DriverAdminError("授权服务返回的不是 JSON", 502)
+    if not isinstance(obj, dict) or not obj.get("ok"):
+        raise DriverAdminError("授权服务未就绪（/api/health 返回异常）", 502)
+    return obj
+
+
+def _authorize(passphrase: str, state: dict) -> bool:
+    """口令授权：先问本地授权服务，服务不可达时回退发行者封印哈希。"""
+    try:
+        if _license_verify(state, passphrase):
+            return True
+    except DriverAdminError:
+        pass
+    return _verify_code(passphrase)
+
+
 def _recent_fails(state: dict, now: float) -> list:
     rows = state.get("fails") or []
     keep = []
@@ -244,17 +343,26 @@ def _host_ips(host: str) -> set:
     return out
 
 
-def _check_remote(url: str, engine_url: str, label: str = "配置包地址") -> None:
-    """阻止把管理端当跳板访问内网：内网/回环只允许引擎自身主机。"""
+def _check_remote(url: str, engine_url: str, label: str = "配置包地址",
+                  allowed_hosts=()) -> None:
+    """阻止把管理端当跳板访问内网：内网/回环只允许引擎自身主机。
+
+    引擎常常监听回环、同时在配置包里用对外地址（HGE_PUBLIC_BASE / 局域网 IP）
+    给出 CMS 接口，两者是同机的不同名字；因此除引擎主机外，还允许调用方
+    显式声明的主机（配置包自报的 base）。
+    """
     parsed = urllib.parse.urlsplit(url)
     engine_host = (urllib.parse.urlsplit(engine_url).hostname or "").lower()
+    owned = {str(h or "").strip().lower() for h in allowed_hosts}
+    owned.add(engine_host)
+    owned.discard("")
     host = (parsed.hostname or "").lower()
     if not host:
         raise DriverAdminError("%s缺少主机名" % label)
     for ip in _host_ips(host):
         if ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
             raise DriverAdminError("%s指向保留地址，已拒绝" % label)
-        if (ip.is_loopback or ip.is_private) and host != engine_host:
+        if (ip.is_loopback or ip.is_private) and host not in owned:
             raise DriverAdminError("%s指向内网地址，已拒绝" % label)
 
 
@@ -375,6 +483,11 @@ def _parse_bundle(raw: bytes, engine_url: str) -> tuple[str, list]:
     if len(entries) > _MAX_SITES:
         raise DriverAdminError("配置包站点过多（上限 %d）" % _MAX_SITES)
     version = str(obj.get("version") or "")[:40]
+    base = str(obj.get("base") or "").strip()
+    base_host = (urllib.parse.urlsplit(base).hostname or "").lower() if base else ""
+    engine_base = str(engine_url or "").rstrip("/")
+    engine_host = (urllib.parse.urlsplit(engine_base).hostname or "").lower()
+    owned_hosts = {engine_host, base_host} - {""}
     sites = []
     for index, entry in enumerate(entries, 1):
         if not isinstance(entry, dict):
@@ -382,7 +495,15 @@ def _parse_bundle(raw: bytes, engine_url: str) -> tuple[str, list]:
         api = str(entry.get("api") or "").strip()
         if api:
             _public_url(api, "站点接口")
-            _check_remote(api, engine_url, "站点接口")
+            _check_remote(api, engine_url, "站点接口",
+                          allowed_hosts=(base_host,))
+            parts = urllib.parse.urlsplit(api)
+            if ((parts.hostname or "").lower() in owned_hosts
+                    and parts.path.startswith("/s/")):
+                # 统一改写成引擎地址：引擎自报的对外 base 与本机回环是同一实例，
+                # 用引擎地址可避免同一站点因主机名不同被重复登记。
+                api = engine_base + parts.path + (
+                    ("?" + parts.query) if parts.query else "")
         sid = str(entry.get("id") or entry.get("site_id") or "").strip()
         if not sid:
             sid = "site%d" % index
@@ -499,14 +620,68 @@ def _pull(state: dict, engine: str, bundle_url: str, store=None,
             "warnings": detail["warnings"]}
 
 
+def _token_key(token: str) -> str:
+    return hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()
+
+
+def _sessions_path() -> str:
+    return os.path.join(_state_dir(), _SESSIONS_NAME)
+
+
+def _load_sessions() -> None:
+    """会话落盘：只保存 token 的 sha256，刷新页面或服务重启后不必重新输口令。"""
+    global _SESSIONS_LOADED
+    if _SESSIONS_LOADED:
+        return
+    _SESSIONS_LOADED = True
+    try:
+        with open(_sessions_path(), "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError):
+        return
+    now = time.time()
+    if not isinstance(raw, dict):
+        return
+    for key, exp in raw.items():
+        key = str(key)
+        if not re.fullmatch(r"[0-9a-f]{64}", key):
+            continue
+        try:
+            exp = float(exp)
+        except (TypeError, ValueError):
+            continue
+        if exp > now:
+            _SESSIONS.setdefault(key, exp)
+
+
+def _save_sessions() -> None:
+    path = _sessions_path()
+    tmp = path + ".tmp"
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({k: int(v) for k, v in _SESSIONS.items()}, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+        os.chmod(path, 0o600)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
 def _new_session() -> str:
     token = secrets.token_urlsafe(24)
     now = time.time()
     with _LOCK:
+        _load_sessions()
         for key, exp in list(_SESSIONS.items()):
             if exp <= now:
                 _SESSIONS.pop(key, None)
-        _SESSIONS[token] = now + _SESSION_TTL
+        _SESSIONS[_token_key(token)] = now + _SESSION_TTL
+        _save_sessions()
     return token
 
 
@@ -514,13 +689,25 @@ def _session_ok(token: str) -> bool:
     if not token:
         return False
     with _LOCK:
-        exp = _SESSIONS.get(token)
+        _load_sessions()
+        key = _token_key(token)
+        exp = _SESSIONS.get(key)
         if not exp:
             return False
         if exp <= time.time():
-            _SESSIONS.pop(token, None)
+            _SESSIONS.pop(key, None)
+            _save_sessions()
             return False
         return True
+
+
+def lock(token: str = "") -> dict:
+    """主动锁定：让网页上「锁定」按钮立即作废当前会话。"""
+    with _LOCK:
+        _load_sessions()
+        if token and _SESSIONS.pop(_token_key(token), None):
+            _save_sessions()
+    return {"ok": True}
 
 
 def _require_session(token: str) -> None:
@@ -531,8 +718,14 @@ def _require_session(token: str) -> None:
 def status(token: str = "") -> dict:
     state = _read()
     is_sealed = sealed()
-    locked = (not is_sealed) or (not _session_ok(token))
-    data = {"sealed": is_sealed, "has_pass": is_sealed, "locked": locked,
+    try:
+        license_url = _license_base(state)
+    except DriverAdminError:
+        license_url = ""
+    configured = is_sealed or bool(license_url)
+    locked = (not configured) or (not _session_ok(token))
+    data = {"sealed": configured, "has_pass": configured,
+            "has_license": bool(license_url), "locked": locked,
             "enabled": bool(state.get("enabled")),
             "sites_count": len(state.get("sites") or []),
             "version": state.get("version", ""),
@@ -542,6 +735,8 @@ def status(token: str = "") -> dict:
     data.update({
         "engine_url": state.get("engine_url", ""),
         "bundle_url": state.get("bundle_url", ""),
+        "license_url": license_url,
+        "license_ok_at": int(state.get("license_ok_at") or 0),
         "has_engine_token": bool(state.get("engine_token")),
         "sites": state.get("sites") or [],
         "source_ids": state.get("source_ids") or [],
@@ -554,11 +749,12 @@ def status(token: str = "") -> dict:
 
 def unlock(passphrase: str, ip: str = "") -> dict:
     state = _read()
-    if not sealed():
+    if not (sealed() or _license_base(state)):
         raise DriverAdminError(
-            "本版本未配置授权口令（proxy/driver_license.py），驱动安装不可用", 503)
+            "本版本未配置授权口令（未设置授权服务地址，proxy/driver_license.py "
+            "也没有封印哈希），驱动安装不可用", 503)
     _check_throttle(state, ip)
-    if not _verify_code(passphrase):
+    if not _authorize(passphrase, state):
         _note_fail(state, ip)
         raise DriverAdminError("授权口令不正确", 403)
     _clear_fails(state, ip)
@@ -574,20 +770,42 @@ def set_pass(token: str = "", old: str = "", new: str = "", setup: str = "",
 
 
 def save_config(token: str, engine_url: str = "",
-                bundle_url: str = "", engine_token=None) -> dict:
+                bundle_url: str = "", engine_token=None,
+                license_url=None) -> dict:
     _require_session(token)
     state = _read()
     _apply_engine_token(state, engine_token)
-    engine = _public_url(engine_url or state.get("engine_url") or "",
-                         "引擎地址")
+    # 引擎地址、授权服务地址内置：请求里带的值一律忽略（旧页面缓存也不会生效）。
+    engine = BUILTIN_ENGINE_URL or _public_url(
+        engine_url or state.get("engine_url") or "", "引擎地址")
     bundle = str(bundle_url if bundle_url is not None
                  else state.get("bundle_url") or "").strip()
     if bundle:
         bundle = _public_url(bundle, "配置包地址")
         _check_remote(bundle, engine)
-    state.update({"engine_url": engine, "bundle_url": bundle})
+    if BUILTIN_LICENSE_URL:
+        license_final = BUILTIN_LICENSE_URL
+    elif license_url is not None:
+        raw = str(license_url or "").strip()
+        license_final = _public_url(raw, "授权服务地址").rstrip("/") if raw else ""
+    else:
+        license_final = state.get("license_url") or ""
+    state.update({"engine_url": engine, "bundle_url": bundle,
+                  "license_url": license_final})
     _write(state)
     return {"ok": True, "status": status(token)}
+
+
+def license_test(token: str = "", license_url: str = "") -> dict:
+    """测试授权服务连通性（GET /api/health），不需要驱动已启用。"""
+    _require_session(token)
+    state = _read()
+    raw = str(license_url or "").strip() or str(state.get("license_url") or "").strip()
+    if not raw:
+        raise DriverAdminError("请先填写授权服务地址，例如 http://127.0.0.1:18845", 400)
+    base = _public_url(raw, "授权服务地址").rstrip("/")
+    health = _license_health(base)
+    return {"ok": True, "url": base, "health": health}
 
 
 def enable(token: str, passphrase: str, engine_url: str = "",
@@ -595,11 +813,12 @@ def enable(token: str, passphrase: str, engine_url: str = "",
            ip: str = "") -> dict:
     _require_session(token)
     state = _read()
-    if not sealed():
+    if not (sealed() or _license_base(state)):
         raise DriverAdminError(
-            "本版本未配置授权口令（proxy/driver_license.py），驱动安装不可用", 503)
+            "本版本未配置授权口令（未设置授权服务地址，proxy/driver_license.py "
+            "也没有封印哈希），驱动安装不可用", 503)
     _check_throttle(state, ip)
-    if not _verify_code(passphrase):
+    if not _authorize(passphrase, state):
         _note_fail(state, ip)
         raise DriverAdminError("授权口令不正确", 403)
     _clear_fails(state, ip)
@@ -687,6 +906,30 @@ def _after_engine_change(state: dict, token: str, engine: str,
     return payload
 
 
+def site_detect(token: str = "", url: str = "", engine_url: str = "",
+                engine_token=None, requester=None) -> dict:
+    """只探测、不落盘：让用户先看到「这个网址被识别成什么」。"""
+    _require_session(token)
+    state = _read()
+    if not state.get("enabled"):
+        raise DriverAdminError("驱动尚未启用，请先输入口令启用驱动", 409)
+    engine = _engine_of(state, engine_url)
+    _apply_engine_token(state, engine_token)
+    target = _public_url(url, "站点地址")
+    path = "/admin/detect?url=" + urllib.parse.quote(target, safe="")
+    call = requester or _engine_slow
+    result = call(state, path)
+    if not isinstance(result, dict):
+        raise DriverAdminError("引擎探测结果不是 JSON 对象", 502)
+    if "ok" not in result and result.get("error"):
+        raise DriverAdminError(str(result.get("error"))[:300], 400)
+    return {"detected": bool(result.get("ok")),
+            "url": target,
+            "detect": result}
+
+
+
+
 def site_add(token: str = "", url: str = "", name: str = "",
              site_id: str = "", engine_url: str = "",
              engine_token=None, store=None, fetcher=None,
@@ -709,10 +952,13 @@ def site_add(token: str = "", url: str = "", name: str = "",
         body["site_id"] = sid
     call = requester or _engine_slow
     result = _engine_result(call(state, "/admin/sites/add", body), "添加站点")
+    verify = result.get("verify") if isinstance(result.get("verify"), dict) else {}
     return _after_engine_change(
         state, token, engine, store=store, fetcher=fetcher,
         extra={"site_id": result.get("site_id") or sid,
-               "site": result.get("site")})
+               "site": result.get("site"),
+               "verify": verify,
+               "steps": verify.get("steps") or result.get("steps") or []})
 
 
 def site_update(token: str = "", site_id: str = "", name=None, enabled=None,

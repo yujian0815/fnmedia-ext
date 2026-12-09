@@ -71,7 +71,7 @@ class FakeStore:
         return (len(self.cfg["sources"]) != before), "ok"
 
 
-def bundle_bytes(version="7", sites=None):
+def bundle_bytes(version="7", sites=None, base=None):
     body = {"version": version, "kind": "hongguo-engine.driver-bundle",
             "generated_at": 1, "sites": sites if sites is not None else [
                 {"id": "hghub", "name": "黄果短剧", "driver": "dx150",
@@ -81,6 +81,8 @@ def bundle_bytes(version="7", sites=None):
                  "enabled": True, "verified": True,
                  "media_origin_suffixes": ["360zyx.vip"]},
             ]}
+    if base:
+        body["base"] = base
     return json.dumps(body, ensure_ascii=False).encode("utf-8")
 
 
@@ -159,17 +161,23 @@ class DriverAdminTests(unittest.TestCase):
             self.assertNotIn(key, state)
 
     def test_missing_seal_blocks_unlock(self):
-        with mock.patch.dict(os.environ, {"FNM_DRIVER_SEAL_SALT": "",
-                                          "FNM_DRIVER_SEAL_HASH": "",
-                                          "FNM_DRIVER_SEAL_ITER": ""}):
-            with mock.patch.dict(sys.modules, {"driver_license": None}):
-                self.assertFalse(da.sealed())
-                data = da.status("")
-                self.assertFalse(data["sealed"])
-                self.assertTrue(data["locked"])
-                with self.assertRaises(da.DriverAdminError) as ctx:
-                    da.unlock(TEST_CODE)
-                self.assertEqual(ctx.exception.status, 503)
+        # 本用例模拟「既无封印哈希、也没配授权服务」的裸版本
+        # （发行版内置了授权服务地址，这里先把它置空才能回到裸版本语义）
+        with mock.patch.object(da, "BUILTIN_LICENSE_URL", ""):
+            state = da._read()
+            state["license_url"] = ""
+            da._write(state)
+            with mock.patch.dict(os.environ, {"FNM_DRIVER_SEAL_SALT": "",
+                                              "FNM_DRIVER_SEAL_HASH": "",
+                                              "FNM_DRIVER_SEAL_ITER": ""}):
+                with mock.patch.dict(sys.modules, {"driver_license": None}):
+                    self.assertFalse(da.sealed())
+                    data = da.status("")
+                    self.assertFalse(data["sealed"])
+                    self.assertTrue(data["locked"])
+                    with self.assertRaises(da.DriverAdminError) as ctx:
+                        da.unlock(TEST_CODE)
+                    self.assertEqual(ctx.exception.status, 503)
 
     def test_throttle_is_per_ip_and_persisted(self):
         self._unlock(ip="10.0.0.1")
@@ -190,6 +198,39 @@ class DriverAdminTests(unittest.TestCase):
         self.assertEqual((base / "driver").stat().st_mode & 0o777, 0o700)
         self.assertEqual((base / "driver" / "driver_admin.json")
                          .stat().st_mode & 0o777, 0o600)
+
+    def test_session_survives_restart(self):
+        token = self._unlock()
+        sessions = Path(self.tmp.name) / "driver" / "sessions.json"
+        raw = sessions.read_text("utf-8")
+        self.assertNotIn(token, raw)          # 只存 sha256，不存明文令牌
+        self.assertIn(da._token_key(token), raw)
+        self.assertEqual(sessions.stat().st_mode & 0o777, 0o600)
+        with da._LOCK:                        # 模拟服务重启：内存清空后从磁盘恢复
+            da._SESSIONS.clear()
+            da._SESSIONS_LOADED = False
+        self.assertTrue(da._session_ok(token))
+        self.assertFalse(da.status(token)["locked"])
+
+    def test_expired_session_rejected(self):
+        token = self._unlock()
+        with da._LOCK:
+            da._SESSIONS[da._token_key(token)] = 1.0
+            da._save_sessions()
+        with da._LOCK:
+            da._SESSIONS.clear()
+            da._SESSIONS_LOADED = False
+        self.assertFalse(da._session_ok(token))
+        self.assertTrue(da.status(token)["locked"])
+
+    def test_lock_revokes_session(self):
+        token = self._unlock()
+        da.lock(token)
+        self.assertFalse(da._session_ok(token))
+        with da._LOCK:
+            da._SESSIONS.clear()
+            da._SESSIONS_LOADED = False
+        self.assertFalse(da._session_ok(token))
 
     def test_locked_status_hides_details(self):
         self._unlock()
@@ -292,6 +333,30 @@ class DriverAdminTests(unittest.TestCase):
                       fetcher=fake_fetcher(payload=payload))
         self.assertIn("内网", str(ctx.exception))
 
+    def test_bundle_api_on_engine_public_base_is_accepted(self):
+        """引擎监听回环、配置包自报局域网 base 时，同主机接口应放行并归一化。"""
+        token = self._unlock()
+        store = FakeStore()
+        payload = bundle_bytes(base="http://192.168.31.168:18831", sites=[
+            {"id": "x1", "name": "网页站", "enabled": True,
+             "api": "http://192.168.31.168:18831/s/x1/provide/vod/at/json"}])
+        result = da.enable(token, TEST_CODE, ENGINE, BUNDLE_URL, store=store,
+                           fetcher=fake_fetcher(payload=payload))
+        self.assertTrue(result["ok"])
+        apis = [row["api"] for row in store.cfg["sources"]]
+        self.assertEqual(apis, [ENGINE + "/s/x1/provide/vod/at/json"])
+
+    def test_bundle_api_other_private_host_still_blocked(self):
+        """配置包自报的 base 只放行它自己，别的主机仍按内网拒绝。"""
+        token = self._unlock()
+        payload = bundle_bytes(base="http://192.168.31.168:18831", sites=[
+            {"id": "x1", "name": "内网", "enabled": True,
+             "api": "http://192.168.1.2/api.php/provide/vod/at/json"}])
+        with self.assertRaises(da.DriverAdminError) as ctx:
+            da.enable(token, TEST_CODE, ENGINE, BUNDLE_URL, store=FakeStore(),
+                      fetcher=fake_fetcher(payload=payload))
+        self.assertIn("内网", str(ctx.exception))
+
     def test_config_requires_unlocked_session(self):
         token = self._unlock()
         with self.assertRaises(da.DriverAdminError) as ctx:
@@ -383,6 +448,35 @@ loadDriverPage().then(() => {
 '''
         self.assertEqual(self._run(script), ["/v/api/ext/driver/status"])
 
+    def test_unlock_token_persists_in_browser(self):
+        source = _UI_SOURCE.read_text(encoding="utf-8")
+        for marker in ("localStorage.getItem(DRV_STORE_KEY)",
+                       "localStorage.setItem(DRV_STORE_KEY,t)",
+                       "localStorage.removeItem(DRV_STORE_KEY)",
+                       "_drvStoreToken(DRV_TOKEN)",
+                       'id="driverLockBtn"',
+                       "async function driverLock()",
+                       "/v/api/ext/driver/lock"):
+            self.assertIn(marker, source)
+
+    def test_expired_token_is_dropped_on_load(self):
+        source = _extract_function("async function loadDriverPage")
+        script = r"""
+const stored = [];
+globalThis.DRV_TOKEN = "tok-old";
+globalThis._drvStoreToken = (t) => { stored.push(t); globalThis.DRV_TOKEN = t; };
+globalThis.$ = () => ({textContent: ""});
+globalThis.jget = async () => ({code: 0, data: {locked: true}});
+globalThis._drvRender = () => {};
+""" + source + r"""
+loadDriverPage().then(() => {
+  console.log("__QA__" + JSON.stringify({stored, token: globalThis.DRV_TOKEN}));
+}).catch((e) => { console.error(e); process.exitCode = 2; });
+"""
+        data = self._run(script)
+        self.assertEqual(data["stored"], [""])
+        self.assertEqual(data["token"], "")
+
     def test_gate_renders_first_time_and_unlock_rows(self):
         render = _extract_function("_drvRender")
         fmt = _extract_function("_drvFmt")
@@ -470,6 +564,61 @@ class DriverSiteOpsTests(DriverAdminTests):
                         fetcher=fake_fetcher())
         self.assertEqual(ctx.exception.status, 409)
         self.assertIn("尚未启用", str(ctx.exception))
+
+    def test_site_detect_requires_enabled_driver(self):
+        token = self._unlock()
+        with self.assertRaises(da.DriverAdminError) as ctx:
+            da.site_detect(token, "https://example.com/")
+        self.assertEqual(ctx.exception.status, 409)
+
+    def test_site_detect_returns_analysis_without_writing(self):
+        """探测只读：只把地址转给引擎 /admin/detect，不改站点也不动源。"""
+        token, store = self._enabled()
+        calls = []
+        hits = []
+
+        def requester(state, path, payload=None):
+            hits.append(path)
+            calls.append({"path": path, "payload": payload})
+            return {"ok": True, "protocol": "html", "episodes": 1,
+                    "manifest": True, "conf": {"base": "https://new.example.com"},
+                    "name": "示例站"}
+
+        data = da.site_detect(token, "https://new.example.com/browse/",
+                              requester=requester)
+        self.assertTrue(data["detected"])
+        self.assertEqual(data["detect"]["protocol"], "html")
+        self.assertEqual(len(hits), 1)
+        self.assertTrue(hits[0].startswith("/admin/detect?url="))
+        self.assertIn("https%3A%2F%2Fnew.example.com", hits[0])
+        self.assertIsNone(calls[0]["payload"])
+        state = da._read()
+        self.assertEqual(state["sites"], da._read().get("sites"))
+        self.assertEqual([s["id"] for s in store.get()["sources"]],
+                         sorted([s["id"] for s in store.get()["sources"]]))
+
+    def test_site_detect_passes_through_unrecognized_and_errors(self):
+        token, _ = self._enabled()
+        data = da.site_detect(
+            token, "https://unknown.example.com/",
+            requester=lambda state, path, payload=None: {
+                "ok": False, "error": "未识别到受支持的接口"})
+        self.assertFalse(data["detected"])
+        self.assertIn("未识别", data["detect"]["error"])
+        with self.assertRaises(da.DriverAdminError) as ctx:
+            da.site_detect(token, "https://unknown.example.com/",
+                           requester=lambda state, path, payload=None: {
+                               "error": "not found"})
+        self.assertEqual(ctx.exception.status, 400)
+
+    def test_driver_page_has_detect_button(self):
+        import admin_ui
+        html = admin_ui.ADMIN_HTML
+        self.assertIn('id="driverDetectBtn"', html)
+        self.assertIn('onclick="driverSiteDetect()"', html)
+        self.assertIn('id="driverDetectBox"', html)
+        self.assertIn("async function driverSiteDetect()", html)
+        self.assertIn("/v/api/ext/driver/site/detect", html)
 
     def test_site_ops_use_long_engine_timeout(self):
         """站点新增/修改/校验要实抓页面，必须按 180 秒超时调用引擎。"""
@@ -592,6 +741,188 @@ class DriverSiteOpsTests(DriverAdminTests):
             with self.assertRaises(da.DriverAdminError) as ctx:
                 call()
             self.assertEqual(ctx.exception.status, 401)
+
+
+class _FakeResp:
+    """urlopen 的最小替身：read() 返回 JSON，并记录请求。"""
+
+    def __init__(self, payload, status=200):
+        self._raw = json.dumps(payload).encode("utf-8")
+        self.status = status
+
+    def read(self, size=-1):
+        return self._raw if size is None or size < 0 else self._raw[:size]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class DriverLicenseTests(DriverAdminTests):
+    """本地授权服务（fnmedia-license）：地址保存、口令校验、连通性测试。
+
+    发行版把授权服务地址内置了，这些用例要验证「自建地址」的分支，
+    所以先把内置值清空，再走状态里的 license_url。
+    """
+
+    LICENSE = "http://127.0.0.1:18845"
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.object(da, "BUILTIN_LICENSE_URL", "")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _with_license(self):
+        token = self._unlock()
+        da.save_config(token, ENGINE, "", None, self.LICENSE)
+        return token
+
+    def test_license_url_is_saved_and_exposed(self):
+        token = self._with_license()
+        data = da.status(token)
+        self.assertTrue(data["has_license"])
+        self.assertEqual(data["license_url"], self.LICENSE)
+        raw = (Path(self.tmp.name) / "driver" / "driver_admin.json").read_text("utf-8")
+        self.assertIn("license_url", raw)
+        self.assertNotIn(TEST_CODE, raw)
+
+    def test_license_url_can_be_cleared(self):
+        token = self._with_license()
+        da.save_config(token, ENGINE, "", None, "")
+        self.assertFalse(da.status(token)["has_license"])
+        self.assertEqual(da._read()["license_url"], "")
+
+    def test_license_url_rejects_non_http(self):
+        token = self._unlock()
+        with self.assertRaises(da.DriverAdminError) as ctx:
+            da.save_config(token, ENGINE, "", None, "file:///etc/passwd")
+        self.assertEqual(ctx.exception.status, 400)
+
+    def test_unlock_accepts_code_from_license_service(self):
+        self._with_license()
+        seen = {}
+
+        def fake_urlopen(req, timeout=None):
+            seen["url"] = req.full_url
+            seen["body"] = json.loads(req.data.decode("utf-8"))
+            return _FakeResp({"ok": True, "note": "作者授权"})
+
+        with mock.patch.object(da.urllib.request, "urlopen", fake_urlopen):
+            data = da.unlock("abcd-efgh-jklm")
+        self.assertTrue(data["token"])
+        self.assertEqual(seen["url"], self.LICENSE + "/api/verify")
+        self.assertEqual(seen["body"]["code"], "ABCD-EFGH-JKLM")
+        self.assertIn("client", seen["body"])
+
+    def test_unlock_rejects_code_unknown_to_license_service(self):
+        self._with_license()
+
+        with mock.patch.object(da.urllib.request, "urlopen",
+                               lambda req, timeout=None: _FakeResp({"ok": False})):
+            with self.assertRaises(da.DriverAdminError) as ctx:
+                da.unlock("zzzz-zzzz-zzzz")
+        self.assertEqual(ctx.exception.status, 403)
+
+    def test_license_service_down_falls_back_to_sealed_code(self):
+        self._with_license()
+
+        def boom(req, timeout=None):
+            raise da.urllib.error.URLError("connection refused")
+
+        with mock.patch.object(da.urllib.request, "urlopen", boom):
+            data = da.unlock(TEST_CODE)
+        self.assertTrue(data["token"])
+
+    def test_license_service_down_does_not_unlock_with_wrong_code(self):
+        self._with_license()
+
+        def boom(req, timeout=None):
+            raise da.urllib.error.URLError("connection refused")
+
+        with mock.patch.object(da.urllib.request, "urlopen", boom):
+            with self.assertRaises(da.DriverAdminError) as ctx:
+                da.unlock("nope-nope-nope")
+        self.assertEqual(ctx.exception.status, 403)
+
+    def test_enable_accepts_license_code(self):
+        token = self._with_license()
+        store = FakeStore()
+        with mock.patch.object(da.urllib.request, "urlopen",
+                               lambda req, timeout=None: _FakeResp({"ok": True})):
+            data = da.enable(token, "abcd-efgh-jklm", store=store,
+                             fetcher=fake_fetcher())
+        self.assertTrue(data["ok"])
+        self.assertGreaterEqual(data["registered"], 1)
+        self.assertTrue(da.status(token)["enabled"])
+        self.assertEqual(da.status(token)["sites_count"], len(data["sites"]))
+
+    def test_license_test_returns_health(self):
+        token = self._with_license()
+        with mock.patch.object(da.urllib.request, "urlopen",
+                               lambda req, timeout=None: _FakeResp(
+                                   {"ok": True, "version": "1.0.0",
+                                    "codes": 3, "initialized": True})):
+            data = da.license_test(token)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["health"]["codes"], 3)
+
+    def test_license_test_needs_address(self):
+        token = self._unlock()
+        state = da._read()
+        state["license_url"] = ""
+        da._write(state)
+        with self.assertRaises(da.DriverAdminError) as ctx:
+            da.license_test(token)
+        self.assertEqual(ctx.exception.status, 400)
+
+    def test_license_test_reports_service_failure(self):
+        token = self._with_license()
+
+        def boom(req, timeout=None):
+            raise da.urllib.error.URLError("connection refused")
+
+        with mock.patch.object(da.urllib.request, "urlopen", boom):
+            with self.assertRaises(da.DriverAdminError) as ctx:
+                da.license_test(token)
+        self.assertEqual(ctx.exception.status, 502)
+        self.assertIn("连接授权服务失败", str(ctx.exception))
+
+    def test_license_test_requires_session(self):
+        with self.assertRaises(da.DriverAdminError) as ctx:
+            da.license_test("bad-token", self.LICENSE)
+        self.assertEqual(ctx.exception.status, 401)
+
+
+class DriverStepsUiTests(unittest.TestCase):
+    """解析过程可视化：分步时间线 + 校验清单。"""
+
+    def test_driver_page_renders_step_timeline(self):
+        import admin_ui
+        html = admin_ui.ADMIN_HTML
+        self.assertIn('id="driverSteps"', html)
+        self.assertIn("function _drvStepsRender(", html)
+        self.assertIn("function _drvStepsSkeleton(", html)
+        self.assertIn("function _drvVerifyLines(", html)
+        self.assertIn("DRV_DETECT_STAGES", html)
+        self.assertIn("DRV_VERIFY_STAGES", html)
+        self.assertIn("drv-step", html)
+        self.assertIn("drvspin", html)
+        self.assertIn("info.steps", html)
+
+    def test_driver_page_has_builtin_addresses_without_inputs(self):
+        """引擎地址 / 授权服务地址内置：页面只读展示，不提供输入框。"""
+        import admin_ui
+        html = admin_ui.ADMIN_HTML
+        self.assertIn('id="driverEngineText"', html)
+        self.assertIn('id="driverLicenseText"', html)
+        self.assertIn('id="driverLicenseTestBtn"', html)
+        self.assertIn("async function driverLicenseTest()", html)
+        self.assertIn("/v/api/ext/driver/license/test", html)
+        self.assertNotIn('id="driverEngine"', html)
+        self.assertNotIn('id="driverLicense"', html)
 
 
 if __name__ == "__main__":

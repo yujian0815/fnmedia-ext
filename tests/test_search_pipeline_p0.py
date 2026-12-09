@@ -354,6 +354,14 @@ class AggregateTaskTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(old["complete"] and new["complete"])
 
 
+class SearchFirstScreenBudgetConfigTests(unittest.TestCase):
+    def test_budget_is_env_tunable_with_zero_change_default(self):
+        src = Path(appmod.__file__).read_text(encoding="utf-8")
+        self.assertIn("FNM_SEARCH_FIRST_SCREEN_WAIT", src)
+        self.assertIn("min(6.0, max(0.2, float(", src)
+        self.assertEqual(appmod._SEARCH_FIRST_SCREEN_WAIT, 2.0)
+
+
 class ProviderIsolationTests(unittest.IsolatedAsyncioTestCase):
     async def test_fast_source_schedules_while_all_eight_heavy_slots_are_blocked(self):
         heavy_sources = [_source(f"heavy-{i}", heavy=True) for i in range(10)]

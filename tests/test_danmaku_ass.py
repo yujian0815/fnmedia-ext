@@ -436,6 +436,34 @@ class AssMovieFallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn((0, 0), seen)
 
 
+class AssMovieZeroVariantTests(unittest.IsolatedAsyncioTestCase):
+    """电影播放器给 0/0，而弹幕库登记成 S01E01 时必须对称补探，否则首屏是空字幕。
+
+    线上实测：「可能的爱」只有 (1,1) 有 1565 条，(0,0) 无数据；App 起播先按 0/0
+    取字幕，于是只看到 8 秒「暂无数据」提示，弹幕看起来是"没加载/播一会就没了"。
+    """
+
+    async def test_zero_variant_empty_falls_back_to_one_one(self):
+        seen = []
+
+        async def fake_for_title(title, season=1, episode=1, refresh=False):
+            seen.append((season, episode))
+            items = ITEMS if (season, episode) == (1, 1) else []
+            return {"matched": bool(items), "items": items}
+
+        import tempfile
+        import state_paths
+        with tempfile.TemporaryDirectory() as td, \
+             patch.object(state_paths, "data_dir", lambda *a, **k: td), \
+             patch.object(appmod.danmaku, "for_title", fake_for_title):
+            r = await appmod._dm_ass_response("可能的爱", 0, 0)
+        body = r.body.decode("utf-8")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Dialogue:", body)
+        self.assertNotIn("暂无数据", body)
+        self.assertIn((1, 1), seen)
+
+
 class NoDataNoticeTests(unittest.IsolatedAsyncioTestCase):
     """弹幕库没有该片数据时：返回可见提示，并做 30 分钟负缓存以免每次卡 5–10 秒。"""
 

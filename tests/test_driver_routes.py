@@ -151,6 +151,109 @@ class DriverRouteTests(unittest.IsolatedAsyncioTestCase):
                 make_request("POST", "/v/api/ext/driver/disable", body={}))
             self.assertEqual(disabled.status_code, 401)
 
+    async def test_site_detect_route_requires_token_and_enabled(self):
+        with self._patch_blocking():
+            no_token = await appmod.ext_driver_site_detect(make_request(
+                "POST", "/v/api/ext/driver/site/detect",
+                body={"url": "https://example.com/"}))
+            self.assertEqual(no_token.status_code, 401)
+            unlocked = await appmod.ext_driver_unlock(make_request(
+                "POST", "/v/api/ext/driver/unlock",
+                body={"pass": TEST_CODE}))
+            token = (await payload(unlocked))["data"]["token"]
+            disabled = await appmod.ext_driver_site_detect(make_request(
+                "POST", "/v/api/ext/driver/site/detect", token=token,
+                body={"url": "https://example.com/"}))
+            self.assertEqual(disabled.status_code, 409)
+            self.assertIn("尚未启用", (await payload(disabled))["msg"])
+
+    async def test_config_route_keeps_builtin_addresses(self):
+        """引擎地址、授权服务地址内置：请求里改地址不会生效。"""
+        with self._patch_blocking():
+            unlocked = await appmod.ext_driver_unlock(make_request(
+                "POST", "/v/api/ext/driver/unlock",
+                body={"pass": TEST_CODE}))
+            token = (await payload(unlocked))["data"]["token"]
+            saved = await appmod.ext_driver_config(make_request(
+                "POST", "/v/api/ext/driver/config", token=token,
+                body={"engine_url": "http://10.9.9.9:1234",
+                      "license_url": "http://10.9.9.9:5678"}))
+            body = await payload(saved)
+            self.assertEqual(body["code"], 0, body)
+            status = body["data"]["status"]
+            self.assertTrue(status["has_license"])
+            self.assertEqual(status["engine_url"], da.BUILTIN_ENGINE_URL)
+            self.assertEqual(status["license_url"], da.BUILTIN_LICENSE_URL)
+
+    async def test_license_test_route_requires_token(self):
+        with self._patch_blocking():
+            response = await appmod.ext_driver_license_test(make_request(
+                "POST", "/v/api/ext/driver/license/test",
+                body={"license_url": "http://127.0.0.1:18845"}))
+            self.assertEqual(response.status_code, 401)
+
+    async def test_license_test_route_returns_health(self):
+        class _Resp:
+            status = 200
+
+            def read(self, size=-1):
+                return json.dumps({"ok": True, "version": "1.0.0",
+                                   "codes": 2, "initialized": True}).encode()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        with self._patch_blocking():
+            unlocked = await appmod.ext_driver_unlock(make_request(
+                "POST", "/v/api/ext/driver/unlock",
+                body={"pass": TEST_CODE}))
+            token = (await payload(unlocked))["data"]["token"]
+            with mock.patch.object(da.urllib.request, "urlopen",
+                                   lambda req, timeout=None: _Resp()):
+                response = await appmod.ext_driver_license_test(make_request(
+                    "POST", "/v/api/ext/driver/license/test", token=token,
+                    body={"license_url": "http://127.0.0.1:18845"}))
+            body = await payload(response)
+            self.assertEqual(body["code"], 0, body)
+            self.assertEqual(body["data"]["health"]["codes"], 2)
+
+    async def test_js_import_route_requires_token_and_returns_steps(self):
+        import features as features_mod
+
+        fake = mock.MagicMock()
+        fake.import_script_text.return_value = {"key": "r95c2790abb48",
+                                                "name": "小蜜蜂影院",
+                                                "shape": "drpy"}
+        fake.available.return_value = True
+        fake.probe_one.return_value = {"alive": True, "home_classes": 5,
+                                       "search_count": 3, "error": ""}
+        fake.set_remote_enabled.return_value = True
+        # 路由里会 config.load() 并清缓存；这里隔离掉真实配置写入
+        with self._patch_blocking():
+            no_token = await appmod.ext_driver_js_import(make_request(
+                "POST", "/v/api/ext/driver/js/import",
+                body={"text": "var rule={}"}))
+            self.assertEqual(no_token.status_code, 401)
+
+            unlocked = await appmod.ext_driver_unlock(make_request(
+                "POST", "/v/api/ext/driver/unlock",
+                body={"pass": TEST_CODE}))
+            token = (await payload(unlocked))["data"]["token"]
+            with mock.patch.dict(sys.modules, {"drpy": fake}), \
+                    mock.patch.object(features_mod, "DRPY", True):
+                response = await appmod.ext_driver_js_import(make_request(
+                    "POST", "/v/api/ext/driver/js/import", token=token,
+                    body={"text": "var rule={}", "keyword": "测试"}))
+        body = await payload(response)
+        self.assertEqual(body["code"], 0, body)
+        data = body["data"]
+        self.assertTrue(data["ok"], data)
+        self.assertEqual(data["source_id"], "drpy-sub-r95c2790abb48")
+        self.assertEqual(len(data["steps"]), 6)
+
     async def test_bad_json_body_is_handled(self):
         request = make_request("POST", "/v/api/ext/driver/unlock")
 

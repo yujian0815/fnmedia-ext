@@ -1,0 +1,3 @@
+解密成品缓存目录。首次启动会自动签发
+server/config/apikeys.json，设备标识（device_id）与链路密钥
+同存于该文件（属长期状态，归入 config 目录）。
