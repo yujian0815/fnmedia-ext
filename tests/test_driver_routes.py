@@ -84,7 +84,15 @@ class DriverRouteTests(unittest.IsolatedAsyncioTestCase):
         patcher = mock.patch.dict(os.environ, env)
         patcher.start()
         self.addCleanup(patcher.stop)
+        builtin = mock.patch.object(da, "BUILTIN_LICENSE_URL", "")
+        builtin.start()
+        self.addCleanup(builtin.stop)
+        defaults = mock.patch.dict(da.DEFAULTS, {"license_url": "",
+                                                "engine_url": da.BUILTIN_ENGINE_URL})
+        defaults.start()
+        self.addCleanup(defaults.stop)
         da._SESSIONS.clear()
+        da._SESSIONS_LOADED = False
 
     def _patch_blocking(self):
         return mock.patch.object(appmod.netutil, "run_blocking_source",
@@ -169,7 +177,10 @@ class DriverRouteTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_config_route_keeps_builtin_addresses(self):
         """引擎地址、授权服务地址内置：请求里改地址不会生效。"""
-        with self._patch_blocking():
+        builtin = "https://license.example:6688"
+        with mock.patch.object(da, "BUILTIN_LICENSE_URL", builtin), \
+                mock.patch.dict(da.DEFAULTS, {"license_url": builtin}), \
+                self._patch_blocking():
             unlocked = await appmod.ext_driver_unlock(make_request(
                 "POST", "/v/api/ext/driver/unlock",
                 body={"pass": TEST_CODE}))
@@ -183,7 +194,7 @@ class DriverRouteTests(unittest.IsolatedAsyncioTestCase):
             status = body["data"]["status"]
             self.assertTrue(status["has_license"])
             self.assertEqual(status["engine_url"], da.BUILTIN_ENGINE_URL)
-            self.assertEqual(status["license_url"], da.BUILTIN_LICENSE_URL)
+            self.assertEqual(status["license_url"], builtin)
 
     async def test_license_test_route_requires_token(self):
         with self._patch_blocking():

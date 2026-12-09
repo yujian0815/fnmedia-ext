@@ -1790,14 +1790,14 @@ html.ui-smooth{scroll-behavior:auto}
         <div class="row" id="driverUnlockRow" style="margin:8px 0">
           <input type="password" id="driverPass" autocomplete="off" placeholder="输入授权口令（授权码）" style="flex:1;min-width:200px"/>
           <button class="primary small" id="driverUnlockBtn" onclick="driverUnlock()">解锁</button>
-          <button class="small ghost" id="driverLockBtn" onclick="driverLock()" style="display:none">锁定</button>
         </div>
         <div class="hint" id="driverGateMsg">连续输错会被暂时锁定。没有口令时请向分享者索取。</div>
       </div>
 
       <div class="card" id="driverPanel" style="display:none">
         <div class="card-title">远程驱动 <span class="pill off" id="driverPill">未启用</span>
-          <span class="muted sm" id="driverVersion" style="margin-left:auto"></span></div>
+          <span class="muted sm" id="driverVersion" style="margin-left:auto"></span>
+          <button class="small ghost" id="driverLockBtn" onclick="driverLock()" style="margin-left:8px">锁定</button></div>
         <p class="card-sub">引擎地址与授权服务地址由发行版内置，不在这里显示或修改。配置包留空则使用引擎自带的 /admin/bundle.json；只接受 http(s)、不超过 2MB、且不含内网地址（引擎自身主机除外）。</p>
         <div class="subgrp">
           <div class="subrow"><span>引擎地址（内置）</span><span class="hint sm" id="driverEngineText">—</span></div>
@@ -3403,11 +3403,7 @@ function _drvRender(data){
   const gp=$("driverGatePill");
   if(gp){gp.textContent=!sealed?"未配置":(locked?"未解锁":"已解锁");gp.className="pill "+((sealed&&!locked)?"on":"off");}
   if(!sealed&&$("driverGateMsg"))$("driverGateMsg").textContent="本版本未配置授权口令，驱动安装不可用。";
-  if(locked){
-    if($("driverLockBtn"))$("driverLockBtn").style.display="none";
-    if(gate)gate.style.display="";if(panel)panel.style.display="none";return;
-  }
-  if($("driverLockBtn"))$("driverLockBtn").style.display="";
+  if(locked){if(gate)gate.style.display="";if(panel)panel.style.display="none";return;}
   if(gate)gate.style.display="none";
   if(panel)panel.style.display="";
   if($("driverEngineText"))$("driverEngineText").textContent=data.engine_url||"内置";

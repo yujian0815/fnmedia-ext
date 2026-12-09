@@ -232,6 +232,15 @@ def _license_verify(state: dict, passphrase: str) -> bool:
     except urllib.error.HTTPError as exc:
         if exc.code in (400, 401, 403, 404, 409):
             return False
+        if exc.code == 429:
+            detail = ""
+            try:
+                obj = json.loads(exc.read(4096).decode("utf-8", "replace"))
+                detail = str(obj.get("error") or "")
+            except Exception:  # noqa: BLE001
+                pass
+            raise DriverAdminError(
+                "授权服务限流：" + (detail or "请求过于频繁，请稍后再试"), 429)
         raise DriverAdminError("授权服务返回 HTTP %s" % exc.code, 502)
     except Exception as exc:  # noqa: BLE001
         raise DriverAdminError("连接授权服务失败：%s" % str(exc)[:160], 502)
@@ -274,8 +283,10 @@ def _authorize(passphrase: str, state: dict) -> bool:
     try:
         if _license_verify(state, passphrase):
             return True
-    except DriverAdminError:
-        pass
+    except DriverAdminError as exc:
+        # 限流要如实告诉用户，否则会被当成「口令不正确」反复重试。
+        if getattr(exc, "status", 0) == 429:
+            raise
     return _verify_code(passphrase)
 
 

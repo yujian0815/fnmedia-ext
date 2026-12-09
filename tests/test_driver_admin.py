@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import re
@@ -104,7 +105,17 @@ class DriverAdminTests(unittest.TestCase):
         patcher = mock.patch.dict(os.environ, env)
         patcher.start()
         self.addCleanup(patcher.stop)
+        # 用例必须离线：内置授权服务地址指向发行者的线上服务，
+        # 不屏蔽会真的发请求（还会把线上限流打满、断言跟着飘）。
+        builtin = mock.patch.object(da, "BUILTIN_LICENSE_URL", "")
+        builtin.start()
+        self.addCleanup(builtin.stop)
+        defaults = mock.patch.dict(da.DEFAULTS, {"license_url": "",
+                                                "engine_url": da.BUILTIN_ENGINE_URL})
+        defaults.start()
+        self.addCleanup(defaults.stop)
         da._SESSIONS.clear()
+        da._SESSIONS_LOADED = False
 
     def _unlock(self, ip=""):
         data = da.unlock(TEST_CODE, ip=ip)
@@ -825,6 +836,22 @@ class DriverLicenseTests(DriverAdminTests):
             with self.assertRaises(da.DriverAdminError) as ctx:
                 da.unlock("zzzz-zzzz-zzzz")
         self.assertEqual(ctx.exception.status, 403)
+
+    def test_license_rate_limit_is_reported_not_wrong_code(self):
+        self._with_license()
+        body = io.BytesIO(json.dumps(
+            {"ok": False, "error": "请求过于频繁，请稍后再试"}).encode("utf-8"))
+
+        def limited(req, timeout=None):
+            raise da.urllib.error.HTTPError(
+                req.full_url, 429, "Too Many Requests", None, body)
+
+        with mock.patch.object(da.urllib.request, "urlopen", limited):
+            with self.assertRaises(da.DriverAdminError) as ctx:
+                da.unlock("abcd-efgh-jklm")
+        self.assertEqual(ctx.exception.status, 429)
+        self.assertIn("限流", str(ctx.exception))
+        self.assertIn("频繁", str(ctx.exception))
 
     def test_license_service_down_falls_back_to_sealed_code(self):
         self._with_license()
