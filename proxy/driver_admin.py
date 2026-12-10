@@ -60,8 +60,33 @@ BUILTIN_ENGINE_URL = (os.environ.get("FNM_DRIVER_ENGINE_URL")
 BUILTIN_LICENSE_URL = (os.environ.get("FNM_DRIVER_LICENSE_URL") or "").strip()
 # 授权服务所在机器的本机密钥文件（0600，只有 root/fnmedia-license 可读），
 # 用它证明校验请求来自本机驱动进程，而不是公网上的任意扫描器。
-LICENSE_ENV_FILE = (os.environ.get("FNM_DRIVER_LICENSE_ENV_FILE")
-                    or "/vol2/@appdata/fnmedia-license/state/engine.env").strip()
+def _default_license_env_file() -> str:
+    """按应用数据目录向上推导同级 @appdata 里的授权服务密钥文件。
+
+    默认布局 <卷>/@appdata/fnmedia-license/state/engine.env；不写死卷标/安装位，
+    换安装目录或换卷仍能命中。找不到时返回空串（授权校验退回发行者封印口令），
+    需要异机部署时用 FNM_DRIVER_LICENSE_ENV_FILE 指定。
+    """
+    try:
+        base = os.path.abspath(state_paths.data_dir())
+    except Exception:
+        return ""
+    tail = os.path.join("fnmedia-license", "state", "engine.env")
+    cur = base
+    for _ in range(8):
+        parent = os.path.dirname(cur)
+        if not parent or parent == cur:
+            break
+        cur = parent
+        for cand in (os.path.join(cur, tail),
+                     os.path.join(cur, "@appdata", tail)):
+            if os.path.isfile(cand):
+                return cand
+    return ""
+
+
+LICENSE_ENV_FILE = (os.environ.get("FNM_DRIVER_LICENSE_ENV_FILE") or "").strip() \
+    or _default_license_env_file()
 LICENSE_VERIFY_HEADER = "X-FNM-Verify-Key"
 # 授权服务判定为「终态」的拒绝原因：这类口令已作废，不能再回退封印校验。
 _LICENSE_TERMINAL = ("口令已被使用", "口令已吊销", "口令已过期")
@@ -978,7 +1003,7 @@ def site_detect(token: str = "", url: str = "", engine_url: str = "",
 def site_add(token: str = "", url: str = "", name: str = "",
              site_id: str = "", engine_url: str = "",
              engine_token=None, store=None, fetcher=None,
-             requester=None) -> dict:
+             requester=None, detect: dict | None = None) -> dict:
     """经引擎自动探测并新增站点；成功后立刻对齐 fnmedia 源。"""
     _require_session(token)
     state = _read()
@@ -987,6 +1012,9 @@ def site_add(token: str = "", url: str = "", name: str = "",
     engine = _engine_of(state, engine_url)
     _apply_engine_token(state, engine_token)
     body = {"url": _public_url(url, "站点地址"), "verify": True, "save": True}
+    if isinstance(detect, dict) and detect.get("ok"):
+        # 统一入口已经把探测结果带过来了：引擎直接按它建配置，不再重复探测。
+        body["detect"] = detect
     label = str(name or "").strip()[:60]
     if label:
         body["name"] = label
@@ -1004,6 +1032,168 @@ def site_add(token: str = "", url: str = "", name: str = "",
                "site": result.get("site"),
                "verify": verify,
                "steps": verify.get("steps") or result.get("steps") or []})
+
+
+def site_auto(token: str = "", url: str = "", name: str = "", site_id: str = "",
+              keyword: str = "", engine_url: str = "", engine_token=None,
+              store=None, fetcher=None, requester=None) -> dict:
+    """统一入口：填一个视频网址，自动分流——CMS / 黄果直接接入，普通网页生成解析规则。"""
+    _require_session(token)
+    state = _read()
+    if not state.get("enabled"):
+        raise DriverAdminError("驱动尚未启用，请先输入口令启用驱动", 409)
+    engine = _engine_of(state, engine_url)
+    _apply_engine_token(state, engine_token)
+    target = _public_url(url, "站点地址")
+    call = requester or _engine_slow
+
+    steps: list = []
+    started = time.monotonic()
+
+    def step(ok: bool, detail: str) -> None:
+        steps.append({"name": "站点探测", "ok": bool(ok),
+                      "ms": max(1, int((time.monotonic() - started) * 1000)),
+                      "detail": str(detail)[:300]})
+
+    try:
+        found = call(state, "/admin/detect?url=" +
+                     urllib.parse.quote(target, safe="") + "&lite=1")
+    except DriverAdminError as exc:
+        step(False, str(exc))
+        return {"ok": False, "mode": "", "protocol": "", "error": str(exc),
+                "steps": steps}
+    if not isinstance(found, dict):
+        raise DriverAdminError("引擎探测结果不是 JSON 对象", 502)
+    protocol = str(found.get("protocol") or "")
+    if not found.get("ok"):
+        message = str(found.get("error") or "未识别到受支持的站点结构")[:300]
+        step(False, message)
+        return {"ok": False, "mode": "", "protocol": protocol, "error": message,
+                "detect": found, "detect_steps": found.get("steps") or [],
+                "steps": steps}
+
+    if protocol in ("maccms", "dx150"):
+        step(True, "识别为%s，直接接入并校验" % (
+            "苹果CMS 站点" if protocol == "maccms" else "黄果 dx150 站点"))
+        result = site_add(token=token, url=target, name=name, site_id=site_id,
+                          engine_url=engine, engine_token=engine_token,
+                          store=store, fetcher=fetcher, requester=call,
+                          detect=found)
+        verify = result.get("verify") if isinstance(result.get("verify"), dict) else {}
+        result.update({"mode": "site", "protocol": protocol, "detect": found,
+                       "detect_steps": found.get("steps") or [],
+                       "steps": steps + list(verify.get("steps") or
+                                             result.get("steps") or [])})
+        return result
+
+    if protocol != "html":
+        message = "该站点暂不支持自动解析（协议：%s）" % (protocol or "未知")
+        step(False, message)
+        return {"ok": False, "mode": "", "protocol": protocol, "error": message,
+                "detect": found, "detect_steps": found.get("steps") or [],
+                "steps": steps}
+
+    # 普通影视网页：走「自动生成 JS 规则源」；公开构建里该私有能力被剥离，
+    # globals() 取不到函数，这里如实提示而不是报错。
+    generator = globals().get("js_generate")
+    if not callable(generator):
+        message = "当前构建不支持自动生成解析规则（仅支持苹果CMS / 黄果站点）"
+        step(False, message)
+        return {"ok": False, "mode": "js", "protocol": protocol, "error": message,
+                "detect": found, "detect_steps": found.get("steps") or [],
+                "steps": steps}
+    shape = found.get("conf") or {}
+    step(True, "识别为普通影视网页（详情模板 %s · 分类 %d 个），生成解析规则" % (
+        shape.get("detail") or "-", len(shape.get("catalog") or [])))
+    result = generator(token=token, url=target, name=name, keyword=keyword,
+                       enable=True, found=found)
+    if not isinstance(result, dict):
+        result = {"ok": False, "error": "生成解析规则失败"}
+    result.update({"mode": "js", "protocol": protocol, "detect": found,
+                   "detect_steps": found.get("steps") or []})
+    return result
+
+
+_AUTO_JOBS: dict[str, dict] = {}
+_AUTO_JOB_TTL = 3600
+_AUTO_JOB_MAX = 24
+
+
+def _prune_auto_jobs() -> None:
+    """后台解析任务只留最近一小时、最多 24 条，避免长时间运行内存堆积。"""
+    cut = time.time() - _AUTO_JOB_TTL
+    for key in [k for k, v in _AUTO_JOBS.items() if float(v.get("at") or 0) < cut]:
+        _AUTO_JOBS.pop(key, None)
+    if len(_AUTO_JOBS) > _AUTO_JOB_MAX:
+        for key, _ in sorted(_AUTO_JOBS.items(),
+                             key=lambda kv: float(kv[1].get("at") or 0))[:len(_AUTO_JOBS) - _AUTO_JOB_MAX]:
+            _AUTO_JOBS.pop(key, None)
+
+
+def site_auto_start(token: str = "", url: str = "", name: str = "", site_id: str = "",
+                    keyword: str = "", engine_url: str = "", engine_token=None) -> dict:
+    """「解析并接入」放到后台线程执行，立即返回任务号。
+
+    站点探测 + 接入校验 + 生成规则常需要 1-3 分钟，超过 fnOS 网关的单请求时限
+    （约 60 秒会回 504）。任务号由前端轮询 site_auto_status 取结果。
+    """
+    _require_session(token)
+    state = _read()
+    if not state.get("enabled"):
+        raise DriverAdminError("驱动尚未启用，请先输入口令启用驱动", 409)
+    # 地址/站点 id 的校验同步做：参数不合法立刻 400，不必排队到后台。
+    target = _public_url(url, "站点地址")
+    label = str(name or "").strip()[:60]
+    sid = str(site_id or "").strip()
+    if sid and not _ID_RE.match(sid):
+        raise DriverAdminError("站点 id 只允许字母、数字、下划线、短横线（≤64）")
+    _prune_auto_jobs()
+    job = secrets.token_urlsafe(9)
+    holder = {"at": time.time(), "started": time.time(), "pending": True,
+              "url": target, "result": None, "error": ""}
+    _AUTO_JOBS[job] = holder
+
+    def run() -> None:
+        try:
+            holder["result"] = site_auto(
+                token=token, url=target, name=label, site_id=sid,
+                keyword=str(keyword or ""), engine_url=engine_url,
+                engine_token=engine_token)
+        except DriverAdminError as exc:
+            holder["error"] = str(exc)
+        except Exception as exc:                     # 后台线程：异常要落到任务结果
+            holder["error"] = "解析失败：%s" % (exc,)
+        holder["pending"] = False
+        holder["at"] = time.time()
+
+    threading.Thread(target=run, name="driver-site-auto", daemon=True).start()
+    return {"ok": True, "pending": True, "job": job, "url": target}
+
+
+def site_auto_status(token: str = "", job: str = "") -> dict:
+    """查后台解析任务：pending 期间返回已耗时，完成后返回 site_auto 的完整结果。"""
+    _require_session(token)
+    key = str(job or "").strip()
+    if not key:
+        raise DriverAdminError("需要任务号")
+    holder = _AUTO_JOBS.get(key)
+    if not holder:
+        raise DriverAdminError("解析任务已过期，请重新点击「解析并接入」", 404)
+    if holder.get("pending"):
+        return {"ok": True, "pending": True, "job": key,
+                "url": holder.get("url") or "",
+                "elapsed_ms": int((time.time() - float(holder.get("started") or 0)) * 1000)}
+    if holder.get("error"):
+        message = str(holder["error"])[:300]
+        return {"ok": False, "pending": False, "job": key, "error": message,
+                "steps": [{"name": "解析未完成", "ok": False, "ms": 1,
+                           "detail": message}]}
+    result = holder.get("result")
+    if not isinstance(result, dict):
+        result = {"ok": False, "error": "解析结果异常"}
+    result = dict(result)
+    result.update({"pending": False, "job": key})
+    return result
 
 
 def site_update(token: str = "", site_id: str = "", name=None, enabled=None,

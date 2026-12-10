@@ -79,6 +79,30 @@ def source_priority(source: dict, overrides: dict | None = None) -> int:
     return default_source_priority(source)
 
 
+_EXT_PATH_RE = re.compile(r"^(\.{1,2}/|/)[^\s]*$|^[^\s:]+\.json$", re.I)
+
+
+def _subscription_ext_url(ext: str, base: str) -> str:
+    """TVBox 订阅里的 ext 可能是一个相对站点配置路径（如 ./XBPQ/熊猫影视.json）。"""
+    value = str(ext or "").strip()
+    if not value or not str(base or "").startswith(("http://", "https://")):
+        return ""
+    if value.startswith(("{", "[", "http://", "https://")):
+        return ""
+    return urllib.parse.urljoin(base, value) if _EXT_PATH_RE.match(value) else ""
+
+
+async def _fetch_subscription_ext(url: str) -> str:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=8.0),
+                                 follow_redirects=True,
+                                 headers={"User-Agent": "okhttp/3.15"}) as client:
+        response = await client.get(url)
+        response.raise_for_status()
+        if len(response.content) > 262144:
+            raise ValueError("外部配置超过 256KB")
+        return response.text
+
+
 
 HTTP_TIMEOUT = 12.0
 # 加固（真机）搜索单源硬超时：聚合搜索要 gather 全部源，真机卡顿不能拖垮整体。
@@ -108,6 +132,8 @@ class Episode:
     # play_from 是该集所属线路标识，解码必须一并上送（公开构建下恒为 False）
     xsrc: bool = False
     play_from: str = ""
+    # 心魔/TVBox 配置源：url 为该集播放页，播放前由 xinmo 原生解析器解出媒体
+    xinmo: bool = False
     # 远程 T4 订阅源：云端按需解析播放；episode_key 为云端集标识
     t4: bool = False
     episode_key: str = ""
@@ -865,7 +891,7 @@ def _is_heavy_search_source(s: dict) -> bool:
         return True
     return bool(s.get("catvod") or s.get("drpy") or s.get("guard")
                 or s.get("guard_native") or s.get("spider_src") or s.get("xsrc")
-                or s.get("pyspider"))
+                or s.get("pyspider") or s.get("xinmo"))
 
 
 def _search_progress_init(progress: dict | None, sources: list[dict]) -> None:
@@ -1058,6 +1084,9 @@ async def search_all(keyword: str, sources=None,
         # 按 T4 交错顺序（远程 T4 不排在所有内置慢 CMS 之后）构造每源搜索协程，
         # 私有专有源走各自搜索分支；PanSou 不进全局搜索（仅播放菜单手动线）。
         def _coro_for(s):
+            # 心魔配置源：纯 Python 规则解析，不占高权重引擎并发
+            if s.get("xinmo"):
+                return xinmo_search_source(client, s, keyword)
             if progress is None:
                 return search_source(client, s, keyword)
             return search_source(client, s, keyword, _raise=True)
@@ -1148,6 +1177,227 @@ def detail_source(source: dict, vod_id: str) -> OnlineTitle | None:
     """同步取详情（带缓存由调用方做）。"""
     import requests  # 仅 PoC；主代理内用 httpx 异步版
     return None
+
+
+# ---------------- 心魔/TVBox 配置源（原生规则解析，不依赖安卓运行时） ----------------
+# 订阅里大量 csp_ 站点把 ext 指向心魔格式的中文键 JSON：站点自带 dex jar 在主线不是
+# 不可用，而是其列表依赖安卓运行时。这里用 xinmo 规则引擎直接抓 HTML，搜索/详情/播放
+# 全部在 Python 侧完成；探测必须看到真实条目才登记，避免出现“已启用却搜不到”的死源。
+XINMO_SEARCH_TIMEOUT = 12.0
+_XINMO_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+             "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+
+
+def _xinmo_key(source: dict) -> str:
+    key = str(source.get("xinmo_key") or "")
+    if key:
+        return key
+    api = str(source.get("api") or "")
+    return api[len("xinmo://"):] if api.startswith("xinmo://") else ""
+
+
+def _xinmo_cfg(source: dict) -> dict:
+    import xinmo
+    key = _xinmo_key(source)
+    return (xinmo.site(key) or {}) if key else {}
+
+
+def _xinmo_provider(source: dict) -> str:
+    return str(source.get("id") or "xinmo")
+
+
+def _xinmo_map_item(source: dict, vod: dict) -> OnlineTitle:
+    return OnlineTitle(
+        provider=_xinmo_provider(source),
+        vod_id=str(vod.get("vod_id") or ""),
+        title=str(vod.get("vod_name") or "").strip(),
+        type_name=str(vod.get("type_name") or ""),
+        year=str(vod.get("vod_year") or ""),
+        area=str(vod.get("vod_area") or ""),
+        updated="",
+        remarks=str(vod.get("vod_remarks") or ""),
+        score="",
+        poster=str(vod.get("vod_pic") or ""),
+        overview=str(vod.get("vod_content") or "").strip(),
+        actor=str(vod.get("vod_actor") or ""),
+        director=str(vod.get("vod_director") or ""),
+        sources={},
+    )
+
+
+def xinmo_title_from_vod(source: dict, detail: dict) -> OnlineTitle | None:
+    """把 xinmo.parse_detail 的 TVBox 形态详情转成带 xinmo 播放标记的 OnlineTitle。"""
+    if not detail:
+        return None
+    prov = _xinmo_provider(source)
+    lines = str(detail.get("vod_play_from") or "").split("$$$")
+    blobs = str(detail.get("vod_play_url") or "").split("$$$")
+    groups: dict[str, list] = {}
+    for idx, blob in enumerate(blobs):
+        label = (lines[idx].strip() if idx < len(lines) and lines[idx].strip()
+                 else "线路%d" % (idx + 1))
+        eps = []
+        for part in [x for x in str(blob or "").split("#") if x.strip()]:
+            name, _, page = part.partition("$")
+            page = page.strip()
+            if not page:
+                continue
+            eps.append(Episode(
+                title=(name or "").strip() or ("第%d集" % (len(eps) + 1)),
+                url=page, direct=True, headers={"User-Agent": _XINMO_UA},
+                play_from=prov + ":" + label, xinmo=True))
+        if eps:
+            groups.setdefault(label, eps)
+    if not groups:
+        return None
+    t = _xinmo_map_item(source, detail)
+    t.sources = groups
+    return t
+
+
+async def xinmo_search_source(client, source: dict,
+                              keyword: str) -> list[OnlineTitle]:
+    import asyncio
+    import xinmo
+    cfg = _xinmo_cfg(source)
+    if not cfg:
+        return []
+    try:
+        rows = await asyncio.wait_for(
+            asyncio.to_thread(xinmo.search, cfg, keyword, False, 1),
+            timeout=XINMO_SEARCH_TIMEOUT)
+    except Exception:
+        return []
+    rows = [r for r in (rows or []) if r.get("vod_id")][:10]
+    if not rows:
+        return []
+
+    async def one(v: dict):
+        try:
+            det = await asyncio.wait_for(
+                asyncio.to_thread(xinmo.detail, cfg, str(v.get("vod_id") or "")),
+                timeout=10)
+        except Exception:
+            return None
+        return xinmo_title_from_vod(source, det) if det else None
+
+    got = await asyncio.gather(*[one(v) for v in rows])
+    return [t for t in got if t and t.title and t.sources]
+
+
+async def xinmo_get_title(client, source: dict, vod_id: str) -> OnlineTitle | None:
+    import asyncio
+    import xinmo
+    cfg = _xinmo_cfg(source)
+    if not cfg:
+        return None
+    try:
+        det = await asyncio.to_thread(xinmo.detail, cfg, vod_id)
+    except Exception:
+        return None
+    return xinmo_title_from_vod(source, det) if det else None
+
+
+def xinmo_split_sites(items: list[dict], base: str) -> tuple[list[dict], list[dict]]:
+    """把订阅 csp 项里 ext 指向 .json 的站点挑出来交心魔解析器判定。
+
+    只有确认是心魔配置并真的解析出条目才会登记；其余原样退回原有 plain/guard
+    流程，保证不会因为“看起来像配置”而让本来可用的 jar 源失去探测机会。"""
+    cands, rest = [], []
+    for it in items or []:
+        raw_ext = str(it.get("ext") or "").strip()
+        ext_url = _subscription_ext_url(raw_ext, base)
+        # 订阅解析时 ext 可能已被归一化成绝对地址（./XBPQ/x.json -> https://.../x.json），
+        # 这种同样要认，否则整批心魔配置会被漏掉。
+        if not ext_url and raw_ext.startswith(("http://", "https://")):
+            ext_url = raw_ext
+        if ext_url and ext_url.split("?")[0].lower().endswith(".json"):
+            cands.append(dict(it, _xinmo_ext_url=ext_url))
+        else:
+            rest.append(it)
+    return cands, rest
+
+
+async def xinmo_import_sites(items: list[dict], cfg, *, subscription: str = "",
+                             deadline_seconds: float = 15.0) -> dict:
+    """探测心魔配置源：能解析出条目的登记启用，其余如实报告原因。"""
+    import asyncio
+    import json as _json
+    import xinmo
+    report = {"added": 0, "updated": 0, "enabled_count": 0, "items": [],
+              "not_xinmo": []}
+    if not items:
+        return report
+    deadline = time.monotonic() + max(2.0, float(deadline_seconds))
+    sem = asyncio.Semaphore(16)
+
+    async def one(it: dict) -> dict:
+        name = str(it.get("name") or it.get("key") or "心魔源").strip()
+        row = {"key": str(it.get("key") or ""), "name": name,
+               "enabled": False, "reason": "", "_item": it}
+        ext_url = str(it.get("_xinmo_ext_url") or "")
+        if not ext_url:
+            row["reason"] = "缺少心魔配置地址"
+            row["_fallback"] = True
+            return row
+        async with sem:
+            if time.monotonic() > deadline:
+                row["reason"] = "导入预算耗尽，已交回原生探测"
+                row["_fallback"] = True
+                return row
+            try:
+                text = await asyncio.wait_for(_fetch_subscription_ext(ext_url), timeout=10)
+                obj = _json.loads(text)
+            except Exception as exc:  # noqa: BLE001
+                row["reason"] = "配置获取失败：%s" % type(exc).__name__
+                row["_fallback"] = True
+                return row
+            if not xinmo.is_config(obj):
+                row["reason"] = "不是心魔配置格式（暂不支持其他配置格式）"
+                return row
+            first = ""
+            try:
+                cats = (xinmo.home(obj) or {}).get("class") or []
+                first = str((cats[0] or {}).get("type_id") or "")
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                rows = await asyncio.wait_for(
+                    asyncio.to_thread(xinmo.category, obj, first or "1", 1),
+                    timeout=15)
+            except Exception:  # noqa: BLE001
+                rows = []
+            if not rows:
+                row["reason"] = "配置解析无条目（站点可能需要 JS 渲染或已失效）"
+                return row
+            try:
+                saved = xinmo.import_configs([{"cfg": obj, "name": name}])[0]
+                sid, existed = cfg.upsert_xinmo_source(
+                    subscription, saved["xinmo_key"], saved, name)
+            except Exception as exc:  # noqa: BLE001
+                row["reason"] = "登记失败：%s" % type(exc).__name__
+                return row
+            if not sid:
+                row["reason"] = "该来源已被移除，先在资源站页恢复"
+                return row
+            row.update(enabled=True, id=sid, api=saved.get("api", ""), reason="",
+                       existed=bool(existed))
+            return row
+
+    rows = await asyncio.gather(*[one(it) for it in items])
+    for r in rows:
+        if r.get("_fallback"):
+            report["not_xinmo"].append(r.get("_item") or {})
+        out = {k: v for k, v in r.items()
+               if k not in ("_item", "_fallback", "existed")}
+        if r.get("enabled"):
+            if r.get("existed"):
+                report["updated"] += 1
+            else:
+                report["added"] += 1
+            report["enabled_count"] += 1
+        report["items"].append(out)
+    return report
 
 
 def _is_xml_api(api: str) -> bool:

@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -624,14 +625,23 @@ class DriverSiteOpsTests(DriverAdminTests):
                                "error": "not found"})
         self.assertEqual(ctx.exception.status, 400)
 
-    def test_driver_page_has_detect_button(self):
+    def test_driver_page_has_single_parse_entry(self):
+        """添加并校验 / 自动生成规则合并成一个入口，手动 JS 导入 UI 已移除。"""
         import admin_ui
         html = admin_ui.ADMIN_HTML
-        self.assertIn('id="driverDetectBtn"', html)
-        self.assertIn('onclick="driverSiteDetect()"', html)
-        self.assertIn('id="driverDetectBox"', html)
-        self.assertIn("async function driverSiteDetect()", html)
-        self.assertIn("/v/api/ext/driver/site/detect", html)
+        self.assertIn('id="driverParseBtn"', html)
+        self.assertIn('onclick="driverParseSite()"', html)
+        self.assertIn("async function driverParseSite()", html)
+        self.assertIn("/v/api/ext/driver/site/auto", html)
+        # 旧的两个入口与手动导入界面都不再出现在页面上
+        self.assertNotIn('id="driverDetectBtn"', html)
+        self.assertNotIn('id="driverAddBtn"', html)
+        self.assertNotIn('id="driverDetectBox"', html)
+        self.assertNotIn("driverSiteDetect()", html)
+        self.assertNotIn("driverSiteAdd()", html)
+        self.assertNotIn('id="driverJsCard"', html)
+        self.assertNotIn("driverJsImport()", html)
+        self.assertNotIn("driverJsGenerate()", html)
 
     def test_site_ops_use_long_engine_timeout(self):
         """站点新增/修改/校验要实抓页面，必须按 180 秒超时调用引擎。"""
@@ -754,6 +764,152 @@ class DriverSiteOpsTests(DriverAdminTests):
             with self.assertRaises(da.DriverAdminError) as ctx:
                 call()
             self.assertEqual(ctx.exception.status, 401)
+
+
+    # ---- 统一入口：后台任务（避开网关 60 秒 504） ----
+    def test_site_auto_start_returns_job_and_status_reports_result(self):
+        token, store = self._enabled()
+        seen = {}
+
+        def fake_auto(**kwargs):
+            seen.update(kwargs)
+            return {"ok": True, "mode": "js", "protocol": "html",
+                    "steps": [{"name": "站点探测", "ok": True}]}
+
+        with mock.patch.object(da, "site_auto", fake_auto):
+            started = da.site_auto_start(token, "https://w.example/",
+                                         name="影站", keyword="测试")
+            self.assertTrue(started["ok"])
+            self.assertTrue(started["pending"])
+            job = started["job"]
+            self.assertTrue(job)
+            data = {}
+            for _ in range(60):
+                data = da.site_auto_status(token, job)
+                if not data.get("pending"):
+                    break
+                time.sleep(0.05)
+        self.assertFalse(data.get("pending"), data)
+        self.assertTrue(data["ok"], data)
+        self.assertEqual(data["mode"], "js")
+        self.assertEqual(data["job"], job)
+        self.assertEqual(seen.get("name"), "影站")
+        self.assertEqual(seen.get("keyword"), "测试")
+
+    def test_site_auto_start_rejects_bad_url_before_queueing(self):
+        token, _ = self._enabled()
+        with self.assertRaises(da.DriverAdminError) as ctx:
+            da.site_auto_start(token, "ftp://example.com/")
+        self.assertEqual(ctx.exception.status, 400)
+
+    def test_site_auto_status_unknown_job_is_expired(self):
+        token, _ = self._enabled()
+        with self.assertRaises(da.DriverAdminError) as ctx:
+            da.site_auto_status(token, "no-such-job")
+        self.assertEqual(ctx.exception.status, 404)
+        self.assertIn("重新", str(ctx.exception))
+
+    def test_site_auto_start_requires_enabled_driver(self):
+        token = self._unlock()
+        with self.assertRaises(da.DriverAdminError) as ctx:
+            da.site_auto_start(token, "https://example.com/")
+        self.assertEqual(ctx.exception.status, 409)
+
+    # ---- 统一入口：一个网址自动分流 ----
+    def test_site_auto_requires_enabled_driver(self):
+        token = self._unlock()
+        with self.assertRaises(da.DriverAdminError) as ctx:
+            da.site_auto(token, "https://example.com/", store=FakeStore(),
+                         fetcher=fake_fetcher())
+        self.assertEqual(ctx.exception.status, 409)
+
+    def test_site_auto_routes_cms_site_into_site_add(self):
+        token, store = self._enabled()
+        calls = []
+
+        def requester(state, path, payload=None):
+            calls.append((path, dict(payload or {})))
+            if path.startswith("/admin/detect"):
+                return {"ok": True, "protocol": "maccms",
+                        "conf": {"api": "https://m.example/api.php/provide/vod/at/json"},
+                        "steps": [{"name": "抓取首页", "ok": True, "ms": 5}]}
+            return {"ok": True, "site_id": "mexample",
+                    "site": {"id": "mexample", "name": "示例站"},
+                    "verify": {"ok": True,
+                               "steps": [{"name": "读取站点驱动", "ok": True}]}}
+
+        data = da.site_auto(token, "https://m.example/", name="示例站",
+                            store=store, fetcher=fake_fetcher(),
+                            requester=requester)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["mode"], "site")
+        self.assertEqual(data["protocol"], "maccms")
+        paths = [p for p, _ in calls]
+        self.assertEqual(paths[0].split("?")[0], "/admin/detect")
+        self.assertIn("/admin/sites/add", paths)
+        add = [pl for p, pl in calls if p == "/admin/sites/add"][0]
+        self.assertEqual(add["detect"]["protocol"], "maccms")
+        names = [s["name"] for s in data["steps"]]
+        self.assertEqual(names[0], "站点探测")
+        self.assertIn("读取站点驱动", names)
+
+    def test_site_auto_routes_html_site_into_js_generate(self):
+        token, store = self._enabled()
+        hits = []
+        seen = {}
+
+        def requester(state, path, payload=None):
+            hits.append(path)
+            return {"ok": True, "protocol": "html",
+                    "conf": {"base": "https://w.example", "detail": "/d/{id}",
+                             "catalog": [["1", "电影"]]},
+                    "steps": [{"name": "网页结构解析", "ok": True}]}
+
+        def fake_gen(**kwargs):
+            seen.update(kwargs)
+            return {"ok": True, "key": "r0000000000000", "script_size": 100,
+                    "steps": [{"name": "生成 JS 规则", "ok": True}],
+                    "probe": {"home_classes": 3, "search_count": 2}}
+
+        with mock.patch.object(da, "js_generate", fake_gen):
+            data = da.site_auto(token, "https://w.example/", name="影站",
+                                keyword="测试", store=store, requester=requester)
+        self.assertEqual(len(hits), 1)  # 只探测一次，生成规则复用同一份结果
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["mode"], "js")
+        self.assertEqual(data["detect"]["protocol"], "html")
+        self.assertEqual(seen["keyword"], "测试")
+        self.assertEqual(seen["name"], "影站")
+        self.assertTrue(seen["found"]["ok"])
+        self.assertEqual(seen["found"]["steps"][0]["name"], "网页结构解析")
+
+    def test_site_auto_reports_unrecognized_site(self):
+        token, store = self._enabled()
+        data = da.site_auto(
+            token, "https://g.example/", store=store,
+            requester=lambda state, path, payload=None: {
+                "ok": False, "protocol": "",
+                "error": "未识别到可解析的站点：首页抓取失败（HTTP 520）",
+                "steps": [{"name": "抓取首页", "ok": False}]})
+        self.assertFalse(data["ok"])
+        self.assertEqual(data["mode"], "")
+        self.assertIn("HTTP 520", data["error"])
+        self.assertEqual(len(data["steps"]), 1)
+        self.assertEqual(data["steps"][0]["name"], "站点探测")
+        self.assertFalse(data["steps"][0]["ok"])
+
+    def test_site_auto_without_js_generator_is_honest(self):
+        """公开构建剥离了 JS 规则生成：普通网页应如实提示，而不是报错。"""
+        token, store = self._enabled()
+        with mock.patch.object(da, "js_generate", None):
+            data = da.site_auto(
+                token, "https://w.example/", store=store,
+                requester=lambda state, path, payload=None: {
+                    "ok": True, "protocol": "html",
+                    "conf": {"detail": "/d/{id}"}, "steps": []})
+        self.assertFalse(data["ok"])
+        self.assertEqual(data["mode"], "js")
+        self.assertIn("不支持自动生成解析规则", data["error"])
 
 
 class _FakeResp:
@@ -938,10 +1094,9 @@ class DriverStepsUiTests(unittest.TestCase):
         self.assertIn("function _drvStepsSkeleton(", html)
         self.assertIn("function _drvVerifyLines(", html)
         self.assertIn("DRV_DETECT_STAGES", html)
-        self.assertIn("DRV_VERIFY_STAGES", html)
         self.assertIn("drv-step", html)
         self.assertIn("drvspin", html)
-        self.assertIn("info.steps", html)
+        self.assertIn("data.steps", html)
 
     def test_driver_page_hides_builtin_addresses(self):
         """引擎 / 授权服务地址内置且彻底隐藏：页面不显示、不回填、无输入框。"""

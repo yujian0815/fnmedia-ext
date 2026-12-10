@@ -454,6 +454,17 @@ class Config:
                 if isinstance(s.get("catalog_filter"), dict):
                     m["catalog_filter"] = s["catalog_filter"]
                 m["builtin"] = bool(s.get("builtin", False))
+                # 心魔/TVBox 配置源：解析器需要的配置键必须随源一起透传，
+                # 否则重启后源退化成 api=xinmo:// 的普通 CMS 源，既不算 xinmo
+                # 也没法解析（配置在 state/xinmo/sites/<key>.json）。
+                if s.get("xinmo"):
+                    m["xinmo"] = True
+                    m["xinmo_key"] = str(s.get("xinmo_key") or "")
+                    m["xinmo_name"] = str(s.get("xinmo_name") or "")
+                    if s.get("xinmo_subscription"):
+                        m["xinmo_subscription"] = True
+                        m["xinmo_subscription_url"] = str(
+                            s.get("xinmo_subscription_url") or "")
                 # T4 远程订阅源的透传字段；pyspider 标记 Python 站源
                 for key in ("kind", "site_key", "ext", "searchable",
                             "filterable", "indexs", "method", "pyspider"):
@@ -904,6 +915,20 @@ class Config:
             self._persist(cfg)
             return True, "ok"
 
+
+    def set_source_enabled(self, sid: str, on: bool) -> tuple[bool, str]:
+        """启用/停用一个已存在的源（订阅内逐条管理用，不删除任何数据）。"""
+        with _LOCK:
+            cfg = self.get()
+            target = next((s for s in cfg["sources"] if s["id"] == sid), None)
+            if not target:
+                return False, "源不存在"
+            target["enabled"] = bool(on)
+            if on:
+                target.pop("runtime_unavailable", None)
+                target.pop("runtime_reason", None)
+            self._persist(cfg)
+            return True, "ok"
 
     def remove_source(self, sid: str) -> tuple[bool, str]:
         with _LOCK:

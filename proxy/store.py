@@ -315,6 +315,7 @@ class Store:
                                         "resolve": bool(e.get("resolve")),
                                         "redirect": bool(e.get("redirect")),
                                         "xsrc": bool(e.get("xsrc") or e.get("dduo")),
+                                        "xinmo": bool(e.get("xinmo")),
                                         "play_from": e.get("play_from", "")}
                 ep_index[eg] = {
                     "ep_guid": eg, "online_guid": g, "index": i, "season": 1,
@@ -442,6 +443,7 @@ class Store:
             "resolve": one.get("resolve", False),
             "redirect": one.get("redirect", False),
             "xsrc": one.get("xsrc", False),
+            "xinmo": bool(one.get("xinmo")),
             "play_from": one.get("play_from", ""),
             "t4": bool(one.get("t4")),
             "episode_key": one.get("episode_key", ""),
@@ -537,6 +539,7 @@ class Store:
                         "redirect": bool(eps[idx].get("redirect")),
                         "resolve": bool(eps[idx].get("resolve")),
                         "xsrc": bool(eps[idx].get("xsrc") or eps[idx].get("dduo")),
+                        "xinmo": bool(eps[idx].get("xinmo")),
                         "play_from": eps[idx].get("play_from", ""),
                         "online_guid": og, "index": idx,
                         "headers": eps[idx].get("headers", {})})
@@ -1315,6 +1318,7 @@ class Store:
                 "resolve": bool(ep.get("resolve")),
                 "redirect": bool(ep.get("redirect")),
                 "xsrc": bool(ep.get("xsrc") or ep.get("dduo")),
+                "xinmo": bool(ep.get("xinmo")),
                 "play_from": ep.get("play_from", ""),
                 "online_guid": guid,
                 # 补 m3u8 标记：_episode_candidates 复用本结果，缺标记会让 .m3u8 直链

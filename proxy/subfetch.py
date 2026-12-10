@@ -63,6 +63,10 @@ def async_sub_client() -> httpx.AsyncClient:
                              timeout=SUB_TIMEOUT, **_proxy_kwargs(px))
 
 
+_GH_HOSTS_PATH = tuple(h + "/" for h in
+                        ("raw.githubusercontent.com", "raw.kkgithub.com",
+                         "raw.bgithub.xyz", "raw.fastgit.org", "github.com"))
+
 _GH_PROXY_PREFIXES = (
     "https://ghproxy.net/", "http://ghproxy.net/",
     "https://gh-proxy.com/", "http://gh-proxy.com/",
@@ -85,6 +89,12 @@ def _unwrap_github_proxy(url: str) -> tuple[str, bool]:
             if inner.startswith(("http://", "https://")):
                 return inner, True
             if "/" in inner:
+                # gh-proxy.com/raw.githubusercontent.com/owner/repo/... 这种写法
+                # inner 已经带主机名，不能再补一次 raw.githubusercontent.com，
+                # 否则镜像候选全是 raw.githubusercontent.com/raw.githubusercontent.com/…
+                # 的死链，只能回落到原包裹站（实测每个源多等 40 秒以上）。
+                if inner.startswith(_GH_HOSTS_PATH):
+                    return "https://" + inner, True
                 return "https://raw.githubusercontent.com/" + inner, True
     return url, False
 

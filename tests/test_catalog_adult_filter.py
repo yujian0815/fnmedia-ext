@@ -218,3 +218,71 @@ class AdjacentSurfaceFilterTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class EthicsFineCategoryTests(unittest.TestCase):
+    """#135：伦理片开关打开后，韩国伦理/日本伦理/西方伦理等细分类不能是空库。
+
+    这些分类卡属于「电影」大类的细分类路由，条目此前被成人过滤二次拦截，
+    表现为点进去永远空列表。开关打开=用户显式要这层内容，故细分类路由与
+    条目都要放行；硬红线分类仍被 _ethics_cat_allowed 挡在门外。
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.identity_patch = patch.object(
+            catalog, "IDENTITY_STATE", Path(self.tmp.name) / "identity.json")
+        self.identity_patch.start()
+        self.addCleanup(self.identity_patch.stop)
+        self.c = catalog.Catalog()
+        self.source = {"id": "regular",
+                       "api": "https://cms.test/api.php/provide/vod/at/json"}
+        self.episode = providers.Episode("正片", "https://cdn.test/v.m3u8",
+                                         direct=True)
+
+    def _title(self, vod_id: str, type_name: str):
+        return providers.OnlineTitle(
+            provider="regular", vod_id=vod_id, title=f"测试影片{vod_id}",
+            type_name=type_name, year="2026", area="", updated="",
+            remarks="正片", score="", poster="", overview="", actor="",
+            director="", sources={"线路": [self.episode]})
+
+    def test_ethics_child_route_yields_items_when_switch_on(self):
+        route = {"source_id": "regular", "type_id": 31, "type_name": "韩国伦理"}
+        with patch.object(catalog, "_ethics_on", return_value=True), \
+                patch.object(catalog.providers, "_map_vod",
+                             return_value=self._title("e1", "韩国伦理")):
+            briefs = self.c._briefs_from_vods(
+                [{"id": "e1"}], self.source, route, catalog.AGG_SCOPE, "韩国伦理")
+        self.assertEqual([b["title"] for b in briefs], ["测试影片e1"])
+
+    def test_ethics_child_route_stays_empty_when_switch_off(self):
+        route = {"source_id": "regular", "type_id": 31, "type_name": "韩国伦理"}
+        with patch.object(catalog, "_ethics_on", return_value=False), \
+                patch.object(catalog.providers, "_map_vod") as mapper:
+            briefs = self.c._briefs_from_vods(
+                [{"id": "e1"}], self.source, route, catalog.AGG_SCOPE, "韩国伦理")
+        self.assertEqual(briefs, [])
+        mapper.assert_not_called()
+
+    def test_generic_ethics_category_merges_into_ethics_movie(self):
+        self.assertEqual(catalog.fine_key("伦理"), catalog.fine_key("伦理片"))
+        self.assertEqual(catalog.fine_key("倫理"), catalog.fine_key("伦理片"))
+
+    def test_redline_category_is_never_allowed(self):
+        with patch.object(catalog, "_ethics_on", return_value=True):
+            self.assertFalse(catalog._ethics_cat_allowed("萝莉伦理"))
+            self.assertTrue(catalog._ethics_cat_allowed("韩国伦理"))
+
+    def test_fine_categories_hide_ethics_cards_after_switch_off(self):
+        self.c._fine_meta = {"韩国伦理": {"title": "韩国伦理", "cat": "movie",
+                                          "sources": 1}}
+        self.c._routes[self.c._scope_key(catalog.AGG_SCOPE, "韩国伦理")] = [
+            {"source_id": "regular", "type_id": 31, "type_name": "韩国伦理"}]
+        with patch.object(catalog, "_ethics_on", return_value=False):
+            self.assertEqual(self.c.fine_categories(), [])
+        with patch.object(catalog, "_ethics_on", return_value=True), \
+                patch.object(self.c, "total", return_value=5):
+            keys = [f["key"] for f in self.c.fine_categories()]
+        self.assertEqual(keys, ["韩国伦理"])
+

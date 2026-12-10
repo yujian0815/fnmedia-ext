@@ -4966,19 +4966,25 @@ async def mediadb_list(request: Request):
                     catalog.routes_stale() and not catalog._refreshing:
                 _bg_task(catalog.refresh_routes(config.enabled_sources()))
             ps: list[str] = []
-            # 同样只用缓存海报，不联网；后台预热会逐步填充海报
+            # 独立库（红果/黄果/18JAV…）不走聚合 get_window，海报只在
+            # _standalone_cache 或启动恢复的持久流里，_dense 永远为空——所以
+            # 这里必须用独立库专用取值口，不能复用聚合缓存（#135 两次复现）。
             try:
-                for cat in list(catalogmod.CATALOG_CATEGORIES):
-                    if catalog.available(cat, scope):
-                        for p in catalog.cached_page_posters(cat, 8, scope):
-                            if p not in ps:
-                                ps.append(p)
-                            if len(ps) >= 8:
-                                break
-                    if len(ps) >= 8:
-                        break
+                ps = catalog.cached_standalone_posters(scope, 8)
             except Exception:
-                pass
+                ps = []
+            if not ps:
+                try:
+                    ps = [(b.get("poster") or "").strip()
+                          for b in catalog.standalone_poster_briefs(scope, 8)
+                          if (b.get("poster") or "").strip()]
+                except Exception:
+                    ps = []
+            if not ps:
+                # 重启后首次、且该库从未被打开过：后台建路由 + 补首屏，
+                # 下一次刷新即有封面；绝不阻塞 mediadb/list。
+                _log.info("lib poster miss scope=%s", scope)
+                _bg_task(catalog.warm_standalone(scope))
             inserts.append({
                 "guid": standalone_lib_guid(scope),
                 "title": standalone_lib_name(s),
@@ -13328,6 +13334,51 @@ if not features.CATVOD:
         return sl
 
 
+# ---------------- 心魔/TVBox 配置源：播放解析（纯 Python，无安卓依赖） ----------------
+def _xinmo_source_for(picked: dict) -> dict | None:
+    """根据剧集 play_from（"xinmo-xxx:线路"）找到对应心魔配置源。"""
+    pf = str(picked.get("play_from") or "")
+    sid = pf.split(":", 1)[0] if ":" in pf else pf
+    for s in config.all_sources():
+        if s.get("xinmo") and s.get("id") == sid:
+            return s
+    return None
+
+
+async def _resolve_xinmo(picked: dict) -> bool:
+    """按心魔配置规则解析播放页，嗅探出真实媒体地址后交给原有直链/HLS 代理流程。"""
+    vid = str(picked.get("url") or "")
+    if not vid:
+        return False
+    source = _xinmo_source_for(picked)
+    if not source:
+        return False
+    try:
+        import xinmo
+        cfg = providers._xinmo_cfg(source)
+        if not cfg:
+            return False
+        pf = str(picked.get("play_from") or "")
+        flag = pf.split(":", 1)[1] if ":" in pf else ""
+        res = await asyncio.wait_for(
+            asyncio.to_thread(xinmo.play, cfg, flag, vid), timeout=20)
+        url = str((res or {}).get("url") or "")
+        if not url:
+            return False
+        picked["url"] = url
+        picked["xinmo"] = False
+        h = res.get("header")
+        headers = json.loads(h) if isinstance(h, str) and h else (h or {})
+        picked["headers"] = headers or {"User-Agent": providers._XINMO_UA}
+        path = url.split("?", 1)[0].lower()
+        picked["m3u8"] = path.endswith(".m3u8")
+        return True
+    except Exception:
+        return False
+
+
+
+
 
 
 # —— 多网盘识别注册表 ———————————————————————————————————————————————
@@ -14610,7 +14661,8 @@ async def _prewarm_title_task(og: str, index: int, ekey: str) -> None:
             if t.get("_pansou_manual") or t.get("line") == PANSOU_LINE:
                 return False
             if t.get("xsrc") or t.get("guard") or t.get("drpy") or t.get("catvod") \
-                    or t.get("spider_src") or t.get("resolve") or t.get("redirect"):
+                    or t.get("spider_src") or t.get("xinmo") \
+                    or t.get("resolve") or t.get("redirect"):
                 return False
             return bool(t.get("m3u8")) or bool(
                 re.search(r"\.m3u8(\?|$)", str(t.get("url") or ""), re.I))
@@ -14758,6 +14810,8 @@ async def _ensure_playable(picked: dict, request: Request,
 
 async def _resolve_if_needed(picked: dict, request: Request) -> dict:
     """把播放页(/share/<id>)或 302 跳转地址解析成真实媒体地址（原地更新）。"""
+    elif picked and picked.get("xinmo"):
+        await _resolve_xinmo(picked)
     if picked and picked.get("redirect"):
         real = await providers.resolve_redirect(
             src_client(request), picked["url"],
@@ -14841,12 +14895,12 @@ def _is_slow_line(p: dict) -> bool:
     if not isinstance(p, dict):
         return False
     if p.get("guard") or p.get("spider_src") or p.get("drpy") \
-            or p.get("catvod") or p.get("pyspider"):
+            or p.get("catvod") or p.get("pyspider") or p.get("xinmo"):
         return True
     if p.get("xsrc"):
         return True
     ln = str(p.get("line") or "")
-    return ln.startswith(("guard-", "spider-", "drpy-", "pyspider-"))
+    return ln.startswith(("guard-", "spider-", "drpy-", "pyspider-", "xinmo-"))
 
 def _is_pyspider_line(p: dict) -> bool:
     """这条播放目标是 Python 蜘蛛源吗（line 前缀 / 显式标记）。"""
@@ -18184,9 +18238,24 @@ def _feedback_create_issue_sync(title: str, body: str) -> dict:
                 pass
 
 
+# 处理完成后我们只在 Issue 上打 ack 标签、不关闭 Issue（关闭由反馈人自己决定），
+# 因此只按 state 判待处理会把已处理的问题永远显示成「待处理」。
+_FEEDBACK_HANDLED_LABELS = {"主理鱼:已处理", "主理鱼-已处理", "已处理", "handled"}
+
+
+def _feedback_handled(issue: dict) -> bool:
+    if str(issue.get("state") or "") == "closed":
+        return True
+    for name in issue.get("labels") or []:
+        if str(name).strip() in _FEEDBACK_HANDLED_LABELS:
+            return True
+    return False
+
+
 def _feedback_payload(issues: list[dict], fetched_at: float,
                       stale: bool) -> dict:
-    pending = sum(1 for x in issues if x.get("state") == "open")
+    issues = [dict(x, handled=_feedback_handled(x)) for x in issues]
+    pending = sum(1 for x in issues if not x["handled"])
     return {"code": 0, "msg": "", "data": {
         "issues": issues, "fetched_at": fetched_at, "pending": pending,
         "stale": bool(stale), "pool": (
@@ -19243,6 +19312,51 @@ async def ext_driver_site_verify(request: Request):
     return {"code": 0, "msg": "站点已校验", "data": data}
 
 
+@app.post("/v/api/ext/driver/site/auto")
+async def ext_driver_site_auto(request: Request):
+    """解析并接入（后台任务）：探测 + 接入/生成规则常超过网关 60 秒，先返回任务号。"""
+    import driver_admin as _drv
+    body = await _driver_body(request)
+    try:
+        data = await netutil.run_blocking_source(
+            lambda: _drv.site_auto_start(
+                _driver_token(request), str(body.get("url") or ""),
+                name=str(body.get("name") or ""),
+                site_id=str(body.get("id") or body.get("site_id") or ""),
+                keyword=str(body.get("keyword") or ""),
+                engine_url=str(body.get("engine_url") or ""),
+                engine_token=(body.get("engine_token")
+                              if "engine_token" in body else None)))
+    except _drv.DriverAdminError as exc:
+        return _driver_reply(exc)
+    return {"code": 0, "msg": "解析已开始", "data": data}
+
+
+@app.get("/v/api/ext/driver/site/auto/status")
+async def ext_driver_site_auto_status(request: Request):
+    """轮询后台解析任务：pending 期间返回耗时，完成后返回接入/生成规则的完整结果。"""
+    import driver_admin as _drv
+    try:
+        data = await netutil.run_blocking_source(
+            lambda: _drv.site_auto_status(_driver_token(request),
+                                          request.query_params.get("job") or ""))
+    except _drv.DriverAdminError as exc:
+        return _driver_reply(exc)
+    if data.get("ok") and not data.get("pending"):
+        config.load()
+        _search_cache.clear()
+        _AGG_CACHE.clear()
+    if data.get("pending"):
+        msg = "正在解析"
+    elif not data.get("ok"):
+        msg = "解析未能完成"
+    elif data.get("mode") == "js":
+        msg = "已生成解析规则并接入"
+    else:
+        msg = "站点已接入并登记为 CMS 源"
+    return {"code": 0, "msg": msg, "data": data}
+
+
 
 
 
@@ -19366,6 +19480,18 @@ async def _probe_engine_source(src: dict, keyword: str = "庆余年",
             rows = await providers.pyspider_search_source(None, src, keyword)
             return pack(bool(rows), len(rows or []),
                         "" if rows else "Python 蜘蛛未返回结果")
+        if src.get("xinmo"):
+            import xinmo as _xmod
+            cfg = providers._xinmo_cfg(src)
+            rows = []
+            if cfg:
+                try:
+                    rows = await asyncio.to_thread(
+                        _xmod.search, cfg, keyword, False, 1)
+                except Exception:  # noqa: BLE001
+                    rows = []
+            return pack(bool(rows), len(rows or []),
+                        "" if rows else "心魔配置解析无搜索结果")
         if src.get("kind") == "t4" or src.get("t4"):
             r = await providers.probe_source(
                 str(src.get("api") or ""), keyword=keyword, timeout=timeout,
@@ -19390,7 +19516,7 @@ async def ext_source_test_engine(request: Request):
     sources = [s for s in config.all_sources()
                if (not wanted or str(s.get("id")) in wanted)
                and (s.get("guard_native") or s.get("drpy") or s.get("pyspider")
-                    or s.get("kind") == "t4" or s.get("t4"))]
+                    or s.get("xinmo") or s.get("kind") == "t4" or s.get("t4"))]
     sem = asyncio.Semaphore(3)
 
     async def one(s):
@@ -19449,6 +19575,9 @@ async def ext_source_test_all(request: Request):
                 elif s.get("pyspider"):
                     r = {"ok": False, "skipped": True,
                          "error": "Python 蜘蛛在订阅导入时已探测"}
+                elif s.get("xinmo"):
+                    r = {"ok": False, "skipped": True,
+                         "error": "心魔配置源请在订阅导入时探测"}
                 if r is None:
                     r = await providers.probe_source(
                         s["api"], keyword="庆余年", source=s)
@@ -19787,8 +19916,9 @@ async def ext_import_subscription(request: Request):
     一份订阅一次解析，按当前主线支持的运行时分流：
       - 标准苹果CMS（type 0/1）与 T4：按既有流程登记/探测；
       - 远程 DRPY JS：由本地 Node 运行时执行，不依赖安卓；
-      - 已有原生适配器的 csp 站点：按订阅站点分别登记，通过探测后启用；
-      - 其它 csp 与订阅自带 JAR：只报告，不启动未知运行时。
+      - 订阅自带 JAR 的普通 csp 站点：由 Guard 原生引擎的 plain 模式在 JVM 上
+        加载 DEX 转换后的蜘蛛，通过探测后登记启用；
+      - 没有 jar 或引擎不可用的 csp：只报告，不启动未知运行时。
     """
     import tvbox as tvboxmod
     body = await request.json()
@@ -19835,12 +19965,91 @@ async def ext_import_subscription(request: Request):
         raw_sites, _spider, _base,
         native_apis={s.get("guard_api") for s in providers.DEFAULT_SOURCES
                      if s.get("guard_native") and s.get("guard_api")})
-    t4_report = config.import_t4_sources(groups.get("t4", []))
-    cms_cands = groups["cms"]
-    guard_sites = groups["guard"]
-    csp_items = groups.get("csp", [])
-    drpy_items = groups.get("drpy", [])
+
+    # ---------- 跨订阅去重：只保留「之前没有的线路」 ----------
+    # 用户诉求：同一个线路出现在两个订阅里时，后添加的订阅不应再登记一遍，
+    # 手动更新时同样按线路去重。指纹 = 名称 + 地址/键（共用 jar 的 csp_/心魔
+    # 源只按名称判重，避免同 jar 下几十个站点被误判成同一条线）。
+    subscription = str(body.get("url") or body.get("builtin") or "").strip()
+    if not subscription:
+        subscription = hashlib.sha256(str(body.get("text") or "").encode()).hexdigest()
+    import subscriptions as _submod
+    _known_ids = {str(s.get("id") or "") for s in config.all_sources()}
+    _dup_index = _submod.foreign_index(subscription, _known_ids)
+    _sub_dups: list[dict] = []
+
+    def _sub_dup(fmt: str, name: str, api: str = "", key: str = "") -> bool:
+        """候选线路是否已被更早的订阅占用；是则记入快照并让调用方跳过。"""
+        owner = _submod.dup_owner({"fmt": fmt, "name": name, "api": api,
+                                   "key": key}, _dup_index)
+        if not owner:
+            return False
+        line = _submod.dup_line({}, name, api, key, fmt)
+        line["reason"] = "与订阅「%s」重复，已剔除" % (
+            owner.get("name") or owner.get("url") or "其他订阅")
+        line["dup_of"] = owner
+        _sub_dups.append(line)
+        return True
+
+    _t4_all = []
+    for _t in (groups.get("t4") or []):
+        if not _sub_dup("t4", str(_t.get("name") or ""), str(_t.get("api") or "")):
+            _t4_all.append(_t)
+    groups["t4"] = _t4_all
+    t4_report = config.import_t4_sources(_t4_all)
+    cms_cands = [c for c in groups["cms"]
+                 if not _sub_dup("cms", str(c.get("name") or ""),
+                                 str(c.get("api") or ""))]
+    guard_sites = [s for s in groups["guard"]
+                   if not _sub_dup("guard", str(s.get("name") or ""),
+                                   str(s.get("api") or s.get("spider") or ""),
+                                   str(s.get("key") or ""))]
+    csp_items = [c for c in groups.get("csp", [])
+                 if not _sub_dup("csp", str(c.get("name") or ""),
+                                 str(c.get("api") or c.get("spider") or ""),
+                                 str(c.get("key") or ""))]
+    drpy_items = [d for d in groups.get("drpy", [])
+                  if not _sub_dup("drpy", str(d.get("name") or ""), "",
+                                  str(d.get("key") or ""))]
     skipped = list(groups["skipped"])
+
+    # ---------- 心魔/TVBox 配置源：原生解析器（不依赖安卓运行时） ----------
+    # 订阅里大量 csp_ 站点的 ext 指向心魔格式 JSON，原先只能靠安卓运行时的 dex jar。
+    # 每站要回源抓配置再实探分类页（94 站约 1 分钟），所以不占同步响应预算：
+    # 候选先挑出来，交给后台 job（与 Guard 探测同一个 job）；有真实条目才登记启用，
+    # 不是心魔配置的站再退回 plain 探测，绝不出现“已启用但搜不到”的假可用线路。
+    subscription = str(body.get("url") or body.get("builtin") or "").strip()
+    if not subscription:
+        subscription = hashlib.sha256(str(body.get("text") or "").encode()).hexdigest()
+    xinmo_report = None
+    xinmo_cands, csp_items = providers.xinmo_split_sites(csp_items, _base)
+    if xinmo_cands:
+        xinmo_report = {"async": True, "candidates": len(xinmo_cands),
+                        "added": 0, "updated": 0, "enabled_count": 0, "items": []}
+
+
+    # 订阅自带 JAR 的普通 CatVod（csp_）源不再依赖安卓运行时：原生引擎的 plain
+    # 模式把 jar 里的 classes.dex 转成 JVM 字节码后直接加载，探测通过即登记启用。
+    # 没有 jar、或引擎未安装时仍然只报告，避免出现“已启用但无数据”的死源。
+    _guard_ready = False
+    if csp_items and features.GUARD:
+        try:
+            import guard_native_engine as _gne
+            _guard_ready = bool(_gne.available())
+        except Exception:
+            _guard_ready = False
+    if _guard_ready:
+        _plain_csp, _csp_left = [], []
+        for _it in csp_items:
+            _jar = str(_it.get("jar") or _it.get("_site_jar") or "").strip()
+            _api = str(_it.get("spider") or _it.get("api") or "").strip()
+            if _jar and _api.startswith("csp_"):
+                _plain_csp.append({**_it, "api": _api, "_site_jar": _jar})
+            else:
+                _csp_left.append(_it)
+        if _plain_csp:
+            csp_items = _csp_left
+            guard_sites = list(guard_sites) + _plain_csp
 
     # ---------- 苹果 CMS：并发探测，通过即加入并启用 ----------
     existing = {s.get("api", "").rstrip("/").lower() for s in config.all_sources()}
@@ -19895,10 +20104,23 @@ async def ext_import_subscription(request: Request):
         return {"skipped_runtime": True, "added": 0, "updated": 0,
                 "enabled_count": 0, "items": report_items}
 
+    def _merge_import_reports(base: dict | None, xr: dict | None) -> dict | None:
+        """把心魔源的导入结果并进 Guard/plain 报告，UI 只需轮询一个 job。"""
+        if not xr:
+            return base
+        out = dict(base or {"skipped_runtime": False, "added": 0, "updated": 0,
+                            "enabled_count": 0, "items": []})
+        out["skipped_runtime"] = False
+        for k in ("added", "updated", "enabled_count"):
+            out[k] = int(out.get(k) or 0) + int(xr.get(k) or 0)
+        out["items"] = ([dict(i, format="xinmo") for i in (xr.get("items") or [])]
+                        + list(out.get("items") or []))
+        return out
+
     guard_report = None
     guard_job = ""
-    if guard_sites:
-        if features.GUARD:
+    if guard_sites or xinmo_cands:
+        if features.GUARD or xinmo_cands:
             # Guard sites may ship their own spider jar; download only when the
             # subscription declares one and the site's api ends in Guard.
             subscription = str(body.get("url") or body.get("builtin") or "").strip()
@@ -19917,30 +20139,108 @@ async def ext_import_subscription(request: Request):
 
                 async def _run_guard_import(job=job, sites=list(guard_sites),
                                             sub=subscription,
-                                            jar=str(groups.get("jar_url") or "")):
+                                            jar=str(groups.get("jar_url") or ""),
+                                            xin=list(xinmo_cands)):
+                    xr = None
+                    if xin:
+                        try:
+                            xr = await providers.xinmo_import_sites(
+                                xin, config, subscription=sub,
+                                deadline_seconds=600)
+                        except Exception as exc:  # noqa: BLE001
+                            _log.warning("xinmo background import failed: %s", exc)
+                            xr = None
+                        if xr:
+                            if xr.get("enabled_count"):
+                                _search_cache.clear()
+                                _AGG_CACHE.clear()
+                                try:
+                                    config.load()
+                                except Exception:  # noqa: BLE001
+                                    pass
+                            if xr.get("not_xinmo"):
+                                sites = list(sites) + list(xr["not_xinmo"])
                     try:
-                        job["report"] = await providers.guard_native_import_sites(
-                            sites, config, subscription=sub, jar_url=jar,
-                            deadline_seconds=300)
+                        job["report"] = _merge_import_reports(
+                            await providers.guard_native_import_sites(
+                                sites, config, subscription=sub, jar_url=jar,
+                                deadline_seconds=900), xr)
                         job["status"] = "done"
                     except Exception as exc:  # noqa: BLE001
                         _log.warning("guard async subscription import failed: %s", exc)
-                        job["report"] = _unsupported_android_report(sites)
+                        job["report"] = _merge_import_reports(
+                            _unsupported_android_report(sites), xr)
                         job["status"] = "done"
                         job["error"] = str(exc)[:300]
                     finally:
                         job["finished"] = time.time()
+                        # 后台探测完成后把结果并回订阅快照：否则管理页里
+                        # Guard/心魔线路永远停留在「导入中」或干脆看不到。
+                        try:
+                            import subscriptions as _subsm
+                            _items = list((job.get("report") or {}).get("items") or [])
+                            if sub and _items and _subsm.get(sub):
+                                _rec0 = _subsm.get(sub)
+                                _by_fp = {}
+                                for _old in (_rec0.get("lines") or []):
+                                    _by_fp[str(_old.get("fp")
+                                               or _subsm.line_fp(_old))] = _old
+                                _srcs = {str(x.get("id") or ""): x
+                                         for x in config.all_sources()}
+                                for _it in _items:
+                                    _line = {
+                                        "name": _it.get("name"),
+                                        "api": str(_it.get("api") or ""),
+                                        "format": ("xinmo"
+                                                   if _it.get("format") == "xinmo"
+                                                   else "guard"),
+                                        "status": ("enabled" if _it.get("enabled")
+                                                   else "disabled"),
+                                        "reason": str(_it.get("reason") or "")[:120],
+                                        "source_id": str(_it.get("id") or ""),
+                                        "key": str(_it.get("key") or ""),
+                                        "jar": bool(_it.get("jar")),
+                                    }
+                                    _fp = _subsm.line_fp(_line)
+                                    _line["fp"] = _fp
+                                    _prev = _by_fp.get(_fp) or {}
+                                    for _k in ("alive", "alive_at", "alive_note",
+                                               "alive_ms"):
+                                        if _k in _prev:
+                                            _line[_k] = _prev[_k]
+                                    _src = _srcs.get(_line["source_id"])
+                                    _line["in_wall"] = bool(
+                                        _src and _src.get("enabled")
+                                        and not _src.get("runtime_unavailable"))
+                                    _by_fp[_fp] = _line
+                                _subsm.replace_lines(sub, list(_by_fp.values()))
+                        except Exception as _exc:  # noqa: BLE001
+                            _log.warning("guard import snapshot merge failed: %s", _exc)
 
                 job["task"] = asyncio.create_task(_run_guard_import())
                 guard_report = {"async": True, "job": guard_job, "items": []}
             else:
+                if xinmo_cands:
+                    try:
+                        xinmo_report = await providers.xinmo_import_sites(
+                            xinmo_cands, config, subscription=subscription,
+                            deadline_seconds=120.0)
+                        if xinmo_report.get("not_xinmo"):
+                            guard_sites = list(guard_sites) + list(
+                                xinmo_report["not_xinmo"])
+                    except Exception as exc:  # noqa: BLE001
+                        _log.warning("xinmo subscription import failed: %s", exc)
+                        xinmo_report = None
                 try:
-                    guard_report = await providers.guard_native_import_sites(
-                        guard_sites, config, subscription=subscription,
-                        jar_url=str(groups.get("jar_url") or ""))
+                    guard_report = _merge_import_reports(
+                        await providers.guard_native_import_sites(
+                            guard_sites, config, subscription=subscription,
+                            jar_url=str(groups.get("jar_url") or "")),
+                        xinmo_report)
                 except Exception as exc:  # noqa: BLE001
                     _log.warning("guard native subscription import failed: %s", exc)
-                    guard_report = _unsupported_android_report(guard_sites)
+                    guard_report = _merge_import_reports(
+                        _unsupported_android_report(guard_sites), xinmo_report)
         else:
             guard_report = _unsupported_android_report(guard_sites)
     csp_report = _unsupported_android_report(csp_items)
@@ -19994,11 +20294,51 @@ async def ext_import_subscription(request: Request):
                    "enabled" if _it.get("enabled") else "disabled",
                    "" if _it.get("script_ready") else "脚本未就绪",
                    _it.get("key", ""), _it.get("key", ""))
+    for _it in ((xinmo_report or {}).get("items") or []):
+        _snap_line(_it.get("name"), _it.get("api"), "xinmo",
+                   "enabled" if _it.get("enabled") else "disabled",
+                   _it.get("reason", ""), _it.get("id", ""), _it.get("key", ""))
     for _it in ((csp_report or {}).get("items") or []):
         _snap_line(_it.get("name"), _it.get("api"), "csp", "disabled",
                    _it.get("reason", ""), "", _it.get("key", ""))
+    for _dl in _sub_dups:
+        _lines.append(_dl)
+    # 同一份订阅内部也可能重复（同一站点被同时登记成 guard 与 xinmo 等）：
+    # 只保留最先出现的一条，其余标注重复，避免线路墙出现两条一模一样的线。
+    import subscriptions as _submod
+    _seen_fp: dict = {}
+    for _ln in _lines:
+        if str(_ln.get("status") or "") == "duplicate":
+            continue
+        _fp = str(_ln.get("fp") or _submod.line_fp(_ln))
+        _ln["fp"] = _fp
+        _owner = _seen_fp.get(_fp)
+        if _owner is not None:
+            _ln["status"] = "duplicate"
+            _ln["reason"] = "本订阅内与「%s」重复，已剔除" % str(_owner)[:40]
+            continue
+        _seen_fp[_fp] = str(_ln.get("name") or "")
+    # 兜底解析 source_id，并标出这条线路是否真的进了线路墙（enabled 且未被
+    # 运行时标记停用）——用户此前完全看不到「有没有入墙」。
+    _src_by_id = {str(s.get("id") or ""): s for s in config.all_sources()}
+    for _ln in _lines:
+        _src = _src_by_id.get(str(_ln.get("source_id") or ""))
+        if _src is None and str(_ln.get("api") or "").startswith(("http://", "https://")):
+            _src = _src_by_id.get(config.make_custom_id(str(_ln.get("api"))))
+        if _src is None and _ln.get("name"):
+            _src = next((s for s in _src_by_id.values()
+                         if s.get("name") == _ln.get("name")), None)
+        if _src is not None:
+            _ln["source_id"] = str(_src.get("id") or _ln.get("source_id") or "")
+            _ln["in_wall"] = bool(_src.get("enabled")
+                                  and not _src.get("runtime_unavailable"))
+            if not _ln["in_wall"]:
+                _ln["reason"] = (_ln.get("reason")
+                                 or str(_src.get("runtime_reason") or "已停用"))
+        else:
+            _ln["in_wall"] = False
     _kind = " ".join(f"{_k}:{sum(1 for x in _lines if x['format'] == _k)}"
-                     for _k in ("cms", "t4", "guard", "drpy", "python", "csp")
+                     for _k in ("cms", "t4", "guard", "drpy", "python", "xinmo", "csp")
                      if any(x["format"] == _k for x in _lines))
 
     sub_url = str(body.get("url") or "").strip()
@@ -20009,6 +20349,22 @@ async def ext_import_subscription(request: Request):
         _submod.register(sub_url, name=str(body.get("name") or ""),
                          refresh_days=body.get("refresh_days", 1),
                          lines=_lines, kind=_kind)
+        # 手动更新同样按线路去重：本次订阅里与更早订阅重复的既有源一并剔除，
+        # 否则更新后老重复源仍留在线路墙上（用户明确要求每次更新都去重）。
+        _rec_now = _submod.get(sub_url)
+        if _rec_now:
+            _kept: list[dict] = []
+            _purged_n = 0
+            for _ln in (_rec_now.get("lines") or []):
+                if str(_ln.get("status") or "") == "duplicate":
+                    _kept.append(_ln)
+                    continue
+                if _submod.dup_owner(_ln, _dup_index):
+                    _purged_n += await _delete_sub_source(_ln)
+                    continue
+                _kept.append(_ln)
+            if _purged_n or len(_kept) != len(_rec_now.get("lines") or []):
+                _submod.replace_lines(sub_url, _kept)
 
     return {"code": 0, "msg": "", "data": {
         "scanned": len(raw_sites),
@@ -20025,6 +20381,7 @@ async def ext_import_subscription(request: Request):
         "guard": guard_report,
         "guard_job": guard_job,
         "csp": csp_report,
+        "xinmo": xinmo_report,
         "drpy": drpy_report,
         "runtime": runtime,
         "skipped": len(skipped),
@@ -20033,10 +20390,306 @@ async def ext_import_subscription(request: Request):
     }}
 
 
+def _sub_line_source(line: dict, srcs: list[dict] | None = None) -> dict | None:
+    """把订阅快照里的一行解析回 config 源（用于入墙/启用/删除/探活）。"""
+    srcs = config.all_sources() if srcs is None else srcs
+    sid = str(line.get("source_id") or "")
+    for s in srcs:
+        if sid and str(s.get("id") or "") == sid:
+            return s
+    api = str(line.get("api") or "")
+    if api.startswith(("http://", "https://")):
+        cid = config.make_custom_id(api)
+        for s in srcs:
+            if str(s.get("id") or "") == cid:
+                return s
+    name = str(line.get("name") or "")
+    return next((s for s in srcs if name and str(s.get("name") or "") == name), None)
+
+
+def _sub_lines_view(rec: dict) -> dict:
+    """订阅记录 + 每条线路的实时入墙状态（enabled/未启用/无对应源）。"""
+    import subscriptions as _subs
+    srcs = config.all_sources()
+    out = dict(rec)
+    lines = []
+    dirty = False
+    for raw in rec.get("lines") or []:
+        line = dict(raw)
+        if not line.get("fp"):
+            line["fp"] = _subs.line_fp(line)
+            dirty = True
+        src = _sub_line_source(line, srcs)
+        if src is not None:
+            line["source_id"] = str(src.get("id") or line.get("source_id") or "")
+            line["in_wall"] = bool(src.get("enabled")
+                                   and not src.get("runtime_unavailable"))
+            line["wall_reason"] = "" if line["in_wall"] else str(
+                src.get("runtime_reason") or "已停用")
+            line["owned"] = True
+        else:
+            line["in_wall"] = False
+            line["owned"] = False
+            # 源已经被删掉（导入后清理、规则下载失败、用户手动删源）：不能再显示成
+            # 「可用」——那正是用户抱怨的「不知道到底有没有入线路墙」。
+            # 只有「导入时可用、现在源不见了」才改判已移除；导入就失败的线路
+            # 保留原始原因（未启用/不可达），用户才知道到底卡在哪一步。
+            if str(line.get("status") or "") == "enabled":
+                line["status"] = "removed"
+                line["reason"] = (line.get("reason")
+                                  or "线路已不在线路墙（源已删除）")
+            line["wall_reason"] = ("重复已剔除"
+                                   if line.get("status") == "duplicate"
+                                   else "未登记为线路")
+        lines.append(line)
+    out["lines"] = lines
+    if dirty:
+        try:
+            _subs.replace_lines(rec.get("url"), lines)
+        except Exception:  # noqa: BLE001
+            pass
+    return out
+
+
 @app.get("/v/api/ext/subscriptions")
 async def ext_subscriptions_list():
     import subscriptions as _subs
-    return {"code": 0, "msg": "", "data": _subs.list_subscriptions()}
+    return {"code": 0, "msg": "", "data": [_sub_lines_view(r)
+                                           for r in _subs.list_subscriptions()]}
+
+
+async def _probe_sub_line(src: dict | None) -> dict:
+    """用真实搜索探活一条订阅线路；空结果视为不可用（不猜站点存活）。"""
+    if src is None:
+        return {"alive": "missing", "ms": 0, "note": "没有对应的源"}
+    probe = dict(src, enabled=True)
+    t0 = _clock.monotonic()
+    try:
+        rows = await asyncio.wait_for(
+            providers.search_all(providers.PROBE_HOT_KEYWORDS[0], [probe], 15.0),
+            timeout=20)
+        n = len(rows or [])
+    except asyncio.TimeoutError:
+        return {"alive": "dead", "ms": int((_clock.monotonic() - t0) * 1000),
+                "note": "探活超时（20s）"}
+    except Exception as exc:  # noqa: BLE001
+        return {"alive": "dead", "ms": int((_clock.monotonic() - t0) * 1000),
+                "note": f"探活失败：{type(exc).__name__}"}
+    ms = int((_clock.monotonic() - t0) * 1000)
+    if n <= 0:
+        return {"alive": "dead", "ms": ms, "note": "搜索无结果（站点可能失效或改版）"}
+    return {"alive": "ok", "ms": ms, "note": f"{n} 条结果"}
+
+
+@app.post("/v/api/ext/subscriptions/probe")
+async def ext_subscriptions_probe(request: Request):
+    """按订阅探活其线路；结果写回快照，管理页直接显示存活状态。"""
+    import subscriptions as _subs
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    url = str((body or {}).get("url") or "").strip()
+    rec = _subs.get(url)
+    if not rec:
+        return JSONResponse({"code": 404, "msg": "订阅不存在", "data": None},
+                            status_code=404)
+    want = {str(x) for x in (body.get("fps") or [])}
+    targets = [ln for ln in (rec.get("lines") or [])
+               if str(ln.get("status") or "") != "duplicate"
+               and (not want or str(ln.get("fp") or _subs.line_fp(ln)) in want)]
+    srcs = config.all_sources()
+    # 未导入的线路没有对应的源，探活没有意义（也避免 243 条里大半空转）。
+    targets = [ln for ln in targets
+               if _sub_line_source(ln, srcs) is not None]
+    if not targets:
+        return {"code": 0, "msg": "", "data": {"probed": 0, "alive": 0}}
+    if not want and len(targets) > 6:
+        # 「全部探活」可能上百条，逐条真实搜索会超过网关 30s：转后台 job，
+        # 管理页轮询进度，避免请求被掐断后线路状态半新半旧。
+        job = _SUB_PROBE_JOBS.get(url) or {}
+        if job.get("status") == "running":
+            return {"code": 0, "msg": "", "data": {
+                "async": True, "job": url, "total": int(job.get("total") or 0),
+                "running": True}}
+        _SUB_PROBE_JOBS[url] = {"status": "queued", "total": len(targets),
+                                "done": 0, "alive": 0, "started": time.time(),
+                                "finished": 0.0, "error": "", "current": "",
+                                "task": None}
+        task = asyncio.create_task(_run_sub_probe(url, list(targets)))
+        _SUB_PROBE_JOBS[url]["task"] = task
+        return {"code": 0, "msg": "", "data": {
+            "async": True, "job": url, "total": len(targets)}}
+    sem = asyncio.Semaphore(4)
+    srcs = config.all_sources()
+
+    async def one(line: dict) -> dict:
+        fp = str(line.get("fp") or _subs.line_fp(line))
+        async with sem:
+            res = await _probe_sub_line(_sub_line_source(line, srcs))
+        _subs.set_line_state(url, fp, alive=res["alive"],
+                             alive_at=int(time.time()),
+                             alive_note=res.get("note", ""),
+                             alive_ms=int(res.get("ms") or 0))
+        return {"fp": fp, "name": line.get("name", ""), **res}
+
+    results = await asyncio.gather(*[one(ln) for ln in targets])
+    return {"code": 0, "msg": "", "data": {
+        "probed": len(results),
+        "alive": sum(1 for r in results if r["alive"] == "ok"),
+        "results": results}}
+
+
+_SUB_PROBE_JOBS: dict = {}
+
+
+async def _run_sub_probe(url: str, targets: list[dict]) -> None:
+    """后台逐条探活一个订阅，进度写 _SUB_PROBE_JOBS 供管理页轮询。"""
+    import subscriptions as _subs
+    job = _SUB_PROBE_JOBS.setdefault(url, {})
+    job.update({"status": "running", "total": len(targets), "done": 0, "alive": 0,
+                "started": time.time(), "finished": 0.0, "error": "",
+                "current": ""})
+    sem = asyncio.Semaphore(6)
+    srcs = config.all_sources()
+
+    async def one(line: dict) -> None:
+        fp = str(line.get("fp") or _subs.line_fp(line))
+        async with sem:
+            job["current"] = str(line.get("name") or "")[:40]
+            res = await _probe_sub_line(_sub_line_source(line, srcs))
+        _subs.set_line_state(url, fp, alive=res["alive"],
+                             alive_at=int(time.time()),
+                             alive_note=res.get("note", ""),
+                             alive_ms=int(res.get("ms") or 0))
+        job["done"] = int(job.get("done") or 0) + 1
+        if res["alive"] == "ok":
+            job["alive"] = int(job.get("alive") or 0) + 1
+
+    try:
+        await asyncio.gather(*[one(ln) for ln in targets])
+        job["status"] = "done"
+    except Exception as exc:  # noqa: BLE001
+        job["status"] = "done"
+        job["error"] = f"{type(exc).__name__}: {exc}"[:200]
+        _log.warning("subscription probe failed url=%s err=%s", url, exc)
+    finally:
+        job["current"] = ""
+        job["finished"] = time.time()
+
+
+@app.get("/v/api/ext/subscriptions/probe-status")
+async def ext_subscriptions_probe_status(url: str = ""):
+    job = _SUB_PROBE_JOBS.get(str(url or "").strip()) or {}
+    if not job:
+        return {"code": 0, "msg": "", "data": {"status": "none"}}
+    return {"code": 0, "msg": "", "data": {
+        k: job.get(k) for k in ("status", "total", "done", "alive", "started",
+                                "finished", "error", "current")}}
+
+
+async def _delete_sub_source(line: dict) -> int:
+    """删除一条订阅线路对应的源（drpy/心魔同时清本地规则）。"""
+    src = _sub_line_source(line)
+    if src is None:
+        return 0
+    fmt = str(line.get("format") or "")
+    if fmt == "drpy" or src.get("drpy"):
+        try:
+            import drpy as _drpym
+            key = str(src.get("drpy_key") or line.get("source_id") or "")
+            if key and _drpym.remove_remote(key):
+                pass
+        except Exception:  # noqa: BLE001
+            pass
+    if fmt == "xinmo" or src.get("xinmo"):
+        try:
+            import xinmo as _xmod
+            key = str(src.get("xinmo_key") or "")
+            if key:
+                _xmod.drop(key)
+        except Exception:  # noqa: BLE001
+            pass
+    ok, _msg = config.remove_source(str(src.get("id") or ""))
+    return 1 if ok else 0
+
+
+@app.post("/v/api/ext/subscriptions/line")
+async def ext_subscriptions_line(request: Request):
+    """订阅内单条线路操作：{url, fp, action: enable|disable|delete}。"""
+    import subscriptions as _subs
+    body = await request.json()
+    url = str((body or {}).get("url") or "").strip()
+    fp = str((body or {}).get("fp") or "")
+    action = str((body or {}).get("action") or "").strip().lower()
+    rec = _subs.get(url)
+    if not rec:
+        return JSONResponse({"code": 404, "msg": "订阅不存在", "data": None},
+                            status_code=404)
+    line = _subs.find_line(url, fp)
+    if not line:
+        return JSONResponse({"code": 404, "msg": "线路不存在", "data": None},
+                            status_code=404)
+    if action in ("enable", "disable"):
+        src = _sub_line_source(line)
+        if src is None:
+            return JSONResponse({"code": 400, "msg": "该线路没有对应的源，请重新导入",
+                                 "data": None}, status_code=400)
+        ok, msg = config.set_source_enabled(str(src.get("id") or ""),
+                                            action == "enable")
+        if not ok:
+            return JSONResponse({"code": 400, "msg": msg, "data": None},
+                                status_code=400)
+        _subs.set_line_state(url, fp,
+                             status="enabled" if action == "enable" else "disabled",
+                             reason="" if action == "enable" else "手动停用")
+        _search_cache.clear(); _AGG_CACHE.clear()
+        _schedule_routes_refresh()
+        return {"code": 0, "msg": "ok", "data": {"url": url, "fp": fp,
+                                                 "in_wall": action == "enable"}}
+    if action == "delete":
+        removed = await _delete_sub_source(line)
+        rest = [ln for ln in (rec.get("lines") or [])
+                if str(ln.get("fp") or _subs.line_fp(ln)) != fp]
+        _subs.replace_lines(url, rest)
+        if removed:
+            _search_cache.clear(); _AGG_CACHE.clear()
+            _schedule_routes_refresh()
+        return {"code": 0, "msg": "", "data": {"removed": removed}}
+    return JSONResponse({"code": 400, "msg": "未知 action", "data": None},
+                        status_code=400)
+
+
+@app.post("/v/api/ext/subscriptions/dedupe")
+async def ext_subscriptions_dedupe(request: Request):
+    """全库按线路去重：后添加的订阅里与更早订阅重复的线路连同源一起剔除。"""
+    import subscriptions as _subs
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    known = {str(s.get("id") or "") for s in config.all_sources()}
+    res = _subs.tidy_duplicates(known)
+    removed = 0
+    purged: list[str] = []
+    for rec in _subs.list_subscriptions():
+        keep, dropped = [], []
+        for line in rec.get("lines") or []:
+            if str(line.get("status") or "") == "duplicate":
+                n = await _delete_sub_source(line)
+                if n:
+                    removed += n
+                    purged.append(str(line.get("name") or line.get("key") or ""))
+                continue
+            keep.append(line)
+        if len(keep) != len(rec.get("lines") or []):
+            _subs.replace_lines(rec.get("url"), keep)
+    if removed:
+        _search_cache.clear(); _AGG_CACHE.clear()
+        _schedule_routes_refresh()
+    return {"code": 0, "msg": "", "data": {
+        "marked": int(res.get("marked") or 0), "removed": removed,
+        "purged": purged[:60]}}
 
 
 @app.post("/v/api/ext/subscriptions/check")
@@ -20094,6 +20747,21 @@ async def _remove_subscription_record(url: str, *, purge: bool = True) -> int:
         for line in rec.get("lines") or []:
             fmt = str(line.get("format") or "")
             sid = str(line.get("source_id") or "")
+            if fmt == "xinmo":
+                try:
+                    import xinmo as _xmod
+                    src = next((x for x in config.all_sources()
+                                if x.get("id") == sid), {})
+                    key = str(src.get("xinmo_key") or "")
+                    if key:
+                        _xmod.drop(key)
+                    if sid:
+                        ok, _msg = config.remove_source(sid)
+                        if ok:
+                            removed_lines += 1
+                except Exception:
+                    pass
+                continue
             if sid and fmt in ("cms", "t4", "guard"):
                 try:
                     ok, _msg = config.remove_source(sid)

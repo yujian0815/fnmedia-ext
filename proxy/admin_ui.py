@@ -1827,34 +1827,39 @@ html.ui-smooth{scroll-behavior:auto}
           <div class="subrow"><span>站点管理</span><span class="hint sm">修改地址会重新探测并校验，校验不通过会自动停用</span></div>
           <div id="driverSites" style="margin-top:6px"></div>
         </div>
-        <div class="row" style="margin-top:10px;display:grid;grid-template-columns:150px 1fr 1fr auto auto;gap:10px" id="driverAddRow">
-          <input type="text" id="driverAddName" placeholder="名称（可选）" autocomplete="off"/>
-          <input type="text" id="driverAddUrl" placeholder="影视网站地址，如 https://example.com/"/>
-          <input type="text" id="driverAddId" placeholder="站点 id（可选）" autocomplete="off"/>
-          <button class="small ghost" id="driverDetectBtn" style="justify-content:center" onclick="driverSiteDetect()">探测</button>
-          <button class="primary small" id="driverAddBtn" style="justify-content:center" onclick="driverSiteAdd()">添加并校验</button>
+        <div class="card" id="driverParseCard" style="margin-top:12px">
+          <div class="card-title">解析并接入站点 <span class="pill off" id="driverParsePill">未开始</span></div>
+          <p class="card-sub">填一个影视网站主页，点一次就行：驱动先探测站点结构，苹果 CMS 接口 / 黄果 dx150 直接接入并校验（列表 / 详情 / 播放 / 清单）；普通影视网页自动生成 drpy / TVBox 解析规则，并自测「首页分类 + 搜索」。识别出来的站会立刻登记为源，可在「独立库」查看。</p>
+          <div class="row" style="display:grid;grid-template-columns:1fr 150px 150px auto;gap:10px;align-items:center" id="driverAddRow">
+            <input type="text" id="driverAddUrl" placeholder="影视网站地址，如 https://example.com/"/>
+            <input type="text" id="driverAddName" placeholder="名称（可选）" autocomplete="off"/>
+            <input type="text" id="driverAddId" placeholder="站点 id（可选）" autocomplete="off"/>
+            <button class="primary small" id="driverParseBtn" style="justify-content:center" onclick="driverParseSite()">解析并接入</button>
+          </div>
+          <div class="row" style="gap:10px;align-items:center;margin-top:8px;flex-wrap:wrap">
+            <input type="text" id="driverAddKeyword" placeholder="自测搜索词（默认 庆余年，仅普通网页规则用到）" autocomplete="off" style="min-width:260px"/>
+          </div>
+          <style>
+            #driverSteps{margin-top:10px}
+            .drv-card{border:1px solid var(--line,rgba(127,127,127,.28));border-radius:10px;padding:10px 12px;background:rgba(127,127,127,.06)}
+            .drv-head{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;margin-bottom:4px}
+            .drv-badge{margin-left:auto;font-size:11px;font-weight:500;padding:1px 8px;border-radius:999px;background:rgba(127,127,127,.18);font-variant-numeric:tabular-nums}
+            .drv-step{display:grid;grid-template-columns:16px 1fr auto;gap:8px;align-items:start;padding:5px 0 5px 0;font-size:13px;line-height:1.5;border-top:1px dashed rgba(127,127,127,.16)}
+            .drv-step:first-of-type{border-top:none}
+            .drv-ic{width:16px;height:16px;line-height:16px;text-align:center;border-radius:50%;font-size:11px;margin-top:2px;flex:none}
+            .drv-step.ok .drv-ic{background:rgba(46,204,113,.18);color:#2ecc71}
+            .drv-step.fail .drv-ic{background:rgba(231,76,60,.2);color:#e74c3c}
+            .drv-step.wait .drv-ic{background:rgba(127,127,127,.16);position:relative}
+            .drv-step.wait .drv-ic::after{content:"";position:absolute;inset:2px;border-radius:50%;border:2px solid rgba(127,127,127,.55);border-top-color:transparent;animation:drvspin .8s linear infinite}
+            @keyframes drvspin{to{transform:rotate(360deg)}}
+            .drv-step.wait .drv-name{opacity:.7}
+            .drv-step.fail .drv-name{color:#e74c3c}
+            .drv-detail{opacity:.72;font-size:12px;margin-top:1px;word-break:break-all}
+            .drv-ms{font-size:11px;opacity:.6;font-variant-numeric:tabular-nums;margin-top:2px}
+          </style>
+          <div id="driverSteps" style="display:none"></div>
+          <div class="hint" id="driverAddMsg">探测通常需要几十秒（首页 + 分类 + 详情 + 取流）；普通网页还会跑一次搜索自测。首次接入可能 1-3 分钟，请勿关闭页面。</div>
         </div>
-        <style>
-          #driverSteps{margin-top:10px}
-          .drv-card{border:1px solid var(--line,rgba(127,127,127,.28));border-radius:10px;padding:10px 12px;background:rgba(127,127,127,.06)}
-          .drv-head{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;margin-bottom:4px}
-          .drv-badge{margin-left:auto;font-size:11px;font-weight:500;padding:1px 8px;border-radius:999px;background:rgba(127,127,127,.18);font-variant-numeric:tabular-nums}
-          .drv-step{display:grid;grid-template-columns:16px 1fr auto;gap:8px;align-items:start;padding:5px 0 5px 0;font-size:13px;line-height:1.5;border-top:1px dashed rgba(127,127,127,.16)}
-          .drv-step:first-of-type{border-top:none}
-          .drv-ic{width:16px;height:16px;line-height:16px;text-align:center;border-radius:50%;font-size:11px;margin-top:2px;flex:none}
-          .drv-step.ok .drv-ic{background:rgba(46,204,113,.18);color:#2ecc71}
-          .drv-step.fail .drv-ic{background:rgba(231,76,60,.2);color:#e74c3c}
-          .drv-step.wait .drv-ic{background:rgba(127,127,127,.16);position:relative}
-          .drv-step.wait .drv-ic::after{content:"";position:absolute;inset:2px;border-radius:50%;border:2px solid rgba(127,127,127,.55);border-top-color:transparent;animation:drvspin .8s linear infinite}
-          @keyframes drvspin{to{transform:rotate(360deg)}}
-          .drv-step.wait .drv-name{opacity:.7}
-          .drv-step.fail .drv-name{color:#e74c3c}
-          .drv-detail{opacity:.72;font-size:12px;margin-top:1px;word-break:break-all}
-          .drv-ms{font-size:11px;opacity:.6;font-variant-numeric:tabular-nums;margin-top:2px}
-        </style>
-        <div id="driverSteps" style="display:none"></div>
-        <div class="hint" id="driverDetectBox" style="display:none;white-space:pre-wrap;margin-top:6px;padding:8px 10px;border:1px solid var(--line,#3333);border-radius:8px"></div>
-        <div class="hint" id="driverAddMsg">支持苹果CMS API、黄果 dx150、普通影视网页；添加后自动探测协议、校验可播并登记为 CMS 源。探测通常需要几十秒，首次接入可能 2 分钟，请勿关闭页面。</div>
         <div class="row" style="margin-top:8px;display:none;grid-template-columns:150px 1fr 1fr auto auto;gap:10px" id="driverEditRow">
           <input type="text" id="driverEditName" placeholder="名称" autocomplete="off"/>
           <input type="text" id="driverEditUrl" placeholder="新地址（留空不改）" autocomplete="off"/>
@@ -2498,9 +2503,16 @@ function renderUpdate(r){
     body.innerHTML='<span style="color:var(--ok,#16a34a)">已更新到 v'+esc(r.updated_version||"")+'，服务正在重启…请稍后刷新页面。</span>';
     actions.style.display="flex";btn.style.display="none";prog.style.display="none";return;
   }
-  if(r.status==="error" && (!u || !u.update_available)){
-    body.innerHTML='<span style="color:var(--warn,#b45309)">'+esc(r.last_error||"检查更新失败")+'</span>';
-    actions.style.display="flex";btn.style.display="none";prog.style.display="none";return;
+  if(r.status==="error"){
+    // 有可更新版本时也要把上次失败原因显示出来，否则重画「立即更新」按钮会把
+    // 错误彻底藏掉，用户只能看到「下载完成后版本不变」（#136）。
+    const retry=!!(u&&u.update_available);
+    body.innerHTML='<span style="color:var(--warn,#b45309)">'+esc(r.last_error||"检查更新失败")+'</span>'
+      +(retry?'<div class="hint sm" style="margin-top:4px">可点击下方按钮重新下载安装。</div>':"");
+    actions.style.display="flex";prog.style.display="none";
+    btn.style.display=retry?"":"none";btn.disabled=false;
+    if(retry)btn.textContent="重试更新到 v"+u.version;
+    return;
   }
   if(u && u.update_available){
     const edTip="（统一版）";
@@ -3109,7 +3121,7 @@ function srcOrigin(src){
 const CMS_KINDS=["cms","standalone"];
 function isCmsSource(s){return CMS_KINDS.indexOf(srcKindOf(s))>=0;}
 function srcFiltered(){
-  const all=(CFG.sources||[]).filter(isCmsSource);
+  const all=(CFG.sources||[]).filter(isCmsSource).filter(s=>!isSubOwned(s.id));
   const q=($("srcFilter")?.value||"").trim().toLowerCase();
   const st=$("srcStatus")?.value||"all";
   const kind=$("srcKind")?.value||"all";
@@ -3131,7 +3143,7 @@ function srcPageRows(){
 }
 function renderSources(){
   if(!CFG)return;
-  const all=(CFG.sources||[]).filter(isCmsSource);
+  const all=(CFG.sources||[]).filter(isCmsSource).filter(s=>!isSubOwned(s.id));
   const {filtered,size,pages,view}=srcPageRows();
   $("srcCount").textContent=all.filter(x=>x.enabled).length+"/"+all.length+" 启用";
   const fc=$("srcFiltered");if(fc)fc.textContent=filtered.length===all.length?("共 "+all.length+" 个"):("筛选命中 "+filtered.length+" / "+all.length+" 个");
@@ -3361,6 +3373,13 @@ function _drvHeaders(extra){
 }
 async function _drvPost(p,b){
   const r=await fetch(p,{method:"POST",headers:_drvHeaders({"Content-Type":"application/json"}),body:JSON.stringify(b||{})});
+  let j=null;
+  try{j=await r.json();}catch(e){throw new Error("HTTP "+r.status);}
+  if(!r.ok||!j||j.code!==0)throw new Error((j&&j.msg)||("HTTP "+r.status));
+  return (j&&j.data)||{};
+}
+async function _drvGet(p){
+  const r=await fetch(p,{headers:_drvHeaders()});
   let j=null;
   try{j=await r.json();}catch(e){throw new Error("HTTP "+r.status);}
   if(!r.ok||!j||j.code!==0)throw new Error((j&&j.msg)||("HTTP "+r.status));
@@ -3597,70 +3616,75 @@ function _drvVerifyLines(v){
   if((v.policy_suffixes||[]).length)out.push("媒体域白名单："+v.policy_suffixes.join("、"));
   return out;
 }
-async function driverSiteAdd(){
+async function driverParseSite(){
   const url=(($("driverAddUrl")||{}).value||"").trim();
   const name=(($("driverAddName")||{}).value||"").trim();
   const id=(($("driverAddId")||{}).value||"").trim();
+  const kw=(($("driverAddKeyword")||{}).value||"").trim();
   if(!url){toast("请输入影视网站地址","fail");return;}
-  const btn=$("driverAddBtn");if(btn)btn.disabled=true;
-  if($("driverAddMsg"))$("driverAddMsg").textContent="正在探测并校验站点（首次可能约 2 分钟，请勿关闭页面）…";
-  if($("driverDetectBox"))$("driverDetectBox").style.display="none";
-  _drvStepsSkeleton("接入校验过程：自动探测协议 → 校验列表 / 详情 / 播放 / 清单",DRV_VERIFY_STAGES);
+  if($("driverParsePill")){$("driverParsePill").textContent="解析中";$("driverParsePill").className="pill off";}
+  if($("driverAddMsg"))$("driverAddMsg").textContent="正在解析站点：探测结构 → 识别类型 → 接入或生成规则 → 自测，首次可能 1-3 分钟，请勿关闭页面…";
+  _drvStepsSkeleton("解析并接入：探测站点结构 → 识别类型 → 接入或生成规则 → 自测",DRV_DETECT_STAGES);
+  const btn=$("driverParseBtn");if(btn)btn.disabled=true;
   try{
-    const body=Object.assign({url:url,name:name,id:id},_drvEngineFields());
-    const d=await _drvPost("/v/api/ext/driver/site/add",body);
-    const v=(d&&d.verify)||{};
-    const steps=((d&&d.steps)||(v&&v.steps)||[]);
-    if(steps.length)_drvStepsRender("接入校验过程",steps,false);
-    else _drvStepsRender("接入校验过程",[{name:(v&&v.ok===false)?"校验未通过":"站点已接入并登记",ok:(v&&v.ok!==false),detail:""}],false);
+    const body=Object.assign({url:url,name:name,id:id,keyword:kw},_drvEngineFields());
+    // 解析在服务端后台跑：网关单请求约 60 秒就 504，这里只等任务号再轮询。
+    const start=await _drvPost("/v/api/ext/driver/site/auto",body);
+    const job=(start&&start.job)||"";
+    if(!job)throw new Error("解析任务创建失败，请稍后重试");
+    const begun=Date.now();
+    let data=null;
+    for(let i=0;i<300;i++){
+      await new Promise(function(r){setTimeout(r,2000);});
+      const st=await _drvGet("/v/api/ext/driver/site/auto/status?job="+encodeURIComponent(job));
+      const cur=st||{};
+      if(cur.pending){
+        const sec=Math.max(1,Math.round((Date.now()-begun)/1000));
+        if($("driverAddMsg"))$("driverAddMsg").textContent="正在解析站点（已 "+sec+" 秒）：探测结构 → 识别类型 → 接入或生成规则 → 自测，首次可能 1-3 分钟，请勿关闭页面…";
+        continue;
+      }
+      data=cur;
+      break;
+    }
+    if(!data)throw new Error("解析超时，请稍后重试（服务端可能仍在执行，可查看站点列表）");
+    const mode=String(data.mode||"");
+    const ok=!!data.ok;
+    const steps=Array.isArray(data.steps)?data.steps:[];
+    const title=ok?(mode==="js"?"解析并接入：已生成解析规则":"解析并接入：站点已接入"):"解析并接入失败";
+    if(steps.length)_drvStepsRender(title,steps,false);
+    else _drvStepsRender(title,[{name:ok?"已完成":"解析未完成",ok:ok,detail:String(data.error||"")}],false);
+    if(!ok){
+      if($("driverParsePill"))$("driverParsePill").textContent="未接入";
+      if($("driverAddMsg"))$("driverAddMsg").textContent="解析失败："+(data.error||"未知原因");
+      toast(data.error||"解析失败","fail");
+      return;
+    }
     if($("driverAddUrl"))$("driverAddUrl").value="";
     if($("driverAddName"))$("driverAddName").value="";
     if($("driverAddId"))$("driverAddId").value="";
-    const extra=_drvVerifyLines(v);
-    await _drvAfterSiteChange("站点已添加，已登记为 CMS 源"+(extra.length?("；"+extra.join("；")):""));
-  }catch(e){
-    _drvStepsRender("接入校验失败",[{name:"站点未接入",ok:false,detail:e.message}],false);
-    if($("driverAddMsg"))$("driverAddMsg").textContent="添加失败："+e.message;
-    toast(e.message,"fail");
-  }finally{if(btn)btn.disabled=false;}
-}
-async function driverSiteDetect(){
-  const url=(($("driverAddUrl")||{}).value||"").trim();
-  const box=$("driverDetectBox");
-  if(!url){toast("请输入影视网站地址","fail");return;}
-  if(box){box.style.display="block";box.textContent="正在探测站点，自动尝试苹果CMS / dx150 / 普通网页（约 10-60 秒）…";}
-  _drvStepsSkeleton("解析过程：自动尝试站点接口",DRV_DETECT_STAGES);
-  const btn=$("driverDetectBtn");if(btn)btn.disabled=true;
-  try{
-    const d=await _drvPost("/v/api/ext/driver/site/detect",Object.assign({url:url},_drvEngineFields()));
-    const info=(d&&d.detect)||{};
-    const steps=info.steps||[];
-    if(steps.length)_drvStepsRender(info.ok?"解析过程":"解析过程（未识别）",steps,false);
-    else _drvStepsRender(info.ok?"解析过程":"解析过程（未识别）",[{name:info.ok?"识别成功":"未识别",ok:!!info.ok,detail:info.note||info.error||""}],false);
-    if(!(d&&d.detected)){
-      if(box)box.textContent="未能识别该站点："+(info.error||"未知原因")+"。\n建议填主页地址（含 https://），或确认站点可公开访问。";
-      toast("未识别该站点","fail");
-      return;
+    const extra=[];
+    if(mode==="js"){
+      const probe=data.probe||{};
+      if(data.script_size)extra.push("规则 "+data.script_size+" 字节");
+      if(data.key)extra.push("规则编号 "+data.key);
+      if(probe.home_classes)extra.push("首页分类 "+probe.home_classes+" 个");
+      if(probe.search_count)extra.push("搜索命中 "+probe.search_count+" 条");
+      if(data.play_hint)extra.push(data.play_hint);
+    }else{
+      Array.prototype.push.apply(extra,_drvVerifyLines(data.verify||{}));
     }
-    const conf=info.conf||{};
-    const proto=info.protocol==="maccms"?"苹果CMS API":(info.protocol==="dx150"?"黄果 dx150":"普通网页");
-    const lines=["识别结果："+proto];
-    if(info.name)lines.push("站点名称："+info.name);
-    if(conf.api)lines.push("接口地址："+conf.api);
-    if(conf.detail)lines.push("详情模板："+conf.detail);
-    if(info.detail_url)lines.push("详情示例："+info.detail_url);
-    if(info.sample)lines.push("示例影片："+info.sample);
-    if(info.episodes)lines.push("示例集数："+info.episodes);
-    lines.push("清单可播："+(info.manifest?"是":"否（仍可添加，添加时会再完整校验）"));
-    if(info.note)lines.push("提示："+info.note);
-    if(box)box.textContent=lines.join("\n");
-    if($("driverAddName")&&!$("driverAddName").value&&info.name)$("driverAddName").value=String(info.name).slice(0,30);
-    toast("已识别："+proto);
+    if($("driverParsePill")){$("driverParsePill").textContent=(mode==="js"?"已生成规则":"已接入");$("driverParsePill").className="pill on";}
+    const summary=(mode==="js"?"已生成解析规则并接入独立库":"站点已接入，已登记为 CMS 源")+(extra.length?("；"+extra.join("；")):"");
+    await _drvAfterSiteChange(summary);
+    try{if(typeof loadDrpyMgmt==="function")await loadDrpyMgmt();}catch(e){}
   }catch(e){
-    if(box)box.textContent="探测失败："+e.message;
+    if($("driverParsePill"))$("driverParsePill").textContent="未接入";
+    _drvStepsRender("解析并接入失败",[{name:"解析未完成",ok:false,detail:e.message}],false);
+    if($("driverAddMsg"))$("driverAddMsg").textContent="解析失败："+e.message;
     toast(e.message,"fail");
   }finally{if(btn)btn.disabled=false;}
 }
+
 async function driverSiteAction(id,act){
   if(act==="verify")return driverSiteVerify(id);
   if(act==="toggle")return driverSiteToggle(id);
@@ -3827,8 +3851,33 @@ async function toggleAdfilterDynamic(on){
   }catch(e){toast(String(e),"fail");}
 }
 const SUB_FMT={cms:"苹果CMS",t4:"T4",guard:"Guard/csp",drpy:"DRPY JS",csp:"csp(dex)",python:"Python"};
-const SUB_ST={enabled:"可用",disabled:"未启用",duplicate:"已存在",unreachable:"不可达"};
+const SUB_ST={enabled:"可用",disabled:"未启用",duplicate:"已存在",unreachable:"不可达",removed:"源已移除"};
 let _SUBS=[],_SUB_CHECK={};
+let _SUB_OWNED=new Set();
+function subOwnedIds(){const m=new Set();_SUBS.forEach(r=>(r.lines||[]).forEach(x=>{if(x.source_id)m.add(String(x.source_id));}));return m;}
+function isSubOwned(id){return !!id&&_SUB_OWNED.has(String(id));}
+function subLineRows(recIdx,lines){
+  return (lines||[]).map(x=>{
+    const fp=x.fp||"";
+    const wall=x.in_wall?'<span class="tag">已入墙</span>':'<span class="tag off" title="'+esc(x.wall_reason||"未进入线路墙")+'">未入墙</span>';
+    const alive=x.alive==="ok"?'<span class="tag" title="'+esc(x.alive_note||"")+'">存活</span>'
+      :x.alive==="dead"?'<span class="tag off" title="'+esc(x.alive_note||"")+'">不可用</span>'
+      :x.alive==="missing"?'<span class="tag off">无源</span>'
+      :((x.status==="disabled"||x.status==="unreachable"||x.status==="removed")?'<span class="tag off">未导入</span>'
+        :'<span class="tag ghost">未测活</span>');
+    const st=x.status==="enabled"?"tag":"tag warn";
+    return '<div class="subrow"><span>'+esc(x.name||x.key||x.api||"")+'</span>'+alive+wall
+      +'<span class="'+st+'">'+esc(SUB_ST[x.status]||x.status||"")+'</span>'
+      +(x.reason?'<span class="muted sm">'+esc(x.reason)+'</span>':'')
+      +(x.api?'<span class="muted sm" style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+esc(x.api)+'</span>':'')
+      +'<span style="margin-left:auto;display:flex;gap:4px">'
+      +(x.status!=="duplicate"?'<button class="small ghost" data-line-act data-sub="'+recIdx+'" data-fp="'+esc(fp)+'" data-act="probe">探活</button>':'')
+      +(x.owned&&!x.in_wall?'<button class="small" data-line-act data-sub="'+recIdx+'" data-fp="'+esc(fp)+'" data-act="enable">入墙</button>':'')
+      +(x.owned&&x.in_wall?'<button class="small ghost" data-line-act data-sub="'+recIdx+'" data-fp="'+esc(fp)+'" data-act="disable">停用</button>':'')
+      +(x.status!=="duplicate"?'<button class="small danger" data-line-act data-sub="'+recIdx+'" data-fp="'+esc(fp)+'" data-act="delete">剔除</button>':'')
+      +'</span></div>';
+  }).join("");
+}
 function subDeadList(){return _SUBS.filter(r=>_SUB_CHECK[r.url]&&!_SUB_CHECK[r.url].ok);}
 function updateSubCheckBtns(){
   const btn=$("subPruneBtn");if(!btn)return;
@@ -3891,6 +3940,7 @@ async function loadSubMgmt(){
     const r=await jget("/v/api/ext/subscriptions");
     if(r.code!==0){box.innerHTML='<div class="hint">加载失败：'+esc(r.msg||"")+'</div>';return;}
     _SUBS=(r.data||[]).slice().sort((a,b)=>String(a.name||a.url).localeCompare(String(b.name||b.url)));
+    _SUB_OWNED=subOwnedIds();
     renderSubMgmt();
   }catch(e){box.innerHTML='<div class="hint" style="color:var(--danger)">加载出错：'+esc(String(e))+'</div>';}
 }
@@ -3956,6 +4006,8 @@ function renderSubMgmt(){
       +'<input type="number" id="submDays'+i+'" value="'+(rec.refresh_days||0)+'" min="0" max="365" title="0=纯手动；1–365 天" style="width:70px"/>'
       +'<button class="small" onclick="subSave('+i+')">保存</button>'
       +'<button class="small" onclick="subRefresh('+i+')">立即更新</button>'
+      +'<button class="small ghost" title="逐条探测该订阅的线路是否真能出结果" onclick="subProbe('+i+')">全部探活</button>'
+      +'<button class="small ghost" title="把与更早订阅重复的线路标为已存在并剔除" onclick="subDedupe()">一键去重</button>'
       +'<button class="small danger" onclick="subDelete('+i+')">删除</button></div>'
       +'<div class="muted sm">上次同步 '+esc(ts)
       +(active&&lines.length!==allLines.length?('　筛选命中 '+lines.length+' / '+allLines.length):'')+'</div>'
@@ -3965,16 +4017,9 @@ function renderSubMgmt(){
       const groups={};
       lines.forEach(x=>{const k=x.format||"other";(groups[k]=groups[k]||[]).push(x);});
       Object.keys(groups).forEach(k=>{
-        const g=groups[k],gok=g.filter(x=>x.status==="enabled").length;
-        h+='<details class="linegrp" '+(active?"open":"")+'><summary>格式：'+(SUB_FMT[k]||k)+' · '+g.length+' 条（可用 '+gok+'）</summary><div class="line-list">';
-        g.forEach(x=>{
-          const cls=x.status==="enabled"?"tag":"tag warn";
-          h+='<div class="subrow"><span>'+esc(x.name||x.key||x.api||"")+'</span>'
-            +'<span class="'+cls+'">'+esc(SUB_ST[x.status]||x.status||"")+'</span>'
-            +(x.reason?'<span class="muted sm">'+esc(x.reason)+'</span>':'')
-            +(x.api?'<span class="muted sm" style="max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+esc(x.api)+'</span>':'')
-            +'</div>';
-        });
+        const g=groups[k],gok=g.filter(x=>x.status==="enabled").length,gwall=g.filter(x=>x.in_wall).length;
+        h+='<details class="linegrp" '+(active?"open":"")+'><summary>格式：'+(SUB_FMT[k]||k)+' · '+g.length+' 条（可用 '+gok+' · 入墙 '+gwall+'）</summary><div class="line-list">';
+        h+=subLineRows(i,g);
         h+='</div></details>';
       });
     }else{
@@ -3983,6 +4028,7 @@ function renderSubMgmt(){
     h+='</div></details>';
   });
   box.innerHTML=h||'<div class="muted sm">没有匹配的订阅，清空搜索试试。</div>';
+  box.querySelectorAll("[data-line-act]").forEach(el=>{el.addEventListener("click",()=>subLineActEl(el));});
   updateSubToggleAll();updateSubCheckBtns();
 }
 function toggleAllSubs(){
@@ -4023,6 +4069,51 @@ async function subDelete(i){
     const r=await jpost("/v/api/ext/subscriptions/delete",{url:rec.url,purge:true});
     if(r.code===0){delete _SUB_CHECK[rec.url];toast("订阅已删除");await Promise.all([loadSubMgmt(),refreshSources()]);try{await loadDrpyMgmt();}catch(e){}}
     else toast(r.msg||"删除失败","fail");
+  }catch(e){toast(String(e),"fail");}
+}
+async function subLineActEl(el){
+  const i=parseInt(el.dataset.sub||"0",10),rec=_SUBS[i];if(!rec)return;
+  const fp=el.dataset.fp||"",act=el.dataset.act||"";
+  if(act==="probe"){await subProbe(i,fp?[fp]:undefined);return;}
+  if(act==="delete"&&!await uiConfirm({title:"确认剔除",body:"把这条件路从订阅「"+(rec.name||rec.url)+"」和线路墙里移除？",danger:true}))return;
+  try{
+    const r=await jpost("/v/api/ext/subscriptions/line",{url:rec.url,fp:fp,action:act});
+    if(r.code===0){toast(act==="delete"?"已剔除该线路":(act==="enable"?"已加入线路墙":"已停用"));await loadSubMgmt();refreshSources().catch(()=>{});}
+    else toast(r.msg||"操作失败","fail");
+  }catch(e){toast(String(e),"fail");}
+}
+async function subProbe(i,fps){
+  const rec=_SUBS[i];if(!rec)return;
+  try{
+    const r=await jpost("/v/api/ext/subscriptions/probe",{url:rec.url,fps:fps||undefined});
+    if(r.code!==0){toast(r.msg||"探活失败","fail");return;}
+    const d=r.data||{};
+    if(d.async){
+      toast("已开始探活 "+(d.total||0)+" 条线路，完成后自动刷新");
+      for(let n=0;n<600;n++){
+        await new Promise(res=>setTimeout(res,2000));
+        const s=await jget("/v/api/ext/subscriptions/probe-status?url="+encodeURIComponent(rec.url));
+        const st=s.data||{};
+        if(st.status==="running"||st.status==="queued"){
+          const cnt=$("subMgCount");
+          if(cnt)cnt.textContent="探活中 "+(st.done||0)+"/"+(st.total||0)+" · 存活 "+(st.alive||0);
+          continue;
+        }
+        break;
+      }
+      await loadSubMgmt();refreshSources().catch(()=>{});
+      return;
+    }
+    toast("探活完成：存活 "+(d.alive||0)+" / 探测 "+(d.probed||0));
+    await loadSubMgmt();
+  }catch(e){toast(String(e),"fail");}
+}
+async function subDedupe(){
+  toast("正在按线路去重…");
+  try{
+    const r=await jpost("/v/api/ext/subscriptions/dedupe",{});
+    if(r.code===0){const d=r.data||{};toast("去重完成：标记重复 "+(d.marked||0)+" 条，剔除源 "+(d.purged||0)+" 个");await loadSubMgmt();refreshSources().catch(()=>{});}
+    else toast(r.msg||"去重失败","fail");
   }catch(e){toast(String(e),"fail");}
 }
 function subJumpImport(){
@@ -4590,8 +4681,8 @@ function renderFeedback(d){
       const sub=document.createElement("span");sub.className="fb-sub";sub.textContent=bits.join(" · ");
       main.appendChild(name);main.appendChild(sub);
       const st=document.createElement("span");
-      st.className="fb-state"+(it.state==="open"?" open":"");
-      st.textContent=it.state==="open"?"待处理":(it.state==="closed"?"已修复":"已处理");
+      st.className="fb-state"+(it.handled?"":" open");
+      st.textContent=it.state==="closed"?"已修复":(it.handled?"已处理":"待处理");
       a.appendChild(num);a.appendChild(main);a.appendChild(st);
       list.appendChild(a);
     });
@@ -4600,7 +4691,7 @@ function renderFeedback(d){
   if(meta)meta.textContent=d.fetched_at?("更新于 "+new Date(d.fetched_at*1000).toLocaleTimeString("zh-CN")):"等待首次同步";
   const cnt=$("fbCount");
   if(cnt){
-    const done=issues.filter(x=>x.state!=="open").length;
+    const done=issues.filter(x=>x.handled).length;
     cnt.textContent="待处理 "+(d.pending||0)+" · 已处理 "+done;
   }
   const st=$("fbState");if(st)st.textContent=d.stale?"缓存":"实时监控";

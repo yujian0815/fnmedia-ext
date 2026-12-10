@@ -24,6 +24,22 @@ def _issue(number, state="open", user="reporter", comments=0):
             "user": {"login": user}, "labels": [{"name": "feedback"}]}
 
 
+class FeedbackHandledStateTests(unittest.TestCase):
+    def test_ack_label_marks_issue_handled_while_still_open(self):
+        issue = {**_issue(135), "labels": ["feedback", "主理鱼:已处理"]}
+        self.assertTrue(appmod._feedback_handled(issue))
+        payload = appmod._feedback_payload([issue, _issue(136)], 1.0, False)
+        self.assertEqual(payload["data"]["pending"], 1)
+        self.assertEqual([x["handled"] for x in payload["data"]["issues"]],
+                         [True, False])
+
+    def test_closed_issue_is_handled(self):
+        self.assertTrue(appmod._feedback_handled(_issue(9, state="closed")))
+
+    def test_plain_feedback_issue_stays_pending(self):
+        self.assertFalse(appmod._feedback_handled(_issue(7)))
+
+
 class FeedbackPoolTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.client = httpx.AsyncClient(

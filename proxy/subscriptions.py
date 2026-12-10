@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from pathlib import Path
 
@@ -45,18 +46,25 @@ def _days(value) -> int:
 
 def register(url: str, *, name: str = "", refresh_days=1,
              lines: list | None = None, kind: str = "") -> dict:
-    """登记/更新一个订阅；lines 为本次解析出的线路快照（管理页展示用）。"""
+    """登记/更新一个订阅；lines 为本次解析出的线路快照（管理页展示用）。
+
+    每条线路都会写入稳定指纹 fp（名称 + 地址/键），用于跨订阅去重与逐条管理。
+    created 只在首次登记时写一次，去重时「先添加的订阅保留」按它排序。
+    """
     url = str(url or "").strip()
     if not url:
         return {}
     items = _load()
     old = items.get(url) or {}
+    keep = _prepare_lines(lines) if isinstance(lines, list) else \
+        _prepare_lines(old.get("lines") or [])
     rec = {"url": url, "name": name or old.get("name", ""),
            "refresh_days": _days(refresh_days if refresh_days is not None
                                   else old.get("refresh_days", 1)),
+           "created": int(old.get("created") or time.time()),
            "last_sync": int(time.time()), "fail_streak": 0, "last_error": "",
            "kind": kind or old.get("kind", ""),
-           "lines": lines if isinstance(lines, list) else (old.get("lines") or [])}
+           "lines": keep}
     items[url] = rec
     _save(items)
     return rec
@@ -192,3 +200,159 @@ def start_scheduler(refresh_func) -> None:
 
     _REFRESH_TASK = asyncio.create_task(loop(), name="subscription-auto-refresh")
     return _REFRESH_TASK
+
+# ---------------- 线路指纹 / 跨订阅去重 / 逐条管理 ----------------
+
+def _norm(value) -> str:
+    text = re.sub(r"\s+", "", str(value or "").strip().lower())
+    return text.rstrip("/")
+
+
+def line_fp(line: dict) -> str:
+    """一条线路的稳定指纹：名称 + (API 或 key)。
+
+    同一站点在两个订阅里名称与地址一致 → 同一指纹，可判定重复；
+    不同站点共用同一个 jar（api=csp_XBPQ）但名称不同 → 指纹不同，不会误杀。
+    """
+    name = _norm(line.get("name"))
+    api = str(line.get("api") or "").strip()
+    # 共用同一 jar 的 csp_/xinmo/原生指向不是唯一标识：同 jar 下几十个站点
+    # 的 api 完全一样，用它做指纹会把不同站点误判成重复。这类只按名称判重。
+    if api.startswith(("csp_", "xinmo://", "guard-native://")):
+        ident = ""
+    else:
+        ident = (_norm(api) or _norm(line.get("key"))
+                 or _norm(line.get("source_id")))
+    return f"{name}|{ident}" if ident else name
+
+
+def _prepare_lines(lines: list) -> list[dict]:
+    out: list[dict] = []
+    for raw in lines or []:
+        if not isinstance(raw, dict):
+            continue
+        line = dict(raw)
+        line["fp"] = line.get("fp") or line_fp(line)
+        line.setdefault("status", "disabled")
+        line.setdefault("reason", "")
+        out.append(line)
+    return out
+
+
+def replace_lines(url: str, lines: list) -> dict:
+    items = _load()
+    rec = items.get(str(url or "").strip())
+    if rec is None:
+        return {}
+    rec["lines"] = _prepare_lines(lines)
+    _save(items)
+    return rec
+
+
+def foreign_index(url: str, known_ids: set | None = None) -> dict[str, dict]:
+    """其他订阅已占用的线路：fp -> {url, name}。
+
+    known_ids 给出时跳过「源已不存在」的残留快照行，避免删源后仍阻碍导入。
+    """
+    out: dict[str, dict] = {}
+    me = str(url or "").strip()
+    for rec in list_subscriptions():
+        if str(rec.get("url") or "") == me:
+            continue
+        owner = {"url": rec.get("url", ""), "name": rec.get("name", "")}
+        for line in rec.get("lines") or []:
+            if str(line.get("status") or "") == "duplicate":
+                continue
+            sid = str(line.get("source_id") or "")
+            if known_ids is not None and sid and sid not in known_ids:
+                continue
+            out.setdefault(str(line.get("fp") or line_fp(line)), owner)
+    return out
+
+
+def dup_owner(line: dict, index: dict[str, dict]) -> dict | None:
+    return index.get(line_fp(line))
+
+
+def mark_duplicates(lines: list, index: dict[str, dict]) -> list[dict]:
+    """把与更早订阅重复的线路标为 duplicate 并写清归属，返回重复项。"""
+    dups: list[dict] = []
+    for line in lines or []:
+        owner = dup_owner(line, index)
+        if not owner:
+            continue
+        line["status"] = "duplicate"
+        line["reason"] = "与订阅「%s」重复，已剔除" % (
+            owner.get("name") or owner.get("url") or "其他订阅")
+        line["dup_of"] = owner
+        dups.append(line)
+    return dups
+
+
+def dup_line(rec: dict, name: str, api: str = "", key: str = "",
+             fmt: str = "") -> dict:
+    """构造一条「因重复被剔除」的快照行（不再导入对应源）。"""
+    line = {"name": str(name or key or api or "未命名")[:80],
+            "api": str(api or ""), "format": fmt, "status": "duplicate",
+            "reason": "", "source_id": "", "key": str(key or ""),
+            "jar": False}
+    line["fp"] = line_fp(line)
+    return line
+
+
+def set_line_state(url: str, fp: str, **fields) -> dict:
+    """更新某条线路的状态（探活结果 / 启用状态 / 原因），按指纹定位。"""
+    items = _load()
+    rec = items.get(str(url or "").strip())
+    if rec is None:
+        return {}
+    hit = None
+    for line in rec.get("lines") or []:
+        if str(line.get("fp") or line_fp(line)) == str(fp):
+            line.update({k: v for k, v in fields.items() if v is not None})
+            hit = dict(line)
+            break
+    if hit is not None:
+        _save(items)
+    return hit or {}
+
+
+def find_line(url: str, fp: str) -> dict:
+    for line in (get(url).get("lines") or []):
+        if str(line.get("fp") or line_fp(line)) == str(fp):
+            return dict(line)
+    return {}
+
+
+def tidy_duplicates(known_ids: set | None = None) -> dict:
+    """全库去重：按订阅创建时间先后，后出现的同名同地址线路标为重复。
+
+    返回 {"marked": n, "by_url": {url: n}}；不改动源本身，调用方决定是否删源。
+    """
+    subs = sorted(list_subscriptions(),
+                  key=lambda r: (int(r.get("created") or 0), str(r.get("url"))))
+    seen: dict[str, dict] = {}
+    marked: dict[str, int] = {}
+    for rec in subs:
+        owner_me = {"url": rec.get("url", ""), "name": rec.get("name", "")}
+        for line in rec.get("lines") or []:
+            if str(line.get("status") or "") == "duplicate":
+                continue
+            sid = str(line.get("source_id") or "")
+            if known_ids is not None and sid and sid not in known_ids:
+                continue
+            fp = str(line.get("fp") or line_fp(line))
+            owner = seen.get(fp)
+            if owner is None:
+                seen[fp] = owner_me
+                continue
+            line["status"] = "duplicate"
+            line["reason"] = "与订阅「%s」重复，已剔除" % (
+                owner.get("name") or owner.get("url") or "其他订阅")
+            line["dup_of"] = owner
+            key = str(rec.get("url") or "")
+            marked[key] = marked.get(key, 0) + 1
+    if marked:
+        _save({str(r.get("url")): r for r in subs})
+    return {"marked": sum(marked.values()), "by_url": marked}
+

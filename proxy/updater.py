@@ -703,9 +703,16 @@ fi
     return script
 
 
-def _launch_transient_updater(pkg: Path, target_version: str) -> None:
-    """用 systemd-run 启动独立瞬态单元执行热替换；单元独立于本服务 cgroup。"""
-    script = _write_upgrade_script(pkg, target_version)
+def _launch_transient_updater(pkg: Path, target_version: str) -> dict:
+    """用 systemd-run 启动独立瞬态单元执行热替换；单元独立于本服务 cgroup。
+
+    返回本次升级的落盘元信息（work_dir/apply_result_path/install_started/
+    update_unit），由调用方写入进度状态。历史实现在这里漏传 work 参数，
+    _write_upgrade_script(pkg, target_version) 直接 TypeError 被外层 except
+    吞掉，用户看到「下载完成后版本不变」（#136）。
+    """
+    work = _new_work_dir()
+    script = _write_upgrade_script(pkg, target_version, work)
     # 先清结果标记
     try:
         (Path("/tmp/fnmedia-update") / "apply-result").unlink(missing_ok=True)
@@ -724,6 +731,10 @@ def _launch_transient_updater(pkg: Path, target_version: str) -> None:
                      start_new_session=True)
     # 给瞬态单元一点启动时间
     time.sleep(1.5)
+    return {"work_dir": str(work),
+            "apply_result_path": str(work / "apply-result"),
+            "install_started": time.time(),
+            "update_unit": unit if shutil.which("systemd-run") else ""}
 
 
 def _blocking_install(info: dict, binp: str) -> None:
@@ -763,13 +774,15 @@ def _blocking_install(info: dict, binp: str) -> None:
         # 停 fnmedia-ext 不会连带杀掉它）。它与 fpk 的 upgrade_init/callback 等价：
         # 停服→备份 state→解包校验→rsync 覆盖 repo 代码（保留 .venv/state）→
         # 恢复 state→install.sh 渲染并重启服务。不依赖应用中心 wizard RPC。
-        _launch_transient_updater(pkg_path, info["version"])
+        launch = _launch_transient_updater(pkg_path, info["version"])
 
         with _LOCK:
             # 脚本刚启动不代表成功；status() 必须等 apply-result=OK 才能进入 done。
             _STATE.update(status="installing",
                           progress="升级脚本已启动，等待执行结果确认…",
                           updated_version=info["version"])
+            if isinstance(launch, dict):
+                _STATE.update(launch)
         _persist()
     except Exception as exc:  # noqa: BLE001
         with _LOCK:

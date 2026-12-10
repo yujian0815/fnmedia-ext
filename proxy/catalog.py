@@ -271,7 +271,10 @@ _FINE_SYNONYMS = {
     "记录片": "纪录片", "紀錄片": "纪录片",
     # 部分源用繁体分类名，不归一会与简体分类并排出现两张空/重复卡
     "韓劇": "韩国剧", "日劇": "日本剧", "美劇": "欧美剧",
-    "倫理片": "伦理片", "倫理": "伦理",
+    "倫理片": "伦理片", "倫理": "伦理片",
+    # 「伦理」与「伦理片」是同一批源里的两种叫法，不归一会并排出现两张卡，
+    # 其中一张必空（线上「伦理」卡即如此）。
+    "伦理": "伦理片",
 }
 
 
@@ -358,6 +361,17 @@ def _ethics_on() -> bool:
         return bool(config.get().get("catalog_ethics_enabled", False))
     except Exception:
         return False
+
+
+def _ethics_cat_allowed(name) -> bool:
+    """该分类名是否属于「伦理片开关」放行范围：必须像伦理片，且不触硬红线。
+
+    只有开关打开时返回 True；未成年/非自愿等硬红线分类永远返回 False。
+    """
+    text = str(name or "")
+    if not text or not _ethics_on():
+        return False
+    return _is_adult_category(text) and not is_redline(text)
 
 
 def _adult_on() -> bool:
@@ -1422,6 +1436,11 @@ class Catalog:
             for fk, m in self._fine_meta.items():
                 if fk in self._fine_dead:
                     continue
+                # 伦理片开关关闭后，历史快照里的韩国伦理/日本伦理等分类卡
+                # 必须一起隐藏（否则关掉开关仍能看到空目录）。
+                if m["cat"] == "movie" and _is_adult_category(m["title"]) \
+                        and not _ethics_on():
+                    continue
                 if not self._live_routes(AGG_SCOPE, fk):
                     continue
                 out.append({"key": fk, "title": m["title"], "cat": m["cat"],
@@ -2013,7 +2032,9 @@ class Catalog:
         async def one_lib(scope):
             async with sem:
                 try:
-                    await self.standalone_window(scope, 0, 22, with_details=False)
+                    # 用 warm_standalone：启动时路由可能尚未重建（独立库路由
+                    # 是按需建立的），直接取窗口会空手而归，卡片就永远没封面。
+                    await self.warm_standalone(scope)
                 except Exception:
                     pass
         # 独立库（红果 Web 容器等）首屏冷翻 5s+：启动后台预热，用户开库即秒回。
@@ -2123,7 +2144,11 @@ class Catalog:
         from config import config as _cfg
         # 聚合兜底：旧路由缓存、配置变更或异常源数据都不能把扩展来源/
         # 成人分类带进海量四库。独立源仍按自身授权和分类规则处理。
-        _eth = (cat == "伦理片" and _ethics_on())
+        # 伦理片开关打开时，不止一级的「伦理片」，其下的韩国伦理/日本伦理/
+        # 西方伦理等细分类也要放行；否则这些目录卡点进去永远为空（线上
+        # 「开启伦理片后多出三个空影视库」）。硬红线分类仍一律不放行。
+        _eth = (_ethics_on() and _ethics_cat_allowed(cat)) or \
+            (_ethics_on() and _ethics_cat_allowed(route.get("type_name")))
         if scope == AGG_SCOPE and (
                 source.get("adult")
                 or (_is_adult_category(route.get("type_name")) and not _eth)):
@@ -2377,11 +2402,16 @@ class Catalog:
                     if self._dense.get(self._scope_key(scope, c)):
                         continue
                     todo.append(c)
-            if not todo:
-                return
-            await asyncio.gather(
-                *[self.get_page(c, 1, scope) for c in todo],
-                return_exceptions=True)
+            if todo:
+                await asyncio.gather(
+                    *[self.get_page(c, 1, scope) for c in todo],
+                    return_exceptions=True)
+            # 媒体库卡片封面只读 _standalone_cache（纯本地）；get_page 不写它，
+            # 所以预热最后必须补一次首屏窗口，否则重启后卡片始终空封面。
+            try:
+                await self.standalone_window(scope, 0, 22, with_details=False)
+            except Exception:
+                pass
         except Exception:
             pass
 
