@@ -1829,7 +1829,7 @@ html.ui-smooth{scroll-behavior:auto}
         </div>
         <div class="card" id="driverParseCard" style="margin-top:12px">
           <div class="card-title">解析并接入站点 <span class="pill off" id="driverParsePill">未开始</span></div>
-          <p class="card-sub">填一个影视网站主页，点一次就行：驱动先探测站点结构，苹果 CMS 接口 / 黄果 dx150 直接接入并校验（列表 / 详情 / 播放 / 清单）；普通影视网页自动生成 drpy / TVBox 解析规则，并自测「首页分类 + 搜索」。识别出来的站会立刻登记为源，可在「独立库」查看。</p>
+          <p class="card-sub">填一个影视网站主页，点一次就行：驱动先探测站点结构，苹果 CMS 接口 / 黄果 dx150 / lua 爬虫直接接入并校验（列表 / 详情 / 播放 / 清单）；普通影视网页自动生成 drpy / TVBox 解析规则，并自测「首页分类 + 搜索」。识别出来的站会立刻登记为源，可在「独立库」查看。</p>
           <div class="row" style="display:grid;grid-template-columns:1fr 150px 150px auto;gap:10px;align-items:center" id="driverAddRow">
             <input type="text" id="driverAddUrl" placeholder="影视网站地址，如 https://example.com/"/>
             <input type="text" id="driverAddName" placeholder="名称（可选）" autocomplete="off"/>
@@ -1839,6 +1839,11 @@ html.ui-smooth{scroll-behavior:auto}
           <div class="row" style="gap:10px;align-items:center;margin-top:8px;flex-wrap:wrap">
             <input type="text" id="driverAddKeyword" placeholder="自测搜索词（默认 庆余年，仅普通网页规则用到）" autocomplete="off" style="min-width:260px"/>
           </div>
+          <details style="margin-top:8px">
+            <summary class="hint sm" style="cursor:pointer">没有可探测的接口？粘贴 lua 爬虫代码（TVBox 格式，可选）</summary>
+            <textarea id="driverAddLua" rows="7" spellcheck="false" style="width:100%;margin-top:8px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px" placeholder="只填这里也能接入：驱动把代码交给引擎落盘，校验列表 / 详情 / 播放清单后登记为源。站点地址可留空（脚本里硬编码了域名），也可以在上面填主页当地址提示。"></textarea>
+            <div class="hint sm" style="margin-top:6px">脚本至少要实现 detailContent；没有 homeContent 时要填站点地址，分类从首页链接识别。</div>
+          </details>
           <style>
             #driverSteps{margin-top:10px}
             .drv-card{border:1px solid var(--line,rgba(127,127,127,.28));border-radius:10px;padding:10px 12px;background:rgba(127,127,127,.06)}
@@ -3621,13 +3626,16 @@ async function driverParseSite(){
   const name=(($("driverAddName")||{}).value||"").trim();
   const id=(($("driverAddId")||{}).value||"").trim();
   const kw=(($("driverAddKeyword")||{}).value||"").trim();
-  if(!url){toast("请输入影视网站地址","fail");return;}
+  const lua=(($("driverAddLua")||{}).value||"");
+  if(!url&&!lua.trim()){toast("请输入影视网站地址，或粘贴 lua 爬虫代码","fail");return;}
+  const luaMode=!!lua.trim();
   if($("driverParsePill")){$("driverParsePill").textContent="解析中";$("driverParsePill").className="pill off";}
-  if($("driverAddMsg"))$("driverAddMsg").textContent="正在解析站点：探测结构 → 识别类型 → 接入或生成规则 → 自测，首次可能 1-3 分钟，请勿关闭页面…";
+  if($("driverAddMsg"))$("driverAddMsg").textContent=luaMode?"正在接入 lua 爬虫：上传代码 → 引擎落盘 → 校验列表 / 详情 / 播放清单，首次可能 1-3 分钟，请勿关闭页面…":"正在解析站点：探测结构 → 识别类型 → 接入或生成规则 → 自测，首次可能 1-3 分钟，请勿关闭页面…";
   _drvStepsSkeleton("解析并接入：探测站点结构 → 识别类型 → 接入或生成规则 → 自测",DRV_DETECT_STAGES);
   const btn=$("driverParseBtn");if(btn)btn.disabled=true;
   try{
-    const body=Object.assign({url:url,name:name,id:id,keyword:kw},_drvEngineFields());
+    // lua 代码单独走引擎 /admin/lua/add，url 只当站点地址提示（可空）。
+    const body=Object.assign({url:url,name:name,id:id,keyword:kw,lua:lua},_drvEngineFields());
     // 解析在服务端后台跑：网关单请求约 60 秒就 504，这里只等任务号再轮询。
     const start=await _drvPost("/v/api/ext/driver/site/auto",body);
     const job=(start&&start.job)||"";
@@ -3640,7 +3648,7 @@ async function driverParseSite(){
       const cur=st||{};
       if(cur.pending){
         const sec=Math.max(1,Math.round((Date.now()-begun)/1000));
-        if($("driverAddMsg"))$("driverAddMsg").textContent="正在解析站点（已 "+sec+" 秒）：探测结构 → 识别类型 → 接入或生成规则 → 自测，首次可能 1-3 分钟，请勿关闭页面…";
+        if($("driverAddMsg"))$("driverAddMsg").textContent=luaMode?("正在接入 lua 爬虫（已 "+sec+" 秒）：引擎落盘并校验列表 / 详情 / 播放清单，首次可能 1-3 分钟，请勿关闭页面…"):("正在解析站点（已 "+sec+" 秒）：探测结构 → 识别类型 → 接入或生成规则 → 自测，首次可能 1-3 分钟，请勿关闭页面…");
         continue;
       }
       data=cur;
@@ -3650,7 +3658,7 @@ async function driverParseSite(){
     const mode=String(data.mode||"");
     const ok=!!data.ok;
     const steps=Array.isArray(data.steps)?data.steps:[];
-    const title=ok?(mode==="js"?"解析并接入：已生成解析规则":"解析并接入：站点已接入"):"解析并接入失败";
+    const title=ok?(mode==="js"?"解析并接入：已生成解析规则":(mode==="lua"?"解析并接入：lua 爬虫已接入":"解析并接入：站点已接入")):"解析并接入失败";
     if(steps.length)_drvStepsRender(title,steps,false);
     else _drvStepsRender(title,[{name:ok?"已完成":"解析未完成",ok:ok,detail:String(data.error||"")}],false);
     if(!ok){
@@ -3662,6 +3670,7 @@ async function driverParseSite(){
     if($("driverAddUrl"))$("driverAddUrl").value="";
     if($("driverAddName"))$("driverAddName").value="";
     if($("driverAddId"))$("driverAddId").value="";
+    if($("driverAddLua"))$("driverAddLua").value="";
     const extra=[];
     if(mode==="js"){
       const probe=data.probe||{};
@@ -3674,7 +3683,7 @@ async function driverParseSite(){
       Array.prototype.push.apply(extra,_drvVerifyLines(data.verify||{}));
     }
     if($("driverParsePill")){$("driverParsePill").textContent=(mode==="js"?"已生成规则":"已接入");$("driverParsePill").className="pill on";}
-    const summary=(mode==="js"?"已生成解析规则并接入独立库":"站点已接入，已登记为 CMS 源")+(extra.length?("；"+extra.join("；")):"");
+    const summary=(mode==="js"?"已生成解析规则并接入独立库":(mode==="lua"?"lua 爬虫已接入，已登记为源":"站点已接入，已登记为 CMS 源"))+(extra.length?("；"+extra.join("；")):"");
     await _drvAfterSiteChange(summary);
     try{if(typeof loadDrpyMgmt==="function")await loadDrpyMgmt();}catch(e){}
   }catch(e){

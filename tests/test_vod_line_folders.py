@@ -94,7 +94,7 @@ class VodResumeTests(unittest.IsolatedAsyncioTestCase):
             response = appmod._vod_play_info(
                 line_guid, clientmod.Client(kind="web"))
         data = json.loads(response.body)["data"]
-        self.assertEqual(data["guid"], all_eg[3])
+        self.assertEqual(data["guid"], line_guid)
         self.assertEqual(data["ts"], 600)
         # Web 端多集内容为 Episode 形状（显示选集入口）；续播定位不受影响
         self.assertEqual(data["type"], "Episode")
@@ -154,8 +154,18 @@ class VodResumeTests(unittest.IsolatedAsyncioTestCase):
             response = appmod._vod_play_info(
                 line_guid, clientmod.Client(kind="web"))
         data = json.loads(response.body)["data"]
-        self.assertEqual(data["guid"], all_eg[5])
+        # Web 的 outer guid 也必须是带线路身份的 line-item：/video/<outer guid>
+        # 会再次 play/info，回基础集 guid 会丢线路（且 outer parent 落官方后端）。
+        self.assertEqual(data["guid"], appmod._line_item_guid("og", "lzi::lzm3u8", 5))
         self.assertEqual(data["item"]["episode_number"], 6)
+        # outer 与 item 必须指向同一 line-season：前端拿 outer parent_guid 拉
+        # season/list，回基础季 md5 会落官方后端（invalid sign）→ 回首页。
+        self.assertEqual(data["guid"], data["item"]["guid"])
+        self.assertEqual(
+            data["parent_guid"],
+            appmod._line_season_guid("og", "lzi::lzm3u8", 1))
+        self.assertEqual(data["parent_guid"], data["item"]["parent_guid"])
+        self.assertEqual(data["item"]["season_number"], 1)
 
     def test_finished_previous_episode_resume_targets_next_at_zero(self):
         # 自动连播/从整部剧恢复时，上一集达到95%后应定位下一集且 ts=0。
@@ -207,7 +217,9 @@ class VodResumeTests(unittest.IsolatedAsyncioTestCase):
                 appmod._line_item_guid("og", "lzi::lzm3u8", 5),
                 clientmod.Client(kind="web"))
         data = json.loads(response.body)["data"]
-        self.assertEqual(data["guid"], all_eg[5])
+        # Web 的 outer guid 也必须是带线路身份的 line-item：/video/<outer guid>
+        # 会再次 play/info，回基础集 guid 会丢线路（且 outer parent 落官方后端）。
+        self.assertEqual(data["guid"], appmod._line_item_guid("og", "lzi::lzm3u8", 5))
         self.assertEqual(data["item"]["episode_number"], 6)
         self.assertEqual(data["ts"], 0)
 
@@ -229,7 +241,9 @@ class VodResumeTests(unittest.IsolatedAsyncioTestCase):
                 appmod._line_item_guid("og", "lzi::lzm3u8", 5),
                 clientmod.Client(kind="web"))
         data = json.loads(response.body)["data"]
-        self.assertEqual(data["guid"], all_eg[5])
+        # Web 的 outer guid 也必须是带线路身份的 line-item：/video/<outer guid>
+        # 会再次 play/info，回基础集 guid 会丢线路（且 outer parent 落官方后端）。
+        self.assertEqual(data["guid"], appmod._line_item_guid("og", "lzi::lzm3u8", 5))
         self.assertEqual(data["item"]["episode_number"], 6)
         self.assertEqual(data["ts"], 0)
 

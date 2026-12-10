@@ -1355,20 +1355,47 @@ async def xinmo_import_sites(items: list[dict], cfg, *, subscription: str = "",
             if not xinmo.is_config(obj):
                 row["reason"] = "不是心魔配置格式（暂不支持其他配置格式）"
                 return row
-            first = ""
             try:
                 cats = (xinmo.home(obj) or {}).get("class") or []
-                first = str((cats[0] or {}).get("type_id") or "")
             except Exception:  # noqa: BLE001
-                pass
-            try:
-                rows = await asyncio.wait_for(
-                    asyncio.to_thread(xinmo.category, obj, first or "1", 1),
-                    timeout=15)
-            except Exception:  # noqa: BLE001
-                rows = []
+                cats = []
+            # 只看第一个分类会误杀「首类空、其它类有片」的站；同时把「超时」「页面
+            # 抓不回来」「页面能抓但规则切不出条目」分开，给用户可执行的原因，
+            # 而不是一律说「配置解析无条目」。
+            tids = [str(c.get("type_id") or "") for c in cats][:3] or ["1"]
+            probe = None
+            page_len = 0
+            timed_out = False
+            rendered = False
+            for tid in tids:
+                try:
+                    got = await asyncio.wait_for(
+                        asyncio.to_thread(xinmo.probe_category, obj, tid, 1),
+                        timeout=25)
+                except asyncio.TimeoutError:
+                    timed_out = True
+                    continue
+                except Exception:  # noqa: BLE001
+                    continue
+                if got.get("rendered"):
+                    rendered = True
+                if got.get("page_len"):
+                    page_len = max(page_len, int(got.get("page_len") or 0))
+                    probe = got
+                if got.get("rows"):
+                    probe = got
+                    break
+            rows = (probe or {}).get("rows") or []
             if not rows:
-                row["reason"] = "配置解析无条目（站点可能需要 JS 渲染或已失效）"
+                if page_len and rendered:
+                    row["reason"] = ("无头浏览器渲染后仍无条目"
+                                     "（列表由接口异步加载或站点拦截了无头浏览器）")
+                elif page_len:
+                    row["reason"] = "配置规则与页面不匹配（页面里没有可切出的影片条目）"
+                elif timed_out:
+                    row["reason"] = "分类页 25s 内无响应（站点过慢或已失效）"
+                else:
+                    row["reason"] = "分类页抓不到（站点已失效或被反爬拦截）"
                 return row
             try:
                 saved = xinmo.import_configs([{"cfg": obj, "name": name}])[0]

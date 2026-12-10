@@ -37,7 +37,7 @@ import re
 import threading
 import time
 from pathlib import Path
-from urllib.parse import quote, urljoin, urlsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 import httpx
 
@@ -163,25 +163,52 @@ def drop(key: str) -> None:
 
 # --------------------------------------------------------------------------- 抓取
 
-def fetch(url: str, *, referer: str = "", timeout: float | None = None) -> str:
+def fetch_page(url: str, *, referer: str = "",
+               timeout: float | None = None) -> tuple[str, str]:
+    """抓页面，返回 (html, 重定向后的最终地址)。
+
+    很多心魔站会 301 到新域名（kuaikanys.net → kuaikankzw.com），相对链接必须按
+    最终地址解析，否则详情链接会继续指向已经废弃的域名。
+    """
     headers = {"User-Agent": _UA, "Accept-Language": "zh-CN,zh;q=0.9"}
     if referer:
         headers["Referer"] = referer
     if not url.startswith(("http://", "https://")):
-        return ""
+        return "", ""
     try:
         with httpx.Client(headers=headers, timeout=timeout or _TIMEOUT,
                           follow_redirects=True, verify=False) as c:
             r = c.get(url)
     except Exception:
         # 站点 TLS 抖动/超时都是常态：解析器一律按"取不到内容"处理，不向上抛
-        return ""
+        return "", ""
     if r.status_code >= 400:
-        return ""
+        return "", ""
     text = r.text
     if not text or len(text) < 40:
+        return "", ""
+    return text, str(r.url)
+
+
+def fetch(url: str, *, referer: str = "", timeout: float | None = None) -> str:
+    return fetch_page(url, referer=referer, timeout=timeout)[0]
+
+
+def _render_page(page: str, url: str) -> str:
+    """判定需要 JS 渲染时调用可选的无头渲染（未安装 Node/Chromium 时静默跳过）。"""
+    try:
+        try:
+            import jsrender  # type: ignore
+        except Exception:
+            from . import jsrender  # type: ignore
+    except Exception:
         return ""
-    return text
+    try:
+        if not jsrender.needs_render(page):
+            return ""
+        return jsrender.render(url)
+    except Exception:
+        return ""
 
 
 # --------------------------------------------------------------------------- 规则
@@ -290,6 +317,18 @@ def cut_all(text: str, rule) -> list[str]:
     return out
 
 
+_MASK_RE = re.compile(r"<(script|style)\b[^>]*>.*?</\1>", re.I | re.S)
+
+
+def _mask_assets(page: str) -> str:
+    """把 <script>/<style> 内容打码：数组规则常在 <style> 里先命中一段 CSS 注解，
+    结果只切出 1 个假块（美剧窝 myui-vodlist__thumb）。规则只针对真实 DOM。"""
+    if not page:
+        return page
+    return _MASK_RE.sub(lambda m: m.group(0)[:m.group(0).find(">") + 1] + " " * 32
+                        + m.group(0)[m.group(0).rfind("<"):], page)
+
+
 def _blocks(page: str, rule) -> list[str]:
     """按数组规则切块：每块 = 左标记到右标记（含右标记）的片段。"""
     left, right, _f = _parse_rule(rule)
@@ -396,6 +435,9 @@ def _item_rules(cfg: dict, *, search: bool = False) -> dict:
     }
 
 
+_NAV_PATH = re.compile(
+    r"/(?:vodsearch|vodsearchpage|vodtype|vodshow|vodlist|vodlabel|arttype|search|label|topic"
+    r"|type|list|category|gbook|link|user|member)(?:[./?]|$)", re.I)
 _LIST_JUNK_TITLE = re.compile(
     r"var\s|function\s|=|登录|注册|首页|导航|影视大全|电影网|网盘|APP下载|客户端|返回顶部|更多",
     re.I)
@@ -410,8 +452,12 @@ def _valid_detail_url(u: str, base: str) -> bool:
     if u.rstrip("/") == base.rstrip("/"):
         return False
     path = u.split("?", 1)[0].split("#", 1)[0]
-    return bool(re.search(r"\d", path.rsplit("/", 1)[-1] or "")) or bool(
-        re.search(r"/\d{2,}(?:[/.-]|$)", path))
+    if _NAV_PATH.search(path):
+        return False
+    # 百分号编码路径（/vodsearch/%E5%8F%98...）里的数字是编码噪声，不算影片 ID
+    decoded = unquote(path)
+    last = decoded.rsplit("/", 1)[-1] or ""
+    return bool(re.search(r"\d", last)) or bool(re.search(r"/\d{2,}(?:[/.-]|$)", decoded))
 
 
 def _valid_title(t: str) -> bool:
@@ -423,23 +469,64 @@ def _valid_title(t: str) -> bool:
     return "<" not in t and "www." not in t.lower()
 
 
-def parse_list(page: str, cfg: dict, base: str, *, search: bool = False) -> list[dict]:
-    rules = _item_rules(cfg, search=search)
-    blocks = _blocks(page, rules["arr"]) if rules["arr"] else []
-    fallback = not blocks
-    if not blocks:
-        blocks = _anchor_blocks(page, rules["link"] or 'href="&&"')
-    cat_names = {c["type_name"] for c in _cats(cfg)}
+_CARD_HREF_RE = re.compile(r"""href\s*=\s*["']([^"']{2,400})["']""", re.I)
+_CARD_TITLE_ATTR = re.compile(r"""<a\b[^>]*?\btitle\s*=\s*["']([^"']{2,80})["']""", re.I)
+_CARD_ALT_ATTR = re.compile(r"""<img\b[^>]*?\balt\s*=\s*["']([^"']{2,80})["']""", re.I)
+_CARD_ANCHOR = re.compile(r"<a\b[^>]*>(.*?)</a>", re.I | re.S)
+
+
+def _card_link(chunk: str, base: str) -> str:
+    """配置缺「链接」规则（或规则与页面不匹配）时的兜底：卡片块里第一个详情链接。"""
+    for m in _CARD_HREF_RE.finditer(chunk or ""):
+        u = _abs(base, m.group(1))
+        if u and _valid_detail_url(u, base):
+            return u
+    return ""
+
+
+def _card_title(chunk: str) -> str:
+    """配置缺「标题」规则时的兜底：<a title> → <img alt> → 锚文本。"""
+    for rx in (_CARD_TITLE_ATTR, _CARD_ALT_ATTR):
+        for m in rx.finditer(chunk or ""):
+            t = _clean(m.group(1))
+            if _valid_title(t):
+                return t
+    for m in _CARD_ANCHOR.finditer(chunk or ""):
+        t = _clean(m.group(1))
+        if _valid_title(t):
+            return t
+    return ""
+
+
+def _collect_rows(blocks: list[str], rules: dict, cat_names: set, base: str,
+                  *, require_img: bool = False, page: str = "") -> list[dict]:
     out, seen = [], set()
     for b in blocks:
+        # 裸 <a> 兜底时要求卡片带封面图：导航栏没有图，能挡掉「连续剧 / 资讯 / 微博」
+        # 这类假条目。图片通常在 <a> 之前的卡片容器里，所以要看上下文。
+        if require_img:
+            # 只认「自己带封面」的卡片：裸 <a> 兜底时把导航栏、新闻、模板链接
+            # 都当影片会让线路里出现「连续剧」「热点资讯」这类假条目。封面不一定
+            # 是 <img>：myui/maccms 用 data-original 懒加载，也有站点用
+            # background-image / data-bg 写海报。
+            if not any(tok in b for tok in
+                       ("<img", "background-image", "data-original",
+                        "data-src", "data-bg", "lazyload")):
+                continue
         href = cut(b, rules["link"]) if rules["link"] else ""
-        url = _abs(base, href)
-        if not url or url in seen or not _valid_detail_url(url, base):
+        url = _abs(base, href) if href else ""
+        if not url or not _valid_detail_url(url, base):
+            # 规则没切到详情链接时按卡片兜底：很多心魔配置只给「数组」+「图片」，
+            # 链接/标题靠模板约定，纯规则解析会整页 0 条。
+            url = _card_link(b, base)
+        if not url or url in seen:
             continue
         seen.add(url)
         title = cut(b, rules["title"]) if rules["title"] else ""
-        if not title:
+        if not _valid_title(title):
             title = _default_title(b)
+        if not _valid_title(title):
+            title = _card_title(b)
         if not _valid_title(title) or title in cat_names:
             continue
         pic = cut(b, rules["pic"]) if rules["pic"] else ""
@@ -450,11 +537,34 @@ def parse_list(page: str, cfg: dict, base: str, *, search: bool = False) -> list
         out.append({"vod_id": url, "vod_name": title,
                     "vod_pic": pic_url,
                     "vod_remarks": sub})
+    return out
+
+
+def parse_list(page: str, cfg: dict, base: str, *, search: bool = False) -> list[dict]:
+    rules = _item_rules(cfg, search=search)
+    masked = _mask_assets(page)
+    cat_names = {c["type_name"] for c in _cats(cfg)}
+    blocks = _blocks(masked, rules["arr"]) if rules["arr"] else []
+    rows = _collect_rows(blocks, rules, cat_names, base) if blocks else []
+    if len(rows) >= 3:
+        return rows
+    # 数组规则切出来的块常常只包住标题（美剧窝），或者整页列表由 JS 生成，
+    # 用裸 <a> 兜底一遍，取结果更多的那个。
+    anchors = _anchor_blocks(masked, rules["link"] or 'href="&&"')
+    alt = _collect_rows(anchors, rules, cat_names, base, require_img=True, page=masked)
+    if len(alt) > len(rows):
+        rows = alt
+    if not rows and masked != page:
+        # 打码后切不出条目，说明规则本来就指向脚本里的数据：退回原始页面再切
+        raw_blocks = (_blocks(page, rules["arr"]) if rules["arr"]
+                      else _anchor_blocks(page, rules["link"] or 'href="&&"'))
+        rows = _collect_rows(raw_blocks, rules, cat_names, base,
+                             require_img=not rules["arr"])
     # 数组规则没命中时只能靠链接兜底，导航页/登录页会切出一堆假条目；
     # 数量太少说明不是列表页，宁可返回空也不要污染搜索与影院。
-    if fallback and len(out) < 5:
+    if not rules["arr"] and len(rows) < 5:
         return []
-    return out
+    return rows
 
 
 def _cats(cfg: dict) -> list[dict]:
@@ -487,20 +597,54 @@ def home(cfg: dict) -> dict:
     return {"class": _cats(cfg)}
 
 
-def category(cfg: dict, tid: str, pg=1, extend: dict | None = None) -> list[dict]:
-    tpl = str(cfg.get("分类url") or "")
-    home_url = str(cfg.get("主页url") or "")
+_BASE_HINT_RE = re.compile(r"^(.*?)\s*\[(https?://[^\[\]]+)\]\s*$", re.S)
+
+
+def _split_base(tpl: str) -> tuple[str, str]:
+    """分类url 末尾的 [http://...] 是相对链接基准地址，不属于页面 URL。"""
+    m = _BASE_HINT_RE.match(str(tpl or "").strip())
+    if not m:
+        return str(tpl or ""), ""
+    return m.group(1).strip(), m.group(2).strip()
+
+
+def probe_category(cfg: dict, tid: str = "", pg=1, *,
+                   timeout: float | None = None,
+                   extend: dict | None = None) -> dict:
+    """抓一页分类并解析，同时返回页面长度。
+
+    导入侧经常把「超时/反爬空白页」误报成「规则解析无条目」，用户无法判断站点
+    到底是死了还是需要 JS。这里把 page_len 一并交给上层，用于给出准确原因。
+    """
+    tpl, base_hint = _split_base(str(cfg.get("分类url") or ""))
     if not tpl:
-        return []
+        return {"rows": [], "page_len": 0, "url": "", "base": ""}
+    cats = _cats(cfg)
+    tid = str(tid or (cats[0]["type_id"] if cats else "1"))
     values = {"cateId": tid, "catePg": pg or 1, "area": "", "by": "", "class": "",
               "year": "", "lang": "", "wd": "", "keyword": ""}
     for k, v in (extend or {}).items():
         values[str(k)] = v
     url = _fill(tpl, values)
-    page = fetch(url, referer=home_url)
-    if not page:
-        return []
-    return parse_list(page, cfg, url)
+    if not url.startswith(("http://", "https://")):
+        url = _abs(str(cfg.get("主页url") or ""), url)
+    page, final = fetch_page(url, referer=str(cfg.get("主页url") or ""), timeout=timeout)
+    base = base_hint or final or url
+    rows = parse_list(page, cfg, base) if page else []
+    rendered = False
+    if not rows:
+        # 抓到的只是 JS 外壳 / 反爬跳转页时，交给无头 Chromium 跑一遍再解析。
+        rendered_html = _render_page(page, url)
+        if rendered_html:
+            rendered = True
+            page = rendered_html
+            rows = parse_list(page, cfg, base)
+    return {"rows": rows, "page_len": len(page), "url": url, "base": base,
+            "rendered": rendered, "final": final}
+
+
+def category(cfg: dict, tid: str, pg=1, extend: dict | None = None) -> list[dict]:
+    return probe_category(cfg, tid, pg, extend=extend)["rows"]
 
 
 _SEARCH_PATTERNS = (
@@ -510,6 +654,44 @@ _SEARCH_PATTERNS = (
     "/search/{kw}/page/{pg}.html",
     "/search?wd={kw}",
 )
+
+_SEG_WORD = re.compile(r"(vod|me|app|web|m)?(show|list|type|detail|search)", re.I)
+
+
+def _search_candidates(cfg: dict, kw: str, pg: int = 1) -> list[str]:
+    """按站点自己的分类路径推到搜索路径。
+
+    心魔配置里 68/92 个站只写了「搜索模式」不给「搜索url」，靠固定几种 CMS
+    搜索地址猜命中率很低。实际站点多是同一套模板（/mevodshow→/mevodsearch、
+    /index.php/vod/type→/index.php/vod/search.html），从分类url 的路径段
+    推一遍就能命中。
+    """
+    tpl, _hint = _split_base(str(cfg.get("分类url") or ""))
+    if not tpl:
+        return []
+    home = str(cfg.get("主页url") or "")
+    origin = "{0.scheme}://{0.netloc}".format(urlsplit(home)) if home else ""
+    if not origin:
+        return []
+    try:
+        path = urlsplit(tpl if tpl.startswith("http") else _abs(home, tpl)).path
+    except ValueError:
+        return []
+    segs = [x for x in path.split("/") if x]
+    out = []
+    for i, seg in enumerate(segs[:4]):
+        stem = seg.split(".", 1)[0]
+        m = _SEG_WORD.search(stem)
+        if not m or m.group(2).lower() == "search":
+            continue
+        word = stem[:m.start(2)] + "search" + stem[m.end(2):]
+        prefix = "/" + "/".join(segs[:i]) if i else ""
+        out.extend((
+            "%s%s/%s/-------------/?wd=%s" % (origin, prefix, word, kw),
+            "%s%s/%s/%s----------%s---.html" % (origin, prefix, word, kw, pg),
+            "%s%s/%s?wd=%s" % (origin, prefix, word, kw),
+        ))
+    return out
 
 
 def search(cfg: dict, keyword: str, quick: bool = False, pg=1) -> list[dict]:
@@ -530,8 +712,11 @@ def search(cfg: dict, keyword: str, quick: bool = False, pg=1) -> list[dict]:
     else:
         origin = "{0.scheme}://{0.netloc}".format(urlsplit(home_url))
         tried = []
-        for pat in _SEARCH_PATTERNS:
-            u = origin + pat.format(kw=quote(kw), pg=pg or 1)
+        # 先按站点自己的分类路径推搜索地址（/mevodshow→/mevodsearch），
+        # 再退回通用 CMS 路径。
+        cands = _search_candidates(cfg, quote(kw), pg or 1) + [
+            origin + pat.format(kw=quote(kw), pg=pg or 1) for pat in _SEARCH_PATTERNS]
+        for u in list(dict.fromkeys(cands)):
             page = fetch(u, referer=home_url)
             if not page:
                 continue
@@ -543,10 +728,17 @@ def search(cfg: dict, keyword: str, quick: bool = False, pg=1) -> list[dict]:
         for tid in ("", "search"):
             _ = tid
         return []
-    page = fetch(url, referer=home_url)
+    page, final = fetch_page(url, referer=home_url)
     if not page:
-        return []
-    items = parse_list(page, cfg, url, search=True)
+        page = _render_page("", url)
+        if not page:
+            return []
+    items = parse_list(page, cfg, final or url, search=True)
+    if not items:
+        rendered_html = _render_page(page, url)
+        if rendered_html:
+            page = rendered_html
+            items = parse_list(page, cfg, final or url, search=True)
     if not items and tpl:
         # 搜索模板返回空多为被拦截，退回 _SEARCH_PATTERNS 再试一次
         origin = "{0.scheme}://{0.netloc}".format(urlsplit(home_url))
@@ -601,7 +793,12 @@ def _episode_chunks(cfg: dict, block: str, link_rule: str) -> list[str]:
 
 
 _NAV_WORDS = {"首页", "首页 ", "最新", "排行", "专题", "留言", "导航", "登录", "注册",
-              "电影", "电视剧", "综艺", "动漫", "全部", "更多", "搜索"}
+              "电影", "电视剧", "综艺", "动漫", "全部", "更多", "搜索",
+              # 分类导航：裸 <a> 兜底时这些会被当成片名（电影蜜蜂的「连续剧」）
+              "连续剧", "动作片", "喜剧片", "爱情片", "科幻片", "恐怖片",
+              "剧情片", "战争片", "纪录片", "伦理片", "动画片", "海外剧",
+              "国产剧", "港台剧", "日韩剧", "欧美剧", "泰国剧", "短剧",
+              "最新更新", "热播榜", "高分榜", "猜你喜欢"}
 
 
 def detail_title(page: str, cfg: dict, meta: dict | None = None) -> str:
@@ -713,10 +910,19 @@ def detail(cfg: dict, vod_id: str) -> dict:
     url = str(vod_id or "").strip()
     if not url.startswith(("http://", "https://")):
         return {}
-    page = fetch(url, referer=str(cfg.get("主页url") or ""))
+    page, final = fetch_page(url, referer=str(cfg.get("主页url") or ""))
     if not page:
-        return {}
-    return parse_detail(page, cfg, url)
+        page = _render_page("", url)
+        if not page:
+            return {}
+    data = parse_detail(page, cfg, final or url)
+    if not data.get("vod_play_url"):
+        rendered_html = _render_page(page, url)
+        if rendered_html:
+            alt = parse_detail(rendered_html, cfg, final or url)
+            if alt.get("vod_play_url") or not data:
+                data = alt
+    return data
 
 
 # --------------------------------------------------------------------------- 播放
@@ -813,17 +1019,24 @@ def play(cfg: dict, flag: str, vid: str) -> dict:
             low.endswith(w.lower()) for w in words):
         return {"url": url, "header": {"User-Agent": _UA}, "parse": 0}
     try:
-        page = fetch(url, referer=str(cfg.get("主页url") or ""))
+        page, _final = fetch_page(url, referer=str(cfg.get("主页url") or ""))
     except Exception:
         return {}
     if not page:
-        return {}
+        page = _render_page("", url)
+        if not page:
+            return {}
     if str(cfg.get("播放二次截取") or "").strip():
         page = cut(page, cfg.get("播放二次截取")) or page
     media = _sniff_media(page, url, words)
     if not media or not _MEDIA_RE.match(media):
         # 多数心魔模板的播放页只放一个播放器 iframe，真实地址在 iframe 页面里
         media = _sniff_iframe(page, url, words)
+    if not media or not _MEDIA_RE.match(media):
+        # 播放器由 JS 注入时（播放页只有外壳），渲染后再嗅探一次
+        rendered_html = _render_page(page, url)
+        if rendered_html:
+            media = _sniff_media(rendered_html, url, words) or _sniff_iframe(rendered_html, url, words)
     if not media or not _MEDIA_RE.match(media):
         return {}
     hdr = {"User-Agent": _UA, "Referer": url}

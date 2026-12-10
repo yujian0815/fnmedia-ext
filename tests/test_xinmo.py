@@ -84,7 +84,7 @@ def test_is_config_and_import(site):
 
 
 def test_home_and_category(site, monkeypatch):
-    monkeypatch.setattr(xinmo, "fetch", lambda url, **kw: LIST_HTML)
+    monkeypatch.setattr(xinmo, "fetch_page", lambda url, **kw: (LIST_HTML, url))
     cats = xinmo.home(CFG)["class"]
     assert [c["type_id"] for c in cats] == ["movie", "tv"]
     rows = xinmo.category(CFG, "movie", 1)
@@ -96,15 +96,16 @@ def test_home_and_category(site, monkeypatch):
 
 
 def test_search_template(site, monkeypatch):
-    monkeypatch.setattr(xinmo, "fetch", lambda url, **kw: LIST_HTML)
+    monkeypatch.setattr(xinmo, "fetch_page", lambda url, **kw: (LIST_HTML, url))
     cfg = dict(CFG, 搜索url="https://demo.test/search?wd={wd}&page={catePg}")
     rows = xinmo.search(cfg, "复仇")
     assert rows and rows[0]["vod_name"] == "复仇笔记"
 
 
 def test_detail_and_play(site, monkeypatch):
-    monkeypatch.setattr(xinmo, "fetch",
-                        lambda url, **kw: DETAIL_HTML if "detail/111" in url else PLAY_HTML)
+    monkeypatch.setattr(xinmo, "fetch_page",
+                        lambda url, **kw: ((DETAIL_HTML if "detail/111" in url
+                                            else PLAY_HTML), url))
     det = xinmo.detail(CFG, "https://demo.test/detail/111.html")
     assert det["vod_name"] == "复仇笔记"
     assert det["vod_year"] == "2026"
@@ -119,7 +120,7 @@ def test_detail_and_play(site, monkeypatch):
 def test_play_data_play_attr(site, monkeypatch):
     payload = "abc" + base64.b64encode(b"https://cdn.test/y/index.m3u8").decode()
     html = '<div id="player" data-play="%s"></div>' % payload
-    monkeypatch.setattr(xinmo, "fetch", lambda url, **kw: html)
+    monkeypatch.setattr(xinmo, "fetch_page", lambda url, **kw: (html, url))
     res = xinmo.play(dict(CFG, 直接播放="0"), "线路1", "https://demo.test/p/1-1-1.html")
     assert res["url"] == "https://cdn.test/y/index.m3u8"
 
@@ -176,13 +177,13 @@ class XinmoUnittestTests(unittest.TestCase):
 
         def fake(url, **kw):
             if 'detail/111' in url:
-                return DETAIL_HTML
+                return DETAIL_HTML, url
             if '/p/111-1-1.html' in url:
-                return PLAY_HTML
-            return LIST_HTML
+                return PLAY_HTML, url
+            return LIST_HTML, url
 
         with mock.patch.object(xinmo, '_state_dir', lambda: d), \
-                mock.patch.object(xinmo, 'fetch', fake):
+                mock.patch.object(xinmo, 'fetch_page', fake):
             rows = xinmo.category(CFG, 'movie', 1)
             self.assertEqual(len(rows), 2)
             self.assertEqual(rows[0]['vod_name'], '复仇笔记')

@@ -1077,15 +1077,59 @@ def _wall_cache_get(parent: str) -> dict | None:
     return rec if isinstance(rec, dict) else None
 
 
+def _dedupe_wall_rows(rows: list[dict]) -> list[dict]:
+    """同名卡只留一张（按源优先级排序后的第一张）。
+
+    不同 owner 可能共用同一个显示名（s360 与 custom_ba10… 都叫「360资源」），
+    按源去重后仍会出现两张同名卡。缓存快照与本轮投影都要过这道闸，
+    否则已落盘的旧快照会继续把重复卡发给客户端直到 TTL 到期。
+    """
+    seen: set[str] = set()
+    out: list[dict] = []
+    for row in rows or []:
+        name = str((row or {}).get("title") or "")
+        if name and name in seen:
+            continue
+        if name:
+            seen.add(name)
+        out.append(row)
+    return out
+
+
+def _wall_cache_superseded(parent: str, rec: dict) -> bool:
+    """磁盘墙快照是否已被更新的提交超越。
+
+    ``line_folders.json`` 只记快照当时的源线数；store 里该片线路变多，说明
+    有一代新提交把线写进了库（典型：guard/xinmo 首轮 20–30s 才返回、缺年份
+    归并把 ``最新/最热`` 组的线并进正片组）。此时必须重投影墙行，否则 6h
+    TTL 内用户一直看到旧墙、抱怨「线路墙还是没有 TVBox 线路」。
+    只判"变多"：线路减少（源被删/临时失败）继续用旧墙到 TTL/手动刷新，
+    避免一次失败把用户可用的墙抖没。
+    """
+    rec_n = 0
+    try:
+        rec_n = int(rec.get("lines") or 0)
+    except (TypeError, ValueError):
+        rec_n = 0
+    brief = store.get_title_by_guid(str(parent)) or {}
+    cur_n = len([ln for ln in (brief.get("lines") or {}) if ln])
+    return cur_n > rec_n
+
+
 def _wall_cache_put(parent: str, title: str, total: int,
-                    rows: list[dict], category: str) -> None:
-    """只缓存完整墙；LRU 按 at 淘汰，落盘原子替换。"""
+                    rows: list[dict], category: str, lines: int = 0) -> None:
+    """只缓存完整墙；LRU 按 at 淘汰，落盘原子替换。
+
+    ``lines`` 记快照当时的源线数，供 ``_wall_cache_superseded`` 判新提交
+    （TVBox 源晚到 / 缺年份归并补线）是否已让这份墙过期。
+    """
     if not _wall_cache_enabled():
         return
     try:
         cur = _wall_cache_load()
         cur[str(parent)] = {"title": title, "total": int(total),
                             "list": rows, "category": category,
+                            "lines": int(lines or 0),
                             "at": _clock.time()}
         if len(cur) > _FOLDERS_WALL_MAX:
             keep = sorted(cur.items(), key=lambda kv: float(kv[1].get("at") or 0))[-_FOLDERS_WALL_MAX:]
@@ -4166,11 +4210,9 @@ def _briefs_from_titles(titles: list, keyword: str, maxn: int | None,
     titles = [t for t in titles if t.locator.get("kind") != "t4"]
     groups: dict[tuple, dict] = {}
 
-    # 预筛可分组标题，并统计每个规范片名的年份（加固/爬虫源常缺年份）。
-    # 归并规则：年份缺失的结果并入同规范片名“有年份且出现最多”的组，
-    # 避免加固源因缺年份单独成组、导致无法作为该影片的可切换线路。
+    # 预筛可分组标题。加固/爬虫源常缺年份，分组后统一在下面按“唯一已知年份”
+    # 规则吸收；这里只做红线段/垃圾片名/不可播过滤。
     cand: list = []
-    year_votes: dict[str, dict[str, int]] = {}
     for t in titles:
         try:
             if catalogmod.is_redline(t.title, t.remarks):
@@ -4187,9 +4229,6 @@ def _briefs_from_titles(titles: list, keyword: str, maxn: int | None,
             continue
         nt = _norm_title(t.title)
         cand.append((t, nt, playable))
-        if t.year:
-            year_votes.setdefault(nt, {})
-            year_votes[nt][t.year] = year_votes[nt].get(t.year, 0) + 1
 
     def _group_key_for(ntitle: str, year: str) -> tuple:
         # 年份是不同版本/同名片的硬边界。缺年份的源只与其他【同样缺年份】的同名
@@ -4215,6 +4254,39 @@ def _briefs_from_titles(titles: list, keyword: str, maxn: int | None,
             if cur is None or nd_new > nd_cur or \
                     (nd_new == nd_cur and len(play) > len(cur)):
                 g["lines"][lkey] = [e.__dict__ for e in play]
+    # 缺年份/伪年份的组归并（本文件 P0：线路墙缺 TVBox 线的主因）。
+    # 加固/爬虫源（guard_native、xinmo、pyspider）经常不带年份，甚至有站点把
+    # 「最新」「最热」塞进 year 字段；这些结果若独立成组，(a) 用户点开有年份的
+    # 正片卡时那些线路不在这张墙上，(b) 组会被 maxn 按相关度截断（同名结果往往
+    # 不止一组），连被 _merge_folder_briefs 看到的机会都没有。
+    # 只允许并入【唯一】真实年份：同名存在两个及以上真实年份时一律保持独立，
+    # 那正是 9c110ae 修掉的串片事故（缺年份/伪年份并进错误版本，切线路播成
+    # 另一部同名片）。规则与 _merge_folder_briefs 的 year_ambiguous 判定一致。
+    _real_year_re = re.compile(r"(?:19|20)\d{2}")
+    _years_by_title: dict[str, list[str]] = {}
+    for _ntitle, _year in list(groups):
+        _years_by_title.setdefault(_ntitle, []).append(_year)
+    _absorbed_groups = 0
+    for _ntitle, _years in _years_by_title.items():
+        _known = [y for y in _years if _real_year_re.fullmatch(y)]
+        if len(_known) != 1:
+            continue
+        _dst = groups.get((_ntitle, _known[0]))
+        if _dst is None:
+            continue
+        for _year in _years:
+            if _year == _known[0] or _real_year_re.fullmatch(_year):
+                continue
+            _src = groups.pop((_ntitle, _year), None)
+            if not _src or not _src.get("lines"):
+                continue
+            for _lkey, _eps in _src["lines"].items():
+                _cur = _dst["lines"].get(_lkey)
+                if _cur is None or len(_eps) > len(_cur):
+                    _dst["lines"][_lkey] = _eps
+            _absorbed_groups += 1
+    if _absorbed_groups:
+        _log.info("briefs yearless merged=%s keyword=%s", _absorbed_groups, keyword)
     # 排序：热门资源优先高质量源（源质量权重），同权重再按可播直链总数（跨线路）降序；
     # 开启「自动优选」时叠加实测健康度（死亡/高失败率/慢源排后，issue #4）。
     prefer_q = bool(config.get().get("prefer_quality_source", True))
@@ -6050,6 +6122,7 @@ def _vod_line_season_detail(guid: str, client) -> JSONResponse | None:
     # 固定线路身份，保证后续 episode/list 沿同一线路取集
     row["guid"] = _line_season_guid(og, line, int(season_no or 1))
     row["parent_guid"] = _line_item_guid(og, line, 0)
+    row["season_number"] = int(season_no or 1)
     # Web 端季卡必须可播放且带真实集数，否则不渲染选集入口（见 season_list_route）。
     if client.kind == clientmod.WEB:
         row["can_play"] = 1
@@ -6381,9 +6454,18 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
     _force = str(body.get("refresh") or body.get("force") or "") in ("1", "true", "yes")
     if not _force:
         _wc = _wall_cache_get(parent)
+        if _wc and _wall_cache_superseded(parent, _wc):
+            # 新提交给本片补进了线路（TVBox 源晚到/缺年份归并）：旧墙不完整，
+            # 走下面的重投影路径；partial 时不落新缓存，等收口那轮再写。
+            _wc_lines = _wc.get("lines")
+            _log.info("wall cache stale guid=%s cached_lines=%s now_lines=%s",
+                      parent, _wc_lines,
+                      len((store.get_title_by_guid(parent) or {}).get("lines")
+                          or {}))
+            _wc = None
         if _wc:
-            _wt = int(_wc.get("total") or 0)
-            _wl = list(_wc.get("list") or [])
+            _wl = _dedupe_wall_rows(list(_wc.get("list") or []))
+            _wt = len(_wl)
             _ps, _st, _en = _page_args(body, _wt)
             _wr = clientmod.normalize_cards(_wl[_st:_en], client)
             _register_wall_rows(_wr)
@@ -6686,6 +6768,9 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
     pansou_card = _vod_pansou_card(brief, index, parent)
     if pansou_card is not None:
         rows.append(pansou_card)
+    # 不同 owner 可能共用同一个显示名（如 s360 与 custom_ba10… 都叫「360资源」）：
+    # 已按源优先级排序，保留第一个（优先级高的），同名卡只出一张。
+    rows = _dedupe_wall_rows(rows)
     # 全部线路排序、按源去重后才分页；total 始终是完整线路数，不是当前页条数。
     total = len(rows)
     _rows_full = list(rows)
@@ -6738,7 +6823,7 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
         or ((str(parent), str(_FOLDER_SOURCE_HASH)) in _FOLDER_NO_MATCH)
     if not _wall_partial:
         _wall_cache_put(parent, str(brief.get("title") or title or ""),
-                        total, _rows_full, mdb_category)
+                        total, _rows_full, mdb_category, lines=len(lines))
     return JSONResponse({"code": 0, "msg": "", "data": {
         "mdb_name": f"{brief.get('title', '')} · {total}条线路",
         "mdb_category": mdb_category, "top_dir": "", "dir": parent,
@@ -7511,6 +7596,10 @@ async def season_list_route(guid: str, request: Request):
                 sn = 1
             row["guid"] = _line_season_guid(guid, fixed_line, sn)
             row["parent_guid"] = _line_item_guid(guid, fixed_line, 0)
+            # 季卡自报季号：集卡/播放页都以它做「第 N 季/第 N 集」高亮，
+            # 基础数据缺 season 时（store 里记 0）曾出现季卡说第 1 季、集卡说
+            # 「特别内容」的错位，Web 选集高亮因此对不上当前集。
+            row["season_number"] = sn
     # 固定线路季卡集数报真实集数：App 选集入口以季卡集数>0 判定是否拉
     # episode/list；报 0/null 时 App 不拉集列表→右下无选集（真机实测：CMS 基础
     # 路径报真实集数有选集，固定线路报 0 无选集）。小雅用绑定网盘集数兜底。
@@ -7621,6 +7710,9 @@ async def episode_list_route(guid: str, request: Request):
                 row["media_guid"] = ep_media_guid(ep_g, fixed_line)
                 row["video_guid"] = ep_video_guid(ep_g, fixed_line)
                 row["parent_guid"] = line_season
+                # 集卡季号与季卡（season_number or 1）对齐，避免播放页
+                # 「第 N 季」显示成「特别内容」。
+                row["season_number"] = int(season_number or 1)
     return JSONResponse({"code": 0, "msg": "",
                          "data": clientmod.normalize_cards(rows, client)})
 
@@ -8398,6 +8490,17 @@ def _vod_play_info_from_snapshot(og: str, line: str, index: int,
                 og, line, int(snap_ep.get("season") or 1))
             witem["media_guid"] = ep_media_guid(eg, line)
             witem["video_guid"] = ep_video_guid(eg, line)
+            # Web 与主分支同契约：outer guid/parent 也带固定线路身份，否则
+            # /video/<outer guid> 再进 play/info 会丢线路、outer parent 拉
+            # season/list 会落官方后端（invalid sign）→ 前端回首页。
+            if getattr(client, "kind", "") == clientmod.WEB:
+                _wsn = int(snap_ep.get("season") or 1)
+                info["guid"] = witem["guid"]
+                info["parent_guid"] = _line_season_guid(og, line, _wsn)
+                info["type"] = "Episode"
+                witem["season_number"] = _wsn
+                witem["episode_number"] = index + 1
+                witem["ancestor_guid"] = og
             info["ts"] = int((same_ep_rec or {}).get("ts", 0) or 0)
         else:
             info = inj.play_info(brief)
@@ -8540,12 +8643,26 @@ def _vod_play_info(guid: str, client, request: Request = None) -> JSONResponse |
             # Episode item 默认用基础 ep guid（不带线路），Web 点选集时会透传官方后端
             # 而失败；改成带固定线路身份的 line-item/line-season guid 与其带线路 media
             # guid，使选集链全程锁定本线路（复用已验证的 episode_list_route 固定线路链）。
-            _witem = info.get("item") or {}
-            _witem["guid"] = _line_item_guid(
+            _wseason = int(fixed_season or ep.get("season") or 1)
+            _wli = _line_item_guid(
                 og, line, index, fixed_season if is_xiaoya else None)
-            _witem["parent_guid"] = _line_season_guid(og, line, int(ep.get("season") or 1))
+            _wlseason = _line_season_guid(og, line, _wseason)
+            _witem = info.get("item") or {}
+            _witem["guid"] = _wli
+            _witem["parent_guid"] = _wlseason
             _witem["media_guid"] = ep_media_guid(eg, line)
             _witem["video_guid"] = ep_video_guid(eg, line)
+            # Web 播放页用 outer guid 做 /video/<guid> 路由与再次 play/info，
+            # 用 outer parent_guid 拉季/选集；仍给基础集/基础季 guid 时会
+            # ①失去所选线路（play/info/click 回落到 CMS 竞速）
+            # ②/season/list/<基础季 md5> 落到官方后端→invalid sign→前端 404/回首页。
+            # 与 App 分支一致：outer 也换成带线路身份，item 与 outer 指向同一季。
+            info["guid"] = _wli
+            info["parent_guid"] = _wlseason
+            info["type"] = "Episode"
+            _witem["season_number"] = _wseason
+            _witem["episode_number"] = index + 1
+            _witem["ancestor_guid"] = og
             # 显式选集只继承同一集的进度；og 是整部剧的旧记录，不能回退。
             _rec = history.get(eg)
             if _rec:
@@ -19324,6 +19441,7 @@ async def ext_driver_site_auto(request: Request):
                 name=str(body.get("name") or ""),
                 site_id=str(body.get("id") or body.get("site_id") or ""),
                 keyword=str(body.get("keyword") or ""),
+                lua=str(body.get("lua") or body.get("lua_text") or ""),
                 engine_url=str(body.get("engine_url") or ""),
                 engine_token=(body.get("engine_token")
                               if "engine_token" in body else None)))

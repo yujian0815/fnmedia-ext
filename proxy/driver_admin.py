@@ -1034,17 +1034,54 @@ def site_add(token: str = "", url: str = "", name: str = "",
                "steps": verify.get("steps") or result.get("steps") or []})
 
 
+def _site_auto_lua(state: dict, token: str, engine: str, code: str,
+                   base_hint: str, name: str, site_id: str, call, steps: list,
+                   store=None, fetcher=None) -> dict:
+    """粘贴的 lua 爬虫：交给引擎落盘 + 校验，再对齐 fnmedia 源。"""
+    size = len(code.encode("utf-8"))
+    if size > 512 * 1024:
+        raise DriverAdminError("lua 爬虫代码过大（上限 512KB）")
+    steps.append({"name": "读取 lua 爬虫代码", "ok": True, "ms": 1,
+                  "detail": "%d 字节，交给引擎落盘并校验" % size})
+    body: dict = {"text": code, "verify": True, "save": True}
+    if base_hint:
+        body["base"] = base_hint
+    label = str(name or "").strip()[:60]
+    if label:
+        body["name"] = label
+    sid = str(site_id or "").strip()
+    if sid:
+        if not _ID_RE.match(sid):
+            raise DriverAdminError("站点 id 只允许字母、数字、下划线、短横线（≤64）")
+        body["id"] = sid
+    result = _engine_result(call(state, "/admin/lua/add", body), "接入 lua 爬虫")
+    verify = result.get("verify") if isinstance(result.get("verify"), dict) else {}
+    return _after_engine_change(
+        state, token, engine, store=store, fetcher=fetcher,
+        extra={"mode": "lua", "protocol": "lua",
+               "site_id": result.get("site_id") or sid,
+               "site": result.get("site"), "verify": verify,
+               "detect": {}, "detect_steps": [],
+               "steps": steps + list(verify.get("steps") or
+                                     result.get("steps") or [])})
+
+
 def site_auto(token: str = "", url: str = "", name: str = "", site_id: str = "",
-              keyword: str = "", engine_url: str = "", engine_token=None,
-              store=None, fetcher=None, requester=None) -> dict:
-    """统一入口：填一个视频网址，自动分流——CMS / 黄果直接接入，普通网页生成解析规则。"""
+              keyword: str = "", lua: str = "", engine_url: str = "",
+              engine_token=None, store=None, fetcher=None, requester=None) -> dict:
+    """统一入口：填视频网址或粘贴 lua 爬虫，自动分流——CMS / 黄果 / lua 直接接入，
+    普通网页生成解析规则。"""
     _require_session(token)
     state = _read()
     if not state.get("enabled"):
         raise DriverAdminError("驱动尚未启用，请先输入口令启用驱动", 409)
     engine = _engine_of(state, engine_url)
     _apply_engine_token(state, engine_token)
-    target = _public_url(url, "站点地址")
+    raw_url = str(url or "").strip()
+    code = str(lua or "")
+    if not raw_url and not code.strip():
+        raise DriverAdminError("需要站点地址或 lua 爬虫代码")
+    target = _public_url(raw_url, "站点地址") if raw_url else ""
     call = requester or _engine_slow
 
     steps: list = []
@@ -1054,6 +1091,12 @@ def site_auto(token: str = "", url: str = "", name: str = "", site_id: str = "",
         steps.append({"name": "站点探测", "ok": bool(ok),
                       "ms": max(1, int((time.monotonic() - started) * 1000)),
                       "detail": str(detail)[:300]})
+
+    # 粘贴了 lua 爬虫代码：不用探测，直接交给引擎落盘 + 校验。
+    if code.strip():
+        return _site_auto_lua(state, token, engine, code, target,
+                              str(name or ""), str(site_id or ""), call, steps,
+                              store=store, fetcher=fetcher)
 
     try:
         found = call(state, "/admin/detect?url=" +
@@ -1072,15 +1115,23 @@ def site_auto(token: str = "", url: str = "", name: str = "", site_id: str = "",
                 "detect": found, "detect_steps": found.get("steps") or [],
                 "steps": steps}
 
-    if protocol in ("maccms", "dx150"):
-        step(True, "识别为%s，直接接入并校验" % (
-            "苹果CMS 站点" if protocol == "maccms" else "黄果 dx150 站点"))
+    if protocol in ("maccms", "dx150", "lua"):
+        if protocol == "lua":
+            funcs = found.get("functions") or []
+            if isinstance(funcs, dict):
+                funcs = [k for k, v in funcs.items() if v]
+            step(True, "识别为 lua 爬虫（函数：%s），直接接入并校验" % (
+                "、".join(str(f) for f in funcs) or "-"))
+        else:
+            step(True, "识别为%s，直接接入并校验" % (
+                "苹果CMS 站点" if protocol == "maccms" else "黄果 dx150 站点"))
         result = site_add(token=token, url=target, name=name, site_id=site_id,
                           engine_url=engine, engine_token=engine_token,
                           store=store, fetcher=fetcher, requester=call,
                           detect=found)
         verify = result.get("verify") if isinstance(result.get("verify"), dict) else {}
-        result.update({"mode": "site", "protocol": protocol, "detect": found,
+        result.update({"mode": "lua" if protocol == "lua" else "site",
+                       "protocol": protocol, "detect": found,
                        "detect_steps": found.get("steps") or [],
                        "steps": steps + list(verify.get("steps") or
                                              result.get("steps") or [])})
@@ -1131,18 +1182,24 @@ def _prune_auto_jobs() -> None:
 
 
 def site_auto_start(token: str = "", url: str = "", name: str = "", site_id: str = "",
-                    keyword: str = "", engine_url: str = "", engine_token=None) -> dict:
+                    keyword: str = "", lua: str = "", engine_url: str = "",
+                    engine_token=None) -> dict:
     """「解析并接入」放到后台线程执行，立即返回任务号。
 
     站点探测 + 接入校验 + 生成规则常需要 1-3 分钟，超过 fnOS 网关的单请求时限
     （约 60 秒会回 504）。任务号由前端轮询 site_auto_status 取结果。
+    也可以只粘贴 lua 爬虫代码（url 留空），交给引擎 /admin/lua/add 落盘校验。
     """
     _require_session(token)
     state = _read()
     if not state.get("enabled"):
         raise DriverAdminError("驱动尚未启用，请先输入口令启用驱动", 409)
     # 地址/站点 id 的校验同步做：参数不合法立刻 400，不必排队到后台。
-    target = _public_url(url, "站点地址")
+    raw_url = str(url or "").strip()
+    code = str(lua or "")
+    if not raw_url and not code.strip():
+        raise DriverAdminError("需要站点地址或 lua 爬虫代码")
+    target = _public_url(raw_url, "站点地址") if raw_url else ""
     label = str(name or "").strip()[:60]
     sid = str(site_id or "").strip()
     if sid and not _ID_RE.match(sid):
@@ -1157,7 +1214,7 @@ def site_auto_start(token: str = "", url: str = "", name: str = "", site_id: str
         try:
             holder["result"] = site_auto(
                 token=token, url=target, name=label, site_id=sid,
-                keyword=str(keyword or ""), engine_url=engine_url,
+                keyword=str(keyword or ""), lua=code, engine_url=engine_url,
                 engine_token=engine_token)
         except DriverAdminError as exc:
             holder["error"] = str(exc)

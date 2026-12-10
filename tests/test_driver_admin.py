@@ -633,6 +633,8 @@ class DriverSiteOpsTests(DriverAdminTests):
         self.assertIn('onclick="driverParseSite()"', html)
         self.assertIn("async function driverParseSite()", html)
         self.assertIn("/v/api/ext/driver/site/auto", html)
+        self.assertIn('id="driverAddLua"', html)   # 粘贴 lua 爬虫代码的入口
+        self.assertIn("lua:lua", html)
         # 旧的两个入口与手动导入界面都不再出现在页面上
         self.assertNotIn('id="driverDetectBtn"', html)
         self.assertNotIn('id="driverAddBtn"', html)
@@ -897,6 +899,90 @@ class DriverSiteOpsTests(DriverAdminTests):
         self.assertEqual(len(data["steps"]), 1)
         self.assertEqual(data["steps"][0]["name"], "站点探测")
         self.assertFalse(data["steps"][0]["ok"])
+
+    def test_site_auto_pastes_lua_into_engine_lua_add(self):
+        """粘贴 lua 爬虫：不探测，直接交给引擎 /admin/lua/add 落盘校验。"""
+        token, store = self._enabled()
+        calls = []
+
+        def requester(state, path, payload=None):
+            calls.append((path, dict(payload or {})))
+            return {"ok": True, "site_id": "lua-abc123",
+                    "site": {"id": "lua-abc123", "name": "lua 源", "driver": "lua"},
+                    "verify": {"ok": True,
+                               "steps": [{"name": "home", "ok": True}]}}
+
+        code = "function detailContent(o)\n  return o\nend\n"
+        data = da.site_auto(token, "https://l.example/", name="lua 源",
+                            lua=code, store=store, fetcher=fake_fetcher(),
+                            requester=requester)
+        paths = [p for p, _ in calls]
+        self.assertEqual(paths, ["/admin/lua/add"])
+        body = calls[0][1]
+        self.assertEqual(body["text"], code)
+        self.assertEqual(body["base"], "https://l.example/")
+        self.assertEqual(body["name"], "lua 源")
+        self.assertTrue(body["verify"])
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["mode"], "lua")
+        self.assertEqual(data["protocol"], "lua")
+        names = [s["name"] for s in data["steps"]]
+        self.assertEqual(names[0], "读取 lua 爬虫代码")
+        self.assertIn("home", names)
+
+    def test_site_auto_pastes_lua_without_site_url(self):
+        """只粘贴代码、不填地址也能接入（base 交给脚本本身）。"""
+        token, store = self._enabled()
+        calls = []
+
+        def requester(state, path, payload=None):
+            calls.append((path, dict(payload or {})))
+            return {"ok": True, "site_id": "lua-xyz", "site": {"id": "lua-xyz"},
+                    "verify": {"ok": True, "steps": []}}
+
+        data = da.site_auto(token, "", lua="function detailContent() end\n",
+                            store=store, fetcher=fake_fetcher(),
+                            requester=requester)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["mode"], "lua")
+        self.assertNotIn("base", calls[0][1])
+
+    def test_site_auto_requires_url_or_lua(self):
+        token, _store = self._enabled()
+        with self.assertRaises(da.DriverAdminError) as ctx:
+            da.site_auto(token, "", store=FakeStore(), fetcher=fake_fetcher())
+        self.assertIn("lua", str(ctx.exception))
+
+    def test_site_auto_routes_lua_script_url_into_site_add(self):
+        """给 .lua 脚本地址：探测识别成 lua 协议后走站点接入（带 detect）。"""
+        token, store = self._enabled()
+        calls = []
+
+        def requester(state, path, payload=None):
+            calls.append((path, dict(payload or {})))
+            if path.startswith("/admin/detect"):
+                return {"ok": True, "protocol": "lua",
+                        "functions": ["home", "detail", "play"],
+                        "conf": {"script": "https://l.example/spider.lua",
+                                 "base": "https://l.example",
+                                 "catalog": [["1", "电影"]]},
+                        "steps": [{"name": "抓取 lua 脚本", "ok": True}]}
+            return {"ok": True, "site_id": "lexample",
+                    "site": {"id": "lexample"},
+                    "verify": {"ok": True, "steps": [{"name": "play", "ok": True}]}}
+
+        data = da.site_auto(token, "https://l.example/spider.lua", store=store,
+                            fetcher=fake_fetcher(), requester=requester)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["mode"], "lua")
+        self.assertEqual(data["protocol"], "lua")
+        paths = [p for p, _ in calls]
+        self.assertEqual(paths[0].split("?")[0], "/admin/detect")
+        add = [pl for p, pl in calls if p == "/admin/sites/add"][0]
+        self.assertEqual(add["detect"]["protocol"], "lua")
+        tip = data["steps"][0]["detail"]
+        self.assertIn("lua 爬虫", tip)
+        self.assertIn("home", tip)
 
     def test_site_auto_without_js_generator_is_honest(self):
         """公开构建剥离了 JS 规则生成：普通网页应如实提示，而不是报错。"""

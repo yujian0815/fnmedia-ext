@@ -435,5 +435,68 @@ class RelevanceTests(unittest.IsolatedAsyncioTestCase):
             ("Target", "2024"), ("Target", "2023")])
 
 
+class YearlessLineMergeTests(unittest.TestCase):
+    """加固/爬虫源缺年份时，线路必须并进唯一版本的正片卡（线路墙缺 TVBox 线）。"""
+
+    def _briefs(self, titles, *, maxn=12, sources=None):
+        with patch.object(appmod.config, "get", return_value={
+                "max_per_keyword": 12, "prefer_quality_source": False,
+                "auto_best_source": False, "source_priority": {}}), \
+                patch.object(appmod, "_brief_line_flags",
+                             return_value=("", None, set())):
+            return appmod._briefs_from_titles(
+                titles, "泥面人", maxn, sources or [], persist=False)
+
+    @staticmethod
+    def _lines_of(briefs, title, year):
+        for brief in briefs:
+            if brief.get("title") == title and str(brief.get("year") or "") == year:
+                return set((brief.get("lines") or {}).keys())
+        return None
+
+    def test_yearless_guard_lines_join_unique_year_card(self):
+        cms, guard = _source("cms"), _source("guard", heavy=True)
+        titles = [
+            _title(cms, "cms-2026", name="泥面人", year="2026", episodes=2),
+            _title(guard, "guard-noyear", name="泥面人", year="", episodes=2),
+        ]
+        briefs = self._briefs(titles)
+        self.assertEqual(len(briefs), 1, [(b.get("title"), b.get("year")) for b in briefs])
+        self.assertEqual(self._lines_of(briefs, "泥面人", "2026"),
+                         {"cms::线路A", "guard::线路A"})
+
+    def test_pseudo_year_merges_into_unique_year_card(self):
+        cms, guard = _source("cms"), _source("guard", heavy=True)
+        titles = [
+            _title(cms, "cms-2026", name="泥面人", year="2026", episodes=2),
+            _title(guard, "guard-latest", name="泥面人", year="最新", episodes=2),
+        ]
+        briefs = self._briefs(titles)
+        self.assertEqual(len(briefs), 1, [(b.get("title"), b.get("year")) for b in briefs])
+        self.assertIn("guard::线路A", self._lines_of(briefs, "泥面人", "2026"))
+
+    def test_yearless_merge_survives_maxn_truncation(self):
+        cms, guard, other = _source("cms"), _source("guard", heavy=True), _source("other")
+        titles = [
+            _title(cms, "cms-2026", name="泥面人", year="2026", episodes=1),
+            _title(guard, "guard-noyear", name="泥面人", year="", episodes=1),
+            _title(other, "other-2024", name="泥面人外传", year="2024", episodes=3),
+        ]
+        briefs = self._briefs(titles, maxn=2)
+        self.assertIn("guard::线路A", self._lines_of(briefs, "泥面人", "2026"))
+
+    def test_two_real_years_never_absorb_yearless(self):
+        cms, guard = _source("cms"), _source("guard", heavy=True)
+        titles = [
+            _title(cms, "cms-2026", name="泥面人", year="2026", episodes=1),
+            _title(cms, "cms-2019", name="泥面人", year="2019", episodes=1),
+            _title(guard, "guard-noyear", name="泥面人", year="", episodes=1),
+        ]
+        briefs = self._briefs(titles)
+        self.assertNotIn("guard::线路A", self._lines_of(briefs, "泥面人", "2026") or set())
+        self.assertNotIn("guard::线路A", self._lines_of(briefs, "泥面人", "2019") or set())
+        self.assertIn("guard::线路A", self._lines_of(briefs, "泥面人", "") or set())
+
+
 if __name__ == "__main__":
     unittest.main()
