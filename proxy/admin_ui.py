@@ -1623,8 +1623,9 @@ html.ui-smooth{scroll-behavior:auto}
         </label>
         <div class="btn-row">
           <button class="primary small" onclick="saveCatCfg()">保存海量设置</button>
+          <button class="small" onclick="rebuildCat()">立即重建海量库</button>
         </div>
-        <div class="hint">海量库在分类路由建立后自动出现；也可在「资源站」页把某个站单独生成一张媒体库卡片。</div>
+        <div class="hint" id="catStatus">海量库在分类路由建立后自动出现；也可在「资源站」页把某个站单独生成一张媒体库卡片。</div>
       </div>
 
       <div class="card">
@@ -2997,7 +2998,10 @@ async function saveAclDefaults(){
   if(r.code===0){toast("默认策略已保存");await loadAccounts();}else toast(r.msg||"保存失败","fail");
 }
 function renderLibrary(){
-  if(!STATUS)return;
+  if(!STATUS){
+    loadStatus().then(()=>{try{renderLibrary();}catch(e){}}).catch(()=>{});
+    return;
+  }
   $("hotEnabled").checked=CFG.hot_library_enabled!==false;
   if($("catEnabled"))$("catEnabled").checked=CFG.catalog_library_enabled!==false;
   if($("catEthics"))$("catEthics").checked=CFG.catalog_ethics_enabled===true;
@@ -3018,9 +3022,24 @@ function renderLibrary(){
       .map(([k,t])=>{const n=(cats[k]||{}).routes||0;
         return `<div class="lib"><div class="ic">${icon("globe")}</div><div><div class="t">${t}</div><div class="c">${n?("路由 "+n):"建库中…"}</div></div></div>`;}).join("");
   }
+  if($("catStatus"))$("catStatus").textContent=catDiagText();
   $("hotStatus").textContent=(STATUS.charts&&STATUS.charts.refreshing?"正在后台刷新榜单…":"最近刷新："+fmtTs(STATUS.charts&&STATUS.charts.updated_at))
     +` · 数据源 ${(STATUS.charts&&STATUS.charts.provider_ok)||0}/${(STATUS.charts&&STATUS.charts.provider_total)||0}`
     +(STATUS.charts&&STATUS.charts.last_error?(" · "+STATUS.charts.last_error):"");
+}
+function catDiagText(){
+  const d=(STATUS&&STATUS.catalog_diag)||{};
+  if(d.reason)return d.reason;
+  const n=d.routes||0;
+  return n?("分类路由已建立 "+n+" 条"+(d.refreshing?"（正在刷新）":""))
+          :"分类路由正在建立，稍后自动出现（可点「立即重建海量库」）";
+}
+async function rebuildCat(){
+  try{
+    const r=await jpost("/v/api/ext/catalog/refresh",{});
+    toast(r.msg||"已开始重建海量库");
+    setTimeout(async()=>{try{await loadStatus();await loadLibs();renderLibrary();}catch(e){}},4000);
+  }catch(e){toast("重建失败","fail");}
 }
 function fmtTs(ts){if(!ts)return"尚未刷新";const d=new Date(ts*1000),p=n=>String(n).padStart(2,"0");
   return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;}

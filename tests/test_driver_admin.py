@@ -885,6 +885,63 @@ class DriverSiteOpsTests(DriverAdminTests):
         self.assertTrue(seen["found"]["ok"])
         self.assertEqual(seen["found"]["steps"][0]["name"], "网页结构解析")
 
+    def test_site_auto_routes_rendered_site_into_site_add(self):
+        """需要浏览器渲染的网页站：JS 规则跑不动，登记成引擎源而不是生成规则。"""
+        token, store = self._enabled()
+        paths = []
+
+        def requester(state, path, payload=None):
+            paths.append(path)
+            if path.startswith("/admin/detect"):
+                return {"ok": True, "protocol": "html",
+                        "conf": {"base": "https://s.example", "detail": "/v/{id}",
+                                 "render": True, "catalog": [{"id": "1", "name": "电影"}]},
+                        "episodes": 3, "render": True,
+                        "steps": [{"name": "浏览器渲染", "ok": True}]}
+            return {"ok": True, "site_id": "sexample",
+                    "site": {"id": "sexample", "name": "渲染站"},
+                    "verify": {"ok": True, "steps": [{"name": "读取站点驱动", "ok": True}]}}
+
+        with mock.patch.object(da, "js_generate",
+                               side_effect=AssertionError("不应生成 JS 规则")):
+            data = da.site_auto(token, "https://s.example/", name="渲染站",
+                                store=store, fetcher=fake_fetcher(),
+                                requester=requester)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["mode"], "site")
+        self.assertTrue(data.get("rendered"))
+        self.assertIn("/admin/sites/add", paths)
+        self.assertIn("浏览器渲染", [s["name"] for s in data["detect_steps"]])
+
+    def test_site_auto_routes_slug_detail_site_into_site_add(self):
+        """栏目/单词式详情（/dianying/xxx）只能用引擎正则取 id，也登记成引擎源。"""
+        token, store = self._enabled()
+        paths = []
+
+        def requester(state, path, payload=None):
+            paths.append(path)
+            if path.startswith("/admin/detect"):
+                return {"ok": True, "protocol": "html",
+                        "conf": {"base": "https://w.example", "detail": "/{id}",
+                                 "detail_re": r"(?:^|/)((?:dianying)/[A-Za-z0-9_\-]+)",
+                                 "catalog": []},
+                        "episodes": 25,
+                        "steps": [{"name": "网页结构解析", "ok": True}]}
+            return {"ok": True, "site_id": "wexample",
+                    "site": {"id": "wexample", "name": "单词详情站"},
+                    "verify": {"ok": True, "steps": [{"name": "读取站点驱动", "ok": True}]}}
+
+        with mock.patch.object(da, "js_generate",
+                               side_effect=AssertionError("不应生成 JS 规则")):
+            data = da.site_auto(token, "https://w.example/", name="单词详情站",
+                                store=store, fetcher=fake_fetcher(),
+                                requester=requester)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["mode"], "site")
+        self.assertFalse(data.get("rendered"))
+        self.assertIn("dianying", data.get("engine_detail_re"))
+        self.assertIn("/admin/sites/add", paths)
+
     def test_site_auto_reports_unrecognized_site(self):
         token, store = self._enabled()
         data = da.site_auto(

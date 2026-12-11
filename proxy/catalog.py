@@ -483,7 +483,198 @@ def _cms_listing_url(source: dict) -> str:
     return base + separator + query
 
 
+# ---------------------------------------------------------------- TVBox 源
+# 海量四库原先只认苹果CMS接口（ac=list / ac=detail），订阅导入的 TVBox 源
+# （Guard csp、心魔 XBPQ 配置）因此永远建不出分类路由，表现为「开了开关、
+# 影视里没有海量四库」。这里给两类源补上分类表与分类页：只处理已启用源、
+# 严格超时、失败即当作没有该源（不重试、不阻塞其它源）。
+TVBOX_ROUTE_TIMEOUT = 18.0     # 建库阶段单源分类表超时（后台任务，可稍长）
+TVBOX_PAGE_TIMEOUT = 12.0      # 分类页单源超时
+TVBOX_FILL_MAX = 4             # 首页头部最多补几条详情（拿线路）
+TVBOX_FILL_TIMEOUT = 8.0
+TVBOX_GUARD_BUDGET = 25.0      # 一轮建库里 csp 源分类表的总时限
+
+
+def _is_xinmo_source(source: dict) -> bool:
+    """心魔源：带 xinmo 标记，或 api 就是 xinmo://<key>（线上订阅源只有后者）。"""
+    return bool(source.get("xinmo")) or str(
+        source.get("api") or "").startswith("xinmo://")
+
+
+def _is_guard_native_source(source: dict) -> bool:
+    """csp 源：带 guard_native 标记，或 api 是 guard-native://<id>。"""
+    return bool(source.get("guard_native")) or str(
+        source.get("api") or "").startswith("guard-native://")
+
+
+def _is_tvbox_source(source: dict) -> bool:
+    return _is_xinmo_source(source) or _is_guard_native_source(source)
+
+
+def _norm_tvbox_classes(items) -> list[dict]:
+    """把 csp/心魔返回的分类表归一成苹果CMS的 {type_id,type_name,type_pid}。"""
+    out: list[dict] = []
+    seen: set[str] = set()
+    for it in items if isinstance(items, list) else []:
+        try:
+            tid = it.get("type_id")
+            if tid is None:
+                tid = it.get("typeId")
+            if tid is None:
+                tid = it.get("id")
+            name = str(it.get("type_name") or it.get("typeName")
+                       or it.get("name") or "").strip()
+            if tid is None or not name:
+                continue
+            key = str(tid)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({"type_id": key, "type_name": name,
+                        "type_pid": str(it.get("type_pid") or "0")})
+        except Exception:
+            continue
+    return out
+
+
+async def _tvbox_classes(source: dict) -> list[dict]:
+    """TVBox 源的分类表：心魔走原生解析器，csp 走本地 Guard 引擎 home。"""
+    import asyncio
+    # 直播源只有频道目录，塞进影视库只会得到一堆「频道」，直接跳过。
+    if str(source.get("media_kind") or "").lower() == "live":
+        return []
+    if _is_xinmo_source(source):
+        import xinmo
+        cfg = providers._xinmo_cfg(source)
+        if not cfg:
+            return []
+        try:
+            home = await asyncio.wait_for(
+                asyncio.to_thread(xinmo.home, cfg), timeout=TVBOX_ROUTE_TIMEOUT)
+        except Exception:
+            return []
+        return _norm_tvbox_classes((home or {}).get("class") or [])
+    if _is_guard_native_source(source):
+        try:
+            import guard_native_engine as engine
+            home = await engine.invoke(
+                "home", api=str(source.get("guard_api") or ""),
+                timeout=TVBOX_ROUTE_TIMEOUT,
+                **providers._guard_native_call_kwargs(source))
+        except Exception:
+            return []
+        return _norm_tvbox_classes((home or {}).get("class") or [])
+    return []
+
+
+def _xinmo_vod(row: dict) -> dict:
+    """心魔列表行 → 苹果CMS 形态 vod（只保留建卡需要的字段）。"""
+    return {"vod_id": str(row.get("vod_id") or ""),
+            "vod_name": str(row.get("vod_name") or "").strip(),
+            "vod_pic": str(row.get("vod_pic") or ""),
+            "vod_remarks": str(row.get("vod_remarks") or "")}
+
+
+def _guard_vod(row: dict) -> dict:
+    return {"vod_id": str(row.get("vod_id") or ""),
+            "vod_name": str(row.get("vod_name") or "").strip(),
+            "vod_pic": str(row.get("vod_pic") or ""),
+            "vod_year": str(row.get("vod_year") or ""),
+            "vod_remarks": str(row.get("vod_remarks") or ""),
+            "type_name": str(row.get("type_name") or "")}
+
+
+async def _tvbox_page(source: dict, type_id, page: int,
+                      timeout: float) -> tuple[list, int]:
+    """TVBox 源的分类页：返回 (vods, pagecount)。
+
+    心魔与 csp 的分类页通常不带播放线路（详情才有），这里只产「冷卡」，
+    线路由详情页的线路墙绑定补齐；分页能力未知时用 page+1 增量翻页。
+    """
+    import asyncio
+    page = max(1, int(page or 1))
+    tmo = max(6.0, min(float(timeout or TVBOX_PAGE_TIMEOUT), TVBOX_PAGE_TIMEOUT))
+    if _is_xinmo_source(source):
+        import xinmo
+        cfg = providers._xinmo_cfg(source)
+        if not cfg:
+            return ([], 0)
+        try:
+            got = await asyncio.wait_for(
+                asyncio.to_thread(xinmo.probe_category, cfg, str(type_id), page),
+                timeout=tmo)
+        except Exception:
+            return ([], 0)
+        rows = (got or {}).get("rows") or []
+        vods = [_xinmo_vod(r) for r in rows if r.get("vod_id")]
+        return (vods, page + 1 if vods else 0)
+    if _is_guard_native_source(source):
+        try:
+            import guard_native_engine as engine
+            res = await engine.invoke(
+                "category", api=str(source.get("guard_api") or ""),
+                tid=str(type_id), pg=page, timeout=tmo,
+                **providers._guard_native_call_kwargs(source))
+        except Exception:
+            return ([], 0)
+        rows = (res or {}).get("list") if isinstance(res, dict) else res
+        vods = [_guard_vod(r) for r in (rows or [])
+                if isinstance(r, dict) and r.get("vod_id")]
+        pc = 0
+        try:
+            pc = int((res or {}).get("pagecount") or 0)
+        except Exception:
+            pc = 0
+        if pc <= 0 and vods:
+            pc = page + 1
+        return (vods, min(pc, MAX_PAGES))
+    return ([], 0)
+
+
+async def _tvbox_fill_details(source: dict, vods: list, limit: int) -> None:
+    """给首页头部少量条目补详情（拿线路），失败静默跳过。"""
+    import asyncio
+    head = [v for v in vods[:max(0, int(limit))] if v.get("vod_id")]
+    if not head:
+        return
+    sem = asyncio.Semaphore(2)
+
+    async def one(v):
+        async with sem:
+            try:
+                if _is_xinmo_source(source):
+                    import xinmo
+                    cfg = providers._xinmo_cfg(source)
+                    if not cfg:
+                        return None
+                    return await asyncio.wait_for(
+                        asyncio.to_thread(xinmo.detail, cfg, str(v.get("vod_id"))),
+                        timeout=TVBOX_FILL_TIMEOUT)
+                if _is_guard_native_source(source):
+                    import guard_native_engine as engine
+                    res = await engine.invoke(
+                        "detail", api=str(source.get("guard_api") or ""),
+                        ids=[str(v.get("vod_id"))], timeout=TVBOX_FILL_TIMEOUT,
+                        **providers._guard_native_call_kwargs(source))
+                    rows = (res or {}).get("list") or []
+                    return rows[0] if rows else None
+            except Exception:
+                return None
+            return None
+
+    got = await asyncio.gather(*[one(v) for v in head])
+    for v, det in zip(head, got):
+        if not isinstance(det, dict):
+            continue
+        for k in ("vod_play_from", "vod_play_url", "vod_year", "vod_area",
+                  "vod_remarks", "vod_pic", "vod_content"):
+            if det.get(k) and not v.get(k):
+                v[k] = det[k]
+
+
 async def _fetch_class_list(client: httpx.AsyncClient, source: dict) -> list[dict]:
+    if _is_tvbox_source(source):
+        return await _tvbox_classes(source)
     data = await providers.cms_feed(client, _cms_listing_url(source), {"ac": "list"}, HTTP_TIMEOUT)
     classes = (data or {}).get("class")
     return classes if isinstance(classes, list) else []
@@ -500,6 +691,8 @@ async def _fetch_category_page(client: httpx.AsyncClient, source: dict,
     会 TypeError；异常被 ``fetch_one`` 吞掉后所有分类页都会变空。
     """
     _ = fill
+    if _is_tvbox_source(source):
+        return await _tvbox_page(source, type_id, page, timeout)
     data = await providers.cms_feed(
         client, _cms_listing_url(source), {"ac": "detail", "t": type_id, "pg": page}, timeout)
     return (data.get("list") or [], int(data.get("pagecount") or 0)) if data else ([], 0)
@@ -896,7 +1089,20 @@ class Catalog:
                         pass
                     finally:
                         self._prog_step()
-                await asyncio.gather(*[_class_one(s) for s in sources])
+                # csp 源要起 Guard 引擎（共享 JVM 并发位），先跑 CMS/心魔这类
+                # 轻量源，再给 csp 单独一段总时限：超时即放弃这一轮，绝不把
+                # 建库拖成无限期，也不和用户搜索抢满引擎并发。
+                _fast = [s for s in sources if not _is_guard_native_source(s)]
+                _slow = [s for s in sources if _is_guard_native_source(s)]
+                await asyncio.gather(*[_class_one(s) for s in _fast])
+                if _slow:
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.gather(*[_class_one(s) for s in _slow],
+                                           return_exceptions=True),
+                            timeout=TVBOX_GUARD_BUDGET)
+                    except Exception:
+                        pass
 
             # 每个源每类先探测一个代表性叶子；首选超时/空时，回退探测该类下
             # 其它叶子，选能连通且页数最多的（部分私有源个别分类响应很慢）。
@@ -2180,6 +2386,17 @@ class Catalog:
                         # 线路由 standalone_window 的 _fill_dduo_lines 只给最终
                         # 窗口条目补，避免深翻时按页 ×24 条补详情。
                         t = providers._dduo_map_vod(v, source)
+                elif _is_xinmo_source(source):
+                    # 心魔列表页只有详情地址，线路在详情里；有 play 字段时转成
+                    # 带 xinmo 播放标记的线路，否则先建冷卡（详情页补线）。
+                    t = (providers.xinmo_title_from_vod(source, v)
+                         if v.get("vod_play_url") else None) or \
+                        providers._xinmo_map_item(source, v)
+                elif _is_guard_native_source(source):
+                    # csp 列表行同样没有线路；不带占位线路，避免播放器拿
+                    # vod_id 当直链。线路由详情页 Guard detail + 线路墙补齐。
+                    t = providers._guard_map_item(source, v)
+                    t.sources = {}
                 else:
                     t = providers._map_vod(v, source)
             except Exception:
@@ -2194,8 +2411,11 @@ class Catalog:
                 continue
             playable = [e for line in t.sources.values() for e in line
                         if e.direct or e.resolve]
-            if not playable and (scope == AGG_SCOPE or not v.get("vod_id")
-                                 or v.get("vod_play_url")):
+            # TVBox 源（csp/心魔）列表页天然没有线路，允许冷卡进库：点开详情
+            # 会走线路墙绑定按片名补线，硬丢会让海量四库整页空白。
+            if not playable and not _is_tvbox_source(source) and (
+                    scope == AGG_SCOPE or not v.get("vod_id")
+                    or v.get("vod_play_url")):
                 continue
             # 硬红线（任何模式都不放行）：涉未成年/非自愿，标题或备注命中即丢。
             if is_redline(t.title, t.remarks):
@@ -2311,6 +2531,8 @@ class Catalog:
                         await _drpy_fill_details(source, vs, len(vs))
                     elif _is_dduo(source):
                         await _dduo_fill_details(source, vs, len(vs))
+                    elif _is_tvbox_source(source):
+                        await _tvbox_fill_details(source, vs, TVBOX_FILL_MAX)
                 merged: list[dict] = []
                 seen_g: set[str] = set()
                 for source, route, v in raw:

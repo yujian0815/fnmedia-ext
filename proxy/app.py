@@ -336,6 +336,68 @@ def catalog_enabled() -> bool:
     return bool(config.get().get("catalog_library_enabled", True))
 
 
+_CATALOG_DIAG_AT = [0.0]
+
+
+def _catalog_cms_sources() -> list[dict]:
+    """可参与海量四库建库的源：只有苹果CMS接口的普通源。
+
+    TVBox（guard/guard_native）、心魔（xinmo）、drpy、pyspider、T4 的 api 都不是
+    苹果CMS接口，catalog.refresh_routes 的 cms_feed 必然失败，无从贡献分类路由。
+    """
+    out: list[dict] = []
+    for s in config.enabled_sources():
+        api = str(s.get("api") or "").strip()
+        if not api.startswith(("http://", "https://")):
+            continue  # xinmo:// / guard-native:// / 其它伪协议不是苹果CMS接口
+        if (s.get("guard") or s.get("guard_native") or s.get("drpy")
+                or s.get("xinmo") or s.get("pyspider") or s.get("xsrc")
+                or s.get("spider_src") or s.get("kind") == "t4"):
+            continue
+        out.append(s)
+    return out
+
+
+def _catalog_tvbox_sources() -> list[dict]:
+    """TVBox 类源（csp / 心魔）：会尝试建库，但分类页成功率低于苹果CMS。"""
+    out: list[dict] = []
+    for s in config.enabled_sources():
+        api = str(s.get("api") or "")
+        if (s.get("guard_native") or api.startswith("guard-native://")
+                or s.get("xinmo") or api.startswith("xinmo://")):
+            out.append(s)
+    return out
+
+
+def _catalog_diag() -> dict:
+    """海量四库建库诊断：为什么影视里看不到四张库卡。"""
+    st = catalog.status()
+    prog = st.get("refresh") or {}
+    cats = st.get("categories") or {}
+    routes = sum(int((v or {}).get("routes") or 0) for v in cats.values())
+    cms = _catalog_cms_sources()
+    tvbox = _catalog_tvbox_sources()
+    if routes:
+        reason = ""
+    elif prog.get("refreshing"):
+        reason = ("正在建立分类路由（%s%%）：TVBox / csp / 心魔 / drpy 订阅源"
+                  "不参与海量四库" % (prog.get("pct") or 0))
+    elif not cms:
+        reason = ("当前没有苹果CMS资源站；已尝试 %d 个 TVBox 源（csp / 心魔）"
+                  "但它们的分类页不足以建库。海量四库主要依赖苹果CMS接口："
+                  "请添加苹果CMS资源站，或在「资源站」页把单个站设为独立媒体库。"
+                  % len(tvbox))
+    else:
+        reason = ("分类路由尚未建立（%d 个苹果CMS源）：%s。"
+                  "可点「立即重建海量库」重试。"
+                  % (len(cms), prog.get("error") or "资源站分类接口没有有效返回"))
+    return {"cms_sources": len(cms), "tvbox_sources": len(tvbox),
+            "routes": routes,
+            "refreshing": bool(prog.get("refreshing")),
+            "ok_cats": int(prog.get("ok_cats") or 0),
+            "error": str(prog.get("error") or ""), "reason": reason}
+
+
 def any_virtual_lib_enabled() -> bool:
     if charts_enabled() or catalog_enabled() or _t4_sources():
         return True
@@ -4390,7 +4452,7 @@ async def online_search(keyword: str, client: httpx.AsyncClient,
             "source_status": {}, "source_epoch": aggregate_key[1], "search_id": "",
             "cache_control": "public, max-age=120", "refetch": False,
         })
-    briefs = result["items"]
+    briefs = _search_stable_briefs(aggregate_key, keyword, result["items"])
     items = [_get_t4_browser().media_card(b)
              if b.get("locator", {}).get("kind") == "t4" else _search_result_card(b)
              for b in briefs]
@@ -4439,6 +4501,81 @@ def _norm_title(t: str) -> str:
     t = re.sub(r"(19|20)\d{2}$", "", t)
     return t
 
+
+
+
+# —— 搜索结果的确定性 ——
+# 首屏只等 2s，慢源晚到就会被用户看着“少了”；同一关键词连搜两次，两次
+# 快照里已到达的源集合不同，条目数就跟着跳（#142）。这里给同一 (查询, 源代次)
+# 加一层只增不减的短期并集：慢源晚到的条目会补进后续快照，不再时有时无；
+# 排序改成完全确定性键（相关度、线路数、片名、guid），与源到达顺序无关，
+# 截断因此稳定。完全不相关（片名不含关键词）的条目只在有相关命中时丢弃。
+_SEARCH_STABLE_TTL = 900.0
+_SEARCH_STABLE_MAX = 200
+_SEARCH_STABLE: dict[tuple, tuple[float, list[dict]]] = {}
+
+
+def _search_rel(title: str, year: str, keyword: str) -> int:
+    """0=与关键词无关；1=包含；2=同名；3=同名同年。"""
+    query_title = _norm_title(keyword)
+    if not query_title:
+        return 1
+    query_year_match = re.search(r"(?:19|20)\d{2}", keyword or "")
+    query_year = query_year_match.group(0) if query_year_match else ""
+    ntitle = _norm_title(title)
+    if ntitle == query_title:
+        return 3 if (query_year and str(year or "") == query_year) else 2
+    if len(query_title) >= 2 and query_title in ntitle:
+        return 1
+    return 0
+
+
+def _search_union(old: list[dict], new: list[dict]) -> list[dict]:
+    """按 guid 合并两代搜索结果；线路更全的一份胜出，绝不因晚到而丢片。"""
+    merged: dict[str, dict] = {}
+    for brief in list(old or []) + list(new or []):
+        guid = str(brief.get("guid") or "")
+        if not guid:
+            continue
+        prev = merged.get(guid)
+        if prev is None:
+            merged[guid] = brief
+            continue
+        prev_n = sum(len(v) for v in (prev.get("lines") or {}).values())
+        cur_n = sum(len(v) for v in (brief.get("lines") or {}).values())
+        if cur_n >= prev_n:
+            merged[guid] = brief
+    return list(merged.values())
+
+
+def _search_order(briefs: list[dict], keyword: str) -> list[dict]:
+    """确定性排序；有相关命中时丢掉完全无关的条目（只影响搜索首屏）。"""
+    ranked = []
+    for brief in briefs or []:
+        rel = _search_rel(brief.get("title") or "", brief.get("year") or "",
+                          keyword)
+        lines_n = sum(len(v) for v in (brief.get("lines") or {}).values())
+        ranked.append((rel, lines_n, _norm_title(brief.get("title") or ""),
+                       str(brief.get("guid") or ""), brief))
+    ranked.sort(key=lambda row: (-row[0], -row[1], row[2], row[3]))
+    if any(row[0] > 0 for row in ranked):
+        ranked = [row for row in ranked if row[0] > 0]
+    return [row[4] for row in ranked]
+
+
+def _search_stable_briefs(aggregate_key: tuple, keyword: str,
+                          briefs: list[dict]) -> list[dict]:
+    """同一 (查询, 源代次) 的结果 15 分钟内只增不减且顺序确定。"""
+    key = (aggregate_key[0], aggregate_key[1])
+    now = time.time()
+    prev = _SEARCH_STABLE.get(key)
+    prev_briefs = prev[1] if prev and now - prev[0] < _SEARCH_STABLE_TTL else []
+    merged = _search_order(_search_union(prev_briefs, briefs), keyword)
+    _SEARCH_STABLE[key] = (now, merged)
+    if len(_SEARCH_STABLE) > _SEARCH_STABLE_MAX:
+        for old_key in list(_SEARCH_STABLE)[:_SEARCH_STABLE_MAX // 2]:
+            _SEARCH_STABLE.pop(old_key, None)
+    return merged
 
 _CJK_RE = re.compile(r"[一-鿿]")
 # 拼音输入碎片：含音节分隔符 ' 或 ’（gan、gang't、gang'tie'xia）
@@ -5016,7 +5153,13 @@ async def mediadb_list(request: Request):
         # 海报只读本页/密集缓存，绝不在此联网抓取——TV/安卓 App 对该接口超时很敏感，
         # 一次资源站首页请求可能耗时十余秒，导致客户端提示“加载失败/媒体库不存在”。
         # 海量四库独立开关 catalog_library_enabled
-        if catalog_enabled() and any(catalog.available(c) for c, _, _ in catalogmod.CATALOG_CATEGORIES):
+        _cat_ok = any(catalog.available(c) for c, _, _ in catalogmod.CATALOG_CATEGORIES)
+        if catalog_enabled() and not _cat_ok:
+            _now = time.time()
+            if _now - _CATALOG_DIAG_AT[0] > 300:
+                _CATALOG_DIAG_AT[0] = _now
+                _log.info("catalog libs hidden: %s", _catalog_diag()["reason"])
+        if catalog_enabled() and _cat_ok:
             for cat, _t, _c in catalogmod.CATALOG_CATEGORIES:
                 if not catalog.available(cat):
                     continue
@@ -18535,7 +18678,8 @@ async def ext_status(request: Request):
                "relay_dead_tombstones": len(_RELAY_DEAD_GENERATIONS),
                "hot": hot_cache.status(),
                "charts": chart_cache.status(),
-               "catalog": catalog.status()}
+               "catalog": catalog.status(),
+               "catalog_diag": _catalog_diag()}
     return payload
 
 
@@ -18678,6 +18822,16 @@ async def ext_libs(request: Request):
         "anchor": vlibs.lib_anchor(),
         "order": vlibs.lib_order(),
         "libs": _virtual_lib_list()}}
+
+
+@app.post("/v/api/ext/catalog/refresh")
+async def ext_catalog_refresh(request: Request):
+    """手动重建海量四库分类路由（后台执行，不阻塞请求）。"""
+    if getattr(catalog, "_refreshing", False):
+        return {"code": 0, "msg": "正在建库", "data": _catalog_diag()}
+    _log.info("catalog manual refresh: %s", _catalog_diag()["reason"] or "routes ok")
+    _bg_task(catalog.refresh_routes(config.enabled_sources()))
+    return {"code": 0, "msg": "", "data": _catalog_diag()}
 
 
 @app.post("/v/api/ext/lib/visibility")

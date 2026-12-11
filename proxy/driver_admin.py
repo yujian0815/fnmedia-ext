@@ -1066,6 +1066,17 @@ def _site_auto_lua(state: dict, token: str, engine: str, code: str,
                                      result.get("steps") or [])})
 
 
+def _engine_only_reason(shape: dict) -> str:
+    """这个站点结构只能用引擎驱动（JS 规则表达不出来）时返回原因，否则空串。"""
+    if not isinstance(shape, dict):
+        return ""
+    if shape.get("render"):
+        return "需要浏览器渲染的影视网页"
+    if str(shape.get("detail_re") or "").strip():
+        return "栏目/单词式详情路径的影视网页"
+    return ""
+
+
 def site_auto(token: str = "", url: str = "", name: str = "", site_id: str = "",
               keyword: str = "", lua: str = "", engine_url: str = "",
               engine_token=None, store=None, fetcher=None, requester=None) -> dict:
@@ -1144,6 +1155,28 @@ def site_auto(token: str = "", url: str = "", name: str = "", site_id: str = "",
                 "detect": found, "detect_steps": found.get("steps") or [],
                 "steps": steps}
 
+    shape = found.get("conf") or {}
+    engine_only = _engine_only_reason(shape)
+    if engine_only:
+        # 无头浏览器渲染、栏目/单词式详情（/dianying/zhiwodejieli）这类结构
+        # 用 JS 规则表达不出来，直接登记成引擎源，由引擎按模板 + detail_re 取流。
+        step(True, "识别为%s，登记为引擎源（详情模板 %s · 分类 %d 个）" % (
+            engine_only, shape.get("detail") or "-",
+            len(shape.get("catalog") or [])))
+        result = site_add(token=token, url=target, name=name, site_id=site_id,
+                          engine_url=engine, engine_token=engine_token,
+                          store=store, fetcher=fetcher, requester=call,
+                          detect=found)
+        verify = result.get("verify") if isinstance(result.get("verify"), dict) else {}
+        result.update({"mode": "site", "protocol": protocol,
+                       "rendered": bool(shape.get("render")),
+                       "engine_detail_re": str(shape.get("detail_re") or ""),
+                       "detect": found,
+                       "detect_steps": found.get("steps") or [],
+                       "steps": steps + list(verify.get("steps") or
+                                             result.get("steps") or [])})
+        return result
+
     # 普通影视网页：走「自动生成 JS 规则源」；公开构建里该私有能力被剥离，
     # globals() 取不到函数，这里如实提示而不是报错。
     generator = globals().get("js_generate")
@@ -1153,7 +1186,6 @@ def site_auto(token: str = "", url: str = "", name: str = "", site_id: str = "",
         return {"ok": False, "mode": "js", "protocol": protocol, "error": message,
                 "detect": found, "detect_steps": found.get("steps") or [],
                 "steps": steps}
-    shape = found.get("conf") or {}
     step(True, "识别为普通影视网页（详情模板 %s · 分类 %d 个），生成解析规则" % (
         shape.get("detail") or "-", len(shape.get("catalog") or [])))
     result = generator(token=token, url=target, name=name, keyword=keyword,
