@@ -323,14 +323,26 @@
               "size_mb": 28.53
             }
           }
+        },
+        "1.4.14": {
+          "updated_at": "2026-12-12T04:15:04Z",
+          "changelog": "# v1.4.14 正式版\n\n## 小内存机器不再被吃满（内存按机器档位限额）\n新增按 cgroup 限额/物理内存自动分档的限额器：1G/2G 机器自动收紧缓存与子进程预算，软限时只裁可重算的展示缓存（播放清单、线路记忆、在途请求一律不动）。\n- 真凶是 glibc 按核数开 malloc arena（20 核最多 160 个），多线程 Python 释放的堆回不到系统：加上 `MALLOC_ARENA_MAX=2` 后同一负载 uvicorn 690MB→260MB；\n- 海量库快照（90MB+66MB JSON）改为按预算加载、JSONL 流式落盘、窗口 LRU 淘汰；\n- JVM 子进程 -Xmx 限额（短内存档 96m）、常驻数 6→2，node 侧按档位限制 heap；\n- `tools/apply-mem-limits.sh` 按机器内存写 systemd MemoryHigh/MemoryMax（幂等，--dry-run 可预演），安装/升级时自动执行，新装机无需手工配置。\n本机实测：fnmedia-ext 820MB→约 320-540MB（模拟 1G 档位 cgroup 340MB、uvicorn 260MB），引擎 443MB→约 30-90MB。\n\n## 驱动「解析并接入」对引擎专属结构直接登记引擎源\n无头浏览器渲染站（列表由 JS 加载）与栏目/单词式详情站（`/dianying/zhiwodejieli`、`/tv/Qrlqan7nTGXpNX.html`）用 JS 规则表达不出来，现在直接登记为引擎源，由引擎按渲染 + 模板取流，步骤里写明识别类型。\n\n## 部署脚本不再覆盖运行期远程源注册表\n整目录 rsync 会拿仓库里的历史快照覆盖 `proxy/assets/drpy/sub/`，导致已导入的远程源条目成批消失（4k 光速影视、18JAV 曾因此掉线两次）。现在该目录永不随部署覆盖。\n\n## 空封面不再空白 (#143)\n条目与分类目录卡拿到空封面地址时回退本地生成的片名海报，海报请求优先命中豆瓣缓存，减少上游 403/超时造成的空图。\n\n播放/选线/竞速/清单/分片与 v0.2.42 基线一致，未触碰播放策略。",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.14/fnmedia-ext-1.4.14.fpk",
+              "sha256": "958c684631de5c63190b32742b5da16ea24069ed3ba02a9a5d58982c3cb0cf9a",
+              "size": 29934120,
+              "size_mb": 28.55
+            }
+          }
         }
       },
-      "version": "1.4.13",
-      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.13/fnmedia-ext-1.4.13.fpk",
-      "sha256": "3d2c296bf19e95a80ee31cf03ca9ac082689b9057933c36c66c891185137486c",
-      "size": 28.53,
-      "updated_at": "2026-12-11T06:36:21Z",
-      "changelog": "# v1.4.13 正式版\n\n## 搜索不再「时有时无」(#142)\n同一关键词 15 分钟内结果只增不减：按 guid 并集、线路更全者胜出；排序确定性（同名同年>同名>包含 -> 线路数 -> 名称）；有相关命中才剔除完全无关条目。实测 庆余年 9→19→19→19→25、凡人修仙传 2→12→12→12→12。\n\n## 海量四库支持 TVBox 源 (#141)\ncsp 走引擎 home、心魔走配置分类表取分类；首页头部少量条目补详情拿线路，guard 类源限时 25s。诊断与「立即重建海量库」按钮如实报来源/路由/失败原因。实测 routes 52→73，四库全部可用。\n\n## 驱动解析兼容\n- player_aaaa 播放器链取回最终 m3u8；\n- 混淆 id（数字+随机字母+固定后缀）与单引号 href、直链选集；\n- 停用域名/SPA/空壳页给出具体探测原因。\n\n播放/选线/竞速/清单/分片与 v0.2.42 基线一致，未触碰播放策略。",
+      "version": "1.4.14",
+      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.14/fnmedia-ext-1.4.14.fpk",
+      "sha256": "958c684631de5c63190b32742b5da16ea24069ed3ba02a9a5d58982c3cb0cf9a",
+      "size": 28.55,
+      "updated_at": "2026-12-12T04:15:04Z",
+      "changelog": "# v1.4.14 正式版\n\n## 小内存机器不再被吃满（内存按机器档位限额）\n新增按 cgroup 限额/物理内存自动分档的限额器：1G/2G 机器自动收紧缓存与子进程预算，软限时只裁可重算的展示缓存（播放清单、线路记忆、在途请求一律不动）。\n- 真凶是 glibc 按核数开 malloc arena（20 核最多 160 个），多线程 Python 释放的堆回不到系统：加上 `MALLOC_ARENA_MAX=2` 后同一负载 uvicorn 690MB→260MB；\n- 海量库快照（90MB+66MB JSON）改为按预算加载、JSONL 流式落盘、窗口 LRU 淘汰；\n- JVM 子进程 -Xmx 限额（短内存档 96m）、常驻数 6→2，node 侧按档位限制 heap；\n- `tools/apply-mem-limits.sh` 按机器内存写 systemd MemoryHigh/MemoryMax（幂等，--dry-run 可预演），安装/升级时自动执行，新装机无需手工配置。\n本机实测：fnmedia-ext 820MB→约 320-540MB（模拟 1G 档位 cgroup 340MB、uvicorn 260MB），引擎 443MB→约 30-90MB。\n\n## 驱动「解析并接入」对引擎专属结构直接登记引擎源\n无头浏览器渲染站（列表由 JS 加载）与栏目/单词式详情站（`/dianying/zhiwodejieli`、`/tv/Qrlqan7nTGXpNX.html`）用 JS 规则表达不出来，现在直接登记为引擎源，由引擎按渲染 + 模板取流，步骤里写明识别类型。\n\n## 部署脚本不再覆盖运行期远程源注册表\n整目录 rsync 会拿仓库里的历史快照覆盖 `proxy/assets/drpy/sub/`，导致已导入的远程源条目成批消失（4k 光速影视、18JAV 曾因此掉线两次）。现在该目录永不随部署覆盖。\n\n## 空封面不再空白 (#143)\n条目与分类目录卡拿到空封面地址时回退本地生成的片名海报，海报请求优先命中豆瓣缓存，减少上游 403/超时造成的空图。\n\n播放/选线/竞速/清单/分片与 v0.2.42 基线一致，未触碰播放策略。",
       "readme_url": "README.md"
     }
   }
