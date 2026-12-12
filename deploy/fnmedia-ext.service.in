@@ -16,6 +16,10 @@ Restart=no
 UMask=0022
 Environment=PYTHONUNBUFFERED=1
 Environment=FNMEDIA_UPSTREAM_SOCK=/var/run/trim_media_upstream.sock
+# glibc 默认按核数开 malloc arena（20 核最多 160 个），多线程 Python 释放的堆回不到系统，
+# RSS 只涨不落（实测同一负载 690MB→260MB）。这两个变量只影响分配器，不改变业务行为。
+Environment=MALLOC_ARENA_MAX=2
+Environment=MALLOC_TRIM_THRESHOLD_=65536
 
 [Install]
 WantedBy=multi-user.target

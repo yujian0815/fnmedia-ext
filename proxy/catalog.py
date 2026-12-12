@@ -242,6 +242,45 @@ def _state_file(const):
     return Path(const)
 PAGES_SNAP_MAX = 60          # 每类最多保留 3 页首屏条目
 PAGES_SNAP_TTL = 6 * 3600    # 快照过期后仍可先回旧数据，由后台刷新
+# 小内存适配：dense 快照/页缓存都是“可重建缓存”，按预算裁剪而不是无限增长。
+# 1G 机器上历史 90MB+66MB 两份快照会把常驻内存顶到 650MB，必须设上限。
+DENSE_SNAP_KEYS = 60         # 落盘最多保留多少个 (scope,cat) 窗口
+DENSE_SNAP_ROWS = 200        # 每窗口最多保留多少条（沿用历史深度）
+PAGES_SNAP_KEYS = 40         # 首屏快照最多保留多少窗口（仅 dense 未覆盖的）
+PAGES_SNAP_ROWS = 30         # 首屏快照每窗口条数
+PAGE_CACHE_MAX = 160         # 页级缓存条目上限（超出按时间淘汰）
+_MB = 1024 * 1024
+
+
+def _mem_budget_mb(key: str, default: int) -> int:
+    """从 memguard 取预算；导入失败时退回保守默认值。"""
+    try:
+        import memguard
+        val = memguard.budget(key, default)
+        return int(val) if isinstance(val, int) and val > 0 else int(default)
+    except Exception:
+        return int(default)
+
+
+def _brief_bytes(b: dict) -> int:
+    """估算一条 brief 的 JSON 体量。
+
+    不 dumps：dense 里动辄几千条、单条可达 1MB，逐条序列化会占满事件循环。
+    实测 brief 体量 ≈ 固定头 + 每集 ~230B + 简介长度，误差对“按预算裁剪”
+    足够（预算本身也是数量级）。
+    """
+    try:
+        n = 700 + 2 * len(b.get("overview") or "")
+        n += 2 * len(b.get("poster") or "") + 2 * len(b.get("actor") or "")
+        total_eps = 0
+        for _line, eps in (b.get("lines") or {}).items():
+            try:
+                total_eps += len(eps) if isinstance(eps, list) else 0
+            except TypeError:
+                pass
+        return n + 230 * total_eps
+    except Exception:
+        return 1024
 BOOT_TS = time.time()        # 进程启动时刻
 BOOT_GRACE = 10 * 60         # 启动宽限期：期内不因路由过期在请求路径重建
 _IDENTITY_KEYS = ("guid", "title", "year", "type_name", "poster", "overview",
@@ -736,6 +775,13 @@ class Catalog:
         self._dense: dict[str, list[dict]] = {}
         self._scanned_page: dict[str, int] = {}
         self._dense_count: dict[str, int] = {}
+        # 小内存适配：dense 的用量估算 + LRU 顺序，超预算时整窗口淘汰。
+        self._dense_bytes: dict[str, int] = {}
+        self._dense_total = 0
+        self._dense_lru: "OrderedDict[str, float]" = OrderedDict()
+        # 页级缓存体量估算，避免 20 条/页 × 每页几百 KB 无限堆积。
+        self._page_bytes = 0
+        self._page_sizes: dict[tuple, int] = {}
         # "scope:cat" 已把源站分页翻到底（真实尾页）的标记；
         # 独立库用它判断“固定条数”是否该收敛为真实条数。
         self._dense_done: set[str] = set()
@@ -815,10 +861,49 @@ class Catalog:
             pass
 
     # -------------------------------------------------- 首屏条目快照
+    @staticmethod
+    def _split_scope_cat(sk: str) -> tuple[str, str]:
+        """作用域 id 本身可能含冒号（如 builtin-xiaoya::小雅），只能按已知大类名
+        从尾部匹配，不能 rsplit。"""
+        for _c in CATS + [SHORT_CAT, ADULT_CAT]:
+            if sk.endswith(":" + _c):
+                return sk[:-len(_c) - 1], _c
+        return "", ""
+
+    def _seed_pages_from_dense(self) -> None:
+        """首屏缓存直接引用 dense 头部，不再复制一份 brief。
+
+        历史实现把 catalog_pages.json 整体解析后另存进 _page_cache，同一批
+        brief 常驻两份（实测 66MB JSON → +186MB RSS），小内存机器直接爆。
+        """
+        ttl = float(PAGES_SNAP_TTL)
+        with self._lock:
+            for sk, rows in self._dense.items():
+                if not rows:
+                    continue
+                scope, cat = self._split_scope_cat(sk)
+                if not scope or not cat:
+                    continue
+                key = (scope, cat, 1)
+                if key in self._page_cache:
+                    continue
+                head = rows[:PAGES_SNAP_MAX]
+                self._page_cache[key] = (time.time(), head, ttl)
+                self._note_page(key, head)
+
     def _load_pages_state(self) -> None:
-        """启动即回填每类首屏条目，避免升级/重启后重新深翻源站。"""
+        """启动回填 dense 未覆盖的首屏条目（体量受预算约束）。
+
+        整份快照是一个大 JSON，解析期间会有数倍 RSS 峰值（历史 66MB → +186MB）。
+        小内存机器上直接跳过：首屏会在首次浏览时按需重建，代价只是第一次稍慢，
+        换来的是不会被一份缓存撑爆。
+        """
         try:
-            raw = json.loads(_state_file(PAGES_STATE).read_text(encoding="utf-8"))
+            f = _state_file(PAGES_STATE)
+            limit = max(self._page_budget() * 4, 8 * _MB)
+            if f.stat().st_size > limit:
+                return
+            raw = json.loads(f.read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
                 return
             updated = float(raw.get("updated") or 0)
@@ -827,54 +912,63 @@ class Catalog:
                 return
             age = max(0.0, time.time() - updated)
             ttl = max(float(PAGE_TTL), float(PAGES_SNAP_TTL) - age)
+            budget = self._page_budget()
+            used = 0
             with self._lock:
                 for sk, rows in pages.items():
                     if not isinstance(rows, list) or not rows:
                         continue
                     sk = str(sk)
-                    # 作用域 id 本身可能含冒号（如 builtin-xiaoya::小雅），
-                    # 只能按已知大类名从尾部匹配，不能 rsplit。
-                    scope = cat = ""
-                    for _c in CATS + [SHORT_CAT, ADULT_CAT]:
-                        if sk.endswith(":" + _c):
-                            scope, cat = sk[:-len(_c) - 1], _c
-                            break
+                    if sk in self._dense:
+                        # dense 快照已覆盖：直接引用，别再复制一份（内存翻倍主因）
+                        continue
+                    scope, cat = self._split_scope_cat(sk)
                     if not scope or not cat:
                         continue
                     briefs = [dict(b) for b in rows
                               if isinstance(b, dict) and b.get("guid")]
                     if not briefs:
                         continue
-                    briefs = briefs[:PAGES_SNAP_MAX]
-                    # 首页缓存带长 TTL：请求直接命中旧列表，后台刷新再覆盖。
-                    self._page_cache[(scope, cat, 1)] = (
+                    briefs = briefs[:PAGES_SNAP_ROWS]
+                    cost = sum(_brief_bytes(b) for b in briefs)
+                    if used + cost > budget:
+                        break
+                    used += cost
+                    key = (scope, cat, 1)
+                    self._page_cache[key] = (
                         time.time(), briefs, max(ttl, float(PAGES_SNAP_TTL)))
-                    dense = self._dense.setdefault(sk, [])
-                    seen = self._seen_guids.setdefault(sk, set())
-                    head = [b for b in briefs if b.get("guid") not in seen]
-                    for b in head:
-                        seen.add(b["guid"])
-                    if head:
-                        # 快照放最前，保持与原列表一致的展示顺序
-                        dense[:0] = head
+                    self._note_page(key, briefs)
+            self._seed_pages_from_dense()
+            self._trim_pages()
         except Exception:
             pass
 
     def _save_pages_state(self, force: bool = False) -> None:
-        """把每类首屏条目原子落盘；节流写入，避免翻页频繁刷盘。"""
+        """把 dense 未覆盖的首屏条目原子落盘；节流写入，避免翻页频繁刷盘。
+
+        dense 快照已经覆盖的窗口不再重复写：历史实现两份快照都存同一批 brief，
+        升级后启动要解析 150MB+ JSON，小内存机器直接顶到 650MB。
+        """
         with self._lock:
             if not force and time.monotonic() - self._pages_saved < 20:
                 return
             pages: dict[str, list[dict]] = {}
+            used = 0
+            budget = self._page_budget()
             for (scope, cat, page), (_ts, briefs, _ttl) in list(self._page_cache.items()):
                 if page != 1 or not briefs:
                     continue
                 sk = self._scope_key(scope, cat)
-                pages[sk] = [dict(b) for b in briefs[:PAGES_SNAP_MAX]]
-            for sk, dense in list(self._dense.items()):
-                if sk in pages or not dense:
+                if sk in self._dense and self._dense.get(sk):
                     continue
-                pages[sk] = [dict(b) for b in dense[:PAGES_SNAP_MAX]]
+                if len(pages) >= PAGES_SNAP_KEYS:
+                    break
+                rows = [dict(b) for b in briefs[:PAGES_SNAP_ROWS]]
+                cost = sum(_brief_bytes(b) for b in rows)
+                if used + cost > budget:
+                    continue
+                used += cost
+                pages[sk] = rows
             if not pages:
                 return
             self._pages_saved = time.monotonic()
@@ -971,9 +1065,14 @@ class Catalog:
             self._inflight.clear()
             self._seen_guids.clear()
             self._dense.clear()
+            self._dense_bytes.clear()
+            self._dense_total = 0
+            self._dense_lru.clear()
             self._scanned_page.clear()
             self._dense_count.clear()
             self._dense_done.clear()
+            self._page_bytes = 0
+            self._page_sizes.clear()
             self._fallbacks.clear()
             self._standalone_cache.clear()
             self._identity.clear()
@@ -995,6 +1094,90 @@ class Catalog:
     @staticmethod
     def _scope_key(scope: str, cat: str) -> str:
         return f"{scope}:{cat}"
+
+    # -------------------------------------------------- 内存预算
+    def _dense_budget(self, level: int = 1) -> int:
+        mb = _mem_budget_mb("dense", 32)
+        if int(level) >= 2:
+            mb = max(8, int(mb * 0.6))
+        return mb * _MB
+
+    def _drop_dense_key(self, sk: str) -> None:
+        """整窗口淘汰：不破坏偏移语义（部分截断会让分页错位）。"""
+        rows = self._dense.pop(sk, None) or []
+        self._dense_bytes.pop(sk, None)
+        self._dense_lru.pop(sk, None)
+        self._dense_count.pop(sk, None)
+        self._seen_guids.pop(sk, None)
+        self._scanned_page.pop(sk, None)
+        self._dense_done.discard(sk)
+        self._dense_stall.pop(sk, None)
+        self._prefetch_pending.pop(sk, None)
+        if rows:
+            self._dense_total -= sum(_brief_bytes(b) for b in rows)
+        if self._dense_total < 0:
+            self._dense_total = 0
+
+    def _trim_dense(self, keep: str | None = None, level: int = 1) -> int:
+        """按预算淘汰最久未用的窗口（keep 为当前正在写的窗口，优先保留）。"""
+        budget = self._dense_budget(level)
+        dropped = 0
+        with self._lock:
+            guard = 0
+            while self._dense_total > budget and guard < 1000:
+                guard += 1
+                victim = ""
+                for sk in list(self._dense_lru):
+                    if sk != keep:
+                        victim = sk
+                        break
+                if not victim:
+                    break
+                self._drop_dense_key(victim)
+                dropped += 1
+        return dropped
+
+    def _page_budget(self, level: int = 1) -> int:
+        mb = _mem_budget_mb("page", 12)
+        if int(level) >= 2:
+            mb = max(4, int(mb * 0.6))
+        return mb * _MB
+
+    def _trim_pages(self, keep: tuple | None = None, level: int = 1) -> int:
+        """页级缓存按条目数与体量双重淘汰（旧→新保留，正在写的页保护）。"""
+        budget = self._page_budget(level)
+        dropped = 0
+        with self._lock:
+            while (self._page_bytes > budget or len(self._page_cache) > PAGE_CACHE_MAX) \
+                    and len(self._page_cache) > 1:
+                oldest = ""
+                for key, (_ts, _rows, _ttl) in list(self._page_cache.items()):
+                    if key != keep:
+                        oldest = key
+                        break
+                if not oldest:
+                    break
+                self._page_cache.pop(oldest, None)
+                self._page_bytes -= self._page_sizes.pop(oldest, 0)
+                dropped += 1
+                if dropped > PAGE_CACHE_MAX * 2:
+                    break
+            if self._page_bytes < 0:
+                self._page_bytes = 0
+        return dropped
+
+    def _note_page(self, key: tuple, rows: list[dict]) -> None:
+        """登记页缓存体量（调用方需已持有 self._lock）。"""
+        cost = sum(_brief_bytes(b) for b in rows)
+        self._page_bytes += cost - self._page_sizes.get(key, 0)
+        self._page_sizes[key] = cost
+
+    def trim_memory(self, level: int = 1) -> dict:
+        """memguard 回调：只裁可重建缓存，绝不触碰在途请求/播放清单。"""
+        return {"dense": self._trim_dense(level=level),
+                "pages": self._trim_pages(level=level),
+                "dense_mb": round(self._dense_total / _MB, 1),
+                "page_mb": round(self._page_bytes / _MB, 1)}
 
     def standalone_scopes(self) -> list[str]:
         """当前需要独立成库的源 id（来源配置中的 standalone 标记）。"""
@@ -1065,9 +1248,12 @@ class Catalog:
             for key in list(self._page_cache):
                 if key and key[0] == scope:
                     self._page_cache.pop(key, None)
+                    self._page_bytes -= self._page_sizes.pop(key, 0)
+            if self._page_bytes < 0:
+                self._page_bytes = 0
             for key in list(self._dense):
                 if key.startswith(prefix):
-                    self._dense.pop(key, None)
+                    self._drop_dense_key(key)
             for key in list(self._standalone_cache):
                 if key and key[0] == scope:
                     self._standalone_cache.pop(key, None)
@@ -1830,6 +2016,7 @@ class Catalog:
             self._scanned_page[sk] = _pg0
         pg = _pg0 + 1
         empty_streak = 0
+        _before = len(dense)
         # 批宽3并发翻页（get_page 单飞/缓存复用）：22条首窗常需2页，
         # 串行两次跨源竞速=1.5~2s，并发后≈单页耗时。
         while len(dense) < need_count and pg <= pc:
@@ -1863,6 +2050,13 @@ class Catalog:
             empty_streak = 0
             pg = batch[-1] + 1
         self._dense_count[sk] = len(dense)
+        if len(dense) > _before:
+            added = sum(_brief_bytes(b) for b in dense[_before:])
+            self._dense_bytes[sk] = self._dense_bytes.get(sk, 0) + added
+            self._dense_total += added
+        self._dense_lru[sk] = time.monotonic()
+        self._dense_lru.move_to_end(sk)
+        self._trim_dense(keep=sk)
         self._schedule_dense_save()
         return len(dense)
 
@@ -1877,6 +2071,8 @@ class Catalog:
         dense = self._dense.setdefault(sk, [])
         if len(dense) < offset + limit:
             await self._extend_dense(scope, cat, offset + limit)
+        if sk in self._dense_lru:
+            self._dense_lru.move_to_end(sk)
         try:
             _bg_task(
                 asyncio.to_thread(self._save_identity))
@@ -1893,7 +2089,10 @@ class Catalog:
         """纯内存切片：不触发任何上游抓取，供移动端首屏零等待返回。"""
         offset = max(0, int(offset))
         limit = max(1, min(int(limit), 400))
-        dense = self._dense.get(self._scope_key(scope, cat)) or []
+        sk = self._scope_key(scope, cat)
+        dense = self._dense.get(sk) or []
+        if sk in self._dense_lru:
+            self._dense_lru.move_to_end(sk)
         return dense[offset:offset + limit]
 
     async def ensure_dense(self, cat: str, need_count: int,
@@ -1988,6 +2187,8 @@ class Catalog:
                         # 空结果只短缓存，避免慢源一次抖动把该页冻结 10 分钟
                         ttl = EMPTY_TTL if not briefs else PAGE_TTL
                         self._page_cache[key] = (time.time(), briefs, ttl)
+                        self._note_page(key, briefs)
+                        self._trim_pages(keep=key)
                     if not fut.done():
                         fut.set_result(briefs)
                     if page == 1 and briefs:
@@ -2141,24 +2342,37 @@ class Catalog:
             self._dense_save_busy = False
 
     def _save_dense(self) -> None:
-        """密集缓冲快照（每类前200条）：冷重启首窗/深页秒回，不必等跨源翻页。
+        """密集缓冲快照（每类前 DENSE_SNAP_ROWS 条）：冷重启首窗秒回。
 
-        L23：深度 44→200（约前9页）。扫描本就翻到该深度（_extend_dense），
-        快照只是把已抓到的行落盘，不新增任何上游请求；有界、非无界预热。"""
+        格式改为 JSONL（首行 header，其后每行 [key, rows]）：
+        - 落盘按 LRU 顺序、最常用的写最后，小内存机加载时只取预算内的尾部；
+        - 不再把整库拼成一个 90MB 的 JSON 字符串，写盘/加载都是流式；
+        - 条数与窗口数都有硬上限，文件不再无限膨胀。
+        """
         import json as _json
         import os as _os
         import tempfile as _tf
         try:
             with self._lock:
-                snap = {k: v[:200] for k, v in list(self._dense.items())[:120] if v}
+                order = [k for k in self._dense_lru
+                         if self._dense.get(k)]
+                for k in self._dense:
+                    if k not in order and self._dense.get(k):
+                        order.append(k)
+                order = order[-DENSE_SNAP_KEYS:]
+                snap = [(k, self._dense[k][:DENSE_SNAP_ROWS]) for k in order]
                 cur = dict(self._scanned_page)
             path = self._dense_path()
             _os.makedirs(_os.path.dirname(path), exist_ok=True)
             fd, tmp = _tf.mkstemp(dir=_os.path.dirname(path), suffix=".tmp")
             try:
                 with _os.fdopen(fd, "w", encoding="utf-8") as f:
-                    _json.dump({"dense": snap, "scanned": cur}, f,
-                               ensure_ascii=False)
+                    f.write(_json.dumps({"updated": time.time(),
+                                         "scanned": cur},
+                                        ensure_ascii=False) + "\n")
+                    for k, rows in snap:
+                        f.write(_json.dumps([k, rows], ensure_ascii=False))
+                        f.write("\n")
                     f.flush()
                     _os.fsync(f.fileno())
                 _os.replace(tmp, path)
@@ -2186,21 +2400,74 @@ class Catalog:
         except Exception:
             pass
 
+    def _register_dense(self, k: str, rows: list[dict],
+                        scanned: dict | None = None) -> None:
+        if not isinstance(rows, list) or not rows:
+            return
+        keep = [b for b in rows if isinstance(b, dict) and b.get("guid")]
+        if not keep:
+            return
+        self._dense[k] = keep
+        self._dense_count[k] = len(keep)
+        self._seen_guids[k] = {b.get("guid") for b in keep}
+        self._scanned_page[k] = int((scanned or {}).get(k) or 1)
+        cost = sum(_brief_bytes(b) for b in keep)
+        self._dense_bytes[k] = cost
+        self._dense_total += cost
+        self._dense_lru[k] = time.monotonic()
+
     def _load_dense(self) -> None:
+        """按内存预算加载 dense 快照（新格式 JSONL，旧格式仍可读）。"""
         import json as _json
+        path = self._dense_path()
+        budget = self._dense_budget()
         try:
-            with open(self._dense_path(), encoding="utf-8") as f:
-                data = _json.load(f)
-            dense = data.get("dense") or {}
-            scanned = data.get("scanned") or {}
-            for k, v in dense.items():
-                if not isinstance(v, list) or not v:
-                    continue
-                self._dense[k] = v
-                self._dense_count[k] = len(v)
-                self._seen_guids[k] = {b.get("guid") for b in v
-                                       if b.get("guid")}
-                self._scanned_page[k] = int(scanned.get(k) or 1)
+            with open(path, "rb") as f:
+                head = f.readline()
+                if not head:
+                    return
+                is_jsonl = not head.lstrip().startswith(b"{") or b'"dense"' not in head
+                if not is_jsonl:
+                    # 旧整体 JSON：解析峰值可达文件体的 3 倍（90MB → 235MB RSS）。
+                    # 超过预算就跳过，让下一次 _save_dense 写成有界 JSONL。
+                    f.seek(0, 2)
+                    if f.tell() > max(budget * 3, 8 * _MB):
+                        return
+                    f.seek(0)
+                    data = _json.loads(f.read().decode("utf-8"))
+                    dense = data.get("dense") or {}
+                    scanned = data.get("scanned") or {}
+                    for k, rows in dense.items():
+                        self._register_dense(str(k), rows, scanned)
+                    self._trim_dense(level=2)
+                    return
+                header = _json.loads(head.decode("utf-8"))
+                scanned = header.get("scanned") or {}
+                marks: list[tuple[int, int]] = []
+                while True:
+                    pos = f.tell()
+                    line = f.readline()
+                    if not line:
+                        break
+                    if line.strip():
+                        marks.append((pos, len(line)))
+                chosen: list[tuple[int, int]] = []
+                used = 0
+                for pos, size in reversed(marks):
+                    if chosen and used + size > budget:
+                        break
+                    chosen.append((pos, size))
+                    used += size
+                for pos, _size in reversed(chosen):
+                    f.seek(pos)
+                    line = f.readline()
+                    try:
+                        k, rows = _json.loads(line.decode("utf-8"))
+                    except Exception:
+                        continue
+                    self._register_dense(str(k), rows, scanned)
+        except FileNotFoundError:
+            return
         except Exception:
             pass
 

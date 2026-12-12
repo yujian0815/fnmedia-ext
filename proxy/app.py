@@ -187,6 +187,47 @@ _AGG_PROGRESS: dict[tuple[str, int, str], dict] = {}
 _AGG_SOURCE_EPOCH = 0
 AGG_CACHE_TTL = 120
 _AGG_CACHE_MAX = 800
+
+
+def _cache_cap(key: str, fallback: int) -> int:
+    """小内存机器的缓存条数上限（memguard 按档位给值，失败退回历史值）。"""
+    try:
+        import memguard
+        val = int(memguard.budget(key, fallback))
+        return val if val > 0 else fallback
+    except Exception:
+        return fallback
+
+
+def trim_search_caches(level: int = 1) -> int:
+    """memguard 回调：先清过期，再按条数上限丢最早的一半。
+
+    只裁可重算的搜索结果缓存，绝不动在途请求、播放清单或线路记忆。
+    """
+    now = time.time()
+    dropped = 0
+    try:
+        for key, (ts, _payload) in list(_search_cache.items()):
+            if now - float(ts) >= CACHE_TTL:
+                _search_cache.pop(key, None)
+                dropped += 1
+        for key, (ts, _data) in list(_AGG_CACHE.items()):
+            if now - float(ts) >= AGG_CACHE_TTL:
+                _AGG_CACHE.pop(key, None)
+                dropped += 1
+        cap = _cache_cap("search_items", _AGG_CACHE_MAX)
+        if len(_search_cache) > cap:
+            for old in list(_search_cache)[:max(1, len(_search_cache) - cap // 2)]:
+                _search_cache.pop(old, None)
+                dropped += 1
+        acap = _cache_cap("agg_items", _AGG_CACHE_MAX)
+        if len(_AGG_CACHE) > acap:
+            for old in list(_AGG_CACHE)[:max(1, len(_AGG_CACHE) - acap // 2)]:
+                _AGG_CACHE.pop(old, None)
+                dropped += 1
+    except Exception:
+        return dropped
+    return dropped
 T4_STREAM_READY_BUDGET = 8.0
 # 在线热门按内容拆成 4 个虚拟媒体库。guid 由固定串 md5 派生，保持稳定。
 HOT_CATEGORIES = [
@@ -2713,6 +2754,21 @@ async def lifespan(app: FastAPI):
                       _swept["removed"], _swept["bytes"])
     except Exception as exc:  # noqa: BLE001
         _log.warning("stale state tmp sweep failed: %r", exc)
+    # 内存预算：小内存机器（1G/2G）按档位收紧缓存，并注册可裁剪的缓存回调。
+    # 只裁可重建的搜索/首屏缓存，绝不触碰播放清单、线路记忆与在途请求。
+    try:
+        import memguard as _mg
+        _mg.register("catalog", catalog.trim_memory)
+        _mg.register("search_cache", trim_search_caches)
+        try:
+            import titleposter as _tp
+            _mg.register("titleposter", _tp.trim)
+        except Exception:  # noqa: BLE001
+            pass
+        _mg.start_watchdog()
+        _log.info("memory guard ready: %s", _mg.describe())
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("memory guard unavailable: %r", exc)
     # 先从磁盘恢复榜单/热门缓存：重启后内存为空，若不 load，热门媒体库的
     # media_guid 无法反查到 chart_guid（chart_guid_by_media/_chart_guid_scan 都依赖
     # 这份缓存），hls_main 拿不到任何线路、只能一直回“加载中”占位；海量媒体库不依赖
@@ -3898,8 +3954,9 @@ def _ensure_aggregate_task(keyword: str, *, refresh: bool = False,
                 _persist_search_briefs(final["items"], progress, complete=complete)
             if complete and current_generation:
                 _AGG_CACHE[key] = (time.time(), progress)
-                if len(_AGG_CACHE) > _AGG_CACHE_MAX:
-                    for old in list(_AGG_CACHE)[:_AGG_CACHE_MAX // 2]:
+                _acap = _cache_cap("agg_items", _AGG_CACHE_MAX)
+                if len(_AGG_CACHE) > _acap:
+                    for old in list(_AGG_CACHE)[:_acap // 2]:
                         _AGG_CACHE.pop(old, None)
             elif current_generation:
                 _AGG_PARTIAL[key] = (time.time(), progress)
@@ -4461,8 +4518,9 @@ async def online_search(keyword: str, client: httpx.AsyncClient,
     payload["items"] = items
     if result["complete"]:
         _search_cache[cache_key] = (time.time(), payload)
-        if len(_search_cache) > _AGG_CACHE_MAX:
-            for old in list(_search_cache)[:_AGG_CACHE_MAX // 2]:
+        _scap = _cache_cap("search_items", _AGG_CACHE_MAX)
+        if len(_search_cache) > _scap:
+            for old in list(_search_cache)[:_scap // 2]:
                 _search_cache.pop(old, None)
     return payload
 
@@ -4821,7 +4879,9 @@ def _fine_category_cards(coarse: str, client, ancestor_guid: str = "",
             guid=fine_lib_guid(fc["key"]), type="Directory",
             title=fc["title"], parent_guid=ag, parent_title=an,
             tv_title=an, can_play=0, play_error="")
-        row["poster"] = ps[0] if ps else ""
+        # 该细分类页面尚未取过时缓存里没有海报：用本地渲染的分类名海报兜底，
+        # 避免「海量四库 → 分类目录」一整屏空封面（首次访问必现）。
+        row["poster"] = (ps[0] if ps else "") or inj.title_poster_path(fc["title"])
         row["ancestor_guid"] = ag
         row["ancestor_name"] = an
         row["ancestor_category"] = catalogmod.catalog_mdb(coarse)
@@ -21418,7 +21478,9 @@ async def danmaku_api_proxy(path: str, request: Request):
     body = await request.body() if request.method != "GET" else None
     ctype = request.headers.get("content-type") or "application/json"
     try:
-        async with httpx.AsyncClient(timeout=20.0) as cli:
+        # 弹幕上游是本机组件/内网实例：不读 HTTP(S)_PROXY 等环境变量，
+        # 否则代理环境里 127.0.0.1 也会被绕出去（表现为 502）。
+        async with httpx.AsyncClient(timeout=20.0, trust_env=False) as cli:
             up = await cli.request(request.method, url, content=body,
                                    headers={"Content-Type": ctype, "Accept": "application/json, text/xml, */*"})
     except Exception as exc:  # noqa: BLE001

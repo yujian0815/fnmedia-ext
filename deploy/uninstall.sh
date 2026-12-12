@@ -9,6 +9,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 systemctl stop fnmedia-ext 2>/dev/null || true
 systemctl disable fnmedia-ext.service 2>/dev/null || true
 rm -f /etc/systemd/system/fnmedia-ext.service
+# 一并移除安装时写入的内存上限 drop-in（否则重装/换机器会沿用旧档位）
+rm -f /etc/systemd/system/fnmedia-ext.service.d/60-memory.conf
 systemctl daemon-reload || true
 
 sleep 1

@@ -185,6 +185,19 @@ def set_badge_provider(fn) -> None:
     _badge_provider = fn
 
 
+def title_poster_path(title: str, year: str = "") -> str:
+    """本地渲染的片名海报路径（/v/api/ext/poster/title），作为无封面卡片的兜底。
+
+    很多 TVBox / 心魔 / 订阅源条目的 vod_pic 为空或指向已失效图床，海报墙
+    会出现整块空卡。片名海报由插件本地渲染（Pillow），不依赖外网图床，
+    保证「每张卡都有封面」；只影响展示，不涉及播放链路。"""
+    t = (title or "").strip()
+    if not t:
+        return ""
+    y = "".join(ch for ch in str(year or "") if ch.isdigit())[:4]
+    return "/v/api/ext/poster/title?" + urllib.parse.urlencode({"t": t, "y": y})
+
+
 def _cover(b: dict, url: str) -> str:
     """封面兜底：TMDB 图床在本网络基本不可达，改用豆瓣海报或片名海报。
 
@@ -205,8 +218,7 @@ def _cover(b: dict, url: str) -> str:
         douban.prefetch(b)   # 异步补豆瓣，下一次加载即可换成真海报
     except Exception:  # noqa: BLE001
         pass
-    year = "".join(ch for ch in str(_f(b, "year") or b.get("year") or "") if ch.isdigit())[:4]
-    return "/v/api/ext/poster/title?" + urllib.parse.urlencode({"t": title, "y": year})
+    return title_poster_path(title, _f(b, "year") or b.get("year") or "")
 
 
 def _poster_for_brief(b: dict) -> str:
@@ -217,7 +229,20 @@ def _poster_for_brief(b: dict) -> str:
     cover = _f(b, "poster") or b.get("cover") or ""
     cover = _cover(b, cover)
     if not cover.startswith("http"):
-        return _poster(cover)
+        # 无封面（TVBox/心魔源常见）：先用豆瓣缓存命中真海报，未命中则后台补抓，
+        # 本次回退本地渲染的片名海报——既不留空卡，下次加载又能换成真海报。
+        if not cover:
+            try:
+                import douban
+                hit = douban.lookup(b)
+                if hit and hit.get("poster"):
+                    return _poster(hit["poster"])
+                douban.prefetch(b)
+            except Exception:  # noqa: BLE001
+                pass
+        return (title_poster_path(_f(b, "title") or b.get("title"),
+                                  _f(b, "year") or b.get("year") or "")
+                or _poster(cover))
     pan = _f(b, "_pan")
     if not pan and _badge_provider is not None:
         try:

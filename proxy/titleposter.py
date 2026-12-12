@@ -152,6 +152,17 @@ def _draw(title: str, year: str, seed: int) -> bytes:
     return buf.getvalue()
 
 
+def trim(level: int = 1) -> int:
+    """memguard 回调：收缩标题海报内存缓存（磁盘缓存仍可命中，无功能损失）。"""
+    target = max(16, _MEM_MAX // (4 if int(level) >= 2 else 2))
+    dropped = 0
+    with _lock:
+        while len(_mem) > target:
+            _mem.popitem(last=False)
+            dropped += 1
+    return dropped
+
+
 def render(title: str, year: str = "") -> bytes:
     title = (title or "").strip()
     year = "".join(ch for ch in str(year or "") if ch.isdigit())[:4]

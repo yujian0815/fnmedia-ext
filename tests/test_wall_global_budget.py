@@ -133,8 +133,24 @@ class DenseSnapshotDepthTests(unittest.TestCase):
                 c._save_dense()
                 p = Path(td) / "catalog_dense.json"
                 self.assertTrue(p.exists())
-                snap = json.loads(p.read_text(encoding="utf-8"))
-                self.assertEqual(len(snap["dense"]["__agg__:movie"]), 200)
+                dense = {}
+                raw = p.read_text(encoding="utf-8")
+                dec = json.JSONDecoder()
+                i = 0
+                while i < len(raw):
+                    while i < len(raw) and raw[i] in " \t\r\n":
+                        i += 1
+                    if i >= len(raw):
+                        break
+                    obj, i = dec.raw_decode(raw, i)
+                    # 新格式 JSONL：首行 header，其后每行 [key, rows]；
+                    # 兼容旧格式 {"dense": {...}} 整包。
+                    if isinstance(obj, dict) and isinstance(obj.get("dense"), dict):
+                        dense.update(obj["dense"])
+                    elif (isinstance(obj, list) and len(obj) == 2
+                          and isinstance(obj[0], str)):
+                        dense[obj[0]] = obj[1]
+                self.assertEqual(len(dense["__agg__:movie"]), 200)
                 c2 = cm.Catalog()
                 self.assertEqual(len(c2._dense["__agg__:movie"]), 200)
 

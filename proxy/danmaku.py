@@ -327,7 +327,14 @@ def start() -> dict:
         # 组件只监听 127.0.0.1 / 局域网内网，交给反代做门控即可，这里关掉限流。
         env["RATE_LIMIT_MAX_REQUESTS"] = "0"
         env["PATH"] = str(Path(node).parent) + os.pathsep + env.get("PATH", "")
-        _PROC = subprocess.Popen([node, "danmu_api/server.js"], cwd=str(src_dir()),
+        try:
+            import memguard as _mg
+            _heap = int(_mg.budget("node_heap_mb", 256))
+        except Exception:  # noqa: BLE001
+            _heap = 256
+        _heap = max(64, min(_heap, 512))
+        _PROC = subprocess.Popen([node, f"--max-old-space-size={_heap}",
+                                  "danmu_api/server.js"], cwd=str(src_dir()),
                                  env=env, stdout=log, stderr=subprocess.STDOUT)
     deadline = time.time() + 25
     while time.time() < deadline:
