@@ -383,14 +383,26 @@
               "size_mb": 28.61
             }
           }
+        },
+        "1.4.19": {
+          "updated_at": "2026-12-14T05:40:40Z",
+          "changelog": "## 1.4.19 — 2026-12-14（正式版：红果原生内核误判 Node 版本过低）\n\n播放/选线/竞速/清单/分片与 v0.2.42 基线一致，未触碰播放策略；本版为部署路径的缺陷修复。\n\n- **红果原生内核「一键部署」总是提示「Node.js 版本过低（v18.20.4），原生模式需要 20+」，即使应用中心已装 Node 22/24/26（#152）**：检测脚本只认 `/var/apps/nodejs_*/target/bin/node` 这一种布局，并优先取 `PATH` 上的 `node`；而 fnOS 新版把 Node 装在 `/vol3/@appcenter/nodejs_v24/bin/node`（包内没有 `target` 层），`PATH` 上又常是系统自带 v18 —— 于是明明装了 v26 也被判成「版本过低」，还把这个误判写进了 systemd `ExecStart`。现在会扫描 `/var/apps`、`/vol*/@appcenter`、`/vol*/@appdata` 三种根目录下的 `<包>/bin/node` 与 `<包>/target/bin/node` 两种布局，逐个取版本、优先选 **≥20 且最高**的那一个（并缓存，避免重复探测）；诊断面板与报错会带上实际选中的路径，安装失败时能一眼看出选的是哪个 node。\n\n### 升级说明\n\n升级后到「播放 → 红果短剧 → 原生内核」重新点一次「一键部署」即可（旧的 systemd 单元会在部署时按新 node 重写）。",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.19/fnmedia-ext-1.4.19.fpk",
+              "sha256": "28f25001fb6b5c1ef7b3dfe60e0dcf1ade154b8680bc8318be966513041298db",
+              "size": 30005480,
+              "size_mb": 28.62
+            }
+          }
         }
       },
-      "version": "1.4.18",
-      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.18/fnmedia-ext-1.4.18.fpk",
-      "sha256": "a17c1ef5e9e044adb88cfcac5d8c5ca20def1658aa6754c93c540166ceff776a",
-      "size": 28.61,
-      "updated_at": "2026-12-14T05:16:00Z",
-      "changelog": "## 1.4.18 — 2026-12-14（正式版：多多线路黑屏 · 可选解码依赖缺失）\n\n播放/选线/竞速/清单/分片与 v0.2.42 基线一致，未触碰播放策略；本版为缺陷修复与安装期依赖补齐。\n\n- **点进某些影片一直黑屏、只循环一个占位分片（#153）**：这类影片的线路来自多多影视（`dduo::` 前缀），播放地址要先用站点 WASM 解出真实 m3u8/mp4。解码器（wasmtime）是可选项，此前安装脚本只装核心依赖，机器上一直没装，于是每条多多线路都解不出地址——服务端按老契约 302 到占位清单（不弹错，方便手动切源），播放器就着占位分片无限循环，看起来就是「一直黑屏」。现在：①安装/升级脚本会把 wasmtime 作为可选依赖尽力装好（先内置 wheelhouse、再国内镜像，失败不阻断启动，升级场景也会补装）；②万一仍缺依赖，多多源不再进入搜索扇出、多多线路不再出现在线路菜单里，并在日志里明确写出「解码依赖缺失，已隐藏 dduo 线路」，宁可没有这条线，也不给一条点了必黑的线；③解码失败（站点回 `PLATFORM_NOT_ALLOWED` 等 APP 专属线路）会落一行 `dduo decode failed play_from=… code=… msg=…`，并继续沿用既有的同集其它多多线路自动换线。\n\n### 升级说明\n\n- 覆盖安装后重启插件即可；首次安装/升级时若网络不可用，wasmtime 会装不上，此时多多线路会被隐藏（其它源不受影响），联网后重装一次插件即可恢复。",
+      "version": "1.4.19",
+      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.19/fnmedia-ext-1.4.19.fpk",
+      "sha256": "28f25001fb6b5c1ef7b3dfe60e0dcf1ade154b8680bc8318be966513041298db",
+      "size": 28.62,
+      "updated_at": "2026-12-14T05:40:40Z",
+      "changelog": "## 1.4.19 — 2026-12-14（正式版：红果原生内核误判 Node 版本过低）\n\n播放/选线/竞速/清单/分片与 v0.2.42 基线一致，未触碰播放策略；本版为部署路径的缺陷修复。\n\n- **红果原生内核「一键部署」总是提示「Node.js 版本过低（v18.20.4），原生模式需要 20+」，即使应用中心已装 Node 22/24/26（#152）**：检测脚本只认 `/var/apps/nodejs_*/target/bin/node` 这一种布局，并优先取 `PATH` 上的 `node`；而 fnOS 新版把 Node 装在 `/vol3/@appcenter/nodejs_v24/bin/node`（包内没有 `target` 层），`PATH` 上又常是系统自带 v18 —— 于是明明装了 v26 也被判成「版本过低」，还把这个误判写进了 systemd `ExecStart`。现在会扫描 `/var/apps`、`/vol*/@appcenter`、`/vol*/@appdata` 三种根目录下的 `<包>/bin/node` 与 `<包>/target/bin/node` 两种布局，逐个取版本、优先选 **≥20 且最高**的那一个（并缓存，避免重复探测）；诊断面板与报错会带上实际选中的路径，安装失败时能一眼看出选的是哪个 node。\n\n### 升级说明\n\n升级后到「播放 → 红果短剧 → 原生内核」重新点一次「一键部署」即可（旧的 systemd 单元会在部署时按新 node 重写）。",
       "readme_url": "README.md"
     }
   }
