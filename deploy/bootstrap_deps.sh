@@ -36,10 +36,59 @@ PIP_MIRRORS=(
 )
 [ -n "${FNMEDIA_PIP_INDEX:-}" ] && PIP_MIRRORS=("$FNMEDIA_PIP_INDEX" "${PIP_MIRRORS[@]}")
 
+# pip 基础参数：安静、不超时太死、必要时信任国内镜像 http/自签
+PIP_BASE=(--disable-pip-version-check --retries 2 --timeout 25)
+WHEELHOUSE="$ROOT/wheelhouse"
+
+# ---------- 0. 可选依赖（缺失只降级、绝不阻断） ----------
+# Pillow：播放历史 16:9 横幅裁切 / 海报角标，缺失回退竖幅。
+# wasmtime：私有全功能版的 WASM 解码源（xsrc）运行库，缺失时相关线路会被
+# 隐藏——否则起播只会 302 到占位分片，播放器黑屏循环（#153）。
+ensure_optional() {
+  if ! "$PYBIN" -c 'import PIL' >/dev/null 2>&1; then
+    log "Pillow 未安装，尝试可选安装（失败不阻断）"
+    _pillow_ok=0
+    if [ "${FNMEDIA_REQUIRE_NET:-0}" != "1" ] && [ -d "$WHEELHOUSE" ] && ls "$WHEELHOUSE"/*illow*.whl >/dev/null 2>&1; then
+      if "$PIP" install "${PIP_BASE[@]}" --no-index --find-links "$WHEELHOUSE" pillow >> "$LOG" 2>&1; then
+        _pillow_ok=1; log "Pillow 离线安装成功"
+      fi
+    fi
+    if [ "$_pillow_ok" != "1" ]; then
+      for idx in "${PIP_MIRRORS[@]}"; do
+        if "$PIP" install "${PIP_BASE[@]}" --index-url "$idx" \
+             --trusted-host "$(echo "$idx" | awk -F/ '{print $3}')" pillow >> "$LOG" 2>&1; then
+          log "Pillow 在线安装成功（$idx）"; _pillow_ok=1; break
+        fi
+      done
+    fi
+    [ "$_pillow_ok" = "1" ] || log "Pillow 安装失败，海报横幅/角标降级（不影响播放）"
+  fi
+  if ! "$PYBIN" -c 'import wasmtime' >/dev/null 2>&1; then
+    log "wasmtime 未安装，尝试可选安装（失败只隐藏相关线路）"
+    _wasm_ok=0
+    if [ "${FNMEDIA_REQUIRE_NET:-0}" != "1" ] && [ -d "$WHEELHOUSE" ] && ls "$WHEELHOUSE"/*wasmtime*.whl >/dev/null 2>&1; then
+      if "$PIP" install "${PIP_BASE[@]}" --no-index --find-links "$WHEELHOUSE" wasmtime >> "$LOG" 2>&1; then
+        _wasm_ok=1; log "wasmtime 离线安装成功"
+      fi
+    fi
+    if [ "$_wasm_ok" != "1" ]; then
+      for idx in "${PIP_MIRRORS[@]}"; do
+        if "$PIP" install "${PIP_BASE[@]}" --index-url "$idx" \
+             --trusted-host "$(echo "$idx" | awk -F/ '{print $3}')" wasmtime >> "$LOG" 2>&1; then
+          log "wasmtime 在线安装成功（$idx）"; _wasm_ok=1; break
+        fi
+      done
+    fi
+    [ "$_wasm_ok" = "1" ] || log "wasmtime 安装失败，WASM 解码线路将隐藏（不影响其它源）"
+  fi
+}
+
 # ---------- 1. venv ----------
-# 已有可用 venv 且核心包齐全：直接通过（升级场景不重复安装，秒退）。
+# 已有可用 venv 且核心包齐全：补可选依赖后直接通过（升级场景秒级完成）。
 if [ -x "$PYBIN" ] && "$PYBIN" -c 'import fastapi,uvicorn,httpx' >/dev/null 2>&1; then
-  log "核心依赖已就绪，跳过安装"
+  log "核心依赖已就绪，检查可选依赖"
+  ensure_optional
+  log "依赖就绪"
   exit 0
 fi
 
@@ -59,11 +108,7 @@ if [ ! -x "$PYBIN" ]; then
 fi
 [ -x "$PYBIN" ] || { echo "虚拟环境 python 不可用" >&2; exit 2; }
 
-# pip 基础参数：安静、不超时太死、必要时信任国内镜像 http/自签
-PIP_BASE=(--disable-pip-version-check --retries 2 --timeout 25)
-
 # ---------- 2. 离线 wheelhouse 优先 ----------
-WHEELHOUSE="$ROOT/wheelhouse"
 offline_ok=0
 if [ "${FNMEDIA_REQUIRE_NET:-0}" != "1" ] && [ -d "$WHEELHOUSE" ]; then
   if ls "$WHEELHOUSE"/*.whl >/dev/null 2>&1; then
@@ -107,27 +152,8 @@ then
   exit 4
 fi
 
-# ---------- 5. 可选：Pillow（播放历史横幅裁切 / 海报角标） ----------
-# 非核心依赖：缺失时相关图像能力优雅降级（历史回退竖幅），绝不阻断主服务启动。
-# 离线 wheelhouse 优先，缺失则按国内镜像在线兜底；任何失败都只记录、不退出。
-if ! "$PYBIN" -c 'import PIL' >/dev/null 2>&1; then
-  log "Pillow 未安装，尝试可选安装（失败不阻断）"
-  _pillow_ok=0
-  if [ "${FNMEDIA_REQUIRE_NET:-0}" != "1" ] && [ -d "$WHEELHOUSE" ] && ls "$WHEELHOUSE"/*illow*.whl >/dev/null 2>&1; then
-    if "$PIP" install "${PIP_BASE[@]}" --no-index --find-links "$WHEELHOUSE" pillow >> "$LOG" 2>&1; then
-      _pillow_ok=1; log "Pillow 离线安装成功"
-    fi
-  fi
-  if [ "$_pillow_ok" != "1" ]; then
-    for idx in "${PIP_MIRRORS[@]}"; do
-      if "$PIP" install "${PIP_BASE[@]}" --index-url "$idx" \
-           --trusted-host "$(echo "$idx" | awk -F/ '{print $3}')" pillow >> "$LOG" 2>&1; then
-        log "Pillow 在线安装成功（$idx）"; _pillow_ok=1; break
-      fi
-    done
-  fi
-  [ "$_pillow_ok" = "1" ] || log "Pillow 安装失败，海报横幅/角标降级（不影响播放）"
-fi
+# ---------- 5. 可选依赖（Pillow / wasmtime） ----------
+ensure_optional
 
 log "依赖就绪"
 exit 0

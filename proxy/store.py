@@ -24,6 +24,9 @@ import t4
 _GUID_PREFIX = "on"
 _TTL = 24 * 3600
 _MAX_TITLES = 4000
+# 可选私有解码源（WASM 解码）依赖缺失时，app 层登记「需要隐藏的线路前缀」：
+# 带着解不出来的线路进菜单，起播只会落到占位分片（黑屏循环），不如不展示。
+LINE_SKIP_PREFIXES: tuple[str, ...] = ()
 # 状态目录可注入：`FNM_STATE_DIR` 给测试/隔离部署指到 tmp，生产默认仍是
 # repo/state。跑测试写真实 titles.json 会污染线上状态（qa-* 卡串味）。
 # b7 口径：默认状态根必须由 `Path(__file__)` 推导（安装位相对），
@@ -526,6 +529,8 @@ class Store:
             # app.py 单独追加到菜单），避免被当成普通线参与竞速或作默认。
             if str(ln).startswith("xiaoya::") or str(ln).startswith("builtin-pansou::") \
                     or str(ln).startswith("builtin-xiaoya::"):
+                continue
+            if LINE_SKIP_PREFIXES and str(ln).startswith(LINE_SKIP_PREFIXES):
                 continue
             eps = self._direct_eps(brief, ln)
             if idx >= len(eps):
