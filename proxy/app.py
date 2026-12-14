@@ -11984,6 +11984,10 @@ async def ios_relay(mg: str, request: Request):
                                 headers={**H, "Content-Range": f"bytes */{_total(current)}"})
             if j["proc"].returncode is None:
                 # 增长中文件没有固定尾部，不能伪装成200全量响应。
+                # 这条分支必须留日志：#123 的 iOS 只有 503 没有原因时无法判断是
+                # 尾读（MKV 索引）还是上游没跟上。
+                _log.info("iOS relay tail not ready file=%s size=%s request=%s",
+                          os.path.basename(path), current, rng)
                 return Response("媒体尚未完成，暂不能读取尾部", status_code=503,
                                 headers={"Cache-Control": "no-store", "Retry-After": "1"})
             rng = f"bytes={max(0, current - count)}-{current - 1}"
@@ -12039,6 +12043,11 @@ async def ios_relay(mg: str, request: Request):
                 # ② 已产出但还没到请求点：有界等待后仍不够就 503 + Retry-After，
                 #    客户端重试同一偏移；绝不返回 206 空 body，也不伪装成 416。
                 _relay_seek_metric("relay_seek_wait_503")
+                _log.info(
+                    "iOS relay range not ready file=%s request=%s produced=%s "
+                    "published=%s rc=%s cues=%s", os.path.basename(path), rng,
+                    produced, published, j["proc"].returncode,
+                    len(j.get("cues") or []))
                 return Response("媒体尚未生成到请求位置", status_code=503,
                                 media_type="application/octet-stream",
                                 headers={**H, "Retry-After": _RELAY_RETRY_AFTER,

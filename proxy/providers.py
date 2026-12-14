@@ -1077,6 +1077,15 @@ async def search_all(keyword: str, sources=None,
     # Fast CMS tasks start immediately.  Only heavy sources consume the bounded
     # heavy semaphore, so a fleet of stuck devices cannot starve the fast pool.
     heavy_sem = asyncio.Semaphore(8)
+    # drpy 只受本地/runner 的 Node 进程池容量约束：池满时排在信号量上，
+    # 计时从拿到进程才开始，不会被墙预算提前判死（排队时间是测量出来的坑）。
+    drpy_sem = None
+    if features.DRPY:
+        try:
+            import drpy as _drpy_mod
+            drpy_sem = asyncio.Semaphore(max(1, _drpy_mod.pool_size()))
+        except Exception:  # noqa: BLE001
+            drpy_sem = None
     _search_progress_init(progress, enabled)
     if budget is None:
         budget = soft_timeout
@@ -1102,7 +1111,11 @@ async def search_all(keyword: str, sources=None,
             _timeout = (_guard_src_timeout if source.get("guard_native")
                         else _heavy_src_timeout)
             try:
-                if heavy:
+                if source.get("drpy") and drpy_sem is not None:
+                    async with drpy_sem:
+                        rows = await asyncio.wait_for(
+                            _coro_for(source), timeout=_timeout)
+                elif heavy:
                     async with heavy_sem:
                         rows = await asyncio.wait_for(
                             _coro_for(source), timeout=_timeout)
@@ -1431,4 +1444,3 @@ async def xinmo_import_sites(items: list[dict], cfg, *, subscription: str = "",
 
 def _is_xml_api(api: str) -> bool:
     return "/at/xml" in (api or "").lower()
-

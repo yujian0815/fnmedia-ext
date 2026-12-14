@@ -36,6 +36,9 @@ if systemctl is-active --quiet fnmedia-ext; then
   echo "[OK] 管理页：https://<飞牛地址>/v/online-admin"
   echo "[OK] 卸载/还原：bash $ROOT/deploy/uninstall.sh"
 else
-  echo "ERROR: 服务未正常启动；journalctl -u fnmedia-ext -n 50" >&2
+  echo "ERROR: 服务未正常启动；下面是最近的服务日志（完整：journalctl -u fnmedia-ext -n 100）" >&2
+  # 生命周期脚本把 stdout/stderr 重定向进 fnmedia-app.log；这里直接带上服务日志，
+  # 安装失败时日志文件自身就能说明原因，不必再让用户去翻 journalctl。
+  journalctl -u fnmedia-ext -n 60 --no-pager >&2 2>/dev/null || true
   exit 1
 fi
