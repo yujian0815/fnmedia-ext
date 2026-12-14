@@ -5674,6 +5674,10 @@ async def mediadb_sum(request: Request):
 _LINE_FOLDER_PREFIX = "fnmedia-line-folder:"
 _LINE_ITEM_PREFIX = "fnmedia-line-item:"
 _LINE_SEASON_PREFIX = "fnmedia-line-season:"
+# 集卡 guid 的第 5 段标记（#140）：同一部剧的「来源卡」与「集卡」不能用同一个
+# guid——Web 集页拿 item.type 校验路由类型，来源卡是 TV、集卡必须是 Episode，
+# 否则前端守卫直接 replace('/')（用户看到的「选一集就跳回首页」）。
+_LINE_ITEM_EP_SUFFIX = "ep"
 
 
 def _line_season_guid(og: str, line: str, season: int = 1) -> str:
@@ -5706,11 +5710,16 @@ def _parse_line_folder_guid(guid: str) -> str | None:
 
 
 def _line_item_guid(og: str, line: str, index: int = 0,
-                    season: int | None = None) -> str:
+                    season: int | None = None,
+                    episode: bool = False) -> str:
     # 旧三段格式逐字保留；仅小雅多季线路使用第四段，非小雅不受影响。
+    # episode=True 追加第 5 段 "|ep"：身份仍按前三段解析，只用来区分线路墙
+    # 来源卡（item.type=TV）与季页集卡（item.type=Episode）。
     raw_text = f"{og}|{line}|{int(index or 0)}"
-    if season is not None:
+    if season is not None or episode:
         raw_text += f"|{max(1, int(season or 1))}"
+    if episode:
+        raw_text += f"|{_LINE_ITEM_EP_SUFFIX}"
     raw = raw_text.encode("utf-8")
     return _LINE_ITEM_PREFIX + base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
@@ -5722,12 +5731,27 @@ def _parse_line_item_parts(guid: str) -> tuple[str, str, int, int | None] | None
         token = guid[len(_LINE_ITEM_PREFIX):]
         token += "=" * (-len(token) % 4)
         parts = base64.urlsafe_b64decode(token.encode()).decode().split("|")
+        if len(parts) == 5 and parts[4] == _LINE_ITEM_EP_SUFFIX:
+            parts = parts[:4]
         if len(parts) not in (3, 4):
             return None
         return (parts[0], parts[1], int(parts[2] or 0),
                 max(1, int(parts[3])) if len(parts) == 4 else None)
     except Exception:
         return None
+
+
+def _line_item_is_episode(guid: str) -> bool:
+    """集卡 guid（带 "|ep" 标记）→ True；线路墙来源卡/影片卡 → False。"""
+    if not isinstance(guid, str) or not guid.startswith(_LINE_ITEM_PREFIX):
+        return False
+    try:
+        token = guid[len(_LINE_ITEM_PREFIX):]
+        token += "=" * (-len(token) % 4)
+        parts = base64.urlsafe_b64decode(token.encode()).decode().split("|")
+        return len(parts) == 5 and parts[4] == _LINE_ITEM_EP_SUFFIX
+    except Exception:
+        return False
 
 
 def _parse_line_item_guid(guid: str) -> tuple[str, str, int] | None:
@@ -6404,7 +6428,65 @@ def _vod_folder_play_info(guid: str, client) -> JSONResponse | None:
                          clientmod.normalize_detail(info, client)})
 
 
+def _vod_line_episode_detail(guid: str, client) -> JSONResponse | None:
+    """固定线路集卡详情（#140）。
+
+    线路墙的「来源卡」与季页的「集卡」是两种资源：前者必须 TV/Movie（客户端按
+    影片模型渲染选集入口），后者必须 Episode（Web 集页用 item.type 校验路由
+    类型，不匹配就 replace('/') 回首页）。episode_list 给集卡打上 "|ep" 标记，
+    这里据此返回原生 Episode 形状，播放身份仍按前三段解析，不影响固定线路播放。
+    """
+    parts = _parse_line_item_parts(guid)
+    if not parts or not _line_item_is_episode(guid):
+        return None
+    og, line, index, season_no = parts
+    season_number = int(season_no or 1)
+    brief = store.get_title_by_guid(og) or _play_brief(og)
+    if not brief or not inj.is_tv(brief):
+        return None
+    rows = inj.episode_list(brief, season_number)
+    picked = None
+    for i, row in enumerate(rows):
+        if row.pop("_fnm_ep_idx", i) == index:
+            picked = row
+            break
+    if picked is None:
+        return None
+    base_eg = str(picked.get("guid") or "") or episode_guid(og, "", index)
+    line_season = _line_season_guid(og, line, season_number)
+    _poster = picked.get("poster") or inj._poster(inj._f(brief, "poster"))
+    picked.update({
+        "guid": guid,
+        "type": "Episode",
+        "parent_guid": line_season,
+        "parent_title": inj.season_title(season_number),
+        "tv_title": brief.get("title") or "",
+        "season_number": season_number,
+        "episode_number": picked.get("episode_number") or (index + 1),
+        "number_of_seasons": 1,
+        "number_of_episodes": max(_line_episode_count(og, line),
+                                 int(picked.get("number_of_episodes") or 0)),
+        "can_play": 1,
+        "play_item_guid": guid,
+        "play_error": "",
+        "media_guid": ep_media_guid(base_eg, line),
+        "video_guid": ep_video_guid(base_eg, line),
+        "poster": _poster,
+        "ancestor_guid": og,
+        "ancestor_name": brief.get("title") or "",
+        "ancestor_category": "TV",
+    })
+    if not picked.get("overview"):
+        picked["overview"] = brief.get("overview") or ""
+    return JSONResponse({"code": 0, "msg": "", "data":
+                         clientmod.normalize_detail(picked, client)})
+
+
 def _vod_line_detail(guid: str, client) -> JSONResponse | None:
+    if _line_item_is_episode(guid):
+        episode = _vod_line_episode_detail(guid, client)
+        if episode is not None:
+            return episode
     parsed = _parse_line_item_guid(guid)
     if not parsed:
         return None
@@ -8094,12 +8176,17 @@ async def episode_list_route(guid: str, request: Request):
                 ep_index = row.pop("_fnm_ep_idx", _i)
                 if _is_xiaoya_line_name(fixed_line):
                     row["guid"] = _line_item_guid(
-                        tv, fixed_line, ep_index, int(season_number or 1))
+                        tv, fixed_line, ep_index, int(season_number or 1),
+                        episode=True)
                     # episode/list 直接消费 media_guid 时也必须可冷启动反查；
                     # 用 inj 返回的真实集 guid，避免多季/非常规集号再猜一次。
                     _xiaoya_register_media(tv, ep_index, int(season_number or 1), ep_g)
                 else:
-                    row["guid"] = _line_item_guid(tv, fixed_line, ep_index)
+                    # 集卡必须带 episode 标记：item/<guid> 要回 Episode 形状，
+                    # 否则 Web 集页类型守卫把用户 replace 回首页（#140）。
+                    row["guid"] = _line_item_guid(
+                        tv, fixed_line, ep_index, int(season_number or 1),
+                        episode=True)
                 row["media_guid"] = ep_media_guid(ep_g, fixed_line)
                 row["video_guid"] = ep_video_guid(ep_g, fixed_line)
                 row["parent_guid"] = line_season

@@ -1412,8 +1412,10 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
             episodes = json.loads((await appmod.episode_list_route(line_guid, request)).body)["data"]
         self.assertEqual(seasons[0]["guid"], season_guid)
         self.assertEqual(episodes[0]["parent_guid"], season_guid)
+        # 集卡带 "|ep" 标记：Web 集页按 item.type 校验路由类型（#140）
         self.assertEqual(episodes[0]["guid"],
-                         appmod._line_item_guid("og", "lzi::lzm3u8", 0))
+                         appmod._line_item_guid("og", "lzi::lzm3u8", 0, 1, True))
+        self.assertTrue(appmod._line_item_is_episode(episodes[0]["guid"]))
         self.assertEqual(episodes[0]["media_guid"],
                          ep_media_guid("ep1", "lzi::lzm3u8"))
 
