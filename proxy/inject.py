@@ -191,6 +191,48 @@ def set_badge_provider(fn) -> None:
     _badge_provider = fn
 
 
+# app 层注入的死图床判定：host -> bool。卡片生成时就要避开已知失效的图床，
+# 否则浏览器会对着一个必然 8s 超时的 URL 干等，海报墙整片空白。
+_host_dead_provider = None
+
+
+def set_host_dead_provider(fn) -> None:
+    global _host_dead_provider
+    _host_dead_provider = fn
+
+
+def _host_of(url: str) -> str:
+    try:
+        return urllib.parse.urlsplit(url).netloc.lower()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _lib_poster(b: dict) -> str:
+    """热门四库/海量四库条目优先取豆瓣缓存封面。
+
+    这两个库都是正式发行内容，豆瓣/TMDB 有收录；而源站图床平均 80KB、
+    p50 1.5s、尾部 8s，还有整片死掉的图床。豆瓣图床走同一代理实测
+    p50 0.22s、单张约 4KB，海报墙首屏直接受益。范围外（网剧/短剧/T4/
+    网盘等）一律不查豆瓣，保持源站原图。
+    """
+    try:
+        import tmdb
+        if not tmdb.lib_allowed(b):
+            return ""
+    except Exception:  # noqa: BLE001
+        return ""
+    try:
+        import douban
+        hit = douban.lookup(b)
+        if hit and hit.get("poster"):
+            return str(hit["poster"])
+        douban.prefetch(b)   # 异步补豆瓣，下一次加载即可换成真封面
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
 def title_poster_path(title: str, year: str = "") -> str:
     """本地渲染的片名海报路径（/v/api/ext/poster/title），作为无封面卡片的兜底。
 
@@ -229,13 +271,32 @@ def _cover(b: dict, url: str) -> str:
     return title_poster_path(title, _f(b, "year") or b.get("year") or "")
 
 
+def preferred_cover(b: dict) -> str:
+    """卡片应使用的封面 URL：四库命中豆瓣缓存就用豆瓣图，否则用 brief 原图。
+
+    只决定图源，不处理死图床降级与角标——那两件事由调用方各自决定，避免
+    列表卡（_brief_poster_badged）和搜索卡（_poster_for_brief）走岔。"""
+    cover = _f(b, "poster") or b.get("cover") or ""
+    cover = _cover(b, cover)
+    return _lib_poster(b) or cover
+
+
 def _poster_for_brief(b: dict) -> str:
     """海报路径：只保留网盘资源 ☁ 角标。
 
     不再烧录源健康/测速圆点（逐张 Pillow 合成重编码会拖慢海报墙），速度由
     播放时自动竞速/线路预测体现。"""
-    cover = _f(b, "poster") or b.get("cover") or ""
-    cover = _cover(b, cover)
+    cover = preferred_cover(b)
+    if cover.startswith("http") and _host_dead_provider is not None:
+        try:
+            dead = bool(_host_dead_provider(_host_of(cover)))
+        except Exception:  # noqa: BLE001
+            dead = False
+        if dead:
+            # 已知死图床：直接给本地片名海报，别把死 URL 发给浏览器。
+            return (title_poster_path(_f(b, "title") or b.get("title"),
+                                      _f(b, "year") or b.get("year") or "")
+                    or _poster(cover))
     if not cover.startswith("http"):
         # 无封面（TVBox/心魔源常见）：先用豆瓣缓存命中真海报，未命中则后台补抓，
         # 本次回退本地渲染的片名海报——既不留空卡，下次加载又能换成真海报。
@@ -261,6 +322,24 @@ def _poster_for_brief(b: dict) -> str:
     if pan:
         return _poster_badged(cover, pan, None, None)
     return _poster(cover)
+
+
+def poster_for_chart_item(item: dict) -> str:
+    """热门四库榜单卡海报：同样走四库优先豆瓣封面 + 死图床降级。
+
+    榜单条目本身只带 cat/cover，没有 brief 的库身份字段；这里合成一个最小
+    brief（chart 身份）复用到统一策略，避免榜单卡绕过图源规则。"""
+    b = {
+        "guid": item.get("guid") or "",
+        "title": item.get("title") or "",
+        "year": item.get("year") or "",
+        "poster": item.get("cover") or "",
+        "chart": {"cat": item.get("cat") or "tv"},
+    }
+    try:
+        return _poster_for_brief(b)
+    except Exception:  # noqa: BLE001
+        return _poster(b["poster"])
 
 
 def search_item(b: dict) -> dict:

@@ -6,6 +6,9 @@
 import os
 import sys
 import unittest
+from unittest.mock import AsyncMock, patch
+
+import httpx
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__))), "proxy"))
@@ -34,6 +37,34 @@ class PosterPrefixTests(unittest.TestCase):
     def test_empty_poster_stays_empty(self):
         self.assertEqual(inject._poster(""), "")
         self.assertEqual(inject._poster("/local/path.jpg"), "/local/path.jpg")
+
+
+
+class NativeDoublePrefixTests(unittest.IsolatedAsyncioTestCase):
+    """安卓/iOS 原生客户端会把相对海报路径再套一层 /v/api/v1/sys/img/ 前缀。
+
+    1.4.20 之前海报是 /online/<tok>.jpg，客户端拼接后恰好落到 …/sys/img/online/…
+    正式路由；改成 /v/api/v1/sys/img/online/<tok>.jpg 后拼接结果变成
+    …/sys/img/v/api/v1/sys/img/online/<tok>.jpg，未命中路由 → 原生端首页封面全空。
+    """
+
+    async def test_double_prefixed_online_poster_route(self):
+        import app as appmod
+
+        tok = inject._poster("https://img.example/a.jpg")
+        self.assertTrue(tok.startswith(IMG), tok)
+        doubled = "/v/api/v1/sys/img" + tok
+        self.assertIn("/v/api/v1/sys/img/v/api/v1/sys/img/online/", doubled)
+        with patch.object(appmod, "_serve_online_poster",
+                          new=AsyncMock(return_value=appmod.Response(
+                              content=b"IMG", media_type="image/jpeg"))):
+            async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=appmod.app),
+                    base_url="http://poster.test") as cli:
+                for url in (tok, doubled):
+                    resp = await cli.get(url)
+                    self.assertEqual(resp.status_code, 200, url)
+                    self.assertEqual(resp.content, b"IMG", url)
 
 
 if __name__ == "__main__":

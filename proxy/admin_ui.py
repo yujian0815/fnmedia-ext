@@ -1817,6 +1817,22 @@ html.ui-smooth{scroll-behavior:auto}
         <div class="row" style="margin:8px 0">
           <button class="small" onclick="driverSaveCfg()">保存配置</button>
         </div>
+        <div class="card" id="driverCfCard" style="margin-top:12px">
+          <div class="card-title">Cloudflare 求解器（FlareSolverr） <span class="pill off" id="driverCfPill">未配置</span></div>
+          <p class="card-sub">部分影视站点用 Cloudflare 挑战页挡住抓取。接入 FlareSolverr 后，引擎抓不到正文或抓到的是挑战页时会把页面交给它过一次验证（普通挑战可解，被 WAF 硬封的站点仍然不行，只会快速失败）。求解器与本机同网段时填它的 /v1 地址；解挑战需要走代理才能访问目标站点时再填代理。</p>
+          <label class="field"><span>求解器地址</span>
+            <input type="text" id="driverCfSolver" placeholder="如 http://192.168.31.168:8193/v1；留空 = 关闭兜底" autocomplete="off"/></label>
+          <label class="field"><span>解挑战代理（可选）</span>
+            <input type="text" id="driverCfProxy" placeholder="http://user:pass@host:port；留空 = 直连" autocomplete="off"/></label>
+          <div class="row" style="margin:0 0 8px;gap:8px;align-items:center;flex-wrap:wrap">
+            <button class="small" id="driverCfSaveBtn" onclick="driverCfSave()">保存求解器</button>
+            <button class="small ghost" id="driverCfClearBtn" onclick="driverCfClear()">关闭兜底</button>
+            <input type="text" id="driverCfTestUrl" placeholder="测试地址（留空用默认检测站）" style="flex:1;min-width:220px" autocomplete="off"/>
+            <button class="small ghost" id="driverCfTestBtn" onclick="driverCfTest()">测试解挑战</button>
+          </div>
+          <div class="hint" id="driverCfState">—</div>
+          <div class="hint sm" id="driverCfFile" style="word-break:break-all"></div>
+        </div>
         <div class="subgrp">
           <div class="subrow"><span>上次拉取</span><span id="driverLastPull">尚未拉取</span></div>
           <div class="subrow"><span>站点 / 已登记源</span><span id="driverCounts">—</span></div>
@@ -3521,6 +3537,7 @@ function _drvRender(data){
   if(locked){if(gate)gate.style.display="";if(panel)panel.style.display="none";return;}
   if(gate)gate.style.display="none";
   if(panel)panel.style.display="";
+  if(typeof loadDriverCf==="function")loadDriverCf();
   // 地址不回显：状态接口也不再返回引擎/授权服务地址。
   if($("driverBundle"))$("driverBundle").value=data.bundle_url||"";
   if($("driverEngineToken"))$("driverEngineToken").value="";
@@ -3597,6 +3614,61 @@ async function driverLicenseTest(){
     toast("授权服务连接正常");
   }catch(e){
     if($("driverLicenseState"))$("driverLicenseState").textContent="连接失败："+e.message;
+    toast(e.message,"fail");
+  }finally{if(btn)btn.disabled=false;}
+}
+
+function _drvCfRender(cf){
+  cf=cf||{};
+  const on=!!cf.enabled;
+  const pill=$("driverCfPill");
+  if(pill){pill.textContent=on?"已启用":"未配置";pill.className="pill "+(on?"on":"off");}
+  if($("driverCfSolver"))$("driverCfSolver").value=cf.solver||"";
+  if($("driverCfProxy"))$("driverCfProxy").value=cf.proxy||"";
+  if($("driverCfState")){
+    if(!on)$("driverCfState").textContent="未配置求解器：Cloudflare 挑战页面仍会快速失败";
+    else{
+      const src={settings:"页面配置",env:"环境变量",default:"默认地址"}[cf.solver_source]||(cf.solver_source||"");
+      $("driverCfState").textContent="求解器已接入（"+src+"）"+(cf.proxy?(" · 解挑战走代理 "+cf.proxy):" · 直连");
+    }
+  }
+  if($("driverCfFile"))$("driverCfFile").textContent=cf.settings_file?("配置保存在引擎侧："+cf.settings_file):"";
+}
+async function loadDriverCf(){
+  try{_drvCfRender(await _drvGet("/v/api/ext/driver/cf"));}
+  catch(e){if($("driverCfState"))$("driverCfState").textContent="读取求解器状态失败："+e.message;}
+}
+async function driverCfSave(){
+  const btn=$("driverCfSaveBtn");if(btn)btn.disabled=true;
+  try{
+    const d=await _drvPost("/v/api/ext/driver/cf",{
+      solver:($("driverCfSolver")&&$("driverCfSolver").value.trim())||"",
+      proxy:($("driverCfProxy")&&$("driverCfProxy").value.trim())||""});
+    _drvCfRender(d);
+    toast(d&&d.enabled?"求解器已接入":"求解器已关闭");
+  }catch(e){toast(e.message,"fail");}
+  finally{if(btn)btn.disabled=false;}
+}
+async function driverCfClear(){
+  const btn=$("driverCfClearBtn");if(btn)btn.disabled=true;
+  try{
+    const d=await _drvPost("/v/api/ext/driver/cf",{clear:true});
+    _drvCfRender(d);
+    toast("已关闭 Cloudflare 兜底");
+  }catch(e){toast(e.message,"fail");}
+  finally{if(btn)btn.disabled=false;}
+}
+async function driverCfTest(){
+  const btn=$("driverCfTestBtn");if(btn)btn.disabled=true;
+  if($("driverCfState"))$("driverCfState").textContent="正在解挑战（首次可能要 1-2 分钟）…";
+  try{
+    const url=($("driverCfTestUrl")&&$("driverCfTestUrl").value.trim())||"";
+    const d=await _drvPost("/v/api/ext/driver/cf/test",url?{url:url}:{});
+    const txt="解挑战成功 · "+(((d&&d.ms)||0)/1000).toFixed(1)+"s · "+Math.round(((d&&d.bytes)||0)/1024)+"KB"+((d&&d.title)?(" · "+d.title):"");
+    if($("driverCfState"))$("driverCfState").textContent=txt;
+    toast("求解器可用");
+  }catch(e){
+    if($("driverCfState"))$("driverCfState").textContent="解挑战失败："+e.message;
     toast(e.message,"fail");
   }finally{if(btn)btn.disabled=false;}
 }

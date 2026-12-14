@@ -476,7 +476,7 @@ def chart_card(item: dict) -> dict:
                 return _brief_poster_badged(bound)
         except Exception:
             pass
-        return inj._poster(item.get("cover"))
+        return inj.poster_for_chart_item(item)
     cat = item["cat"]
     typ = "Movie" if cat == "movie" else "TV"
     year = item.get("year") or ""
@@ -4798,6 +4798,8 @@ try:
             speed = None
         return pan, health, speed
     inj.set_badge_provider(_badge_flags)
+    # 卡片生成时避开已被判定死掉的图床（延迟解析：该函数定义在模块尾部）。
+    inj.set_host_dead_provider(lambda host: _poster_host_dead(host))
 except Exception:  # noqa: BLE001
     pass
 
@@ -4808,9 +4810,19 @@ def _brief_poster_badged(brief: dict) -> str:
     只保留网盘资源 ☁ 文字角标；不再烧录测速/健康圆点——后者需要后端逐张下载
     原图并用 Pillow 合成重编码（to_thread），海报墙几十张图会显著拖慢加载，
     且速度信息已在播放时由自动竞速/线路预测体现，无需画在封面上。"""
-    cover = brief.get("poster") or brief.get("cover") or ""
+    # 图源与搜索卡一致：四库优先豆瓣封面；已判死的图床直接换本地片名海报，
+    # 否则海报墙会对着一个必然 8s 超时的 URL 干等（展示层，不碰播放）。
+    cover = inj.preferred_cover(brief)
     if not cover:
         return ""
+    if cover.startswith("http"):
+        try:
+            prov = inj._host_dead_provider
+            if prov is not None and prov(inj._host_of(cover)):
+                return inj.title_poster_path(brief.get("title") or "",
+                                             brief.get("year") or "")
+        except Exception:  # noqa: BLE001
+            pass
     pan_label, _health_grade, _ = _brief_line_flags(brief)
     try:
         # health_grade / speed_grade 一律不传（None）→ 纯 CMS 片直接透传原图，
@@ -20120,6 +20132,46 @@ async def ext_driver_config(request: Request):
     return {"code": 0, "msg": "已保存", "data": data}
 
 
+@app.get("/v/api/ext/driver/cf")
+async def ext_driver_cf_status(request: Request):
+    import driver_admin as _drv
+    try:
+        data = await netutil.run_blocking_source(
+            lambda: _drv.cf_status(_driver_token(request)))
+    except _drv.DriverAdminError as exc:
+        return _driver_reply(exc)
+    return {"code": 0, "msg": "", "data": data}
+
+
+@app.post("/v/api/ext/driver/cf")
+async def ext_driver_cf_config(request: Request):
+    import driver_admin as _drv
+    body = await _driver_body(request)
+    try:
+        data = await netutil.run_blocking_source(
+            lambda: _drv.cf_config(
+                _driver_token(request),
+                solver=(body.get("solver") if "solver" in body else None),
+                proxy=(body.get("proxy") if "proxy" in body else None),
+                clear=bool(body.get("clear"))))
+    except _drv.DriverAdminError as exc:
+        return _driver_reply(exc)
+    return {"code": 0, "msg": "已保存", "data": data}
+
+
+@app.post("/v/api/ext/driver/cf/test")
+async def ext_driver_cf_test(request: Request):
+    import driver_admin as _drv
+    body = await _driver_body(request)
+    try:
+        data = await netutil.run_blocking_source(
+            lambda: _drv.cf_test(_driver_token(request),
+                                 str(body.get("url") or ""),
+                                 timeout=body.get("timeout") or 120))
+    except _drv.DriverAdminError as exc:
+        return _driver_reply(exc)
+    return {"code": 0, "msg": "解挑战成功", "data": data}
+
 @app.post("/v/api/ext/driver/license/test")
 async def ext_driver_license_test(request: Request):
     import driver_admin as _drv
@@ -23241,6 +23293,17 @@ def _agg_member_options() -> list[dict]:
 async def ext_title_poster_sysimg(t: str = "", y: str = ""):
     """客户端会把相对海报路径拼到 /v/api/v1/sys/img/ 前缀再请求。"""
     return await ext_title_poster(t, y)
+
+
+@app.get("/v/api/v1/sys/img/v/api/v1/sys/img/online/{tok_path:path}")
+async def online_poster_sysimg_double(tok_path: str, request: Request):
+    """同样的二次拼接：安卓/iOS 原生客户端把海报路径再套一层 /v/api/v1/sys/img/。
+
+    1.4.20 把海报改成 /v/api/v1/sys/img/online/<tok>.jpg（Web 需要 /v 前缀才躲过
+    前置 nginx），原生客户端拼接后变成 …/sys/img/v/api/v1/sys/img/online/<tok>.jpg，
+    未命中路由 → 首页封面全空。这里补一条等价别名，语义与原路由一致。
+    """
+    return await _serve_online_poster(tok_path, request)
 
 
 # 通配兜底路由 `/ {full_path:path}` 必须排在所有显式路由之后：FastAPI 按注册

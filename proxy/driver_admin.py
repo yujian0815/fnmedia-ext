@@ -1413,3 +1413,72 @@ def disable(token: str, store=None) -> dict:
     state.update({"enabled": False, "last_pull_ok": bool(state.get("last_pull_ok"))})
     _write(state)
     return {"ok": True, "disabled": count, "status": status(token)}
+
+
+# ===== Cloudflare 求解器（FlareSolverr）=====
+# 引擎抓不到正文、或抓到的是挑战页时，会把这个页面交给 FlareSolverr 过一次验证
+# （普通 managed challenge 可解，被 WAF 硬封的站点仍然不行）。配置存在引擎侧
+# （sites/.cf_settings.json），插件只负责转发与校验，不保存求解器地址。
+_CF_TIMEOUT = 20.0
+_CF_TEST_TIMEOUT = 200.0   # 引擎侧上限 180s，客户端多留一段
+_CF_SOLVER_RE = re.compile(r"^https?://[^\s]+$")
+_CF_PROXY_RE = re.compile(r"^(?:https?|socks5h?)://[^\s]+$")
+
+
+def cf_status(token: str = "", engine_url: str = "", engine_token=None) -> dict:
+    """Cloudflare 求解器当前配置（持久化在引擎侧）。"""
+    _require_session(token)
+    state = _read()
+    _apply_engine_token(state, engine_token)
+    return _engine_result(
+        _engine_json(state, "/admin/cf", timeout=_CF_TIMEOUT), "读取求解器配置")
+
+
+def cf_config(token: str = "", engine_url: str = "", engine_token=None,
+              solver=None, proxy=None, clear: bool = False) -> dict:
+    """保存/清空求解器地址与解挑战代理；空串表示清空该项。"""
+    _require_session(token)
+    state = _read()
+    _apply_engine_token(state, engine_token)
+    payload: dict = {}
+    if clear:
+        payload.update({"solver": "", "proxy": ""})
+    else:
+        if solver is not None:
+            text = str(solver).strip()
+            if text and not _CF_SOLVER_RE.match(text):
+                raise DriverAdminError(
+                    "求解器地址要写成 http(s)://host:port/v1（留空表示关闭兜底）", 400)
+            payload["solver"] = text
+        if proxy is not None:
+            text = str(proxy).strip()
+            if text and not _CF_PROXY_RE.match(text):
+                raise DriverAdminError(
+                    "代理地址要写成 scheme://[user:pass@]host:port", 400)
+            payload["proxy"] = text
+    if not payload:
+        raise DriverAdminError("没有要保存的内容", 400)
+    return _engine_result(
+        _engine_json(state, "/admin/cf", payload, timeout=_CF_TIMEOUT),
+        "保存求解器配置")
+
+
+def cf_test(token: str = "", url: str = "", engine_url: str = "",
+            engine_token=None, timeout: float = 120.0) -> dict:
+    """用求解器实抓一个页面，验证挑战能否通过。"""
+    _require_session(token)
+    state = _read()
+    _apply_engine_token(state, engine_token)
+    target = str(url or "").strip() or "https://nowsecure.nl/"
+    if not _CF_SOLVER_RE.match(target):
+        raise DriverAdminError("需要测试的 http(s) 地址", 400)
+    try:
+        seconds = float(timeout or 120.0)
+    except (TypeError, ValueError):
+        seconds = 120.0
+    seconds = max(20.0, min(180.0, seconds))
+    return _engine_result(
+        _engine_json(state, "/admin/cf/test",
+                     {"url": target, "timeout": seconds},
+                     timeout=_CF_TEST_TIMEOUT),
+        "解挑战测试")
