@@ -50,6 +50,7 @@ _GUARD_LOGIN_PRESET = None
 
 import httpx
 from fastapi import FastAPI, Request, Response
+from starlette.requests import ClientDisconnect
 from fastapi.responses import (HTMLResponse, JSONResponse, RedirectResponse,
                                StreamingResponse, FileResponse)
 
@@ -1173,6 +1174,31 @@ def _wall_cache_load() -> dict:
     return out
 
 
+_WALL_FORCE_SERVED: dict[str, float] = {}
+_WALL_FORCE_GAP = 20.0   # 同片刷新快出间隔：更近的补拉走正常等待
+_WALL_FORCE_MAX = 300
+
+
+def _wall_force_instant_ok(parent: str) -> bool:
+    """刷新请求能否先出快照（同片 20s 内只快出一次）。"""
+    try:
+        ts = _WALL_FORCE_SERVED.get(str(parent))
+    except TypeError:
+        return False
+    if ts is None:
+        return True
+    return (_clock.monotonic() - float(ts)) >= _WALL_FORCE_GAP
+
+
+def _wall_force_instant_mark(parent: str) -> None:
+    """记住该片刚快出过一次，避免持续返回旧墙而不给刷新机会。"""
+    _WALL_FORCE_SERVED[str(parent)] = _clock.monotonic()
+    if len(_WALL_FORCE_SERVED) > _WALL_FORCE_MAX:
+        drop = len(_WALL_FORCE_SERVED) - _WALL_FORCE_MAX
+        for k in sorted(_WALL_FORCE_SERVED, key=lambda x: _WALL_FORCE_SERVED[x])[:drop]:
+            _WALL_FORCE_SERVED.pop(k, None)
+
+
 def _wall_cache_get(parent: str) -> dict | None:
     if not _wall_cache_enabled():
         return None
@@ -1190,7 +1216,9 @@ def _dedupe_wall_rows(rows: list[dict]) -> list[dict]:
     seen: set[str] = set()
     out: list[dict] = []
     for row in rows or []:
-        name = str((row or {}).get("title") or "")
+        # 速度角标（· ⚡1.2s）不参与去重：同名不同 owner 的卡角标往往不同，
+        # 带着角标比较会重新冒出重复卡。
+        name = _wall_speed_title(str((row or {}).get("title") or ""))
         if name and name in seen:
             continue
         if name:
@@ -2529,11 +2557,18 @@ _LINE_FILL_SEM = asyncio.Semaphore(_LINE_FILL_CONCURRENCY)
 _LINE_FILL_INFLIGHT_MAX = 24  # 全局在途上限：并发抬高不等于并发失控
 _LINE_FILL_MAX_INFLIGHT = _LINE_FILL_INFLIGHT_MAX
 _LINE_FILL_INFLIGHT = 0
+# 同一影片的补线在途去重：详情页、起播、目录预热几乎同时触发时不重复跑搜索。
+_LINE_FILL_RUNNING: set = set()
 
 
 def start_fill_lines(og: str) -> None:
     """仅做同名同年线路数据聚合，不改变242的竞速/选线/清单/分片策略。
-    最多2个后台任务；首次播放仍先用现有线路，聚合完成后重开线路菜单显示全集。"""
+    最多2个后台任务；首次播放仍先用现有线路，聚合完成后重开线路菜单显示全集。
+
+    触发点：详情页打开（用户看简介的几秒即可先补）、起播（stream/preset）、
+    目录页首屏（有界）。#146 实测教训：旧实现先把 _LINE_FILL_TS 写死，
+    一旦这次被并发闸门拒绝（或聚合超时），同一部片 10 分钟内再也不会补，
+    线路菜单就长期只有 1 个源。现在只有任务真正跑完才记 TTL，并在途去重。"""
     if not og or chart_cache.is_chart_guid(og):
         return
     now = time.time()
@@ -2543,19 +2578,29 @@ def start_fill_lines(og: str) -> None:
     if len(cur.get("lines") or {}) >= _LINE_FILL_MIN:
         _LINE_FILL_TS[og] = now
         return
-    _LINE_FILL_TS[og] = now
+    if og in _LINE_FILL_RUNNING:
+        return
+    _LINE_FILL_RUNNING.add(og)
 
     async def work():
         global _LINE_FILL_INFLIGHT
-        if _LINE_FILL_INFLIGHT >= _LINE_FILL_MAX_INFLIGHT:
-            _log.info("line fill skipped inflight=%s og=%s", _LINE_FILL_INFLIGHT, og)
-            return
-        async with _LINE_FILL_SEM:
-            _LINE_FILL_INFLIGHT += 1
-            try:
-                await _fill_lines_work(og, cur)
-            finally:
-                _LINE_FILL_INFLIGHT -= 1
+        skipped = False
+        try:
+            if _LINE_FILL_INFLIGHT >= _LINE_FILL_MAX_INFLIGHT:
+                skipped = True
+                _log.info("line fill skipped inflight=%s og=%s",
+                          _LINE_FILL_INFLIGHT, og)
+                return
+            async with _LINE_FILL_SEM:
+                _LINE_FILL_INFLIGHT += 1
+                try:
+                    await _fill_lines_work(og, cur)
+                finally:
+                    _LINE_FILL_INFLIGHT -= 1
+        finally:
+            _LINE_FILL_RUNNING.discard(og)
+            if not skipped:
+                _LINE_FILL_TS[og] = time.time()
 
     _bg_task(work())
 
@@ -2568,34 +2613,49 @@ async def _fill_lines_work(og: str, cur: dict) -> None:
         want = _norm_title(title)
         if not want:
             return
-        briefs = await asyncio.wait_for(
-            _aggregate_briefs(title, maxn=20, fast_only=True,
-                              soft_timeout=6.0), timeout=12)
-        # 选同名同部：规范名【完全相等】；年份强一致——当前记录有年份时只接受
-        # 同年候选（候选缺年份也不并入），双方都缺年份才放宽，防止同名不同片串源。
-        pick = None
-        for b in briefs:
-            nb = _norm_title(b.get("title", ""))
-            by = str(b.get("year") or "")
-            if nb != want:
-                continue
-            if (want_year or by) and by != want_year:
-                continue
-            if pick is None or len(b.get("lines") or {}) > \
-                    len(pick.get("lines") or {}):
-                pick = b
-        if not pick:
-            return
-        merged = dict(cur)
+        def _pick_same(briefs):
+            """选同名同部：规范名完全相等；年份强一致（有年份时只接受同年，
+            候选缺年份也不并入），双方都缺年份才放宽，防止同名不同片串源。"""
+            best = None
+            for b in briefs or ():
+                nb = _norm_title(b.get("title", ""))
+                by = str(b.get("year") or "")
+                if nb != want:
+                    continue
+                if (want_year or by) and by != want_year:
+                    continue
+                if best is None or len(b.get("lines") or {}) > \
+                        len(best.get("lines") or {}):
+                    best = b
+            return best
+
+        async def _gather(fast_only: bool, soft: float):
+            return await asyncio.wait_for(
+                _aggregate_briefs(title, maxn=20, fast_only=fast_only,
+                                  soft_timeout=soft), timeout=soft + 6.0)
+
         lines = dict(cur.get("lines") or {})
         added = 0
-        for lk, eps in (pick.get("lines") or {}).items():
-            if not eps or lk in lines:
-                continue
-            lines[lk] = eps
-            added += 1
+        pick = _pick_same(await _gather(True, 6.0))
+        for lk, eps in ((pick or {}).get("lines") or {}).items():
+            if eps and lk not in lines:
+                lines[lk] = eps
+                added += 1
+        if not added:
+            # 快源聚合没带来新线（用户源以 TVBox/guard 为主时是常态）：再做一轮
+            # 全源聚合。仍然是「同名同年」数据聚合、后台有界执行，不阻塞起播，
+            # 只影响线路菜单里可切换的条数（#146：找到了一个源就不继续找）。
+            try:
+                pick = _pick_same(await _gather(False, 8.0))
+            except Exception:  # noqa: BLE001
+                pick = None
+            for lk, eps in ((pick or {}).get("lines") or {}).items():
+                if eps and lk not in lines:
+                    lines[lk] = eps
+                    added += 1
         if not added:
             return
+        merged = dict(cur)
         merged["lines"] = lines
         # 保持当前记录身份（og 不变，播放链/历史不断），只扩充线路
         merged["guid"] = og
@@ -2798,6 +2858,24 @@ async def lifespan(app: FastAPI):
                 asyncio.create_task(asyncio.to_thread(danmaku.start))
     except Exception as exc:  # noqa: BLE001
         _log.warning("danmaku autostart skipped: %r", exc)
+    # 小雅/原生线路：后台预热 catvod 侧车 JVM。侧车只在首次调用时启动，
+    # 管理页第一次打开 /catvod/home 要等 7s+ 冷启动；这里在服务起来后异步拉起，
+    # 用户点进来即热态。只在小雅已配置时预热，不联网、不占播放线程。
+    async def _catvod_warm_once():
+        await asyncio.sleep(8)
+        try:
+            if not features.CATVOD:
+                return
+            import catvod as _cv
+            if not _cv.available() or not str(_cv.XIAOYA.get("server") or "").strip():
+                return
+            info = await asyncio.to_thread(_cv.warm)
+            _log.info("catvod sidecar warmed: %s", info)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            _log.info("catvod sidecar warm skipped: %r", exc)
+    app.state.catvod_warm_task = asyncio.create_task(_catvod_warm_once())
     # 方案B：同时恢复冠军线记忆（重启即秒播，不用现建播放清单）
     try:
         if prewarm_persist_mode():
@@ -4869,6 +4947,12 @@ def _fine_category_cards(coarse: str, client, ancestor_guid: str = "",
     （缺字段会让客户端解析失败报「网络异常」）。"""
     ag = ancestor_guid or CATALOG_LIB_GUIDS.get(coarse, "")
     an = ancestor_name or catalogmod.catalog_title(coarse)
+    # 判死已过窗口的细分类先在后台复探一次首页：有内容才放回目录，避免用户
+    # 在目录里看到卡片、点进去却是空白。单飞有界（每次 2 类），不阻塞出页。
+    try:
+        catalogmod.catalog.schedule_fine_recheck(2)
+    except Exception:  # noqa: BLE001
+        pass
     cards = []
     for fc in catalogmod.catalog.fine_categories():
         if fc["cat"] != coarse:
@@ -5720,6 +5804,38 @@ def _line_episode_count(og: str, line: str) -> int:
         return 0
 
 
+_SPEED_HEAD_RE = re.compile(r"^[⚡🕒](?:均)?\d+(?:\.\d+)?(?:KB/s|MB/s|s) · ")
+
+
+def _line_speed_badge(og: str, line: str, index: int = 0) -> str:
+    """线路墙卡片上的速度角标（只读已有实测证据，绝不发起探测）。
+
+    优先级：该片该线真实播放吞吐 → 该片该线实测起播延迟 → 源级健康平均延迟。
+    都没有就返回空串（不显示，避免给用户“未测也像很快”的错觉）。"""
+    try:
+        ev = linepredict.title_line_speed(og, line)
+        if ev:
+            kind, val = ev
+            if kind == "rate" and val > 0:
+                if val >= 1024 * 1024:
+                    return f"⚡{val / 1048576:.1f}MB/s · "
+                return f"⚡{max(1.0, val / 1024):.0f}KB/s · "
+            if kind == "latency" and val > 0:
+                return f"{'⚡' if val < 1.5 else '🕒'}{val:.2f}s · "
+        st = sourcehealth.stats(sourcehealth.source_key_of(line))
+        if st.get("samples", 0) >= 3 and st.get("avg_latency"):
+            lat = float(st["avg_latency"])
+            return f"{'⚡' if lat < 1.5 else '🕒'}均{lat:.2f}s · "
+    except Exception:
+        pass
+    return ""
+
+
+def _wall_speed_title(title: str) -> str:
+    """去掉速度角标后的卡名（同名去重用）。"""
+    return _SPEED_HEAD_RE.sub("", title or "")
+
+
 def _vod_line_card(brief: dict, line: str, index: int, parent: str) -> dict:
     og = brief["guid"]
     provider = line.split("::", 1)[0]
@@ -5746,7 +5862,8 @@ def _vod_line_card(brief: dict, line: str, index: int, parent: str) -> dict:
         })
     row.update({
         "guid": item_guid,
-        "title": f"{source}｜{title}",
+        # 角标放最前：列表卡片只显示标题前段，放后面要点进详情才看得见。
+        "title": _line_speed_badge(og, line, index) + f"{source}｜{title}",
         "can_play": 1,
         "play_item_guid": item_guid,
         "parent_guid": folder_guid,
@@ -6655,6 +6772,34 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
     _wall_stopped = False  # 乙：本代软超时计满，墙停在 LKG（不再等、不再举牌）
     # 手动刷新只 bypass 缓存并 join/启动新代；保留 LKG，失败时不得清空可用线路。
     _force = str(body.get("refresh") or body.get("force") or "") in ("1", "true", "yes")
+    # 用户下拉/客户端自动刷新也会带 refresh=1：旧实现直接跳过缓存、等满整轮全源
+    # 聚合（生产近 6h 的 path=full 均值 3438ms，多半就是这一下）。有新鲜快照时
+    # 先出快照 + 后台真刷新，让「刷新」变成「立刻看到墙、几秒后自己变新」。
+    # 同片 20s 内只快出一次：紧接着的补拉请求会走正常等待并 join 在途任务，
+    # 这样既不会把旧墙钉死，也不需要客户端改协议。
+    if _force and _wall_force_instant_ok(parent):
+        _wcf = _wall_cache_get(parent)
+        if _wcf and not _wall_cache_superseded(parent, _wcf):
+            _wlf = _dedupe_wall_rows(list(_wcf.get("list") or []))
+            _wtf = len(_wlf)
+            if _wtf >= 1:
+                _psf, _stf, _enf = _page_args(body, _wtf)
+                _wrf = clientmod.normalize_cards(_wlf[_stf:_enf], client)
+                _register_wall_rows(_wrf)
+                _wall_force_instant_mark(parent)
+                try:
+                    _start_folder_bind(parent, force=True)
+                except Exception:  # noqa: BLE001
+                    pass
+                _log.info("wall_force_instant guid=%s rows=%s total_ms=%s",
+                          parent, len(_wrf),
+                          int((_clock.monotonic() - _wall_t0) * 1000))
+                return JSONResponse({"code": 0, "msg": "", "data": {
+                    "mdb_name": f"{_wcf.get('title') or '线路'} · {_wtf}条线路",
+                    "mdb_category": _wcf.get("category") or "Movie",
+                    "top_dir": "", "dir": parent, "total": _wtf,
+                    "list": _wrf, "jump_list": None, "partial": True}},
+                    headers=_folder_response_headers(parent, _wtf))
     if not _force:
         _wc = _wall_cache_get(parent)
         if _wc and _wall_cache_superseded(parent, _wc):
@@ -6682,10 +6827,12 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
                 "list": _wr, "jump_list": None, "partial": False}},
                 headers=_folder_response_headers(parent, _wt))
     brief = store.get_title_by_guid(parent)
+    _brief_from_catalog = False
     if not brief and not _force:
         # 独立库（红果 Web 容器等）/已缓存 brief 纯本地命中：跳过 CMS 全网搜索
         # （冷开 4s 预算的主要来源），墙直接带源线路出卡。
         brief = catalog.find_brief_by_guid(parent)
+        _brief_from_catalog = bool(brief)
     if not brief:
         brief = await ensure_folder_bound(parent, force=_force)
         if not brief:
@@ -6826,11 +6973,20 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
                   or (_wall_phase == "complete" and _wall_real >= 3)))
             or (_wall_real >= 1 and _wall_inflight
                 and _wall_inflight_age >= float(_FOLDER_WALL_QUICK_AGE)
-                and _wall_phase != "complete")
+                # complete 也要放行（2026-12-13 生产实测：快源先提交 2 条并标
+                # complete，客户端 partial 自动补拉时全源聚合正在跑，旧条件被
+                # 相位判断挡掉 → 玩家白等 3.2s 才看到墙）。在途任务已经在补线，
+                # 这里只把"已到线路"先给出去，不新建任何任务。
+                and (_wall_phase != "complete" or _wall_real >= 2))
             # 无在途任务但已有真线：立即回 LKG 并后台 force 补全。这是冷开
             # 最新鲜的路径——用户不必为"可能多出的几条线"白等 4s；本轮先
             # 看到已有线路，下一次轮询/自动补拉自然拿到新增线路。
-            or (_wall_real >= 1 and not _wall_inflight)))
+            or (_wall_real >= 1 and not _wall_inflight)
+            # 分页 brief 的已知线数就是"已到线路"：本片还没入 store、线路
+            # 只存在于分页 catalog brief 里时（海量库翻页刚拿到的 1 条），
+            # 点开立刻出墙，不再为在途聚合白等 1.6~4s。后台仍在补全，下一
+            # 轮请求/自动补拉会带上新增线路。
+            or (_wall_real >= 1 and _brief_from_catalog)))
         needs_full = bool((not _wall_quick) and (_force or not _wall_soft_full)
                           and not _wall_local_complete
                           and (source_stale or _wall_inflight
@@ -7022,7 +7178,8 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
     _short = len(lines) < int(_FOLDER_WALL_FULL_LINES)
     _wall_partial = bool(_short and (_wall_waited or _wall_stopped
                                      or (_wall_quick
-                                         and _wall_phase != "complete"))) \
+                                         and (_wall_phase != "complete"
+                                              or _wall_inflight)))) \
         or ((str(parent), str(_FOLDER_SOURCE_HASH)) in _FOLDER_NO_MATCH)
     if not _wall_partial:
         _wall_cache_put(parent, str(brief.get("title") or title or ""),
@@ -7154,6 +7311,12 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
         offset = int(body["offset"]) if body.get("offset") is not None \
             else (page - 1) * page_size
         briefs, total = await catalog.standalone_window(sscope, offset, page_size)
+        # 缺封面卡片就地重刮（#147）：每页最多 4 条、1.2s 预算。
+        try:
+            if any(not str(b.get("poster") or "").strip() for b in briefs):
+                catalog.schedule_heal(briefs, limit=4)
+        except Exception:  # noqa: BLE001
+            pass
         rows = []
         for b in briefs:
             row = inj.search_item(b)
@@ -7171,11 +7334,7 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
             # 独立库首屏只预绑前 2 部（原先 8 部）：8 路全源聚合并发会把事件
             # 循环占满，反而拖慢首屏与用户最先点的那张卡（实测预绑定补轮被
             # 推迟 1.4s）。单飞复用保证点进只 join 同一任务。
-            for b in briefs[:2]:
-                try:
-                    _start_folder_bind(b["guid"])
-                except Exception:
-                    pass
+            _wall_warm_enqueue(briefs, 2)
         return JSONResponse({"code": 0, "msg": "", "data": {
             "mdb_name": lib_name, "mdb_category": "Mix", "top_dir": "",
             "dir": "", "total": total, "list": rows, "jump_list": None}})
@@ -7276,6 +7435,12 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
                 catalog.prefetch_to(ccat, offset + page_size * 2)
         except Exception:  # noqa: BLE001
             pass
+        # 缺封面卡片就地重刮（#147）：只挑本页极少量空封面卡，1.6s 预算。
+        try:
+            if any(not str(b.get("poster") or "").strip() for b in briefs):
+                catalog.schedule_heal(briefs, limit=6)
+        except Exception:  # noqa: BLE001
+            pass
         rows = _catalog_filter([_catalog_card(b, ccat) for b in briefs], body)
         rows = clientmod.normalize_cards(rows, client)
         if _fc_cards and offset == 0:
@@ -7283,11 +7448,11 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
             rows = _fc_cards
             total = len(_fc_cards)
 
+        # 翻页即预热：任何一页都预绑定本页前几张线路卡（深翻也能秒开墙）。
+        # 队列串行 + 负缓存，避免快速连翻时把聚合线程占满。
+        _wall_warm_enqueue(briefs, _WALL_WARM_PER_PAGE)
         if offset == 0:
             _bg_task(warm_catalog_briefs_bg(briefs[:18]))
-            # 分类页首屏只预绑前 1 张可见线路卡：用户从分类点进影片时墙已有
-            # 搜索提前量，不必每次冷吃 3~4s；上限压到 1，避免抢源拖慢首屏。
-            _warm_visible_folder_binds(briefs, 1)
             # 下一页在首屏渲染后延迟单页预热：滚到第二屏不再等一整轮跨源翻页。
             if int(total) > int(page_size):
                 try:
@@ -7744,6 +7909,14 @@ async def item_detail(guid: str, request: Request):
             _start_folder_bind(guid)
         except Exception:  # noqa: BLE001
             pass
+    # 缺封面自愈（#147）：详情页刷新时就地重刮一次；仍受 30 分钟负缓存
+    # 与 1.2s 预算约束，慢源拖不住详情首屏。
+    if brief and not str(brief.get("poster") or "").strip() \
+            and brief.get("catalog_source") and brief.get("online_id"):
+        try:
+            catalog.schedule_heal([brief], limit=1)
+        except Exception:  # noqa: BLE001
+            pass
     data = inj.detail_item(brief)
     if catalog_fallback and not (brief.get("lines") or {}):
         # 冷片：目录命中但尚无线路，诚实告知不可播，绑定完成后再刷新。
@@ -7786,6 +7959,15 @@ async def season_list_route(guid: str, request: Request):
     if parsed_line:
         guid = parsed_line[0]
     brief = _play_brief(guid)
+    # 基础季 guid（season_guid(og) 的 md5）是本地身份，官方后端不认识：透传会
+    # invalid sign → Web 播放页 404 → 3 秒后自动回首页（GitHub #140）。反查出
+    # 影片后本地出季卡，Web/App 的选集链不再落到官方后端。
+    if not brief:
+        _season = store.get_season(guid)
+        if _season:
+            guid = _season.get("online_guid") or guid
+            fixed_season = int(_season.get("season") or fixed_season or 1)
+            brief = _play_brief(guid)
     _tv_ok = bool(brief and inj.is_tv(brief))
     if not brief or not _tv_ok:
         return await forward_upstream(request)
@@ -7825,6 +8007,14 @@ async def season_list_route(guid: str, request: Request):
                     try:
                         row["number_of_episodes"] = len(
                             store.tv_episode_guids(guid, regular_only=True))
+                    except Exception:
+                        pass
+                # 从未播放过的本地剧集没有集索引：用 brief 首线的集数兜底，
+                # 否则季卡集数=0，Web 播放页不渲染选集（只剩空播放器）。
+                if not row.get("number_of_episodes") and brief:
+                    try:
+                        row["number_of_episodes"] = len(
+                            _brief_line_episodes(brief, store.best_line(guid)))
                     except Exception:
                         pass
     return JSONResponse({"code": 0, "msg": "",
@@ -14128,9 +14318,9 @@ async def _first_seg_download_latency(
     return m[0] if m else None
 
 
-async def _probe_latency(cand: dict, request: Request,
-                         build_hls: bool = False,
-                         measure_seg: bool = False) -> float | None:
+async def _probe_latency_raw(cand: dict, request: Request,
+                             build_hls: bool = False,
+                             measure_seg: bool = False) -> float | None:
     """探测一条线路该集是否可播，并返回“起播延迟”（秒，越小越快）。
 
     会就地解析（专有源/跳转/分享，与真实播放同一套逻辑）。失败/文件不存在返回 None。
@@ -14278,6 +14468,38 @@ async def _probe_latency(cand: dict, request: Request,
         return time.time() - t0
     except Exception:
         return None
+
+
+def _note_line_latency(cand: dict, lat: float | None) -> None:
+    """把一次真实探测的起播延迟登记到本片线路速度记忆（线路墙角标读它）。
+
+    只记录，不参与选线、竞速或清单构建；失败/无延迟不记。"""
+    if lat is None or not isinstance(cand, dict):
+        return
+    og = cand.get("online_guid") or cand.get("og") or ""
+    line = cand.get("line") or ""
+    if not og or not line:
+        return
+    try:
+        linepredict.record_line_latency(
+            str(og), int(cand.get("index", 0) or 0), str(line), float(lat))
+    except Exception:
+        pass
+
+
+async def _probe_latency(cand: dict, request: Request,
+                         build_hls: bool = False,
+                         measure_seg: bool = False) -> float | None:
+    """探测某条线路该集是否可播（见 _probe_latency_raw）。
+
+    外层只做一件事：把成功探测的延迟登记进线路速度记忆，供线路墙角标展示，
+    不改变探测本身的行为与预取方式。"""
+    lat = await _probe_latency_raw(cand, request,
+                                   build_hls=build_hls,
+                                   measure_seg=measure_seg)
+    if lat is not None:
+        _note_line_latency(cand, lat)
+    return lat
 
 
 async def _probe_target(cand: dict, request: Request) -> bool:
@@ -14752,6 +14974,89 @@ def schedule_prewarm_title(og: str, index: int = 0) -> None:
 
 
 _FOLDER_WARM_RETRIES: set[str] = set()
+
+# —— 分页预绑定（深翻预热） ——
+# 前端没有滚动事件，分页请求本身就是滚动信号：返回第 N 页时把该页前几张卡
+# 的线路墙放进后台队列，用户停留 1~2s 点进即可命中墙快照（实测 0.01~0.18s）。
+_WALL_WARM_NEG: dict[str, float] = {}
+_WALL_WARM_NEG_TTL = 900.0
+_WALL_WARM_SEEN: dict[str, float] = {}
+_WALL_WARM_SEEN_MAX = 300
+_WALL_WARM_PER_PAGE = 4
+_WALL_WARM_QUEUE: list[str] = []
+_WALL_WARM_MAXQ = 24
+_WALL_WARM_TASK = None
+_WALL_WARM_WAIT = 6.0
+
+
+def _wall_warm_enqueue(briefs, limit: int = _WALL_WARM_PER_PAGE) -> int:
+    """把本页前 limit 条的线路墙放进后台队列（翻页即预热）。
+
+    队列串行消费（_start_folder_bind 自带单飞），上限 24，0 线进 15 分钟
+    负缓存，避免反复探死片把源拖慢。
+    """
+    global _WALL_WARM_TASK
+    now = time.monotonic()
+    n = 0
+    for b in briefs or ():
+        if n >= max(0, int(limit)):
+            break
+        g = str((b or {}).get("guid") or "")
+        if not g or g.startswith("fnmedia-line-folder:"):
+            continue
+        if g in _WALL_WARM_QUEUE or len(_WALL_WARM_QUEUE) >= _WALL_WARM_MAXQ:
+            continue
+        ts = _WALL_WARM_SEEN.get(g)
+        if ts and (now - ts) < 3600.0:
+            continue
+        neg = _WALL_WARM_NEG.get(g)
+        if neg and (now - neg) < _WALL_WARM_NEG_TTL:
+            continue
+        _WALL_WARM_SEEN[g] = now
+        if len(_WALL_WARM_SEEN) > _WALL_WARM_SEEN_MAX:
+            try:
+                _WALL_WARM_SEEN.pop(next(iter(_WALL_WARM_SEEN)))
+            except StopIteration:
+                pass
+        _WALL_WARM_QUEUE.append(g)
+        n += 1
+    if _WALL_WARM_QUEUE and (_WALL_WARM_TASK is None
+                             or _WALL_WARM_TASK.done()):
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not None:
+            _WALL_WARM_TASK = loop.create_task(_wall_warm_worker())
+    return n
+
+
+async def _wall_warm_worker() -> None:
+    """单条串行预热：不新增并发，不抢首屏与播放的聚合线程。"""
+    global _WALL_WARM_TASK
+    try:
+        while _WALL_WARM_QUEUE:
+            g = _WALL_WARM_QUEUE.pop(0)
+            try:
+                cur = store.get_title_by_guid(g)
+                if len(((cur or {}).get("lines") or {})) > 0:
+                    continue
+                fut = _start_folder_bind(g)
+                if fut is not None:
+                    try:
+                        await asyncio.wait_for(asyncio.shield(fut),
+                                               timeout=_WALL_WARM_WAIT)
+                    except Exception:  # noqa: BLE001
+                        pass
+                await asyncio.sleep(0.2)
+                cur = store.get_title_by_guid(g)
+                if len(((cur or {}).get("lines") or {})) == 0:
+                    _WALL_WARM_NEG[g] = time.monotonic()
+                    _log.info("wall warm empty guid=%s", g)
+            except Exception:  # noqa: BLE001
+                pass
+    finally:
+        _WALL_WARM_TASK = None
 
 
 async def _warm_folder_bind_retry(guid: str, fut) -> None:
@@ -17114,6 +17419,15 @@ async def _hls_main_impl(mg: str, request: Request):
                     _p = alt
                     request.state._failover_picked = alt
                     body = await _get_playlist_cached(mg, _p, request)
+        if body is None and _p.get("pan_error"):
+            # 网盘线路无法转存（后台未登录该网盘 / 该家尚未适配）：把真实原因交给
+            # 播放器，而不是回占位分片让用户无限转圈，也不是含糊的“线路不可用”。
+            _log.info("网盘线路播放失败 line=%s err=%s",
+                      _p.get("line"), _p.get("pan_error"))
+            return Response(f"该线路是网盘资源：{_p['pan_error']}",
+                            status_code=503,
+                            headers={"Retry-After": "5",
+                                     "Access-Control-Allow-Origin": "*"})
         if body is None:
             # v0.2.42：普通 CMS 抓流失败直接报错，不返回假 HLS 造成无限占位；
             if _is_pyspider_line(_p):
@@ -17885,6 +18199,60 @@ _POSTER_NETWORK_ERRORS = (
     httpx.PoolTimeout,
 )
 
+# 海报回源总预算：实测海报墙请求 p90≈6.9s、尾部 15–17s（慢/死图床），
+# 每次还可能在重试里再耗一轮。给单次回源一个 8s 读超时预算，超预算立刻回
+# 占位图（浏览器 1h 后自动重试），整墙不再被个别死图床拖到十几秒。
+# 只影响海报展示，不涉及清单/分片/播放。
+_POSTER_READ_TIMEOUT = float(os.environ.get("FNM_POSTER_READ_TIMEOUT", "8") or 8)
+_POSTER_TIMEOUT = httpx.Timeout(connect=4.0, read=_POSTER_READ_TIMEOUT,
+                                write=5.0, pool=2.0)
+# 读超时（服务端慢）不再重试：预算已经花掉，重试只会让整墙更慢。
+_POSTER_RETRY_ERRORS = (
+    httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadError,
+    httpx.WriteError, httpx.RemoteProtocolError, httpx.PoolTimeout,
+)
+_POSTER_RETRY_TIMEOUT = 3.5
+
+# 死图床短 TTL 负缓存：单张图连续「连接级」失败（ConnectTimeout/ConnectError 等）
+# 达到阈值后，该主机在 TTL 内直接回占位图，不再每张都等 connect 4s + 重试 3.5s。
+# 实测 empimage.slcache.com / img3.doubanio.com 挂掉时，整面海报墙每张要烧 7~8s
+# 连接预算，还会挤占海报探测并发。只跳过「回源这个动作」：不缓存图片本体、
+# 不加 ETag/304、命中后浏览器仍按 max-age 强缓存，图床恢复后窗口一过自动重试。
+# 只统计连接级错误；ReadTimeout（图床只是某张图慢）不计入，避免误判整站。
+_POSTER_HOST_FAIL_TTL = float(os.environ.get("FNM_POSTER_HOST_FAIL_TTL", "90") or 90)
+_POSTER_HOST_FAIL_MIN = int(os.environ.get("FNM_POSTER_HOST_FAIL_MIN", "3") or 3)
+_POSTER_HOST_FAIL: dict[str, tuple[float, int]] = {}
+
+
+def _poster_host_dead(host: str) -> bool:
+    rec = _POSTER_HOST_FAIL.get(host)
+    if not rec:
+        return False
+    ts, fails = rec
+    if fails < _POSTER_HOST_FAIL_MIN:
+        return False
+    return (time.time() - ts) < _POSTER_HOST_FAIL_TTL
+
+
+def _poster_host_failed(host: str) -> None:
+    if not host:
+        return
+    now = time.time()
+    ts, fails = _POSTER_HOST_FAIL.get(host) or (0.0, 0)
+    if now - ts > _POSTER_HOST_FAIL_TTL:
+        fails = 0            # 窗口外的旧失败不累计
+    _POSTER_HOST_FAIL[host] = (now, fails + 1)
+    if len(_POSTER_HOST_FAIL) > 512:
+        # 只保留最近 256 条，字典不随访问过的图床数量无界增长
+        drop = sorted(_POSTER_HOST_FAIL.items(), key=lambda kv: kv[1][0])
+        for key, _rec in drop[:len(drop) - 256]:
+            _POSTER_HOST_FAIL.pop(key, None)
+
+
+def _poster_host_ok(host: str) -> None:
+    if host:
+        _POSTER_HOST_FAIL.pop(host, None)
+
 
 async def _poster_fetch(request: Request, url: str, headers: dict,
                         host: str):
@@ -17892,17 +18260,21 @@ async def _poster_fetch(request: Request, url: str, headers: dict,
     避免偶发 ConnectTimeout/ReadError 直接把整面海报墙变成占位图。正常 HTTP 错误不重试。"""
     r = None
     try:
-        r = await _poster_http(request).get(url, headers=headers)
+        r = await _poster_http(request).get(url, headers=headers,
+                                            timeout=_POSTER_TIMEOUT)
         if r.status_code == 200:
             return r
         if host != "image.tmdb.org":
             return r
     except _POSTER_NETWORK_ERRORS as first:
+        if isinstance(first, httpx.ReadTimeout) or not isinstance(first, _POSTER_RETRY_ERRORS):
+            # 读超时说明图床本身慢/已死，预算已花掉：直接回占位，别再等一轮。
+            raise
         _log.info("poster retry host=%s err=%s", host, type(first).__name__)
         try:
             # netutil 复用既有“直连失败按主机自动切代理”能力；未配置代理时
             # 也相当于一条全新直连，能避开失效连接/连接池中的异常连接。
-            async with netutil.async_client(timeout=12.0) as cli:
+            async with netutil.async_client(timeout=_POSTER_RETRY_TIMEOUT) as cli:
                 r = await cli.get(url, headers=headers)
                 if r.status_code == 200 or host != "image.tmdb.org":
                     return r
@@ -17917,7 +18289,7 @@ async def _poster_fetch(request: Request, url: str, headers: dict,
                      or config.get().get("update_proxy") or "").strip()
             if px:
                 async with httpx.AsyncClient(proxy=px, trust_env=False,
-                                             timeout=12.0) as cli:
+                                             timeout=_POSTER_RETRY_TIMEOUT) as cli:
                     return await cli.get(url, headers=headers)
         except Exception:
             pass
@@ -17955,6 +18327,9 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
     if host.endswith("doubanio.com") or host.endswith("douban.com") or \
             host.endswith("doubanio.viki.moe"):
         headers["Referer"] = "https://movie.douban.com/"
+    # 刚连续连不上的图床：直接占位，把 7~8s 连接/重试预算还给孩子整墙。
+    if _poster_host_dead(host):
+        return _poster_fallback()
     try:
         r = await _poster_fetch(request, u, headers, host)
         ctype = (r.headers.get("content-type") or "").lower()
@@ -17974,11 +18349,16 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
         if not (ctype.startswith("image/") or sniff):
             return _poster_fallback()
         ctype = ctype if ctype.startswith("image/") else sniff
+        _poster_host_ok(host)
     except Exception as exc:
         # 诊断海报回源异常：原实现直接吞异常回占位，无法区分连接超时、读超时、
         # 连接池耗尽或证书问题。只记录类型与摘要，不改变原有回退行为。
         _log.info("poster upstream failed host=%s err=%s: %s",
                   host, type(exc).__name__, str(exc)[:180])
+        # 只有连接级失败才算「图床挂了」；ReadTimeout 只是这张图慢，不计入。
+        if isinstance(exc, (httpx.ConnectTimeout, httpx.ConnectError,
+                            httpx.PoolTimeout, httpx.RemoteProtocolError)):
+            _poster_host_failed(host)
         return _poster_fallback()
 
     # 角标（网盘资源 / 源健康点）与横幅裁切（播放历史 backdrop）一次完成：
@@ -19337,6 +19717,17 @@ def _schedule_routes_refresh():
 @app.post("/v/api/ext/source/add")
 async def ext_source_add(request: Request):
     body = await request.json()
+    # T4 选片源走自己的登记入口：字段（ext/method/searchable）与订阅导入的
+    # type=4 站点一致，不能当普通 CMS 源处理。
+    if str(body.get("kind") or "").strip().lower() == "t4":
+        ok, info = config.add_t4_source(
+            body.get("name", ""), body.get("api", ""), body.get("ext"),
+            bool(body.get("enabled", True)), bool(body.get("searchable", True)),
+            body.get("method", "GET"))
+        if not ok:
+            return JSONResponse({"code": 400, "msg": info}, status_code=400)
+        _search_cache.clear(); _AGG_CACHE.clear()
+        return {"code": 0, "msg": "added", "data": {"id": info}}
     ok, info = config.add_source(body.get("name", ""), body.get("api", ""),
                                  bool(body.get("enabled", True)),
                                  bool(body.get("standalone", False)))
@@ -19363,6 +19754,16 @@ async def ext_source_update(request: Request):
     api = body.get("api") if body.get("api") is not None else None
     if api is not None and not str(api).strip():
         api = "" if body.get("clear_api") is True else None
+    if cur.get("kind") == "t4":
+        ok, info = config.update_t4_source(
+            sid, name=name, api=api,
+            ext=(body.get("ext") if body.get("ext") is not None else None),
+            searchable=(bool(body["searchable"]) if "searchable" in body else None),
+            method=(body.get("method") if "method" in body else None))
+        if not ok:
+            return JSONResponse({"code": 400, "msg": info}, status_code=400)
+        _search_cache.clear(); _AGG_CACHE.clear()
+        return {"code": 0, "msg": "ok", "data": {"id": info}}
     if api is not None and cur.get("guard"):
         return JSONResponse({"code": 400, "msg": "加固源订阅请在「TVBox 加固」页管理"},
                             status_code=400)
@@ -21380,6 +21781,23 @@ async def linepredict_reset():
     return JSONResponse({"code": 0})
 
 
+
+
+# ------------------------------------------------------------- 客户端断开
+
+# starlette 的 Request.body()/receive 在客户端中途断开（关页面、切集、断网、
+# 播放器 seek 取消）时会抛 ClientDisconnect。没有人接管时它会一路穿过所有
+# 中间件，被 uvicorn 打成整屏「Exception in ASGI application」traceback：
+# 既刷爆日志，也把真正的 5xx 淹没。这里回 499（客户端已关闭请求），只覆盖
+# 「请求体都没读完就断开」这一类，不影响任何正常响应。
+@app.exception_handler(ClientDisconnect)
+async def _client_disconnected(request: Request, exc: Exception):
+    try:
+        _log.info("client gone path=%s method=%s",
+                  request.url.path, request.method)
+    except Exception:
+        pass
+    return Response(status_code=499)
 
 
 # ------------------------------------------------------------- 兜底透传

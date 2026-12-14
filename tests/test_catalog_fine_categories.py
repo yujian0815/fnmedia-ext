@@ -475,6 +475,7 @@ class FineCategoryDeadBookkeepingTests(unittest.TestCase):
         self._saved_routes = dict(self.cat._routes)
         self._saved_meta = dict(self.cat._fine_meta)
         self._saved_dead = set(self.cat._fine_dead)
+        self._saved_dead_ts = dict(self.cat._fine_dead_ts)
         self._saved_empty = dict(self.cat._fine_empty)
         self.cat._fine_meta = {self.KEY: {"title": self.KEY, "cat": "movie",
                                          "sources": 1}}
@@ -482,7 +483,9 @@ class FineCategoryDeadBookkeepingTests(unittest.TestCase):
             {"source_id": "s1", "type_id": 1, "type_name": self.KEY,
              "pagecount": 10}]
         self.cat._fine_dead = set()
+        self.cat._fine_dead_ts = {}
         self.cat._fine_empty = {}
+        self.cat._fine_recheck_task = None
 
     def tearDown(self):
         self.cat._routes.clear()
@@ -490,6 +493,7 @@ class FineCategoryDeadBookkeepingTests(unittest.TestCase):
         self.cat._fine_meta.clear()
         self.cat._fine_meta.update(self._saved_meta)
         self.cat._fine_dead = self._saved_dead
+        self.cat._fine_dead_ts = self._saved_dead_ts
         self.cat._fine_empty = self._saved_empty
 
     def test_single_empty_page_keeps_category_visible(self):
@@ -514,7 +518,109 @@ class FineCategoryDeadBookkeepingTests(unittest.TestCase):
             self.cat._note_fine_result(self.KEY, [{"guid": "x"}])
         self.assertTrue(self.cat.available(self.KEY))
 
-    def test_persisted_dead_list_is_not_restored_on_load(self):
+    def test_all_routes_erroring_hides_category_immediately(self):
+        import asyncio
+        self.cat._routes[self.cat._scope_key(catalogmod.AGG_SCOPE, self.KEY)] = [
+            {"source_id": "s1", "type_id": 1, "type_name": self.KEY},
+            {"source_id": "s2", "type_id": 2, "type_name": self.KEY}]
+
+        async def boom(*a, **kw):
+            raise RuntimeError("engine NPE")
+        with mock.patch.object(self.cat, "_source_by_id",
+                               side_effect=lambda sid: {"id": sid}):
+            with mock.patch.object(catalogmod, "_fetch_category_page", boom):
+                with mock.patch.object(self.cat, "_save_fine_meta"):
+                    out = asyncio.run(
+                        self.cat._load_page(catalogmod.AGG_SCOPE, self.KEY, 1))
+        self.assertEqual(out, [])
+        self.assertIn(self.KEY, self.cat._fine_dead)
+        self.assertFalse(self.cat.available(self.KEY))
+        self.assertNotIn(self.KEY, [c["key"] for c in self.cat.fine_categories()])
+
+    def test_deep_page_empty_does_not_hide_category(self):
+        """翻到内容尽头的空页不判死：否则用户深翻会让整张分类卡消失。"""
+        import asyncio
+
+        async def empty(*a, **kw):
+            return ([], 0)
+        with mock.patch.object(self.cat, "_source_by_id",
+                               side_effect=lambda sid: {"id": sid}):
+            with mock.patch.object(catalogmod, "_fetch_category_page", empty):
+                with mock.patch.object(self.cat, "_save_fine_meta"):
+                    asyncio.run(self.cat._load_page(
+                        catalogmod.AGG_SCOPE, self.KEY, 7))
+        self.assertNotIn(self.KEY, self.cat._fine_dead)
+        self.assertTrue(self.cat.available(self.KEY))
+
+    def test_all_routes_empty_hides_category_immediately(self):
+        """所有路由都返回空（源站没内容/被挡）时立刻隐藏，别让用户点进空白页。"""
+        import asyncio
+
+        async def empty(*a, **kw):
+            return ([], 0)
+        with mock.patch.object(self.cat, "_source_by_id",
+                               side_effect=lambda sid: {"id": sid}):
+            with mock.patch.object(catalogmod, "_fetch_category_page", empty):
+                with mock.patch.object(self.cat, "_save_fine_meta"):
+                    asyncio.run(self.cat._load_page(
+                        catalogmod.AGG_SCOPE, self.KEY, 1))
+        self.assertIn(self.KEY, self.cat._fine_dead)
+        self.assertFalse(self.cat.available(self.KEY))
+        self.assertNotIn(self.KEY, [c["key"] for c in self.cat.fine_categories()])
+
+    def _expire_dead(self):
+        import time as _time
+        with mock.patch.object(self.cat, "_save_fine_meta"):
+            for _ in range(3):
+                self.cat._note_fine_result(self.KEY, [])
+        self.cat._fine_dead_ts[self.KEY] = (
+            _time.time() - self.cat._FINE_DEAD_RETRY - 1)
+
+    def test_expired_dead_stays_hidden_until_recheck(self):
+        """判死过期不等于放回目录：否则用户点进去仍是空白（卡片忽隐忽现）。"""
+        self._expire_dead()
+        self.assertFalse(self.cat.available(self.KEY))
+        self.assertNotIn(self.KEY, [c["key"] for c in self.cat.fine_categories()])
+
+    def test_expired_dead_recheck_revives_when_content(self):
+        """后台复探拿到内容才复活并回到目录。"""
+        import asyncio
+        self._expire_dead()
+
+        async def content(*a, **kw):
+            return [{"guid": "x"}]
+
+        async def run():
+            with mock.patch.object(self.cat, "_load_page", content):
+                self.assertEqual(self.cat.schedule_fine_recheck(2), 1)
+                await self.cat._fine_recheck_task
+        with mock.patch.object(self.cat, "_save_fine_meta"):
+            asyncio.run(run())
+        self.assertTrue(self.cat.available(self.KEY))
+        self.assertIn(self.KEY, [c["key"] for c in self.cat.fine_categories()])
+
+    def test_expired_dead_recheck_empty_rearms_window(self):
+        """复探仍为空时续上判死窗口，避免每 30 分钟闪一次卡片。"""
+        import asyncio
+        import time as _time
+        self._expire_dead()
+
+        async def empty(*a, **kw):
+            self.cat._note_fine_hard(self.KEY, "still empty")
+            return []
+
+        async def run():
+            with mock.patch.object(self.cat, "_load_page", empty):
+                self.assertEqual(self.cat.schedule_fine_recheck(2), 1)
+                await self.cat._fine_recheck_task
+        before = _time.time()
+        with mock.patch.object(self.cat, "_save_fine_meta"):
+            asyncio.run(run())
+        self.assertFalse(self.cat.available(self.KEY))
+        self.assertGreaterEqual(self.cat._fine_dead_ts[self.KEY], before)
+        self.assertNotIn(self.KEY, [c["key"] for c in self.cat.fine_categories()])
+
+    def test_persisted_dead_is_restored_within_window(self):
         import tempfile
         with tempfile.TemporaryDirectory() as td:
             with mock.patch.dict(os.environ, {"FNM_STATE_DIR": td}):
@@ -523,6 +629,35 @@ class FineCategoryDeadBookkeepingTests(unittest.TestCase):
                         self.cat._note_fine_result(self.KEY, [])
                 self.cat._save_fine_meta()
                 self.cat._fine_dead = set()
+                self.cat._fine_dead_ts = {}
                 self.cat._load_fine_meta()
-                self.assertEqual(self.cat._fine_dead, set())
+                self.assertIn(self.KEY, self.cat._fine_dead)
+                self.assertFalse(self.cat.available(self.KEY))
+                # 非空首页仍然能立刻复活
+                with mock.patch.object(self.cat, "_save_fine_meta"):
+                    self.cat._note_fine_result(self.KEY, [{"guid": "x"}])
+                self.assertTrue(self.cat.available(self.KEY))
+
+    def test_stale_persisted_dead_is_dropped_on_load(self):
+        import json as _json
+        import tempfile
+        import time as _time
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "fine_meta.json")
+            with mock.patch.dict(os.environ, {"FNM_STATE_DIR": td}):
+                with open(path, "w", encoding="utf-8") as f:
+                    _json.dump({"meta": {self.KEY: {"title": self.KEY,
+                                                    "cat": "movie",
+                                                    "sources": 1}},
+                                "routes": {self.cat._scope_key(
+                                    catalogmod.AGG_SCOPE, self.KEY): [
+                                        {"source_id": "s1", "type_id": 1,
+                                         "type_name": self.KEY}]},
+                                "dead": [self.KEY],
+                                "dead_ts": {self.KEY: _time.time() - 3 * 3600}},
+                               f)
+                self.cat._fine_dead = set()
+                self.cat._fine_dead_ts = {}
+                self.cat._load_fine_meta()
+                self.assertNotIn(self.KEY, self.cat._fine_dead)
                 self.assertTrue(self.cat.available(self.KEY))

@@ -154,6 +154,13 @@ DRPY_DETAIL_MAX = 20
 DRPY_DETAIL_MAX_FILTERED = 48
 DRPY_DETAIL_TTL = 1800
 _drpy_detail_cache: dict[tuple[str, str], tuple[float, dict]] = {}
+
+# 缺封面卡片的就地重刮（#147）：只对用户当前看得到的极少量卡片补一次，
+# 30 分钟内同一部片不重复问源站；成功结果写回 dense 与 store。
+_POSTER_HEAL_TS: dict[str, float] = {}
+_POSTER_HEAL_TTL = 30 * 60.0
+_POSTER_HEAL_MAX_TRACK = 4000
+_HEAL_TASK = None
 # 多多（dduo）详情缓存：1.4.31 起独立库翻页不再逐页补详情（一页 24 条 ×
 # 每条 1 次详情，深翻 8 页就是 160 次请求，实测单页 15~34s），改成“只给最终
 # 窗口的 22 条补线路”，命中缓存后重复翻页零请求。
@@ -748,7 +755,12 @@ class Catalog:
         self._fine_meta: dict[str, dict] = {}
         # 连续两次首页为空才判定“无效细分类”：单次抖动不隐藏，避免误杀。
         self._fine_dead: set[str] = set()
+        # cat -> 判定为死的时刻：只用于重启后短时继承（_FINE_DEAD_KEEP 秒），
+        # 超过窗口的分类重新给一次机会，避免一次抖动把目录永久藏掉。
+        self._fine_dead_ts: dict[str, float] = {}
         self._fine_empty: dict[str, int] = {}
+        # 判死过期的细分类后台复探任务（单飞，避免每次翻库都堆一批探测）。
+        self._fine_recheck_task = None
         # "scope:cat" -> [ {source_id, type_id, type_name, pagecount?} ]（首选在最前）
         # scope 为 AGG_SCOPE（跨源聚合）或某个 source_id（单源独立媒体库）。
         self._routes: dict[str, list[dict]] = {}
@@ -1494,6 +1506,7 @@ class Catalog:
                 has_new_routes = True
             with self._lock:
                 self._fine_dead.clear()
+                self._fine_dead_ts.clear()
                 self._fine_empty.clear()
                 self._fine_meta = fine_meta
                 # 清理已不再需要的作用域缓冲
@@ -1772,6 +1785,8 @@ class Catalog:
 
     def available(self, cat: str, scope: str = AGG_SCOPE) -> bool:
         with self._lock:
+            # 仍在 dead 里就不可用（判死过期不等于自动放出：先由后台复探确认
+            # 真的拿到内容再复活，见 schedule_fine_recheck）。
             if scope == AGG_SCOPE and cat in self._fine_dead:
                 return False
         return bool(self._live_routes(scope, cat))
@@ -1797,29 +1812,116 @@ class Catalog:
                 self._fine_empty.pop(cat, None)
                 if cat in self._fine_dead:
                     self._fine_dead.discard(cat)
+                    self._fine_dead_ts.pop(cat, None)
                     changed = True
             else:
                 n = self._fine_empty.get(cat, 0) + 1
                 self._fine_empty[cat] = n
                 if n >= strikes and cat not in self._fine_dead:
                     self._fine_dead.add(cat)
+                    self._fine_dead_ts[cat] = time.time()
                     changed = True
         if changed:
-            # 没有运行中的事件循环时先建协程会得到 "never awaited" 警告，
-            # 这里先探测 loop 再决定后台线程落盘还是同步落盘。
+            self._persist_fine()
+
+    def _persist_fine(self) -> None:
+        """把 fine_meta 变更落盘：无事件循环时同步写，否则丢后台线程。"""
+        # 没有运行中的事件循环时先建协程会得到 "never awaited" 警告，
+        # 这里先探测 loop 再决定后台线程落盘还是同步落盘。
+        try:
+            import asyncio
+            asyncio.get_running_loop()
+        except RuntimeError:
             try:
-                import asyncio
-                asyncio.get_running_loop()
-            except RuntimeError:
-                try:
-                    self._save_fine_meta()
-                except Exception:
-                    pass
-            else:
-                try:
-                    _bg_task(asyncio.to_thread(self._save_fine_meta))
-                except Exception:
-                    pass
+                self._save_fine_meta()
+            except Exception:
+                pass
+        else:
+            try:
+                _bg_task(asyncio.to_thread(self._save_fine_meta))
+            except Exception:
+                pass
+
+    # 重启后继承「死分类」的时长：足够跨过一次重启/升级，又不至于让一次
+    # 网络抖动永久藏掉目录；路由重建（6h 或手动重建）会无论时长一起清空。
+    _FINE_DEAD_KEEP = 2 * 3600.0
+    # 判死在内存里的有效期：过期的判死自动允许再探一次首页，避免「隐藏后
+    # 再没人访问 → 永远等不到复活」。30 分钟足够挡掉源站抖动，又不至于让
+    # 恢复的源长时间不可见。
+    _FINE_DEAD_RETRY = 30 * 60.0
+
+    def _fine_dead_active(self, cat: str) -> bool:
+        """该细分类当前是否仍处于「判死」状态（超过重试窗口即视为可再探）。
+
+        调用方须已持有 self._lock（本方法只读内存，不加锁）。
+        """
+        if cat not in self._fine_dead:
+            return False
+        ts = self._fine_dead_ts.get(cat)
+        if not ts:
+            return True
+        return (time.time() - float(ts)) < self._FINE_DEAD_RETRY
+
+    def _note_fine_hard(self, cat: str, reason: str = "") -> None:
+        """整类路由全部抛异常时立刻隐藏，不必等连续三次空页。
+
+        空页可能是源站“确实没有这个分类”，需要三次确认；而所有路由都
+        exception 说明这些源此刻都不可用（引擎 NPE、站点挡 UA、超时），
+        再让用户点进去看空白就没有意义。任何一次非空首页都会复活它。
+        """
+        if cat not in self._fine_meta:
+            return
+        with self._lock:
+            # 已在 dead 里也要刷新时刻：判死过期后由后台复探再次确认「仍为空」
+            # 时，必须把窗口续上，否则卡片会每 30 分钟闪一次。
+            self._fine_dead.add(cat)
+            self._fine_dead_ts[cat] = time.time()
+            self._fine_empty.pop(cat, None)
+        try:
+            _log.info("fine category dead cat=%s reason=%s", cat, reason)
+        except Exception:  # noqa: BLE001
+            pass
+        self._persist_fine()
+
+    def schedule_fine_recheck(self, limit: int = 2) -> int:
+        """对「判死已过期」的细分类后台各复探一次首页（有界、单飞、非阻塞）。
+
+        判死过期后若直接把卡片放回目录，用户点进去可能仍是空白，表现为卡片
+        忽隐忽现。这里先在后台探一次：拿到内容就复活并清掉首页空缓存，仍然
+        为空就把判死窗口续上——目录里始终只有真正有内容的分类。
+        """
+        try:
+            with self._lock:
+                cands = [c for c in self._fine_dead
+                         if c in self._fine_meta
+                         and not self._fine_dead_active(c)]
+        except Exception:  # noqa: BLE001
+            return 0
+        if not cands:
+            return 0
+        cur = self._fine_recheck_task
+        if cur is not None and not cur.done():
+            return 0
+        cands = cands[:max(1, int(limit))]
+        try:
+            self._fine_recheck_task = _bg_task(self._fine_recheck_job(cands))
+        except RuntimeError:  # 无运行循环（同步调用）：不探测
+            return 0
+        return len(cands)
+
+    async def _fine_recheck_job(self, cats: list[str]) -> None:
+        for cat in cats:
+            try:
+                briefs = await self._load_page(AGG_SCOPE, cat, 1)
+                self._note_fine_result(cat, briefs)
+                if briefs:
+                    # 复活后清掉首页空快照，避免目录里已回来了、点进去仍空白。
+                    with self._lock:
+                        self._page_cache.pop((AGG_SCOPE, cat, 1), None)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                continue
 
     def fine_categories(self) -> list[dict]:
         """一级细分类目录（跨源归一）：key/title/粗类/源数/估算总量，按粗类序+总量降序。"""
@@ -2073,6 +2175,16 @@ class Catalog:
             await self._extend_dense(scope, cat, offset + limit)
         if sk in self._dense_lru:
             self._dense_lru.move_to_end(sk)
+        # 深翻预取：分页是「逐页往后滑」的，本页交付时就把后面几页备进密集
+        # 缓冲，下一屏不必再在请求线程里跨源翻页（实测未预取时第 9 页冷启
+        # 3.2s，预取命中后 0.02s）。目标按绝对条数去重，且不超过源站总页数，
+        # 后台单飞、失败静默，不改变本页等待语义。
+        try:
+            _look = offset + limit * 4
+            _cap = max(limit, int(self.pagecount(cat, scope)) * PAGE_SIZE)
+            self.prefetch_to(cat, min(_look, _cap), scope)
+        except Exception:  # noqa: BLE001
+            pass
         try:
             _bg_task(
                 asyncio.to_thread(self._save_identity))
@@ -2220,6 +2332,8 @@ class Catalog:
             with self._lock:
                 meta = {k: dict(v) for k, v in self._fine_meta.items()}
                 dead = sorted(self._fine_dead)
+                dead_ts = {k: float(v) for k, v in self._fine_dead_ts.items()
+                           if k in self._fine_dead}
                 routes = {k: list(v) for k, v in self._routes.items()
                           if k.startswith(AGG_SCOPE + ":")}
             path = self._fine_meta_path()
@@ -2228,7 +2342,7 @@ class Catalog:
             try:
                 with _os.fdopen(fd, "w", encoding="utf-8") as f:
                     _json.dump({"meta": meta, "routes": routes,
-                                "dead": dead},
+                                "dead": dead, "dead_ts": dead_ts},
                                f, ensure_ascii=False)
                     f.flush()
                     _os.fsync(f.fileno())
@@ -2274,10 +2388,30 @@ class Catalog:
                             nv["title"] = ck
                         fine_meta[ck] = nv
                     self._fine_meta = fine_meta
-                    # 不再继承落盘的 dead：它是运行期判断（源站抖动、重启窗口、
-                    # 上游维护都可能触发），持久化后没有任何访问能让分类复活。
-                    # 每次启动从空集开始，真要为空再由 _note_fine_result 三次确认。
-                    self._fine_dead = set()
+                    # 只短时继承落盘的 dead：升级/重启十几秒内不要把用户刚确认
+                    # 没内容的分类再放出来点一次；但超过 _FINE_DEAD_KEEP 就不再
+                    # 继承——否则一次全网抖动会让目录永久消失（分类卡藏了没人
+                    # 访问，永远等不到复活）。路由重建同样会清空。
+                    _now = time.time()
+                    _keep = {}
+                    _raw_ts = data.get("dead_ts")
+                    if isinstance(_raw_ts, dict):
+                        for _k, _v in _raw_ts.items():
+                            try:
+                                _ts = float(_v)
+                            except (TypeError, ValueError):
+                                continue
+                            if _now - _ts <= self._FINE_DEAD_KEEP:
+                                _keep[_k] = _ts
+                    else:
+                        # 旧快照只有 dead 列表没有时间戳：当作刚刚判死处理，
+                        # 保留一个窗口即可，不做无限期继承。
+                        for _k in (data.get("dead") or []):
+                            if isinstance(_k, str):
+                                _keep[_k] = _now
+                    self._fine_dead = {k for k in _keep if k in self._fine_meta}
+                    self._fine_dead_ts = {k: v for k, v in _keep.items()
+                                          if k in self._fine_dead}
                     routes = data.get("routes") or {}
                     for k, v in routes.items():
                         if not (isinstance(v, list) and v):
@@ -2707,6 +2841,162 @@ class Catalog:
         self._register_identity(briefs)
         return briefs
 
+    async def heal_posters(self, briefs: list[dict], limit: int = 6,
+                           budget: float = 1.6) -> int:
+        """给缺封面的可见卡片就地重刮海报（只补展示字段，不碰线路）。
+
+        背景（#147）：列表页补详情是按页预算跑的，源站抖动/超时会让这一页的
+        vod_pic 永远空缺；dense 缓存命中后不再补详情，于是「返回重进 / 下拉
+        刷新 / 重启插件」都拿不到封面，只有清在线资源缓存才行。这里在出页时
+        挑极少量（默认 6 条）空封面卡片重新问一次源站详情，命中就把海报写回
+        dense 与 store 并落盘——用户刷新一次即可看到封面。30 分钟负缓存 +
+        1.6s 预算，慢源拖不住本页响应。
+        """
+        now = time.monotonic()
+        picked: list[dict] = []
+        for b in briefs or []:
+            if not isinstance(b, dict):
+                continue
+            if str(b.get("poster") or "").strip():
+                continue
+            gid = str(b.get("guid") or "")
+            sid = str(b.get("catalog_source") or "")
+            if not gid or not sid or not b.get("online_id"):
+                continue
+            ts = _POSTER_HEAL_TS.get(gid)
+            if ts is not None and now - ts < _POSTER_HEAL_TTL:
+                continue
+            _POSTER_HEAL_TS[gid] = now
+            picked.append(b)
+            if len(picked) >= max(1, int(limit)):
+                break
+        if not picked:
+            return 0
+        if len(_POSTER_HEAL_TS) > _POSTER_HEAL_MAX_TRACK:
+            for _k in sorted(_POSTER_HEAL_TS,
+                             key=lambda x: _POSTER_HEAL_TS[x])[:-2000]:
+                _POSTER_HEAL_TS.pop(_k, None)
+        groups: dict[str, list[dict]] = {}
+        for b in picked:
+            groups.setdefault(str(b["catalog_source"]), []).append(b)
+
+        fixed = 0
+
+        def _apply(b: dict, v: dict) -> None:
+            nonlocal fixed
+            pic = str(v.get("vod_pic") or v.get("pic") or "").strip()
+            if not pic:
+                return
+            b["poster"] = pic
+            for src_k, dst_k in (("vod_content", "overview"),
+                                 ("vod_remarks", "remarks"),
+                                 ("vod_year", "year"),
+                                 ("vod_area", "area"),
+                                 ("vod_score", "score"),
+                                 ("vod_actor", "actor"),
+                                 ("vod_director", "director")):
+                val = v.get(src_k)
+                if val and not b.get(dst_k):
+                    b[dst_k] = val
+            fixed += 1
+            try:
+                # 只回写已入库的影片：纯目录卡的海报留在 dense 里即可，
+                # 不能凭一张目录 brief 造出没有线路/标题的 store 残片。
+                from store import store as _store
+                if _store.get_title_by_guid(b["guid"]):
+                    _store.remember_merged([{"guid": b["guid"],
+                                             "poster": pic}])
+            except Exception:  # noqa: BLE001
+                pass
+
+        def _vid(b: dict, sid: str) -> str:
+            """online_id 形如「源id:源站vod_id」，补详情只要后半段。"""
+            oid = str(b.get("online_id") or "")
+            pre = sid + ":"
+            return oid[len(pre):] if oid.startswith(pre) else oid
+
+        async def one(sid: str, items: list[dict]) -> None:
+            source = self._source_by_id(sid)
+            if not source:
+                return
+            vods = [{"vod_id": _vid(b, sid),
+                     "vod_name": str(b.get("title") or "")} for b in items]
+            try:
+                if _is_tvbox_source(source):
+                    await _tvbox_fill_details(source, vods, len(vods))
+                elif source.get("drpy"):
+                    await _drpy_fill_details(source, vods, len(vods))
+                elif _is_dduo(source):
+                    await _dduo_fill_details(source, vods, len(vods))
+                else:
+                    # 普通 CMS 源（custom_*）：列表页自带的 vod_pic 缺失时直接
+                    # 再问一次详情接口，只取展示字段。
+                    if not source.get("api"):
+                        return
+                    import providers as _prov
+                    async with netutil.async_client(
+                            verify=False, timeout=8.0) as client:
+                        dets = await asyncio.gather(*[
+                            _prov.cms_detail(client, source, _vid(b, sid), 8.0)
+                            for b in items], return_exceptions=True)
+                    for b, det in zip(items, dets):
+                        if isinstance(det, dict):
+                            _apply(b, det)
+                    return
+            except Exception:  # noqa: BLE001
+                return
+            for b, v in zip(items, vods):
+                _apply(b, v)
+
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*[one(s, its) for s, its in groups.items()],
+                               return_exceptions=True), timeout=budget)
+        except asyncio.TimeoutError:
+            pass
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            if fixed:
+                self._schedule_dense_save()
+                _log.info("poster heal fixed=%d picked=%d", fixed, len(picked))
+        return fixed
+
+    def schedule_heal(self, briefs: list[dict], limit: int = 6) -> bool:
+        """把缺封面的补刮丢到后台（不占用出页/详情响应时间）。
+
+        源站详情实测 1.7–7.5s，同步等待只会让页面白白慢 1.6s 还补不到图。
+        这里只在确有缺封面卡片时建一个后台任务，单飞、有界（默认 6 条）、
+        结果写回 dense/store，用户下一次刷新即可见。
+        """
+        global _HEAL_TASK
+        if _HEAL_TASK is not None and not _HEAL_TASK.done():
+            return False
+        need = [b for b in (briefs or [])
+                if isinstance(b, dict)
+                and not str(b.get("poster") or "").strip()
+                and b.get("catalog_source") and b.get("online_id")
+                and b.get("guid")]
+        if not need:
+            return False
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        _HEAL_TASK = loop.create_task(self._heal_job(need, limit))
+        return True
+
+    async def _heal_job(self, briefs: list[dict], limit: int) -> None:
+        global _HEAL_TASK
+        try:
+            await self.heal_posters(briefs, limit=limit, budget=25.0)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            _HEAL_TASK = None
+
     async def _load_page(self, scope: str, cat: str, page: int) -> list[dict]:
         from store import store
         routes = self._live_routes(scope, cat)
@@ -2720,6 +3010,10 @@ class Catalog:
         if not routes:
             return []
 
+        # 聚合首页的抓取结果分布：只有"所有路由都抛异常"才立刻判死，
+        # 空列表（源站确实没这个分类）仍走 _note_fine_result 的三次确认。
+        agg_stat = {"n": 0, "err": 0, "empty": 0, "ok": 0}
+
         async def fetch_one(client, route, timeout, fill=True):
             source = self._source_by_id(route["source_id"])
             if not source:
@@ -2728,8 +3022,19 @@ class Catalog:
                 vods, pc = await _fetch_category_page(
                     client, source, route["type_id"], page, timeout=timeout,
                     fill=fill)
+            except asyncio.CancelledError:
+                raise
             except Exception:
+                if scope == AGG_SCOPE:
+                    agg_stat["n"] += 1
+                    agg_stat["err"] += 1
                 return None
+            if scope == AGG_SCOPE:
+                agg_stat["n"] += 1
+                if vods:
+                    agg_stat["ok"] += 1
+                else:
+                    agg_stat["empty"] += 1
             if not vods:
                 return None
             return source, route, vods
@@ -2853,6 +3158,16 @@ class Catalog:
                         if not t.done():
                             t.cancel()
                     await asyncio.gather(*tasks, return_exceptions=True)
+        # 两轮都跑完仍无一条返回内容（抛异常或空列表）→ 立刻隐藏该分类卡：
+        # 用户点进去只会看到空白。判死 30 分钟后自动重新探一次（_fine_dead_active），
+        # 源站恢复/路由重建即可自动复活，不会永久消失。
+        # 只在首页判死：深页空是「翻到内容尽头」，与分类是否有内容无关，
+        # 拿它隐藏整张分类卡会让正常分类在用户深翻时突然消失。
+        if (page == 1 and scope == AGG_SCOPE and agg_stat["n"]
+                and agg_stat["ok"] == 0):
+            self._note_fine_hard(
+                cat, f"all {agg_stat['n']} routes empty/error "
+                     f"err={agg_stat['err']} empty={agg_stat['empty']}")
         return []
 
     async def warm_standalone(self, scope: str):

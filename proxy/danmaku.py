@@ -71,24 +71,119 @@ def installed() -> bool:
         return False
 
 
-def _find_bin(names: tuple[str, ...], patterns: tuple[str, ...] = ()) -> str:
-    for n in names:
-        p = shutil.which(n)
-        if p:
-            return p
+_NODE_MIN = (20, 19, 0)   # danmu_api 的 esm-shim 要求 Node >=20.19.0
+_NODE_VER_CACHE: dict[str, tuple[float, tuple[int, int, int] | None]] = {}
+_NODE_VER_TTL = 600.0
+
+
+def node_version(path: str) -> tuple[int, int, int] | None:
+    """读 node -v。按路径缓存 TTL，管理页轮询 status 时不能反复起子进程。"""
+    if not path:
+        return None
+    now = time.time()
+    hit = _NODE_VER_CACHE.get(path)
+    if hit and now - hit[0] < _NODE_VER_TTL:
+        return hit[1]
+    ver = None
+    try:
+        r = subprocess.run([path, "-v"], capture_output=True, text=True, timeout=10)
+        m = re.search(r"v?(\d+)\.(\d+)\.(\d+)", (r.stdout or "") + (r.stderr or ""))
+        if m:
+            ver = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except Exception:  # noqa: BLE001
+        ver = None
+    _NODE_VER_CACHE[path] = (now, ver)
+    return ver
+
+
+# fnOS 的应用装在卷上（/vol1|/vol2|/vol3…/@appcenter/…），/var/apps 只对系统那条
+# 卷生效。用户把 fnOS 装在别的卷时（#148 用户就是 /vol3/@appcenter/…），只扫 /var/apps
+# 会漏掉应用商店装的 Node.js v22/24/26，于是又落回系统自带的 v18 → esm-shim 崩。
+# 应用目录名不要写死成 nodejs_*：#148 用户的卷上 /vol*/@appcenter/nodejs_* 一个都没有，
+# 应用商店里的 node 包目录名并不保证带这个前缀。
+# 包内布局也不一样：有的在 <包>/target/bin/node（老版 fnOS），有的直接是 <包>/bin/node
+# （#148 用户实测 /vol3/@appcenter/nodejs_v24/bin/node）。两种都扫。
+# 版本过滤（>=20.19 且取最高）在后面兜底，不会把别的应用带的旧 node 选进来。
+_NODE_APP_ROOTS = ("var/apps", "vol*/@appcenter", "vol*/@appdata")
+_NODE_GLOBS = tuple(
+    f"{root}/*/{tail}"
+    for root in _NODE_APP_ROOTS
+    for tail in ("target/bin/node", "bin/node")
+)
+
+
+def _node_paths(patterns: tuple[str, ...] = _NODE_GLOBS) -> list[str]:
+    """候选 node：fnOS 应用商店的 nodejs 包（通常比系统自带的新）优先。
+
+    多个卷都扫；同一份文件经不同卷路径出现时按 realpath 去重。"""
+    cands: list[str] = []
     for pat in patterns:
-        for p in sorted(Path("/").glob(pat.lstrip("/")), reverse=True):
-            if p.is_file():
-                return str(p)
-    return ""
+        try:
+            found = sorted(Path("/").glob(pat.lstrip("/")))
+        except OSError:  # noqa: PERF203 - 某个卷没挂载/权限异常时跳过
+            continue
+        for p in found:
+            try:
+                if p.is_file():
+                    cands.append(str(p))
+            except OSError:
+                continue
+    p = shutil.which("node")
+    if p:
+        cands.append(p)
+    for p in ("/usr/local/bin/node", "/usr/bin/node"):
+        if Path(p).is_file():
+            cands.append(p)
+    seen: set[str] = set()
+    out: list[str] = []
+    for p in cands:
+        try:
+            key = str(Path(p).resolve())
+        except OSError:
+            key = p
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(p)
+    return out
 
 
 def node_bin() -> str:
-    return _find_bin(("node",), ("var/apps/nodejs_*/target/bin/node", "usr/local/bin/node"))
+    """选版本最高且 >=20.19 的 node；都不够时返回版本最高的那个，便于把真实版本报出来。"""
+    ranked: list[tuple[tuple[int, int, int], str]] = []
+    for p in _node_paths():
+        ver = node_version(p)
+        if ver is not None:
+            ranked.append((ver, p))
+    if not ranked:
+        return ""
+    ranked.sort(reverse=True)
+    for ver, p in ranked:
+        if ver >= _NODE_MIN:
+            return p
+    return ranked[0][1]
+
+
+def node_ok() -> bool:
+    ver = node_version(node_bin())
+    return bool(ver and ver >= _NODE_MIN)
 
 
 def npm_bin() -> str:
-    return _find_bin(("npm",), ("var/apps/nodejs_*/target/bin/npm", "usr/local/bin/npm"))
+    """npm 必须与选中的 node 同目录，否则它会用另一个 node 跑依赖脚本。"""
+    node = node_bin()
+    if node:
+        cand = Path(node).with_name("npm")
+        if cand.is_file():
+            return str(cand)
+    for node_path in _node_paths():
+        cand = Path(node_path).with_name("npm")
+        try:
+            if cand.is_file():
+                return str(cand)
+        except OSError:
+            continue
+    return shutil.which("npm") or ""
 
 
 def _autostart_on() -> bool:
@@ -267,6 +362,10 @@ async def install() -> dict:
     """
     if _external():
         return {"code": 400, "msg": "当前使用外部实例，无需安装", "data": status()}
+    if not node_ok():
+        msg = (f"本机 node 版本过低（v{_ver_txt(node_version(node_bin()))}），"
+               f"弹幕服务需要 Node 20.19 或更高；请安装新版 Node，或改填外部实例地址")
+        return {"code": 500, "msg": msg, "data": status()}
     if installed():
         if _autostart_on() and not running():
             await asyncio.to_thread(start)
@@ -308,18 +407,58 @@ def running() -> bool:
         return _PROC is not None and _PROC.poll() is None and _tcp_ok(_port())
 
 
+def _ver_txt(ver: tuple[int, int, int] | None) -> str:
+    return ".".join(str(x) for x in ver) if ver else "未知"
+
+
+def _looks_like_danmu(timeout: float = 1.5) -> bool:
+    """端口���监听的是不是 danmu_api（用它的公开搜索接口探一下）。"""
+    try:
+        req = urllib.request.Request(base_url() + "/api/v2/search/episodes?anime=x",
+                                     headers={"User-Agent": "fnmedia-ext"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            body = r.read(2048)
+        return body[:1] in (b"{", b"[")
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _server_tail(lines: int = 8, limit: int = 700) -> str:
+    """server.log 尾巴：启动失败时把真实崩溃原因带回管理页，而不是只说「已退出」。"""
+    try:
+        txt = (root() / "server.log").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    rows = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+    return " | ".join(rows[-lines:])[-limit:]
+
+
 def start() -> dict:
     global _PROC
     if _external():
         return {"code": 0, "msg": "使用外部实例", "data": status()}
     if not installed():
         return {"code": 400, "msg": "未安装", "data": status()}
+    node = node_bin()
+    ver = node_version(node)
+    if not node or ver is None or ver < _NODE_MIN:
+        msg = (f"本机 node 版本过低（v{_ver_txt(ver)}，{node or '未找到 node'}），"
+               f"弹幕服务需要 Node 20.19 或更高；请安装新版 Node，或改填外部实例地址")
+        _log("启动失败：" + msg)
+        return {"code": 500, "msg": msg, "data": status()}
     with _LOCK:
         if _PROC is not None and _PROC.poll() is None:
             return {"code": 0, "msg": "已在运行", "data": status()}
-        node = node_bin()
-        if not node:
-            return {"code": 500, "msg": "本机没有 node", "data": status()}
+        if _tcp_ok(_port()):
+            # 插件重启不会带走子进程：端口上的很可能就是上一次启动的 danmu_api，
+            # 直接复用，别让用户以为「启动失败」。
+            if _looks_like_danmu():
+                _log("复用已在运行的弹幕实例")
+                return {"code": 0, "msg": "已在运行（复用上次启动的实例）", "data": status()}
+            msg = (f"端口 {_port()} 已被其它程序占用（不是弹幕服务），"
+                   f"请改弹幕端口或先停掉占用它的程序")
+            _log("启动失败：" + msg)
+            return {"code": 500, "msg": msg, "data": status()}
         log = open(root() / "server.log", "ab", buffering=0)
         env = dict(os.environ)
         env["DANMU_API_PORT"] = str(_port())
@@ -333,17 +472,33 @@ def start() -> dict:
         except Exception:  # noqa: BLE001
             _heap = 256
         _heap = max(64, min(_heap, 512))
-        _PROC = subprocess.Popen([node, f"--max-old-space-size={_heap}",
-                                  "danmu_api/server.js"], cwd=str(src_dir()),
-                                 env=env, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            _PROC = subprocess.Popen([node, f"--max-old-space-size={_heap}",
+                                      "danmu_api/server.js"], cwd=str(src_dir()),
+                                     env=env, stdout=log, stderr=subprocess.STDOUT)
+        finally:
+            log.close()   # 子进程已继承 fd；父进程不关会每次启动泄漏一个句柄
+    _log(f"启动 danmu_api（node v{_ver_txt(ver)} {node} port={_port()}）")
     deadline = time.time() + 25
     while time.time() < deadline:
+        rc = _PROC.poll()
+        if rc is not None:
+            tail = _server_tail()
+            msg = f"进程已退出（exit {rc}）"
+            if tail:
+                msg += f"：{tail}"
+            _log("启动失败：" + msg[:900])
+            stop()
+            return {"code": 500, "msg": msg, "data": status()}
         if _tcp_ok(_port()):
             return {"code": 0, "msg": "", "data": status()}
-        if _PROC.poll() is not None:
-            return {"code": 500, "msg": "进程已退出，见 server.log", "data": status()}
         time.sleep(0.4)
-    return {"code": 500, "msg": "启动超时", "data": status()}
+    tail = _server_tail()
+    msg = "启动超时（25 秒内端口没有就绪）"
+    if tail:
+        msg += f"：{tail}"
+    _log("启动失败：" + msg[:900])
+    return {"code": 500, "msg": msg, "data": status()}
 
 
 def stop() -> dict:
@@ -384,6 +539,8 @@ def status() -> dict:
         "api_base": _api_base,
         "base": base_url(),
         "node": node_bin(),
+        "node_version": _ver_txt(node_version(node_bin())),
+        "node_ok": node_ok(),
         "port": _port(),
         "progress": prog,
         "log": log_tail,

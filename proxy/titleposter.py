@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import re
 import threading
 from collections import OrderedDict
 
@@ -140,12 +141,12 @@ def _draw(title: str, year: str, seed: int) -> bytes:
         d.text((x + 1, y + 1), ln, font=font, fill=(0, 0, 0))
         d.text((x, y), ln, font=font, fill=(246, 248, 255))
 
-    # 顶部细线 + 底部来源
+    # 顶部细线 + 底部年份（不再写死第三方站名，避免混淆资源来源）
     d.line([(W / 2 - 22, 44), (W / 2 + 22, 44)], fill=(255, 255, 255), width=2)
-    small = _font(13)
-    foot = (" · ".join(x for x in (year, "独播库") if x))
-    fw = d.textlength(foot, font=small)
-    d.text(((W - fw) / 2, H - 46), foot, font=small, fill=(154, 164, 187))
+    if year:
+        small = _font(13)
+        fw = d.textlength(year, font=small)
+        d.text(((W - fw) / 2, H - 46), year, font=small, fill=(154, 164, 187))
 
     buf = io.BytesIO()
     im.save(buf, format="JPEG", quality=84, optimize=True)
@@ -165,8 +166,11 @@ def trim(level: int = 1) -> int:
 
 def render(title: str, year: str = "") -> bytes:
     title = (title or "").strip()
-    year = "".join(ch for ch in str(year or "") if ch.isdigit())[:4]
-    key = hashlib.md5(f"{title}|{year}".encode("utf-8")).hexdigest()
+    _y = "".join(ch for ch in str(year or "") if ch.isdigit())
+    # 只认 19xx/20xx 四年份：客户端会把 "?w=400" 这类查询串误当 year 传进来
+    year = _y[:4] if re.match(r"^(?:19|20)\d{2}$", _y[:4]) else ""
+    # 版本盐：改过版式（例如去掉写死的站名）后旧磁盘缓存自然失效
+    key = hashlib.md5(f"{title}|{year}|v2".encode("utf-8")).hexdigest()
     with _lock:
         hit = _mem.get(key)
         if hit is not None:

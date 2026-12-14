@@ -1347,7 +1347,9 @@ async def xinmo_import_sites(items: list[dict], cfg, *, subscription: str = "",
                 return row
             try:
                 text = await asyncio.wait_for(_fetch_subscription_ext(ext_url), timeout=10)
-                obj = _json.loads(text)
+                # 心魔/TVBox 配置里常有未转义的反斜杠（正则、Windows 路径），
+                # 严格 JSON 会直接判死整站；load_config 会补转义后再试。
+                obj = xinmo.load_config(text)
             except Exception as exc:  # noqa: BLE001
                 row["reason"] = "配置获取失败：%s" % type(exc).__name__
                 row["_fallback"] = True

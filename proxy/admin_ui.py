@@ -1635,6 +1635,11 @@ html.ui-smooth{scroll-behavior:auto}
           <input type="checkbox" id="t4Enabled" onchange="saveT4Cfg()"/>
           <span>在飞牛影视媒体库显示 T4 选片</span>
         </label>
+        <div class="hint" id="t4Hint" style="margin-top:8px">还没有 T4 源。</div>
+        <div class="btn-row" style="margin-top:8px">
+          <button class="small" onclick="openT4Edit('')">新增 T4 源</button>
+          <button class="small ghost" onclick="switchPage('engine');setTimeout(()=>openT4Edit(''),80)">在引擎页管理</button>
+        </div>
       </div>
 
 
@@ -2279,6 +2284,33 @@ html.ui-smooth{scroll-behavior:auto}
     <div class="modal-foot">
       <button class="small" onclick="closeSrcEdit()">取消</button>
       <button class="primary small" onclick="saveSrcEdit()">保存</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-mask" id="t4EditMask" onclick="if(event.target===this)closeT4Edit()">
+  <div class="modal">
+    <h3 id="t4EditTitle">新增 T4 源</h3>
+    <input type="hidden" id="t4EditId"/>
+    <label class="fld">显示名称</label>
+    <input type="text" id="t4EditName" maxlength="40" placeholder="给这个 T4 选片源起个名字"/>
+    <label class="fld">T4 接口地址（CatVod type=4 站点）</label>
+    <input type="text" id="t4EditApi" autocomplete="off" placeholder="https://…/api.php/provide/vod"/>
+    <label class="fld">扩展 ext（可选，JSON 或纯文本）</label>
+    <textarea id="t4EditExt" rows="3" placeholder="订阅里该站点的 ext；没有就留空"></textarea>
+    <div class="btn-row" style="margin-top:8px;gap:14px;align-items:center">
+      <label class="switch-row" style="width:auto"><input type="checkbox" id="t4EditSearch" checked/><span>参与全局搜索</span></label>
+      <label class="switch-row" style="width:auto"><input type="checkbox" id="t4EditEnabled" checked/><span>立即启用</span></label>
+      <label class="hint sm" style="margin:0">请求方式
+        <select id="t4EditMethod" style="width:88px;font-size:12px;padding:4px 8px">
+          <option value="GET">GET</option><option value="POST">POST</option>
+        </select>
+      </label>
+    </div>
+    <div class="hint" id="t4EditHint" style="margin-top:8px"></div>
+    <div class="modal-foot">
+      <button class="small" onclick="closeT4Edit()">取消</button>
+      <button class="primary small" onclick="saveT4Edit()">保存</button>
     </div>
   </div>
 </div>
@@ -3007,6 +3039,7 @@ function renderLibrary(){
   if($("catEthics"))$("catEthics").checked=CFG.catalog_ethics_enabled===true;
   if($("t4Enabled"))$("t4Enabled").checked=CFG.t4_library_enabled!==false;
   const t4=LIBS.find(x=>x.kind==="t4");
+  try{renderT4Hint();}catch(e){}
   if($("t4Libs"))$("t4Libs").innerHTML=t4?`<div class="lib"><div class="ic">${icon("puzzle")}</div><div><div class="t">${esc(t4.title)}</div><div class="c">${t4.count||0} 个插件</div></div></div>`:'<div class="hint">未配置 T4 源</div>';
   $("hotInterval").value=Math.round((CFG.hot_refresh_interval||21600)/3600);
   const c=STATUS.charts&&STATUS.charts.counts||{};
@@ -3234,7 +3267,7 @@ async function bulkEnable(on){
 }
 async function refreshSources(){
   await loadStatus();renderSources();renderQuality();
-  try{renderEngineSources();renderEngineStatus();}catch(e){}
+  try{renderEngineSources();renderEngineStatus();renderT4Hint();}catch(e){}
 }
 function toggleBox(id,bar){const el=$(id);if(!el)return;el.classList.toggle("collapsed");if(bar)bar.classList.toggle("collapsed");}
 function openSrcEdit(id){
@@ -3249,8 +3282,51 @@ function openSrcEdit(id){
   $("srcEditMask").classList.add("show");setTimeout(()=>$("seName").focus(),50);
 }
 function closeSrcEdit(){$("srcEditMask").classList.remove("show");}
+function renderT4Hint(){
+  const el=$("t4Hint");if(!el)return;
+  const list=((CFG&&CFG.sources)||[]).filter(s=>srcKindOf(s)==="t4");
+  const on=list.filter(s=>s.enabled).length;
+  if(!list.length){
+    el.innerHTML='还没有 T4 源。T4 是 CatVod 协议（type=4）站点，可在订阅导入时自动识别，'
+      +'也可以点「新增 T4 源」单独添加接口地址与 ext。';
+  }else el.textContent='已登记 '+list.length+' 个 T4 源，其中 '+on+' 个启用；禁用的源不会出现在「T4 选片」里。';
+}
+function openT4Edit(id){
+  if(!CFG)return;
+  const s=id?(CFG.sources||[]).find(x=>x.id===id):null;
+  if(id&&!s)return;
+  $("t4EditId").value=id||"";
+  $("t4EditTitle").textContent=id?"编辑 T4 源":"新增 T4 源";
+  $("t4EditName").value=s?(s.name||""):"";
+  $("t4EditApi").value=s?(s.api||""):"";
+  $("t4EditExt").value=(s&&s.ext)?String(s.ext):"";
+  $("t4EditSearch").checked=s?!!s.searchable:true;
+  $("t4EditMethod").value=(s&&String(s.method||"").toUpperCase()==="POST")?"POST":"GET";
+  $("t4EditEnabled").checked=s?!!s.enabled:true;
+  $("t4EditEnabled").disabled=!!s;
+  $("t4EditHint").textContent=id
+    ?"改接口或 ext 会按哈希重建源 ID，已打开的 T4 选片节点需要退出重进才会刷新。"
+    :"订阅里 type=4 的站点会自动登记到引擎列表；这里用于单独添加。ext 一般可留空。";
+  $("t4EditMask").classList.add("show");setTimeout(()=>$("t4EditName").focus(),50);
+}
+function closeT4Edit(){const m=$("t4EditMask");if(m)m.classList.remove("show");}
+async function saveT4Edit(){
+  if(!CFG)return;
+  const id=$("t4EditId").value;
+  const name=$("t4EditName").value.trim();
+  const api=$("t4EditApi").value.trim();
+  if(!api){toast("请填写 T4 接口地址","fail");return;}
+  const body={name,api,ext:$("t4EditExt").value.trim(),
+    searchable:$("t4EditSearch").checked,method:$("t4EditMethod").value};
+  if(id)body.id=id;else{body.kind="t4";body.enabled=$("t4EditEnabled").checked;}
+  const r=await jpost(id?"/v/api/ext/source/update":"/v/api/ext/source/add",body);
+  if(r.code===0){
+    toast(id?"已保存 T4 源":"已添加 T4 源");
+    closeT4Edit();await refreshSources();
+  }else toast(r.msg||"保存失败","fail");
+}
 document.addEventListener("keydown",e=>{
-  if(e.key==="Escape"){const m=$("srcEditMask");if(m)m.classList.remove("show");const g=$("gnLoginMask");if(g)g.classList.remove("show");return;}
+  if(e.key==="Escape"){const m=$("srcEditMask");if(m)m.classList.remove("show");const t4=$("t4EditMask");if(t4)t4.classList.remove("show");const g=$("gnLoginMask");if(g)g.classList.remove("show");return;}
   const g=$("gnLoginMask");if(!g||!g.classList.contains("show")||!GN_LOGIN.session)return;
   const tag=(e.target.tagName||"").toLowerCase();
   if(tag==="input"||tag==="textarea"||tag==="select"||tag==="button"||tag==="a"||e.target.isContentEditable)return;

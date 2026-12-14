@@ -10,7 +10,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
@@ -94,5 +94,83 @@ class WebLinePlayIdentityTests(unittest.TestCase):
         self.assertEqual(data["can_play"], 1)
 
 
+class BaseSeasonResolutionTests(unittest.IsolatedAsyncioTestCase):
+    """基础季 guid（本地 md5）必须本地返回季卡，不能透传官方后端。
+
+    Web 播放页用 outer parent_guid 拉 season/list；基础季 md5 透传会
+    invalid sign → 前端 404 → 3 秒后自动回首页（GitHub #140）。
+    """
+
+    WEB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0 Safari/537.36"
+
+    def setUp(self):
+        self.brief = multi_episode_brief(6)
+        self.season = appmod.season_guid("og", 1)
+
+    def _request(self, path):
+        from starlette.requests import Request
+        return Request({"type": "http", "method": "GET", "path": path,
+                        "query_string": b"", "app": appmod.app,
+                        "headers": [(b"user-agent", self.WEB_UA.encode())]})
+
+    def _season_row(self):
+        return appmod.inj._base_item(
+            guid=self.season, type="Season", title="第 1 季", parent_guid="og",
+            parent_title=self.brief["title"], season_number=1,
+            number_of_episodes=0, can_play=None, poster="")
+
+    async def test_base_season_guid_answered_locally_for_web(self):
+        with patch.object(appmod, "_play_brief",
+                          side_effect=lambda g: self.brief if g == "og" else {}), \
+                patch.object(appmod.store, "get_season",
+                             return_value={"online_guid": "og", "season": 1,
+                                           "episode_guids": []}), \
+                patch.object(appmod.inj, "season_list",
+                             return_value=[self._season_row()]), \
+                patch.object(appmod, "forward_upstream",
+                             new=AsyncMock(side_effect=AssertionError("不应透传官方后端"))):
+            response = await appmod.season_list_route(
+                self.season,
+                self._request(f"/v/api/v1/season/list/{self.season}"))
+        data = json.loads(response.body)["data"]
+        self.assertEqual(len(data), 1)
+        self.assertEqual(data[0]["type"], "Season")
+        self.assertEqual(data[0]["can_play"], 1)
+
+    async def test_web_season_reports_episode_count_without_index(self):
+        with patch.object(appmod, "_play_brief",
+                          side_effect=lambda g: self.brief if g == "og" else {}), \
+                patch.object(appmod.store, "get_season",
+                             return_value={"online_guid": "og", "season": 1,
+                                           "episode_guids": []}), \
+                patch.object(appmod.store, "tv_episode_guids",
+                             return_value=[]), \
+                patch.object(appmod.store, "best_line",
+                             return_value="lzi::lzm3u8"), \
+                patch.object(appmod.inj, "season_list",
+                             return_value=[self._season_row()]):
+            response = await appmod.season_list_route(
+                self.season,
+                self._request(f"/v/api/v1/season/list/{self.season}"))
+        data = json.loads(response.body)["data"]
+        self.assertEqual(data[0]["number_of_episodes"], 6)
+
+    async def test_unknown_guid_still_forwards_upstream(self):
+        movie = {"guid": "og", "title": "电影", "year": "2026",
+                 "type_name": "动作片",
+                 "lines": {"lzi::lzm3u8": [{"url": "u"}]}}
+        forwarded = AsyncMock(return_value=appmod.JSONResponse(
+            {"code": 0, "msg": "", "data": []}))
+        with patch.object(appmod, "_play_brief", return_value=movie), \
+                patch.object(appmod.store, "get_season", return_value=None), \
+                patch.object(appmod, "forward_upstream", new=forwarded):
+            response = await appmod.season_list_route(
+                "not-a-local-season",
+                self._request("/v/api/v1/season/list/x"))
+        self.assertEqual(json.loads(response.body)["code"], 0)
+        forwarded.assert_awaited_once()
+
+
 if __name__ == "__main__":
     unittest.main()
+

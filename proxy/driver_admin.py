@@ -1074,6 +1074,11 @@ def _engine_only_reason(shape: dict) -> str:
         return "需要浏览器渲染的影视网页"
     if str(shape.get("detail_re") or "").strip():
         return "栏目/单词式详情路径的影视网页"
+    detail = str(shape.get("detail") or "").strip().rstrip("/")
+    if detail in ("/{id}", "/{id}.html", "/{id}/index.html"):
+        # 根级 /{id}（GV27186、/ssni-475 这类）：JS 规则只能做前缀匹配，
+        # 容易把导航段/站外链接当影片，播放页取流链也弱于引擎
+        return "根级 /{id} 详情路径的影视网页"
     return ""
 
 
@@ -1098,8 +1103,8 @@ def site_auto(token: str = "", url: str = "", name: str = "", site_id: str = "",
     steps: list = []
     started = time.monotonic()
 
-    def step(ok: bool, detail: str) -> None:
-        steps.append({"name": "站点探测", "ok": bool(ok),
+    def step(ok: bool, detail: str, label: str = "站点探测") -> None:
+        steps.append({"name": label, "ok": bool(ok),
                       "ms": max(1, int((time.monotonic() - started) * 1000)),
                       "detail": str(detail)[:300]})
 
@@ -1157,25 +1162,43 @@ def site_auto(token: str = "", url: str = "", name: str = "", site_id: str = "",
 
     shape = found.get("conf") or {}
     engine_only = _engine_only_reason(shape)
-    if engine_only:
-        # 无头浏览器渲染、栏目/单词式详情（/dianying/zhiwodejieli）这类结构
-        # 用 JS 规则表达不出来，直接登记成引擎源，由引擎按模板 + detail_re 取流。
+    # 探测当场取不到清单 = 播放地址由站点播放器/接口下发。JS 规则跑在 Node 里没有浏览器，
+    # 这类站多半「接入成功但播不了」；引擎那条链多两跳（player_aaaa 的播放器页、
+    # 播放页渲染兜底），成功率明显更高 —— 先登记成引擎源，校验不通过再退回生成规则。
+    play_lost = (not engine_only and not bool(found.get("manifest"))
+                 and int(found.get("episodes") or 0) > 0)
+    if engine_only or play_lost:
+        reason = engine_only or "播放地址由播放器/JS 下发的影视网页"
         step(True, "识别为%s，登记为引擎源（详情模板 %s · 分类 %d 个）" % (
-            engine_only, shape.get("detail") or "-",
+            reason, shape.get("detail") or "-",
             len(shape.get("catalog") or [])))
-        result = site_add(token=token, url=target, name=name, site_id=site_id,
-                          engine_url=engine, engine_token=engine_token,
-                          store=store, fetcher=fetcher, requester=call,
-                          detect=found)
-        verify = result.get("verify") if isinstance(result.get("verify"), dict) else {}
-        result.update({"mode": "site", "protocol": protocol,
-                       "rendered": bool(shape.get("render")),
-                       "engine_detail_re": str(shape.get("detail_re") or ""),
-                       "detect": found,
-                       "detect_steps": found.get("steps") or [],
-                       "steps": steps + list(verify.get("steps") or
-                                             result.get("steps") or [])})
-        return result
+        result = None
+        failure = ""
+        try:
+            result = site_add(token=token, url=target, name=name, site_id=site_id,
+                              engine_url=engine, engine_token=engine_token,
+                              store=store, fetcher=fetcher, requester=call,
+                              detect=found)
+        except DriverAdminError as exc:
+            if engine_only:
+                raise
+            failure = str(exc)
+        verify = result.get("verify") if isinstance(result, dict) and isinstance(
+            result.get("verify"), dict) else {}
+        verify_ok = bool(result) and bool(verify.get("ok", result.get("ok")))
+        if engine_only or verify_ok:
+            result.update({"mode": "site", "protocol": protocol,
+                           "rendered": bool(shape.get("render")),
+                           "engine_detail_re": str(shape.get("detail_re") or ""),
+                           "detect": found,
+                           "detect_steps": found.get("steps") or [],
+                           "steps": steps + list(verify.get("steps") or
+                                                 result.get("steps") or [])})
+            return result
+        # 引擎校验没过（详情/播放都取不到）也别直接判死：JS 规则至少能浏览和搜索。
+        detail = failure or str(verify.get("error") or "").strip()
+        step(False, "引擎源校验未通过%s，改用 JS 规则（浏览/搜索可用）" % (
+            "：" + detail[:120] if detail else ""))
 
     # 普通影视网页：走「自动生成 JS 规则源」；公开构建里该私有能力被剥离，
     # globals() 取不到函数，这里如实提示而不是报错。
@@ -1192,8 +1215,38 @@ def site_auto(token: str = "", url: str = "", name: str = "", site_id: str = "",
                        enable=True, found=found)
     if not isinstance(result, dict):
         result = {"ok": False, "error": "生成解析规则失败"}
+    play_test = result.get("play") if isinstance(result.get("play"), dict) else {}
+    if result.get("ok") and play_test and not play_test.get("ok"):
+        # 规则能浏览、但 Node 里取不到播放地址（parse=1 端上嗅探 / 地址由页面 JS 下发）：
+        # 先试引擎源（player_aaaa 播放器页 + 播放页渲染兜底），校验通过就以引擎源接入。
+        why = str(play_test.get("error") or "")[:120]
+        step(False, "JS 规则取不到播放地址%s，改试引擎源" % (
+            "：" + why if why else ""), label="播放自测")
+        site_result = None
+        try:
+            site_result = site_add(token=token, url=target, name=name,
+                                   site_id=site_id, engine_url=engine,
+                                   engine_token=engine_token, store=store,
+                                   fetcher=fetcher, requester=call,
+                                   detect=found)
+        except DriverAdminError as exc:
+            why = why or str(exc)[:120]
+        site_verify = site_result.get("verify") if isinstance(
+            site_result, dict) and isinstance(site_result.get("verify"), dict) else {}
+        if site_result and bool(site_verify.get("ok", site_result.get("ok"))):
+            site_result.update({"mode": "site", "protocol": protocol,
+                                "rendered": bool(shape.get("render")),
+                                "engine_detail_re": str(shape.get("detail_re") or ""),
+                                "detect": found,
+                                "detect_steps": found.get("steps") or [],
+                                "steps": steps + list(site_verify.get("steps") or
+                                                      site_result.get("steps") or [])})
+            return site_result
+        step(False, "引擎源校验也未通过%s，保留 JS 规则（浏览/搜索可用）" % (
+            "：" + why if why else ""), label="播放自测")
     result.update({"mode": "js", "protocol": protocol, "detect": found,
-                   "detect_steps": found.get("steps") or []})
+                   "detect_steps": found.get("steps") or [],
+                   "steps": steps + list(result.get("steps") or [])})
     return result
 
 

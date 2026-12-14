@@ -8,6 +8,7 @@ import re
 import secrets
 import time
 from collections import OrderedDict
+from dataclasses import replace
 from urllib.parse import urljoin
 
 import httpx
@@ -30,7 +31,8 @@ class T4Media:
     def resource(self, url: str, playback: t4.Playback, *, manifest=False) -> str:
         # HLS implicit byte ranges require repeated URIs to stay identical.
         identity = json.dumps([url, sorted(playback.headers.items()),
-                               playback.wrapper, manifest], separators=(",", ":"))
+                               playback.wrapper, manifest,
+                               playback.inline], separators=(",", ":"))
         token = hashlib.blake2s(identity.encode(), key=self._resource_key,
                                digest_size=18).hexdigest()
         now = time.monotonic()
@@ -38,7 +40,12 @@ class T4Media:
         while self._resources and (len(self._resources) >= 4096 or
                                   next(iter(self._resources.values()))[0] <= now):
             self._resources.popitem(last=False)
-        self._resources[token] = now + 6 * 3600, url, playback, manifest
+        # Child resources of an inline playlist are ordinary remote URLs; the
+        # inline body only belongs to the playlist it was returned for.
+        target = playback
+        if playback.inline and url != playback.url:
+            target = replace(playback, inline="")
+        self._resources[token] = now + 6 * 3600, url, target, manifest
         return f"{PREFIX}/{token}"
 
     async def resource_response(self, client, token: str, request):
@@ -50,7 +57,7 @@ class T4Media:
         return await self.deliver(client, url, playback, request, manifest=manifest)
 
     async def identify(self, client, playback: t4.Playback) -> t4.Playback:
-        if playback.identified or playback.wrapper == "DASH":
+        if playback.identified or playback.wrapper == "DASH" or playback.inline:
             return playback
         # Cloud links can be named .mp4 and even advertise MP4 while serving MKV.
         # Inspect at most 4 KiB once per short-lived playback, never decode video.
@@ -92,8 +99,44 @@ class T4Media:
                       status, type(exc).__name__)
         raise t4.T4Error("无法识别 T4 媒体格式，请检查媒体 GET 响应或服务端 type")
 
+    def _rewrite_manifest(self, text: str, base: str,
+                          playback: t4.Playback) -> str:
+        master = any(line.strip().startswith("#EXT-X-STREAM-INF:")
+                     for line in text.splitlines())
+        lines = []
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#"):
+                line = self.resource(urljoin(base, stripped), playback,
+                                     manifest=master)
+            elif 'URI="' in line:
+                playlist = stripped.startswith((
+                    "#EXT-X-MEDIA:", "#EXT-X-I-FRAME-STREAM-INF:",
+                    "#EXT-X-IMAGE-STREAM-INF:", "#EXT-X-RENDITION-REPORT:"))
+                line = re.sub(r'URI="([^"]+)"', lambda match:
+                              'URI="' + self.resource(
+                                  urljoin(base, match[1]), playback,
+                                  manifest=playlist) + '"', line)
+            lines.append(line)
+        return "\n".join(lines) + "\n"
+
+    def _inline_response(self, playback: t4.Playback, request):
+        if not playback.inline.lstrip().startswith("#EXTM3U"):
+            raise t4.T4Error("T4 返回的不是 HLS 清单")
+        headers = {"Cache-Control": "no-store"}
+        if request.method == "HEAD":
+            return Response(status_code=200,
+                            media_type="application/vnd.apple.mpegurl",
+                            headers=headers)
+        return Response(self._rewrite_manifest(playback.inline, playback.url,
+                                               playback),
+                        media_type="application/vnd.apple.mpegurl",
+                        headers=headers)
+
     async def deliver(self, client, url: str, playback: t4.Playback, request,
                       *, manifest: bool | None = None):
+        if playback.inline:
+            return self._inline_response(playback, request)
         if not playback.needs_proxy:
             return RedirectResponse(url, status_code=302,
                                     headers={"Cache-Control": "no-store"})
@@ -124,29 +167,12 @@ class T4Media:
                     data.extend(chunk)
                     if len(data) > MAX_MANIFEST:
                         raise t4.T4Error("T4 HLS 清单超过大小限制")
-                base = str(upstream.url)
                 text = data.decode("utf-8-sig")
                 if not text.lstrip().startswith("#EXTM3U"):
                     raise t4.T4Error("T4 返回的不是 HLS 清单")
-                lines = []
-                master = any(line.strip().startswith("#EXT-X-STREAM-INF:")
-                             for line in text.splitlines())
-                for line in text.splitlines():
-                    stripped = line.strip()
-                    if stripped and not stripped.startswith("#"):
-                        line = self.resource(urljoin(base, stripped), playback,
-                                             manifest=master)
-                    elif 'URI="' in line:
-                        playlist = stripped.startswith((
-                            "#EXT-X-MEDIA:", "#EXT-X-I-FRAME-STREAM-INF:",
-                            "#EXT-X-IMAGE-STREAM-INF:", "#EXT-X-RENDITION-REPORT:"))
-                        line = re.sub(r'URI="([^"]+)"', lambda match:
-                                      'URI="' + self.resource(
-                                          urljoin(base, match[1]), playback,
-                                          manifest=playlist) + '"', line)
-                    lines.append(line)
+                body = self._rewrite_manifest(text, str(upstream.url), playback)
                 await upstream.aclose()
-                return Response("\n".join(lines) + "\n",
+                return Response(body,
                                 media_type="application/vnd.apple.mpegurl",
                                 headers={"Cache-Control": "no-store"})
             forwarded = {k: v for k, v in upstream.headers.items() if k.lower() in (

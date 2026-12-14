@@ -641,6 +641,83 @@ class Config:
             return {"candidates": len(sources), "added": len(added),
                     "added_names": added, "duplicate": duplicate}
 
+    def add_t4_source(self, name: str, api: str, ext=None,
+                      enabled: bool = True, searchable: bool = True,
+                      method: str = "GET") -> tuple[bool, str]:
+        """手动登记一个 T4 选片源（等价于订阅里 type=4 的站点）。
+
+        订阅导入时由 import_t4_sources 批量落库；这里给管理后台一个单独新增的
+        入口，字段与 tvbox.classify_site 的 type=4 分支保持一致。
+        """
+        import t4
+        api = (api or "").strip()
+        name = (name or "").strip()
+        if not api.startswith(("http://", "https://")):
+            return False, "T4 接口地址需以 http(s):// 开头"
+        ext_text = ext
+        if isinstance(ext, (dict, list)):
+            ext_text = json.dumps(ext, ensure_ascii=False)
+        ext_text = str(ext_text or "").strip() or None
+        if not name:
+            name = api.split("/")[2] if "://" in api else "T4 源"
+        sid = t4.source_id(api, ext_text)
+        with _LOCK:
+            cfg = self.get()
+            # 同一接口 + 不同 ext 是两个合法源（订阅导入也按此去重），
+            # 只有 id（api+ext 的哈希）相同才算重复。
+            if any(s.get("id") == sid for s in cfg["sources"]):
+                return False, "该 T4 来源已存在"
+            rec = {"id": sid, "name": name[:40], "api": api, "kind": "t4",
+                   "site_key": "", "ext": ext_text, "enabled": bool(enabled),
+                   "searchable": bool(searchable), "filterable": False,
+                   "indexs": True,
+                   "method": "POST" if str(method).upper() == "POST" else "GET",
+                   "raw_type": "4", "builtin": False, "standalone": False}
+            cfg["sources"].append(rec)
+            self._persist(cfg)
+            return True, sid
+
+    def update_t4_source(self, sid: str, name: str | None = None,
+                         api: str | None = None, ext: str | None = None,
+                         searchable: bool | None = None,
+                         method: str | None = None) -> tuple[bool, str]:
+        """编辑 T4 源的名称 / 接口 / ext / 是否参与搜索 / 请求方式。
+
+        接口或 ext 变了就按 t4.source_id 重建 id（与订阅导入的算法一致）。
+        """
+        import t4
+        with _LOCK:
+            cfg = self.get()
+            target = next((s for s in cfg["sources"] if s.get("id") == sid), None)
+            if not target or target.get("kind") != "t4":
+                return False, "T4 来源不存在"
+            if target.get("builtin"):
+                return False, "内置源不支持修改接口"
+            newapi = target.get("api", "")
+            newext = target.get("ext")
+            if api is not None:
+                newapi = str(api).strip()
+                if not newapi.startswith(("http://", "https://")):
+                    return False, "T4 接口地址需以 http(s):// 开头"
+            if ext is not None:
+                newext = str(ext).strip() or None
+            newid = t4.source_id(newapi, newext)
+            if newid != sid and any(s.get("id") == newid for s in cfg["sources"]):
+                return False, "该 T4 接口/ext 组合已存在"
+            if name is not None:
+                nm = str(name).strip()
+                if nm:
+                    target["name"] = nm[:40]
+            if searchable is not None:
+                target["searchable"] = bool(searchable)
+            if method is not None:
+                target["method"] = "POST" if str(method).upper() == "POST" else "GET"
+            target["api"] = newapi
+            target["ext"] = newext
+            target["id"] = newid
+            self._persist(cfg)
+            return True, newid
+
     def add_pysource(self, name: str, key: str, enabled: bool = True,
                      standalone: bool = False) -> tuple[bool, str]:
         """登记一个 Python 站源（脚本已在 state/pyspider/scripts 落盘）。

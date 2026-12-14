@@ -7,7 +7,8 @@ assets/jsrender/render.mjs）把「执行完 JS 的 DOM」取回来，交给规�
 设计约束：
 - 纯可选：本机找不到 node 或 chromium 时 available() 为 False，调用方按普通抓取处理；
 - 只在必要时用：needs_render() 判断是不是空壳/跳转页，正常页面永不启动浏览器；
-- 有并发与超时上限：渲染在终端用户请求路径上不能拖慢搜索，失败一律返回空串。
+- 有并发与超时上限：渲染在终端用户请求路径上不能拖慢搜索，失败一律返回空串；
+- 进程卫生：chromium 独立进程组启动、超时按进程组回收、profile 落工作区并定期清扫。
 """
 import glob
 import os
@@ -25,6 +26,119 @@ _WAIT_MS = int(os.environ.get("FNM_JS_WAIT_MS", "2500") or 2500)
 _CONCURRENCY = max(1, int(os.environ.get("FNM_JS_CONCURRENCY", "2") or 2))
 _SEM = threading.Semaphore(_CONCURRENCY)
 _SCRIPT = Path(__file__).resolve().parent / "assets" / "jsrender" / "render.mjs"
+
+# —— profile 目录与孤儿进程回收 ——
+# 渲染时 chromium 必须独立进程组启动并在超时/异常时按进程组回收，profile 目录
+# 一律落在工作区（禁止占系统盘 /tmp）。历史上 subprocess.run 超时只杀掉 node 本身，
+# chromium 的 zygote/gpu/renderer 子进程会被 rc 成孤儿并长期驻留（实测单个残留
+# 2h24m、整机出现过百个 headless 进程），把 NAS 内存打到 swap，表现为海报/搜索/
+# 播放整体变慢。所以这里做三件事：进程组回收、profile 目录清扫、孤儿进程回收。
+_PROFILE_ROOT = Path(
+    os.environ.get("FNM_JS_PROFILE_DIR")
+    or (Path(__file__).resolve().parent.parent / ".work" / "tmp" / "jsrender"))
+_PROFILE_TTL = float(os.environ.get("FNM_JS_PROFILE_TTL", "1800") or 1800)
+_ORPHAN_TTL = float(os.environ.get("FNM_JS_ORPHAN_TTL", "300") or 300)
+_REAP_EVERY = float(os.environ.get("FNM_JS_REAP_EVERY", "120") or 120)
+_REAP_AT = [0.0]
+_ACTIVE: set[int] = set()
+
+
+def profile_root() -> Path:
+    """渲染 profile 的根目录（默认 <repo>/.work/tmp/jsrender）。"""
+    return _PROFILE_ROOT
+
+
+def _proc_age(pid: int) -> float | None:
+    """读 /proc/<pid>/stat 的 starttime 估算进程存活秒数。"""
+    try:
+        raw = Path("/proc/%d/stat" % int(pid)).read_text("utf-8", "replace")
+        fields = raw.rsplit(")", 1)[1].split()
+        start_ticks = float(fields[19])
+        hz = float(os.sysconf("SC_CLK_TCK") or 100)
+        up = float(Path("/proc/uptime").read_text().split()[0])
+        return max(0.0, up - start_ticks / hz)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _kill_group(proc) -> None:
+    """按进程组 SIGKILL：连 chromium 拉起的子进程一起收掉，绝不残留。"""
+    try:
+        os.killpg(os.getpgid(proc.pid), 9)
+    except Exception:  # noqa: BLE001
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        proc.wait(timeout=5)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def sweep_profiles(max_age: float | None = None) -> int:
+    """删掉超龄/无主的 profile 目录（异常退出会留下 run-xxxx）。"""
+    root = profile_root()
+    if not root.is_dir():
+        return 0
+    limit = float(_PROFILE_TTL if max_age is None else max_age)
+    now = time.time()
+    removed = 0
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return 0
+    for ent in entries:
+        try:
+            if not ent.is_dir():
+                continue
+            if now - ent.stat().st_mtime < limit:
+                continue
+            shutil.rmtree(ent, ignore_errors=True)
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def reap_orphans(older_than: float | None = None, *, force: bool = False) -> dict:
+    """回收本模块遗留的 chromium 进程（按 profile 路径前缀识别）。
+
+    只杀「命令行里带本模块 profile 根目录」且存活超过 older_than 秒的进程，
+    在途渲染（< 25s）与本进程都不会被误杀。
+    """
+    now = time.time()
+    if not force and now - _REAP_AT[0] < _REAP_EVERY:
+        return {"killed": 0, "skipped": True}
+    _REAP_AT[0] = now
+    root = str(profile_root()).encode("utf-8", "replace")
+    marker = b"--user-data-dir=" + root
+    # 兼容旧版本落在系统盘 /tmp 的 profile（历史泄漏源），同样一并回收。
+    legacy = b"--user-data-dir=/tmp/fnm-jsrender-"
+    limit = float(_ORPHAN_TTL if older_than is None else older_than)
+    killed = 0
+    try:
+        pids = [int(p) for p in os.listdir("/proc") if p.isdigit()]
+    except OSError:
+        return {"killed": 0, "skipped": False}
+    for pid in pids:
+        if pid in _ACTIVE or pid == os.getpid():
+            continue
+        try:
+            cmd = Path("/proc/%d/cmdline" % pid).read_bytes()
+        except OSError:
+            continue
+        if marker not in cmd and legacy not in cmd:
+            continue
+        age = _proc_age(pid)
+        if age is None or age < limit:
+            continue
+        try:
+            os.kill(pid, 9)
+            killed += 1
+        except OSError:
+            continue
+    return {"killed": killed, "skipped": False}
 
 _NODE_CANDIDATES = (
     "/var/apps/nodejs_v24/target/bin/node",
@@ -89,7 +203,8 @@ def status() -> dict:
     node, chrome = node_binary(), chrome_binary()
     return {"available": bool(node and chrome and _SCRIPT.is_file()),
             "node": node, "chrome": chrome,
-            "concurrency": _CONCURRENCY, "wait_ms": _WAIT_MS}
+            "concurrency": _CONCURRENCY, "wait_ms": _WAIT_MS,
+            "profile_root": str(profile_root())}
 
 
 def needs_render(page: str) -> bool:
@@ -117,26 +232,53 @@ def render(url: str, *, wait_ms: int | None = None, timeout: float | None = None
         return ""
     if not _SEM.acquire(timeout=0.5):
         return ""
+    proc = None
     try:
-        env = dict(os.environ)
+        # 惰性回收：上一次异常退出留下的 chromium 与 profile 不能一直攒着。
+        try:
+            reap_orphans()
+            sweep_profiles()
+        except Exception:  # noqa: BLE001
+            pass
+        # Chromium 会读 HTTP(S)_PROXY/ALL_PROXY 环境变量；NAS 上常见的代理变量
+        # 一旦是非 HTTP 代理或带非法端口，chrome 直接 ERR_INVALID_AUTH_CREDENTIALS，
+        # 渲染结果永远是空串。这里默认把代理变量从子进程环境里摘掉、让 chrome 直连，
+        # 用户确实要为渲染走代理时用 FNM_JS_PROXY 显式指定。
+        env = {k: v for k, v in os.environ.items()
+               if k.upper() not in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")}
         env["FNM_JS_CHROME"] = chrome
-        proc = subprocess.run(
+        env["FNM_JS_PROFILE_ROOT"] = str(profile_root())
+        # start_new_session=True：node + chromium 进独立进程组，超时按组回收，
+        # 不会再出现「只杀 node、chromium 子进程变孤儿」的内存泄漏。
+        proc = subprocess.Popen(
             [node, str(_SCRIPT), url, str(wait_ms or _WAIT_MS)],
-            capture_output=True, text=True, timeout=timeout or _TIMEOUT, env=env,
-            cwd=str(_SCRIPT.parent),
-        )
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env=env, cwd=str(_SCRIPT.parent), start_new_session=True)
+        _ACTIVE.add(proc.pid)
+        try:
+            out, _err = proc.communicate(timeout=timeout or _TIMEOUT)
+        except subprocess.TimeoutExpired:
+            _kill_group(proc)
+            out = ""
         html = ""
         try:
             import json
-            data = json.loads(proc.stdout or "{}")
+            data = json.loads(out or "{}")
             final = str(data.get("url") or "")
             if data.get("ok") and final and not final.startswith("chrome-error"):
                 html = str(data.get("html") or "")
-        except Exception:
+        except Exception:  # noqa: BLE001
             html = ""
-    except Exception:
+    except Exception:  # noqa: BLE001
         html = ""
     finally:
+        if proc is not None:
+            _ACTIVE.discard(proc.pid)
+            try:
+                if proc.poll() is None:
+                    _kill_group(proc)
+            except Exception:  # noqa: BLE001
+                pass
         _SEM.release()
     with _LOCK:
         _CACHE[url] = (now, html)

@@ -49,6 +49,10 @@ class FolderFullResponseTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(appmod, "ensure_folder_bound", new=AsyncMock(return_value=None)), \
                 patch.object(appmod.chart_cache, "get_guid",
                              return_value={"title": "测试片", "year": "2026"}), \
+                patch.object(appmod.catalog, "find_brief_by_guid",
+                             return_value=None), \
+                patch.object(appmod, "_XIAOYA_MAN_EPS", {}), \
+                patch.object(appmod, "_PANSOU_MEDIA_MAP", {}), \
                 patch.object(appmod, "_vod_resume_index", return_value=0), \
                 patch.object(appmod, "_xiaoya_available", return_value=False), \
                 patch.object(appmod, "_vod_pansou_card", return_value=None):

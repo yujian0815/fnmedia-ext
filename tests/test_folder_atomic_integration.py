@@ -223,7 +223,11 @@ class FolderAtomicIntegrationTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(appmod.store, "get_title_by_guid", return_value=None), \
                 patch.object(appmod, "ensure_folder_bound", new=AsyncMock(return_value=None)), \
                 patch.object(appmod.chart_cache, "get_guid", return_value=None), \
-                patch.object(appmod.catalog, "find_brief_by_guid", return_value=None):
+                patch.object(appmod.catalog, "find_brief_by_guid", return_value=None), \
+                patch.object(appmod, "_XIAOYA_MAN_EPS", {}), \
+                patch.object(appmod, "_PANSOU_MEDIA_MAP", {}), \
+                patch.object(appmod, "_vod_pansou_card", return_value=None), \
+                patch.object(appmod, "_xiaoya_available", return_value=False):
             response = await appmod._vod_line_folder("og", {}, None)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.headers.get("x-fnmedia-folder-state"), "refreshing")

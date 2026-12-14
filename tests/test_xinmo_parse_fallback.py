@@ -66,6 +66,53 @@ class MaskTests(unittest.TestCase):
         self.assertTrue(xinmo._valid_detail_url("http://site.test/v/172818.html", base))
 
 
+class RelaxJsonTests(unittest.TestCase):
+    r"""配置里未转义的反斜杠（TVB云播 实测 Invalid \escape）不能让整站判死。"""
+
+    def test_invalid_escape_is_repaired(self):
+        # 反斜杠 + 非合法转义字符（Windows 路径）：stric json 报 Invalid \escape
+        text = r'{"站名":"TVB云播","主页url":"https://a.test/","数组":"C:\Users\list"}'
+        obj = xinmo.load_config(text)
+        self.assertEqual(obj["站名"], "TVB云播")
+        self.assertEqual(obj["数组"], "C:\\Users\\list")
+
+    def test_unicode_escape_kept(self):
+        obj = xinmo.load_config('{"站名":"\\u4e2d\\u6587"}')
+        self.assertEqual(obj["站名"], "中文")
+
+    def test_valid_json_untouched(self):
+        text = '{"站名":"正常","分类url":"https://a.test/{cateId}/{catePg}.html"}'
+        self.assertEqual(xinmo.load_config(text)["站名"], "正常")
+
+
+class PlayPathPreferenceTests(unittest.TestCase):
+    """详情页同时有「相关推荐」详情链接与选集播放链接时，只取播放链接。"""
+
+    PAGE = (
+        '<html><body><h1>奥德赛2026</h1>'
+        '<a href="/mevoddetail/110001.html">推荐A</a>'
+        '<a href="/mevoddetail/110002.html">推荐B</a>'
+        '<a href="/mevodtype/1.html">电影</a>'
+        '<a href="/mevodplay/110969-1-1.html">第1集</a>'
+        '<a href="/mevodplay/110969-1-2.html">第2集</a>'
+        '</body></html>')
+
+    def test_only_play_links_kept(self):
+        cfg = {"播放数组": "", "播放链接": 'href="&&"', "播放标题": ""}
+        d = xinmo.parse_detail(self.PAGE, cfg, "https://cupfoxl.com/mevoddetail/110969.html")
+        urls = [e.split("$")[-1] for e in d["vod_play_url"].split("#")]
+        self.assertEqual(len(urls), 2)
+        self.assertTrue(all("/mevodplay/" in u for u in urls))
+
+    def test_type_links_are_nav(self):
+        self.assertFalse(xinmo._valid_detail_url(
+            "https://cupfoxl.com/mevodtype/1.html", "https://cupfoxl.com/mevoddetail/1.html"))
+        self.assertFalse(xinmo._valid_detail_url(
+            "https://cupfoxl.com/mevodshow/6--------1.html", "https://cupfoxl.com/mevoddetail/1.html"))
+        self.assertTrue(xinmo._valid_detail_url(
+            "https://cupfoxl.com/mevodplay/110969-1-1.html", "https://cupfoxl.com/mevoddetail/110969.html"))
+
+
 class RedirectBaseTests(unittest.TestCase):
     def test_probe_uses_final_url_as_base(self):
         cfg = {"分类": "电影$1#", "分类url": "https://old.test/s/{cateId}/page/{catePg}.html"}
@@ -95,6 +142,39 @@ class RenderHookTests(unittest.TestCase):
         rp.assert_not_called()
         self.assertFalse(res["rendered"])
         self.assertEqual(len(res["rows"]), 6)
+
+
+class QueryDetailUrlTests(unittest.TestCase):
+    """详情 ID 在查询串里的站（看剧吧 /con/?225225.html）。"""
+
+    def test_query_detail_url_accepted(self):
+        base = "https://www.kjbaa.com/search.php?page=1&tid=1"
+        for good in ("https://www.kjbaa.com/con/?225225.html",
+                     "https://site.test/index.php?m=vod-detail&id=12345"):
+            self.assertTrue(xinmo._valid_detail_url(good, base), good)
+
+    def test_category_query_still_rejected(self):
+        base = "https://www.kjbaa.com/"
+        for bad in ("https://www.kjbaa.com/cat/?1.html",
+                    "https://www.kjbaa.com/cat/?99.html",
+                    "https://www.kjbaa.com/con/"):
+            self.assertFalse(xinmo._valid_detail_url(bad, base), bad)
+
+    def test_short_query_number_rejected(self):
+        # 4 位以下当分类页码，不认成影片 ID
+        self.assertFalse(xinmo._valid_detail_url(
+            "https://site.test/con/?123.html", "https://site.test/"))
+
+    def test_query_style_list_parses(self):
+        page = "".join(
+            f'<div class="item"><a href="/con/?22522{n}.html" title="片名{n}">'
+            f'<img data-original="/p{n}.jpg"></a></div>' for n in range(6))
+        cfg = {"分类url": "https://www.kjbaa.com/search.php?page={catePg}&tid={cateId}",
+               "链接": 'href="&&"', "图片": 'data-original="&&"'}
+        with mock.patch.object(xinmo, "fetch_page", return_value=(page, "")):
+            res = xinmo.probe_category(cfg, "1", 1)
+        self.assertEqual(len(res["rows"]), 6)
+        self.assertEqual(res["rows"][0]["vod_name"], "片名0")
 
 
 if __name__ == "__main__":

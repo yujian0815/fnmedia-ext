@@ -942,6 +942,159 @@ class DriverSiteOpsTests(DriverAdminTests):
         self.assertIn("dianying", data.get("engine_detail_re"))
         self.assertIn("/admin/sites/add", paths)
 
+    def test_site_auto_routes_bare_root_detail_into_site_add(self):
+        """根级 /{id}（GV27186、/ssni-475）也不生成 JS 规则：前缀匹配会收进导航/外链。"""
+        token, store = self._enabled()
+        paths = []
+
+        def requester(state, path, payload=None):
+            paths.append(path)
+            if path.startswith("/admin/detect"):
+                return {"ok": True, "protocol": "html",
+                        "conf": {"base": "https://bg.example", "detail": "/{id}",
+                                 "list": "/show/{cat}/",
+                                 "catalog": [{"id": "2-----------", "name": "日番"}]},
+                        "episodes": 11,
+                        "steps": [{"name": "网页结构解析", "ok": True}]}
+            return {"ok": True, "site_id": "bgexample",
+                    "site": {"id": "bgexample", "name": "根级详情站"},
+                    "verify": {"ok": True, "steps": [{"name": "读取站点驱动", "ok": True}]}}
+
+        with mock.patch.object(da, "js_generate",
+                               side_effect=AssertionError("不应生成 JS 规则")):
+            data = da.site_auto(token, "https://bg.example/", name="根级详情站",
+                                store=store, fetcher=fake_fetcher(),
+                                requester=requester)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["mode"], "site")
+        self.assertIn("/admin/sites/add", paths)
+        self.assertIn("根级", data["steps"][0]["detail"])
+
+    def test_site_auto_routes_js_player_site_into_site_add(self):
+        """探测当场取不到清单（播放地址由站点播放器/接口下发）：先登记引擎源，规则播不了。"""
+        token, store = self._enabled()
+        paths = []
+
+        def requester(state, path, payload=None):
+            paths.append(path)
+            if path.startswith("/admin/detect"):
+                return {"ok": True, "protocol": "html",
+                        "conf": {"base": "https://p.example", "detail": "/vod/{id}",
+                                 "list": "/vod/{cat}/",
+                                 "catalog": [{"id": "1", "name": "电影"}]},
+                        "episodes": 3, "manifest": False,
+                        "note": "详情页解析失败：播放页没有找到 m3u8/mp4 地址",
+                        "steps": [{"name": "网页结构解析", "ok": True}]}
+            return {"ok": True, "site_id": "pexample",
+                    "site": {"id": "pexample", "name": "JS 播放器站"},
+                    "verify": {"ok": True,
+                               "steps": [{"name": "读取站点驱动", "ok": True}]}}
+
+        with mock.patch.object(da, "js_generate",
+                               side_effect=AssertionError("不应生成 JS 规则")):
+            data = da.site_auto(token, "https://p.example/", name="JS 播放器站",
+                                store=store, fetcher=fake_fetcher(),
+                                requester=requester)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["mode"], "site")
+        self.assertIn("/admin/sites/add", paths)
+        self.assertIn("播放地址", data["steps"][0]["detail"])
+
+    def test_site_auto_falls_back_to_js_rule_when_engine_verify_fails(self):
+        """引擎源也校验不过时退回生成 JS 规则：至少浏览/搜索可用。"""
+        token, store = self._enabled()
+        paths = []
+
+        def requester(state, path, payload=None):
+            paths.append(path)
+            if path.startswith("/admin/detect"):
+                return {"ok": True, "protocol": "html",
+                        "conf": {"base": "https://p.example", "detail": "/vod/{id}",
+                                 "catalog": [{"id": "1", "name": "电影"}]},
+                        "episodes": 3, "manifest": False,
+                        "steps": [{"name": "网页结构解析", "ok": True}]}
+            return {"ok": False, "error": "详情页取不到播放地址"}
+
+        def fake_gen(**kwargs):
+            return {"ok": True, "key": "r0000000000001", "script_size": 100,
+                    "probe": {"home_classes": 2},
+                    "steps": [{"name": "生成 JS 规则", "ok": True}]}
+
+        with mock.patch.object(da, "js_generate", fake_gen):
+            data = da.site_auto(token, "https://p.example/", name="退路站",
+                                store=store, fetcher=fake_fetcher(),
+                                requester=requester)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["mode"], "js")
+        self.assertIn("/admin/sites/add", paths)
+        self.assertTrue(any(not s["ok"] for s in data["steps"][:2]))
+
+    def test_site_auto_routes_unplayable_js_rule_into_engine_site(self):
+        """JS 规则能浏览但取不到播放地址（parse=1 端上嗅探）：改登记引擎源。"""
+        token, store = self._enabled()
+        paths = []
+
+        def requester(state, path, payload=None):
+            paths.append(path)
+            if path.startswith("/admin/detect"):
+                return {"ok": True, "protocol": "html",
+                        "conf": {"base": "https://k.example",
+                                 "detail": "/index.php/vod/detail/id/{id}.html",
+                                 "catalog": [{"id": "all", "name": "全部"}]},
+                        "episodes": 55, "manifest": True,
+                        "steps": [{"name": "网页结构解析", "ok": True}]}
+            return {"ok": True, "site_id": "kexample",
+                    "site": {"id": "kexample", "name": "静态播放器站"},
+                    "verify": {"ok": True,
+                               "steps": [{"name": "读取站点驱动", "ok": True}]}}
+
+        def fake_gen(**kwargs):
+            return {"ok": True, "key": "r0000000000002", "script_size": 100,
+                    "probe": {"home_classes": 2},
+                    "play": {"ok": False, "error": "取流返回 parse=1（需端上嗅探）"},
+                    "steps": [{"name": "生成 JS 规则", "ok": True}]}
+
+        with mock.patch.object(da, "js_generate", fake_gen):
+            data = da.site_auto(token, "https://k.example/", name="静态播放器站",
+                                store=store, fetcher=fake_fetcher(),
+                                requester=requester)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["mode"], "site")
+        self.assertIn("/admin/sites/add", paths)
+        details = " ".join(str(s.get("detail") or "") for s in data["steps"])
+        self.assertIn("播放地址", details)
+        self.assertIn("引擎源", details)
+        # 步骤名不能都叫「站点探测」，界面上要能看出是播放自测没过
+        self.assertIn("播放自测", [s.get("name") for s in data["steps"]])
+
+    def test_site_auto_keeps_js_rule_when_engine_also_cannot_play(self):
+        """引擎源也取不到播放地址时保留 JS 规则（浏览/搜索仍可用）。"""
+        token, store = self._enabled()
+
+        def requester(state, path, payload=None):
+            if path.startswith("/admin/detect"):
+                return {"ok": True, "protocol": "html",
+                        "conf": {"base": "https://k.example",
+                                 "detail": "/index.php/vod/detail/id/{id}.html",
+                                 "catalog": [{"id": "all", "name": "全部"}]},
+                        "episodes": 3, "manifest": True,
+                        "steps": [{"name": "网页结构解析", "ok": True}]}
+            return {"ok": False, "error": "详情页取不到播放地址"}
+
+        def fake_gen(**kwargs):
+            return {"ok": True, "key": "r0000000000003", "script_size": 100,
+                    "play": {"ok": False, "error": "取流返回 parse=1（需端上嗅探）"},
+                    "steps": [{"name": "生成 JS 规则", "ok": True}]}
+
+        with mock.patch.object(da, "js_generate", fake_gen):
+            data = da.site_auto(token, "https://k.example/", name="只有浏览",
+                                store=store, fetcher=fake_fetcher(),
+                                requester=requester)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["mode"], "js")
+        details = " ".join(str(s.get("detail") or "") for s in data["steps"])
+        self.assertIn("保留 JS 规则", details)
+
     def test_site_auto_reports_unrecognized_site(self):
         token, store = self._enabled()
         data = da.site_auto(

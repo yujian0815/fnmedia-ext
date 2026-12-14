@@ -40,25 +40,29 @@ class RenderCallTests(unittest.TestCase):
 
     def test_render_parses_cdp_json_and_caches(self):
         out = json.dumps({"ok": True, "url": "https://site.test/a", "html": "<html>ok</html>"})
-        fake = mock.Mock(stdout=out, returncode=0)
+        fake = mock.Mock(pid=999999, poll=lambda: 0)
+        fake.communicate.return_value = (out, "")
         with mock.patch.object(jsrender, "node_binary", return_value="/usr/bin/node"), \
                 mock.patch.object(jsrender, "chrome_binary", return_value="/usr/bin/chrome"), \
                 mock.patch.object(jsrender, "_SCRIPT", Path("/tmp/render.mjs")), \
                 mock.patch.object(Path, "is_file", return_value=True), \
-                mock.patch("subprocess.run", return_value=fake) as run:
+                mock.patch("subprocess.Popen", return_value=fake) as popen:
             jsrender._CACHE.clear()
             self.assertEqual(jsrender.render("https://site.test/a"), "<html>ok</html>")
             self.assertEqual(jsrender.render("https://site.test/a"), "<html>ok</html>")
-        self.assertEqual(run.call_count, 1, "同一地址应命中缓存，只渲染一次")
+        self.assertEqual(popen.call_count, 1, "同一地址应命中缓存，只渲染一次")
+        self.assertTrue(popen.call_args.kwargs.get("start_new_session"),
+                        "node/chromium 必须独立进程组启动，超时才能整组回收")
 
     def test_chrome_error_page_counts_as_failure(self):
         out = json.dumps({"ok": True, "url": "chrome-error://chromewebdata/", "html": "<html></html>"})
-        fake = mock.Mock(stdout=out, returncode=0)
+        fake = mock.Mock(pid=999998, poll=lambda: 0)
+        fake.communicate.return_value = (out, "")
         with mock.patch.object(jsrender, "node_binary", return_value="/usr/bin/node"), \
                 mock.patch.object(jsrender, "chrome_binary", return_value="/usr/bin/chrome"), \
                 mock.patch.object(jsrender, "_SCRIPT", Path("/tmp/render.mjs")), \
                 mock.patch.object(Path, "is_file", return_value=True), \
-                mock.patch("subprocess.run", return_value=fake):
+                mock.patch("subprocess.Popen", return_value=fake):
             jsrender._CACHE.clear()
             self.assertEqual(jsrender.render("https://site.test/b"), "")
 
@@ -67,7 +71,7 @@ class RenderCallTests(unittest.TestCase):
                 mock.patch.object(jsrender, "chrome_binary", return_value="/usr/bin/chrome"), \
                 mock.patch.object(jsrender, "_SCRIPT", Path("/tmp/render.mjs")), \
                 mock.patch.object(Path, "is_file", return_value=True), \
-                mock.patch("subprocess.run", side_effect=OSError("boom")):
+                mock.patch("subprocess.Popen", side_effect=OSError("boom")):
             jsrender._CACHE.clear()
             self.assertEqual(jsrender.render("https://site.test/c"), "")
 

@@ -702,6 +702,26 @@ class Store:
                     # A search card must not erase loaded detail or historical episode IDs.
                     locator = dict(b["locator"], loaded_at=0)
                     b = dict(b, lines=old["lines"], locator=locator)
+                # 聚合/补线 brief 只是"线路目录"级摘要：整包替换会把详情里的
+                # 简介/演员/评分/海报以及 t4 已加载的 locator 冲掉（详情页简介
+                # 变空、播放页元数据丢失）。改为在原记录上增量覆盖，空值不覆盖
+                # 已有内容，只有线路这种真正要合并的字段才整块更新。
+                if old is not None:
+                    merged = dict(old)
+                    for key, value in b.items():
+                        if key == "lines":
+                            merged[key] = value
+                            continue
+                        if key == "locator" and merged.get("locator", {}).get(
+                                "kind") == "t4":
+                            # t4 详情定位信息由 t4 索引维护，聚合 brief 的
+                            # locator 只是 CMS 来源标记，不能覆盖它。
+                            continue
+                        if value in (None, "", [], {}):
+                            continue
+                        merged[key] = value
+                    merged["guid"] = b["guid"]
+                    b = merged
                 self._titles[b["guid"]] = b
                 self._orig.setdefault(b["guid"], b.get("online_id", ""))
             self._prune_memory_locked({b["guid"] for b in briefs})
@@ -895,8 +915,15 @@ class Store:
             base = dict(old or {})
             if metadata is not None:
                 for key, value in metadata.items():
-                    if key not in {"guid", "lines"}:
-                        base[key] = value
+                    if key in {"guid", "lines"}:
+                        continue
+                    # 聚合 brief 只是"线路目录"级的摘要：详情里的简介/演员/海报/
+                    # 评分等富字段必须保留，不能被同名同年聚合的最小 brief 覆盖
+                    # （否则详情页简介变空、播放页元数据丢失）。只在原记录缺该
+                    # 字段时才用聚合值补齐。
+                    if base.get(key) not in (None, "", [], {}):
+                        continue
+                    base[key] = value
             base["guid"] = guid
             lines = dict(before_lines)
             removed_detail: list[dict] = []

@@ -12,6 +12,7 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 TIMEOUT = 30.0
+MAX_INLINE = 2 * 1024 * 1024
 
 
 class T4Error(Exception):
@@ -348,10 +349,13 @@ class Playback:
     subtitles: list = field(default_factory=list)
     identified: bool = False
     size: int = 0
+    # Inline HLS playlist text returned directly by the T4 service (url is
+    # then only the base used to resolve relative segment URIs).
+    inline: str = ""
 
     @property
     def needs_proxy(self) -> bool:
-        if self.headers:
+        if self.inline or self.headers:
             return True
         host = urlsplit(self.url).hostname or ""
         if host == "localhost" or host.endswith((".local", ".lan")):
@@ -369,12 +373,24 @@ def playback(result: dict, api: str) -> Playback:
         raise T4Error("T4 播放解析状态格式错误") from None
     if parse or jx:
         raise T4Error("T4 仍要求客户端嗅探或解析，请在 T4 服务端完成取链")
-    url = result.get("url")
-    if not isinstance(url, str) or not url.strip():
+    raw_url = result.get("url")
+    if not isinstance(raw_url, str) or not raw_url.strip():
         raise T4Error("T4 未返回单一媒体地址")
-    if url.lstrip().startswith(("<", "#")):
-        raise T4Error("T4 返回内联清单，当前适配尚不支持")
-    url = urljoin(api, url.strip())
+    inline = ""
+    text = raw_url.lstrip("\ufeff \r\n\t")
+    if text.startswith("<"):
+        raise T4Error("T4 返回内联 DASH 清单，当前适配尚不支持")
+    if text.startswith("#"):
+        if not text.startswith("#EXTM3U"):
+            raise T4Error("T4 返回内联内容不是 HLS 清单")
+        if len(raw_url) > MAX_INLINE:
+            raise T4Error("T4 返回的内联 HLS 清单超过大小限制")
+        # The playlist body is served from memory; relative URIs resolve
+        # against the service API like the non-inline contract expects.
+        inline = text
+        url = urljoin(api, "")
+    else:
+        url = urljoin(api, raw_url.strip())
     if urlsplit(url).scheme not in ("http", "https") or not urlsplit(url).hostname:
         raise T4Error("T4 返回的媒体地址不是 HTTP(S)")
     headers = result.get("header") or result.get("headers") or {}
@@ -400,8 +416,11 @@ def playback(result: dict, api: str) -> Playback:
         wrapper = "MP4"
     else:
         wrapper = ""
+    if inline:
+        wrapper = "HLS"
     return Playback(url=url, headers=headers, wrapper=wrapper,
-                    subtitles=result.get("subs") or result.get("subtitles") or [])
+                    subtitles=result.get("subs") or result.get("subtitles") or [],
+                    inline=inline)
 
 
 async def player(client: httpx.AsyncClient, source: dict,

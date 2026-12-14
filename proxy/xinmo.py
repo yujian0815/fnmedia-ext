@@ -96,6 +96,28 @@ def _write_reg(reg: dict) -> None:
     os.replace(tmp, p)
 
 
+_JSON_BAD_ESC = re.compile(r'\\(u(?![0-9a-fA-F]{4})|[^\\"/bfnrtu])')
+
+
+def relax_json(text: str) -> str:
+    r"""修正配置 JSON 里未转义的反斜杠，让严格 JSON 解析器能读。
+
+    订阅里的心魔/TVBox 配置常把正则、Windows 路径原样写进规则
+    （"数组": "class=\"x\"", 或 "狼\\人"），JSONDecodeError: Invalid \escape
+    会让整站直接判死。只对该转义的孤立反斜杠补一层转义，合法的
+    \n / \" / \u4e2d 保持原样。
+    """
+    return _JSON_BAD_ESC.sub(lambda m: "\\\\" + m.group(1), str(text or ""))
+
+
+def load_config(text: str) -> dict:
+    """解析站点配置：严格 JSON 失败时按转义修正后再试一次。"""
+    try:
+        return json.loads(text)
+    except ValueError:
+        return json.loads(relax_json(text))
+
+
 def is_config(obj) -> bool:
     """判断一个 JSON 是否是心魔配置（有 站名/主页url 且至少一条中文切页规则）。"""
     if not isinstance(obj, dict):
@@ -437,7 +459,10 @@ def _item_rules(cfg: dict, *, search: bool = False) -> dict:
 
 _NAV_PATH = re.compile(
     r"/(?:vodsearch|vodsearchpage|vodtype|vodshow|vodlist|vodlabel|arttype|search|label|topic"
+    r"|mevod(?:search|type|show|list)|mvod(?:search|type|show|list)"
     r"|type|list|category|gbook|link|user|member)(?:[./?]|$)", re.I)
+# 播放页路径（选集）：电影蜜蜂 /mevodplay/110969-1-1.html、苹果CMS /vodplay/…
+_PLAY_PATH = re.compile(r"play", re.I)
 _LIST_JUNK_TITLE = re.compile(
     r"var\s|function\s|=|登录|注册|首页|导航|影视大全|电影网|网盘|APP下载|客户端|返回顶部|更多",
     re.I)
@@ -457,7 +482,14 @@ def _valid_detail_url(u: str, base: str) -> bool:
     # 百分号编码路径（/vodsearch/%E5%8F%98...）里的数字是编码噪声，不算影片 ID
     decoded = unquote(path)
     last = decoded.rsplit("/", 1)[-1] or ""
-    return bool(re.search(r"\d", last)) or bool(re.search(r"/\d{2,}(?:[/.-]|$)", decoded))
+    if re.search(r"\d", last) or re.search(r"/\d{2,}(?:[/.-]|$)", decoded):
+        return True
+    # 详情 ID 放在查询串里的站：看剧吧 /con/?215882.html、部分苹果CMS
+    # /index.php?m=vod-detail&id=123。路径只剩 /con/ 这种栏目段，只看路径
+    # 会把整站条目全部判成导航链接（实测看剧吧 153 个锚点 0 条收下）。
+    # 查询串里的 4 位以上数字才当影片 ID，分类页 /cat/?1.html 不会误收。
+    query = unquote(u.split("?", 1)[1].split("#", 1)[0]) if "?" in u else ""
+    return bool(re.search(r"(?:^|=|&|/)(\d{4,})(?:\.html?)?(?:$|&|=)", query))
 
 
 def _valid_title(t: str) -> bool:
@@ -854,7 +886,7 @@ def parse_detail(page: str, cfg: dict, url: str) -> dict:
 
     play_from, play_url = [], []
     for label, block in line_blocks:
-        eps, seen = [], set()
+        eps, seen, cands = [], set(), []
         for chunk in _episode_chunks(cfg, block, link_rule):
             href = cut(chunk, link_rule)
             u = _abs(url, href)
@@ -868,6 +900,15 @@ def parse_detail(page: str, cfg: dict, url: str) -> dict:
             if not u or not _valid_detail_url(u, url) or u in seen or (u.rstrip("/") == url.rstrip("/")):
                 continue
             seen.add(u)
+            cands.append((u, chunk))
+        if cands:
+            # 播放页优先：详情页常同时挂着「相关推荐」详情链接和真正的选集播放
+            # 链接（电影蜜蜂：33 条 /mevoddetail/ 推荐 vs 3 条 /mevodplay/ 选集）。
+            # 只要出现播放页 URL 就只保留播放页，避免把推荐当集、把播放链搞坏。
+            play_like = [c for c in cands if _PLAY_PATH.search(c[0].split("?", 1)[0])]
+            if play_like:
+                cands = play_like
+        for u, chunk in cands:
             t = cut(chunk, ep_title_rule) if ep_title_rule else ""
             if not t:
                 t = _default_title(chunk) or ("第%d集" % (len(eps) + 1))

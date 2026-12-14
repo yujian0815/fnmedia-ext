@@ -195,7 +195,9 @@ def title_poster_path(title: str, year: str = "") -> str:
     if not t:
         return ""
     y = "".join(ch for ch in str(year or "") if ch.isdigit())[:4]
-    return "/v/api/ext/poster/title?" + urllib.parse.urlencode({"t": t, "y": y})
+    # v=2：兜底海报版式改过（去掉写死的站名/校正年份），带版本号换 URL，
+    # 否则浏览器会把旧图按 7 天强缓存继续显示。
+    return "/v/api/ext/poster/title?" + urllib.parse.urlencode({"t": t, "y": y, "v": "2"})
 
 
 def _cover(b: dict, url: str) -> str:

@@ -187,6 +187,80 @@ def throughput(og: str, index: int, line: str) -> float | None:
         return _median(rec[1])
 
 
+def _linelat_key(og: str, index: int, line: str) -> str:
+    return f"{og}|{int(index or 0)}|{line}"
+
+
+# ===== 本片每条线路的实测起播延迟（线路墙速度角标用）=====
+# 与 _FAST 的区别：_FAST 只记「该集最快的一条线」，这里记每条被真实探测过的线，
+# 供线路墙展示「本片该线实测延迟」。只读已有探测结果，不新增任何探测/预热。
+_LINELAT: "OrderedDict[str, tuple[float, float]]" = OrderedDict()
+_LINELAT_TTL = 30 * 60
+_LINELAT_MAX = 4000
+
+
+def record_line_latency(og: str, index: int, line: str,
+                        latency: float) -> None:
+    """记录某集某条线路的实测起播延迟（秒）；供线路墙角标展示。"""
+    if not og or not line or latency is None:
+        return
+    try:
+        lat = float(latency)
+    except (TypeError, ValueError):
+        return
+    if lat <= 0 or lat > 120:
+        return
+    key = _linelat_key(og, index, line)
+    with _LOCK:
+        _LINELAT[key] = (time.time(), lat)
+        _LINELAT.move_to_end(key)
+        while len(_LINELAT) > _LINELAT_MAX:
+            _LINELAT.popitem(last=False)
+
+
+def line_latency(og: str, index: int, line: str) -> float | None:
+    """该集该线路最近实测起播延迟（秒）；无新鲜样本返回 None。"""
+    if not og or not line:
+        return None
+    key = _linelat_key(og, index, line)
+    now = time.time()
+    with _LOCK:
+        rec = _LINELAT.get(key)
+        if not rec or now - rec[0] > _LINELAT_TTL:
+            _LINELAT.pop(key, None)
+            return None
+        return rec[1]
+
+
+def title_line_speed(og: str, line: str) -> tuple[str, float] | None:
+    """该影片该线路的速度证据：优先真实播放吞吐（每秒字节），其次实测延迟（秒）。
+
+    跨集取样本（用户在任意一集播过都算），返回 ("rate", B/s) 或 ("latency", 秒)。
+    """
+    if not og or not line:
+        return None
+    now = time.time()
+    prefix = f"{og}|"
+    suffix = f"|{line}"
+    rates: list[float] = []
+    lats: list[float] = []
+    with _SEG_LOCK:
+        for k, rec in list(_SEG_RATE.items()):
+            if (k.startswith(prefix) and k.endswith(suffix)
+                    and now - rec[0] <= _SEG_TTL and rec[1]):
+                rates.append(_median(rec[1]))
+    if rates:
+        return ("rate", max(rates))
+    with _LOCK:
+        for k, rec in list(_LINELAT.items()):
+            if (k.startswith(prefix) and k.endswith(suffix)
+                    and now - rec[0] <= _LINELAT_TTL):
+                lats.append(rec[1])
+    if lats:
+        return ("latency", min(lats))
+    return None
+
+
 def pick_faster_line(og: str, index: int, cur_line: str) -> str | None:
     """播放中：若当前线最近分片持续慢，且另一条线有明显更快的新鲜样本，
     返回应切换到的线路名；否则返回 None。按 集 做切换冷却。"""
@@ -374,6 +448,11 @@ def count() -> int:
 def reset() -> None:
     with _LOCK:
         _FAST.clear()
+        _LINELAT.clear()
+    with _SEG_LOCK:
+        _SEG.clear()
+        _SEG_RATE.clear()
+        _LAST_SWITCH.clear()
     with _INFLIGHT_LOCK:
         _INFLIGHT.clear()
     if _persist_enabled:
