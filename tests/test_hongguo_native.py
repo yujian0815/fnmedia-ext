@@ -262,5 +262,62 @@ class DockerDataMigrationTests(unittest.TestCase):
         probe.assert_not_called()
 
 
+class NodeDiscoveryTests(unittest.TestCase):
+    """#152：fnOS 的 Node 应用包内没有 target 层，且系统 PATH 上是 v18。"""
+
+    def test_candidates_cover_package_without_target_dir(self):
+        with tempfile.TemporaryDirectory() as td:
+            pkg = Path(td) / "nodejs_v24" / "bin"
+            pkg.mkdir(parents=True)
+            node = pkg / "node"
+            node.write_text("#!/bin/sh\n", encoding="utf-8")
+            node.chmod(0o755)
+            with mock.patch.object(hn, "_NODE_ROOTS", (td,)), \
+                    mock.patch.object(hn, "shutil") as sh:
+                sh.which.return_value = None
+                found = hn._node_candidates()
+        self.assertEqual([os.path.realpath(p) for p in found],
+                         [os.path.realpath(str(node))])
+
+    def test_candidates_cover_both_layouts(self):
+        with tempfile.TemporaryDirectory() as td:
+            for tail in ("nodejs_v22/target/bin", "nodejs_v26/bin"):
+                d = Path(td) / tail
+                d.mkdir(parents=True)
+                f = d / "node"
+                f.write_text("#!/bin/sh\n", encoding="utf-8")
+                f.chmod(0o755)
+            with mock.patch.object(hn, "_NODE_ROOTS", (td,)), \
+                    mock.patch.object(hn, "shutil") as sh:
+                sh.which.return_value = None
+                found = hn._node_candidates()
+        self.assertEqual(len(found), 2)
+
+    def test_node_prefers_newest_at_least_min_over_path_old(self):
+        ver = {"/usr/bin/node": "v18.20.4",
+               "/vol3/@appcenter/nodejs_v24/bin/node": "v24.22.3"}
+        with mock.patch.dict(hn._NODE_CACHE, {}, clear=True), \
+                mock.patch.object(hn, "_node_candidates", return_value=list(ver)), \
+                mock.patch.object(hn, "_binary_version",
+                                  side_effect=lambda p, *a: ver[p]):
+            os.environ.pop("HONGGUO_NODE", None)
+            self.assertEqual(hn._node(),
+                             "/vol3/@appcenter/nodejs_v24/bin/node")
+            # 命中缓存后不再重新探测
+            with mock.patch.object(hn, "_binary_version",
+                                   side_effect=AssertionError("rescanned")):
+                self.assertEqual(hn._node(),
+                                 "/vol3/@appcenter/nodejs_v24/bin/node")
+
+    def test_node_picks_highest_when_all_too_old(self):
+        ver = {"/usr/bin/node": "v18.20.4", "/opt/node18b/bin/node": "v18.19.0"}
+        with mock.patch.dict(hn._NODE_CACHE, {}, clear=True), \
+                mock.patch.object(hn, "_node_candidates", return_value=list(ver)), \
+                mock.patch.object(hn, "_binary_version",
+                                  side_effect=lambda p, *a: ver[p]):
+            os.environ.pop("HONGGUO_NODE", None)
+            self.assertEqual(hn._node(), "/usr/bin/node")
+
+
 if __name__ == "__main__":
     unittest.main()

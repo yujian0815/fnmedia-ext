@@ -12,6 +12,7 @@ assets/hongguo-web/core 复制到 state/hongguo-native/app，用 systemd 拉起
 from __future__ import annotations
 
 import json
+import glob
 import os
 import re
 import shutil
@@ -28,6 +29,12 @@ PORT = int(os.environ.get("HONGGUO_NATIVE_PORT", "8787"))
 # 内核 package.json 声明 engines.node >= 18；这里留一点余量要求 20+，
 # 避免 fnOS 应用商店里过旧的 Node 跑起来缺 API 却只在运行期报错。
 NODE_MIN = (20, 0)
+# fnOS 的 Node 应用有两种包内布局（<包>/target/bin/node 与 <包>/bin/node），
+# 新版又装在 /volN/@appcenter（用户实测 /vol3/@appcenter/nodejs_v24/bin/node，
+# 见 #152/#148）；只扫 /var/apps/*/target/bin/node 会一个都找不到。
+_NODE_TAILS = ("target/bin/node", "bin/node")
+_NODE_ROOTS = ("/var/apps", "/vol*/@appcenter", "/vol*/@appdata")
+_NODE_CACHE: dict[str, str] = {}
 _STATE_ROOT = Path(os.environ.get("FNM_STATE_DIR")
                    or Path(__file__).resolve().parent.parent / "state")
 HOME = Path(os.environ.get("HONGGUO_NATIVE_HOME", str(_STATE_ROOT / "hongguo-native")))
@@ -54,18 +61,49 @@ def _run(args: list[str], *, timeout: int = 30, cwd: Path | None = None) -> subp
                           capture_output=True, text=True, timeout=timeout, check=False)
 
 
+def _node_candidates() -> list[str]:
+    """枚举本机所有 Node 可执行文件（按真实路径去重）。
+
+    PATH 上的 node 常是系统自带旧版，而应用中心装的 22/24/26 在别的目录，
+    所以调用方必须按版本挑，不能「which 到就用」。
+    """
+    found: dict[str, str] = {}
+    which = shutil.which("node")
+    if which:
+        found[os.path.realpath(which)] = which
+    for root in _NODE_ROOTS:
+        for pkg in sorted(glob.glob(os.path.join(root, "*"))):
+            for tail in _NODE_TAILS:
+                cand = os.path.join(pkg, tail)
+                if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                    found.setdefault(os.path.realpath(cand), cand)
+    return list(found.values())
+
+
 def _node() -> str:
+    """返回最合适的 Node：优先 >= NODE_MIN，其次版本最高。
+
+    只看 PATH 会选中系统 v18（fnOS 自带），把已装好的 22/24/26 判成「版本过低」
+    ——这就是 #152 红果原生内核部署不上的原因。
+    """
     explicit = os.environ.get("HONGGUO_NODE")
     if explicit:
         return explicit
-    found = shutil.which("node")
-    if found:
-        return found
-    # 服务由 systemd 拉起时 PATH 通常不含 fnOS 的 Node 安装目录，按版本倒序兜底。
-    for candidate in sorted(Path("/var/apps").glob("nodejs_*/target/bin/node"), reverse=True):
-        if os.access(candidate, os.X_OK):
-            return str(candidate)
-    return ""
+    cached = _NODE_CACHE.get("path")
+    if cached is not None:
+        return cached
+    best, best_ver = "", (0, 0, 0)
+    fallback, fallback_ver = "", (0, 0, 0)
+    for cand in _node_candidates():
+        ver = _version_tuple(_binary_version(cand, "--version"))
+        if ver >= NODE_MIN:
+            if ver > best_ver:
+                best, best_ver = cand, ver
+        elif ver > fallback_ver:
+            fallback, fallback_ver = cand, ver
+    chosen = best or fallback or (shutil.which("node") or "")
+    _NODE_CACHE["path"] = chosen
+    return chosen
 
 
 def _python() -> str:
@@ -99,6 +137,7 @@ def preflight() -> dict:
     node = _node()
     node_version = _binary_version(node, "--version")
     base = {"native": True, "node": bool(node), "node_version": node_version,
+            "node_path": node,
             "python": bool(_python()), "ffmpeg": bool(_ffmpeg()),
             "home": str(HOME), "asset": CORE.is_dir(),
             "core_version": RUNTIME_VERSION}
@@ -110,10 +149,15 @@ def preflight() -> dict:
                 "message": "红果内核不完整（缺少 server/src/main.js 或 compat.js）。", **base}
     if not node:
         return {"ok": False, "stage": "node_missing",
-                "message": "未检测到 Node.js。原生模式需要 Node.js 20 或更高版本；请安装后重试，或切回 Docker 模式。", **base}
+                "message": "未检测到 Node.js。原生模式需要 Node.js 20 或更高版本；"
+                           "可在 fnOS 应用中心安装 Node 20/22/24/26 后重试，"
+                           "或切回 Docker 模式。", **base}
     if _version_tuple(node_version) < NODE_MIN:
         return {"ok": False, "stage": "node_too_old",
-                "message": f"Node.js 版本过低（{node_version or '未知'}），原生模式需要 20+。", **base}
+                "message": f"Node.js 版本过低（{node_version or '未知'}，{node}）。"
+                           "原生模式需要 20+；请在 fnOS 应用中心安装 Node 20/22/24/26 "
+                           "后重试（会同时识别 <包>/bin/node 与 "
+                           "<包>/target/bin/node 两种布局）。", **base}
     return {"ok": True, "stage": "ready",
             "message": f"Node.js 与红果内核 {RUNTIME_VERSION} 就绪（无需 Python/ffmpeg）",
             **base}
