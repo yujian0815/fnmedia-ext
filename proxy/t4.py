@@ -366,6 +366,25 @@ class Playback:
             return False
 
 
+def _single_url(value) -> str:
+    """把 T4 的 url 字段收敛成一个地址。
+
+    TVBox 的 play 返回值里 url 有两种写法：纯字符串，或"带标签的单个地址"
+    （``["直接播放", "https://…"]`` / ``[["直接播放", "https://…"]]``，云霄 T4
+    就是这么返回的）。多于一个地址仍然拒绝：那需要用户选线，不能由我们替他猜。"""
+    if isinstance(value, str):
+        if value.strip():
+            return value
+        raise T4Error("T4 未返回单一媒体地址")
+    if isinstance(value, (list, tuple)):
+        if len(value) == 2 and all(isinstance(v, str) for v in value):
+            return value[1]
+        if (len(value) == 1 and isinstance(value[0], (list, tuple))
+                and len(value[0]) == 2 and all(isinstance(v, str) for v in value[0])):
+            return value[0][1]
+    raise T4Error("T4 未返回单一媒体地址")
+
+
 def playback(result: dict, api: str) -> Playback:
     try:
         parse, jx = int(result.get("parse") or 0), int(result.get("jx") or 0)
@@ -373,9 +392,7 @@ def playback(result: dict, api: str) -> Playback:
         raise T4Error("T4 播放解析状态格式错误") from None
     if parse or jx:
         raise T4Error("T4 仍要求客户端嗅探或解析，请在 T4 服务端完成取链")
-    raw_url = result.get("url")
-    if not isinstance(raw_url, str) or not raw_url.strip():
-        raise T4Error("T4 未返回单一媒体地址")
+    raw_url = _single_url(result.get("url"))
     inline = ""
     text = raw_url.lstrip("\ufeff \r\n\t")
     if text.startswith("<"):

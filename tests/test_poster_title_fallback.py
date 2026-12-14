@@ -63,7 +63,7 @@ class BriefPosterFallbackTests(unittest.TestCase):
     def test_http_poster_still_proxied_not_replaced(self):
         row = inject.search_item({"guid": "g3", "title": "狂飙",
                                   "poster": "https://pic.jijizyimg.com/a.jpg"})
-        self.assertTrue(row["poster"].startswith("/online/"))
+        self.assertTrue(row["poster"].startswith("/v/api/v1/sys/img/online/"))
 
 
 class FineCategoryCardPosterTests(unittest.TestCase):
@@ -99,7 +99,7 @@ class FineCategoryCardPosterTests(unittest.TestCase):
                 patch.object(appmod.clientmod, "normalize_cards",
                              side_effect=lambda rows, _c: rows):
             cards = appmod._fine_category_cards("movie", client)
-        self.assertTrue(cards[0]["poster"].startswith("/online/"))
+        self.assertTrue(cards[0]["poster"].startswith("/v/api/v1/sys/img/online/"))
 
 
 if __name__ == "__main__":

@@ -66,6 +66,7 @@ from t4_service import T4Service
 from t4_media import T4Media
 import t4_metadata
 from t4_browser import T4Browser, LIB_GUID as T4_LIB_GUID, LIB_TITLE as T4_LIB_TITLE
+import t4_wall  # T4 源接入二级线路墙（手动卡，探测在后台）
 import client as clientmod
 import live as livemod
 import danmaku  # 弹幕可选组件（未安装时所有调用静默失败）
@@ -1204,6 +1205,24 @@ def _wall_cache_get(parent: str) -> dict | None:
         return None
     rec = _wall_cache_load().get(str(parent))
     return rec if isinstance(rec, dict) else None
+
+
+
+def _wall_cache_forget(parent: str) -> None:
+    """丢掉该片的磁盘墙快照。
+
+    T4 探测是后台任务：这一轮出墙时还没有结论，墙已被缓存成「无 T4 卡」的完整
+    快照；命中后不清掉，用户要等 6 小时 TTL 才看得到新卡。"""
+    try:
+        raw = json.loads(_FOLDERS_WALL_PATH.read_text("utf-8"))
+        if not isinstance(raw, dict) or str(parent) not in raw:
+            return
+        raw.pop(str(parent), None)
+        tmp = _FOLDERS_WALL_PATH.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(raw, ensure_ascii=False), "utf-8")
+        os.replace(tmp, _FOLDERS_WALL_PATH)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _dedupe_wall_rows(rows: list[dict]) -> list[dict]:
@@ -5929,6 +5948,95 @@ def _vod_pansou_card(brief: dict, index: int, parent: str) -> dict | None:
     return None
 
 
+
+def _t4_wall_probe_client():
+    """T4 后台探测用的外网客户端（无请求上下文时也能取到）。"""
+    cli = getattr(app.state, "ext", None)
+    if cli is not None and not getattr(cli, "is_closed", False):
+        return cli
+    try:
+        return self_client(None)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+async def _t4_wall_ensure_detail(client, guid: str):
+    """用 T4 服务既有的单飞锁/locator 校验拉详情，不在这里重写一遍规则。"""
+    if not _t4_sources():
+        return None
+    try:
+        return await _get_t4_service().ensure_detail(client, guid)
+    except t4.T4Error as exc:
+        _log.info("t4 wall detail %s: %s", guid, exc)
+        return None
+
+
+def _t4_wall_card(brief: dict, info: dict, index: int, parent: str) -> dict | None:
+    """T4 源手动卡：身份直指 T4 自己的集卡，播放走既有 T4 管线。
+
+    卡片的 media_guid 用 T4 集的 ``ep_media_guid(eg, "")``：store 的 T4 索引已把
+    它映射成 ``target(t4=True)``，play/play 因此零改动落到 ``_t4_play_response``；
+    这里绝不能调 ``_register_line_media``（那会把它登记成 CMS 固定线，反而改道）。
+    """
+    og = str(info.get("guid") or "")
+    tb = store.get_title_by_guid(og) or {}
+    if not tb.get("lines"):
+        return None
+    cms = str(brief.get("guid") or parent)
+    name = str(info.get("source_name") or info.get("source_id") or "T4")
+    is_tv = inj.is_tv(tb) or inj.is_tv(brief)
+    idx = 0
+    eps = 0
+    if is_tv:
+        try:
+            eps = len(store.tv_episode_guids(og, regular_only=True))
+        except Exception:  # noqa: BLE001
+            eps = 0
+        if eps:
+            idx = max(0, min(int(index or 0), eps - 1))
+    eg = store.episode_guid_at(og, idx) or store.episode_guid_at(og, 0)
+    if not eg:
+        return None
+    line = t4_wall.line_name(str(info.get("source_id") or ""), name)
+    item_guid = _line_item_guid(cms, line, idx)
+    folder_guid = _line_folder_guid(cms)
+    page_title = str(brief.get("title") or tb.get("title") or "")
+    row = inj.detail_item(tb)
+    row.update({
+        "guid": item_guid,
+        "title": f"{name}｜{str(tb.get('title') or page_title)}",
+        "can_play": 1,
+        "play_item_guid": item_guid,
+        "parent_guid": folder_guid,
+        "parent_title": page_title,
+        "ancestor_guid": folder_guid,
+        "ancestor_name": page_title,
+        "video_guid": ep_video_guid(eg, ""),
+        "media_guid": ep_media_guid(eg, ""),
+        "poster": row.get("posters") or inj._poster(inj._f(tb, "poster")),
+        "path": "",
+        "lan": "zh-CN",
+        "runtime": 0,
+        "single_child_guid": "",
+        "file_name": "",
+        "ts": 0,
+        "watched": 0,
+        "local_number_of_episodes": 0,
+        "local_number_of_seasons": 0,
+    })
+    if is_tv:
+        row.update({"type": "TV", "number_of_seasons": 1,
+                    "number_of_episodes": max(1, eps),
+                    "episode_number": (idx + 1) if eps else 0})
+    else:
+        row.update({"type": "Movie", "number_of_seasons": 0,
+                    "number_of_episodes": 0, "episode_number": 0})
+    row["ancestor_category"] = row.get("type")
+    row["overview"] = (f"来源：{name}（T4 源）\n点击按该源直接播放，不自动竞速。"
+                       "\n\n" + str(brief.get("overview") or ""))
+    return _apply_marks(row)
+
+
 # PanSou 虚拟手动线不在 store：其 media/video guid 是 ep_media_guid 哈希，既不带
 # line-item 前缀、也无法被 store.resolve_media_guid 反查。若不登记反查映射，
 # play/play、media/range、preset/main 拿到该 guid 会一律透传官方（invalid sign），
@@ -7209,6 +7317,19 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
     pansou_card = _vod_pansou_card(brief, index, parent)
     if pansou_card is not None:
         rows.append(pansou_card)
+    # T4 源手动卡：出墙绝不等外网搜索（可能几秒到几十秒），这一轮只排后台
+    # 探测，命中结论下一轮请求才出卡；命中时顺手丢掉旧墙快照，免得等 6h TTL。
+    try:
+        _t4_wall_parent = parent
+        t4_wall.kick(_t4_wall_probe_client(), config, store, brief,
+                     _t4_wall_ensure_detail,
+                     on_match=lambda: _wall_cache_forget(_t4_wall_parent))
+        for _t4_info in t4_wall.matches(brief.get("guid") or parent):
+            _t4_row = _t4_wall_card(brief, _t4_info, index, parent)
+            if _t4_row is not None:
+                rows.append(_t4_row)
+    except Exception as _t4e:  # noqa: BLE001
+        _log.warning("t4 wall rows failed: %s", _t4e)
     # 不同 owner 可能共用同一个显示名（如 s360 与 custom_ba10… 都叫「360资源」）：
     # 已按源优先级排序，保留第一个（优先级高的），同名卡只出一张。
     rows = _dedupe_wall_rows(rows)

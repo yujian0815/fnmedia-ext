@@ -66,6 +66,7 @@ class BrowseTests(unittest.IsolatedAsyncioTestCase):
         self.filters = {}
         self.no_metadata = False
         self.broken = False
+        self.home_folders_only = False
 
     def handle(self, request):
         params = (json.loads(request.content) if request.method == "POST"
@@ -77,6 +78,11 @@ class BrowseTests(unittest.IsolatedAsyncioTestCase):
         if self.broken:
             return httpx.Response(503)
         if "t" not in params:
+            if self.home_folders_only:
+                return httpx.Response(200, json={
+                    "class": [{"type_id": "series", "type_name": "电视剧"}],
+                    "list": [{"vod_id": "pan", "vod_name": "网盘目录",
+                              "vod_tag": "folder"}]})
             return httpx.Response(200, json={
                 "class": [{"type_id": "series", "type_name": "电视剧"}],
                 "filters": {"series": [{"key": "year", "name": "年份", "value": [
@@ -203,7 +209,7 @@ class BrowseTests(unittest.IsolatedAsyncioTestCase):
     async def test_nonsearchable_source_has_home_categories_and_folders(self):
         data = await self.listing(await self.plugin())
         self.assertEqual([r["title"] for r in data["list"]],
-                         ["电视剧", "测试剧", "网盘目录"])
+                         ["电视剧", "网盘目录", "最近更新"])
         folder = next(r for r in data["list"] if r["title"] == "网盘目录")
         self.assertEqual(folder["type"], "Directory")
         self.assertEqual(folder["can_play"], 0)
@@ -212,6 +218,27 @@ class BrowseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(nested["list"][0]["title"], "测试剧")
         self.assertEqual(len(nested["jump_list"]), 3)
         self.assertFalse(any("ids" in r.url.params or "play" in r.url.params for r in self.calls))
+
+    async def test_home_keeps_categories_and_directories_but_folds_loose_videos(self):
+        data = await self.listing(await self.plugin())
+        titles = [r["title"] for r in data["list"]]
+        # 首层不再出现游离视频条目（测试剧/movie-1），只保留分类、目录与「最近更新」
+        self.assertNotIn("测试剧", titles)
+        self.assertNotIn("Login", titles)
+        self.assertEqual(data["total"], len(titles))
+        latest = next(r for r in data["list"] if r["title"] == "最近更新")
+        self.assertEqual(latest["type"], "Directory")
+        nested = await self.listing(latest["guid"])
+        self.assertEqual([r["title"] for r in nested["list"]], ["测试剧"])
+        self.assertEqual(nested["total"], 1)
+        # 翻页：第二页为空但 total 保持真实值，不会把「最近更新」重复吐出来
+        second = await self.listing(await self.plugin(), page=2)
+        self.assertEqual(second["list"], [])
+
+    async def test_home_without_loose_videos_has_no_latest_folder(self):
+        self.home_folders_only = True
+        data = await self.listing(await self.plugin())
+        self.assertEqual([r["title"] for r in data["list"]], ["电视剧", "网盘目录"])
 
     async def test_native_window_handles_different_page_sizes_and_filters(self):
         guid = await self.category()
@@ -437,7 +464,9 @@ class BrowseTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_home_card_reuses_multi_source_episode_player_without_preparse(self):
         home = await self.listing(await self.plugin())
-        guid = next(r["guid"] for r in home["list"] if r["title"] == "测试剧")
+        latest = next(r["guid"] for r in home["list"] if r["title"] == "最近更新")
+        guid = next(r["guid"] for r in (await self.listing(latest))["list"]
+                    if r["title"] == "测试剧")
         self.assertFalse(any("play" in r.url.params for r in self.calls))
         detail = await self.client.get("/v/api/v1/item/" + guid)
         self.assertEqual(detail.json()["data"]["type"], "TV")

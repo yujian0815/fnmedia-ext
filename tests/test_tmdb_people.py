@@ -43,7 +43,7 @@ class PersonListTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["list"][0]["person_guid"], "tmdb-person-11")
         self.assertEqual(data["list"][0]["job"], "Actor")
         self.assertEqual(data["list"][0]["role"], "角色甲")
-        self.assertTrue(data["list"][0]["profile_path"].startswith("/online/"))
+        self.assertTrue(data["list"][0]["profile_path"].startswith("/v/api/v1/sys/img/online/"))
 
     async def test_chart_unbound_also_supported(self):
         chart = {"cat": "movie", "title": "热门片", "year": "2026"}

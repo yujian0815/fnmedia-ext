@@ -360,13 +360,34 @@ class T4Browser:
                         guid, tid=tid, filters={},
                         schema=schema if isinstance(schema, list) else [],
                         category_type_name=str(row.get("type_name") or "")))
+                rows = [r for r in (result.get("list") or []) if isinstance(r, dict)]
+                # 目录类条目（vod_tag=folder，如网盘目录/子分类）保持平铺——它们本身
+                # 就是可下钻的目录；普通视频条目不再和分类混在一层，统一收进
+                # 「最近更新」文件夹，避免资源库首层「分类 + 未分类内容」混排。
+                folders = [r for r in rows
+                           if str(r.get("vod_tag", "")).lower() == "folder"]
+                videos = [r for r in rows
+                          if str(r.get("vod_tag", "")).lower() != "folder"
+                          and not str(r.get("vod_id") or "").startswith(
+                              ("action:", "push://"))]
                 prefix = [self.card(g) for g in guids]
-                count = len(result.get("list") or [])
-                total = len(prefix) + count
+                prefix += self._rows(folders, source, guid)
+                if videos:
+                    latest = self._put(source, "latest", "最近更新", guid)
+                    prefix.append(self.card(latest))
+                total = len(prefix)
                 cards = prefix[offset:offset + size]
-                start = max(0, offset - len(prefix))
-                cards += self._rows((result.get("list") or [])[start:start + size - len(cards)],
-                                    source, guid)
+            elif node["kind"] == "latest":
+                # 「最近更新」：首页平铺的视频条目（不含目录）按页切片，保持原有
+                # 卡片形状与播放身份不变，只是从库首层挪进这一层。
+                result = await self._raw(client, source)
+                rows = [r for r in (result.get("list") or [])
+                        if isinstance(r, dict)
+                        and not str(r.get("vod_id") or "").startswith(("action:", "push://"))
+                        and str(r.get("vod_tag", "")).lower() != "folder"]
+                cards = self._rows(rows[offset:offset + size], source, guid)
+                # 首页接口一次给全量条目（如云霄T4 347 条），total 用它才能正确分页
+                total = len(rows)
             elif node["kind"] == "title":
                 brief = self.store.get_title_by_guid(node["target_guid"])
                 if not brief or not brief.get("lines"):

@@ -47,7 +47,8 @@ class HistoryBackdropTests(unittest.TestCase):
         for key in ("poster", "posters", "backdrops"):
             q = parse_qs(urlsplit(card[key]).query)
             self.assertEqual(q.get("crop"), ["16x9"], key)
-        self.assertTrue(card["backdrops"].startswith("/online/"))
+        self.assertTrue(card["backdrops"].startswith(
+            "/v/api/v1/sys/img/online/"))
 
 
 if __name__ == "__main__":

@@ -12,12 +12,18 @@ from store import (make_guid, media_guid, video_guid,
                    season_guid, episode_guid, ep_media_guid, ep_video_guid)
 
 
+# 海报统一走 /v 前缀：飞牛前置网关只把 /v/* 转给本插件，裸 /online/* 会被
+# 影视 Web 自己的 nginx 接管并返回 404（实测公网入口 404/4775B HTML），
+# 卡片于是退化成「在线影视 fnmedia-ext」占位图。管理页早已改用同一前缀。
+_IMG_BASE = "/v/api/v1/sys/img/online/"
+
+
 def _poster(url: str) -> str:
     if not url:
         return ""
     if url.startswith("http"):
         tok = _b64.urlsafe_b64encode(url.encode()).decode().rstrip("=")
-        return f"/online/{tok}.jpg"
+        return f"{_IMG_BASE}{tok}.jpg"
     return url
 
 
@@ -29,7 +35,7 @@ def _backdrop(url: str) -> str:
     只在末尾加 ?crop=16x9，由海报代理中心裁成 16:9；竖幅 poster 仍走 _poster。
     """
     path = _poster(url)
-    if not path or not path.startswith("/online/"):
+    if not path or not path.startswith(_IMG_BASE):
         return path
     return f"{path}?crop=16x9"
 
@@ -57,7 +63,7 @@ def _poster_badged(url: str, pan_label: str = "",
     tok = _b64.urlsafe_b64encode(
         _json.dumps(payload, ensure_ascii=False).encode()
     ).decode().rstrip("=")
-    return f"/online/{tok}.jpg"
+    return f"{_IMG_BASE}{tok}.jpg"
 
 
 # 单集作为 Movie 点开即播；多集作为 TV，配合 season/list、episode/list

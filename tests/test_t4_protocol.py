@@ -109,12 +109,24 @@ class T4ProtocolTests(unittest.IsolatedAsyncioTestCase):
                                             SOURCE["api"]).wrapper, wrapper)
         self.assertEqual(t4.playback({"url": "/media/1", "type": "video/mp4"},
                                     SOURCE["api"]).url, "http://t4.test/media/1")
+        # 云霄 T4 的 play 返回 ["直接播放", url]：单个带标签地址，必须能播。
+        labelled = t4.playback({"url": ["直接播放", "https://media.test/v.m3u8"]},
+                               SOURCE["api"])
+        self.assertEqual(labelled.url, "https://media.test/v.m3u8")
+        self.assertEqual(labelled.wrapper, "HLS")
+        nested = t4.playback({"url": [["直接播放", "https://media.test/v.mp4"]]},
+                              SOURCE["api"])
+        self.assertEqual(nested.url, "https://media.test/v.mp4")
+        self.assertEqual(nested.wrapper, "MP4")
         for result in [
             {"url": "https://media.test/share/x", "parse": 1},
             {"url": "https://media.test/v.mp4", "jx": 1},
             {"url": "push://share"},
             {"url": "<MPD></MPD>"},
-            {"url": ["1080p", "https://media.test/v.m3u8"]},
+            {"url": ["1080p", "https://media.test/720p.m3u8",
+                      "https://media.test/1080p.m3u8"]},
+            {"url": [["a", "https://media.test/1.m3u8"],
+                      ["b", "https://media.test/2.m3u8"]]},
             {"url": "https://media.test/v.mp4", "header": '{"bad":"a\\nb"}'},
         ]:
             with self.subTest(result=result), self.assertRaises(t4.T4Error):

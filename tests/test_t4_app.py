@@ -596,7 +596,7 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 data = (await self.client.get(f"/v/api/v1/item/{item}")).json()["data"]
                 self.assertIn("原有简介", data["overview"])
                 self.assertIn("原有主演", data["overview"])
-                self.assertTrue(data["posters"].startswith("/online/"))
+                self.assertTrue(data["posters"].startswith("/v/api/v1/sys/img/online/"))
                 self.assertEqual(data["vote_average"], "8.5")
                 self.assertTrue(data["release_date"].startswith("2024"))
             info = (await self.client.post("/v/api/v1/play/info",
