@@ -151,6 +151,28 @@ def _apply_result_text() -> str:
         return ""
 
 
+
+def _watchdog_timeout(snap: dict) -> tuple[str, str] | None:
+    """安装阶段看门狗：脚本无结果且（单元已退出 / 超时过久）时判定失败。
+
+    issue #156：脚本被 kill/OOM 时不会写 apply-result，若不在这里兜底，
+    installing 会永久卡住，管理页只能一直显示「等待执行结果确认…」。
+    """
+    started = float(snap.get("install_started") or 0)
+    if not started:
+        return None
+    elapsed = time.time() - started
+    if elapsed <= _INSTALL_WATCHDOG_SEC:
+        return None
+    active = _unit_active(snap.get("update_unit") or "")
+    if active and elapsed <= _INSTALL_WATCHDOG_SEC * 2:
+        return None
+    if active:
+        err = "安装看门狗超时（脚本仍在运行但长时间无结果）"
+    else:
+        err = "安装看门狗超时（脚本无结果且已退出）"
+    return err, f"更新失败：{err}"
+
 def _restore() -> None:
     try:
         if _STATE_FILE.exists():
@@ -177,16 +199,11 @@ def _restore() -> None:
                 else:
                     # 看门狗：脚本无结果时校验瞬态单元是否仍活跃 + 是否超时，
                     # 避免 installing 永久卡死（脚本被杀 / systemd-run 失败）。
-                    started = float(snap.get("install_started") or 0)
-                    elapsed = time.time() - started if started else 0.0
-                    active = _unit_active(snap.get("update_unit") or "")
-                    if started and not active and elapsed > _INSTALL_WATCHDOG_SEC:
-                        snap.update(status="error",
-                                    progress="更新脚本无结果且已超时，判定失败",
-                                    last_error="安装看门狗超时（脚本未产出结果）",
-                                    finished_at=time.time())
-                    else:
-                        snap["progress"] = "正在应用更新，等待脚本结果确认…"
+                    snap["progress"] = "正在应用更新，等待脚本结果确认…"
+                    hit = _watchdog_timeout(snap)
+                    if hit:
+                        snap.update(status="error", last_error=hit[0],
+                                    progress=hit[1], finished_at=time.time())
             _STATE.update(snap)
     except Exception:  # noqa: BLE001
         pass
@@ -480,6 +497,13 @@ def _view() -> dict:
                     _STATE.update(status="error", progress=f"更新失败：{err}",
                                   last_error=err, finished_at=time.time())
                     changed = True
+            else:
+                # issue #156：轮询期间同样要跑看门狗，否则脚本被杀后永久卡在 installing。
+                hit = _watchdog_timeout(_STATE)
+                if hit:
+                    _STATE.update(status="error", last_error=hit[0],
+                                  progress=hit[1], finished_at=time.time())
+                    changed = True
         if changed:
             _persist()
         return _snapshot()
@@ -637,6 +661,10 @@ exec >"$WORK/apply.log" 2>&1
 echo "[upd] start $(date -Is) target={target_version}"
 PKG={pkg_q}; EXTRACT={extract_q}; ROOT={root_q}; MARK={marker_q}
 fail(){{ echo "[upd] FAIL: $*"; echo "FAIL $*" > "$MARK"; exit 1; }}
+# 任何退出路径都要留下结果标记：被杀（SIGTERM）/set -u 报错/中途 return 时
+# 也写 FAIL，避免管理页永远停在「等待执行结果确认」（issue #156）。
+cleanup(){{ rc=$?; if [ ! -s "$MARK" ]; then echo "[upd] FAIL: 异常退出 rc=$rc（见本目录 apply.log）"; echo "FAIL 升级脚本异常退出（rc=$rc）" > "$MARK"; fi }}
+trap cleanup EXIT
 rm -rf "$EXTRACT"; mkdir -p "$EXTRACT"
 # fpk 外层为 tar.gz，内层 app.tgz 内是 repo/
 tar xzf "$PKG" -C "$EXTRACT" app.tgz || fail "解开 fpk 失败"

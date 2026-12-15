@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import time
 import sys
 import tempfile
 import unittest
@@ -86,3 +88,70 @@ class ApplyResultTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WatchdogTests(unittest.TestCase):
+    """issue #156：脚本无结果时轮询也要跑看门狗，不能永久停在 installing。"""
+
+    def setUp(self):
+        self._old_state = dict(updater._STATE)
+        self.td = tempfile.TemporaryDirectory()
+        root = Path(self.td.name)
+        self.state_file = root / "state.json"
+        self.result_file = root / "apply-result"
+        self.patches = [patch.object(updater, "_STATE_FILE", self.state_file),
+                        patch.object(updater, "_APPLY_RESULT_FILE", self.result_file)]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        updater._STATE.clear()
+        updater._STATE.update(self._old_state)
+        self.td.cleanup()
+
+    def _installing(self, ago: float) -> None:
+        updater._STATE.update(
+            status="installing", progress="升级脚本已启动，等待执行结果确认…",
+            last_error="", updated_version="9.9.9", info=None,
+            install_started=time.time() - ago, finished_at=0.0,
+            update_unit="fnmedia-ext-auto-update.service")
+
+    def test_view_times_out_when_unit_gone(self):
+        self._installing(updater._INSTALL_WATCHDOG_SEC + 100)
+        with patch.object(updater, "_unit_active", return_value=False):
+            view = updater.status()
+        self.assertEqual(view["status"], "error")
+        self.assertIn("看门狗", view["last_error"])
+        self.assertEqual(json.loads(self.state_file.read_text(encoding="utf-8"))["status"], "error")
+
+    def test_view_keeps_installing_while_unit_alive(self):
+        self._installing(updater._INSTALL_WATCHDOG_SEC + 100)
+        with patch.object(updater, "_unit_active", return_value=True):
+            view = updater.status()
+        self.assertEqual(view["status"], "installing")
+
+    def test_view_hard_cap_even_if_unit_reports_active(self):
+        self._installing(updater._INSTALL_WATCHDOG_SEC * 2 + 100)
+        with patch.object(updater, "_unit_active", return_value=True):
+            view = updater.status()
+        self.assertEqual(view["status"], "error")
+        self.assertIn("长时间无结果", view["last_error"])
+
+    def test_restore_times_out_when_unit_gone(self):
+        self._installing(updater._INSTALL_WATCHDOG_SEC + 100)
+        updater._persist()  # _restore 读的是落盘快照（服务重启后的场景）
+        updater._STATE.update(status="idle", install_started=0.0)
+        with patch.object(updater, "_unit_active", return_value=False):
+            updater._restore()
+        self.assertEqual(updater._STATE["status"], "error")
+
+    def test_upgrade_script_writes_fail_on_any_exit(self):
+        work = Path(self.td.name) / "work"
+        work.mkdir()
+        script = updater._write_upgrade_script(
+            Path(self.td.name) / "pkg.fpk", "1.4.25", work)
+        body = script.read_text(encoding="utf-8")
+        self.assertIn("trap cleanup EXIT", body)
+        self.assertIn('[ ! -s "$MARK" ]', body)
