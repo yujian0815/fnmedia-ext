@@ -455,14 +455,26 @@
               "size_mb": 28.65
             }
           }
+        },
+        "1.4.25": {
+          "updated_at": "2026-12-15T03:27:12Z",
+          "changelog": "- **更新卡死不动（#156）**：更新脚本被 kill/OOM 或 systemd-run 单元异常退出时不会写结果标记，管理页会永久停在「升级脚本已启动，等待执行结果确认…」。现在①状态轮询本身也跑看门狗——超过 600s 仍无结果且单元已退出（或超 1200s）即判失败并给出原因；②生成的升级脚本加了 trap EXIT，任何退出路径（含被 SIGTERM、set -u 报错）都会写 FAIL 标记，管理页显示明确错误而不是一直「请稍候」。",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.25/fnmedia-ext-1.4.25.fpk",
+              "sha256": "e945489f8abb1ae8ad767db883f4a2153dce9f86f89345fad0cf18fd7ec7b46d",
+              "size": 30043086,
+              "size_mb": 28.65
+            }
+          }
         }
       },
-      "version": "1.4.24",
-      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.24/fnmedia-ext-1.4.24.fpk",
-      "sha256": "f49f26332779d9d063ee9ca5688c73efc94932cf9e8085bd360869f15379f5c4",
+      "version": "1.4.25",
+      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.25/fnmedia-ext-1.4.25.fpk",
+      "sha256": "e945489f8abb1ae8ad767db883f4a2153dce9f86f89345fad0cf18fd7ec7b46d",
       "size": 28.65,
-      "updated_at": "2026-12-15T03:04:39Z",
-      "changelog": "## 1.4.24 — 2026-12-15（正式版：豆瓣限流熔断）\n\n- **豆瓣接口限流熔断（#147 续）**：豆瓣检索接口被限流时仍会返回 200 + 空数组，此前每刷一次页面就继续逐个请求，越撞越久。现在连续 8 次空结果即暂停 5 分钟再试——熔断期间不再发起请求，封面自动回落到源站图床或本地片名海报，命中一次就把计数清零。\n- 仍是后台补抓，不阻塞列表、详情与播放；豆瓣缓存与海报展示逻辑不变。\n- **分片连接复用 + 并行预热（#155）**：清单送出后立刻并行预热首片连接、并复用 keep-alive 连接，起播不再串行卡多次 TLS 握手，实测分片拉取从 2~7s 降到约 1s。",
+      "updated_at": "2026-12-15T03:27:12Z",
+      "changelog": "- **更新卡死不动（#156）**：更新脚本被 kill/OOM 或 systemd-run 单元异常退出时不会写结果标记，管理页会永久停在「升级脚本已启动，等待执行结果确认…」。现在①状态轮询本身也跑看门狗——超过 600s 仍无结果且单元已退出（或超 1200s）即判失败并给出原因；②生成的升级脚本加了 trap EXIT，任何退出路径（含被 SIGTERM、set -u 报错）都会写 FAIL 标记，管理页显示明确错误而不是一直「请稍候」。",
       "readme_url": "README.md"
     }
   }
