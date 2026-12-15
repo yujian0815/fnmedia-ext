@@ -431,14 +431,26 @@
               "size_mb": 28.64
             }
           }
+        },
+        "1.4.23": {
+          "updated_at": "2026-12-15T02:29:42Z",
+          "changelog": "## 1.4.23 — 2026-12-15（正式版：媒体库封面墙统一图源）\n\n- **媒体库封面墙图源统一（#147 续）**：热门四库的库卡封面、海量四库的库卡/分类目录封面不再直接透传资源站图床，改为与列表卡相同的图源策略——豆瓣缓存命中就用豆瓣封面（图小、可达、快一个数量级），未命中保留源图并在后台补抓，已知死图床直接降级为本地片名海报。海报仍是代理透传 + 浏览器强缓存，不引入服务端缓存，不碰播放链路。\n- 新增 `catalog.cached_page_briefs()`（纯本地、零网络）供封面墙按策略取图，原有 `cached_page_posters()` 行为保持不变。",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.23/fnmedia-ext-1.4.23.fpk",
+              "sha256": "c0709d93dac4be54660ac705de54d7bc8e2a744e915628dc3857fc7663eeebd3",
+              "size": 30038596,
+              "size_mb": 28.65
+            }
+          }
         }
       },
-      "version": "1.4.22",
-      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.22/fnmedia-ext-1.4.22.fpk",
-      "sha256": "99ea843fef652c6ebc1dabe4bfc22b37d3687fd8c2638575c4dd2d36526c2916",
-      "size": 28.64,
-      "updated_at": "2026-12-15T00:57:09Z",
-      "changelog": "## 1.4.22 — 2026-12-15（正式版：红果原生内核起不来 · 独立库只有 240 条）\n\n- **红果原生内核部署失败/健康检查超时（#152）**：Node 探测改为真正执行一次 `node --version`（干净环境，剔除继承的 `LD_LIBRARY_PATH`），跳过缺 `libatomic.so.1` 等运行库的版本，自动回落到能跑的 20+（优先最高版本）；若该版本只需包内动态库即可运行，会把 `LD_LIBRARY_PATH` 写进 systemd 单元；所有 Node 都跑不起来时，部署提示直接给出真实报错（例如缺哪个库），不再误报「版本过低」。\n- **自定义独立库 / 红果短剧只有 240 条（#155）**：管理台「虚拟媒体库」页新增「单个独立库固定条数」，0 = 不限制（按源站实际条目自然结束），上限 20000；保存后重新进入库即按新条数分页。",
+      "version": "1.4.23",
+      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.23/fnmedia-ext-1.4.23.fpk",
+      "sha256": "c0709d93dac4be54660ac705de54d7bc8e2a744e915628dc3857fc7663eeebd3",
+      "size": 28.65,
+      "updated_at": "2026-12-15T02:29:42Z",
+      "changelog": "## 1.4.23 — 2026-12-15（正式版：媒体库封面墙统一图源）\n\n- **媒体库封面墙图源统一（#147 续）**：热门四库的库卡封面、海量四库的库卡/分类目录封面不再直接透传资源站图床，改为与列表卡相同的图源策略——豆瓣缓存命中就用豆瓣封面（图小、可达、快一个数量级），未命中保留源图并在后台补抓，已知死图床直接降级为本地片名海报。海报仍是代理透传 + 浏览器强缓存，不引入服务端缓存，不碰播放链路。\n- 新增 `catalog.cached_page_briefs()`（纯本地、零网络）供封面墙按策略取图，原有 `cached_page_posters()` 行为保持不变。",
       "readme_url": "README.md"
     }
   }
