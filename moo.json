@@ -467,14 +467,26 @@
               "size_mb": 28.65
             }
           }
+        },
+        "1.4.26": {
+          "updated_at": "2026-12-15T04:05:46Z",
+          "changelog": "- **豆瓣测试给出可诊断结论（#157）**：豆瓣被限流/软封禁时仍返回 200 + 空数组，旧实现把这种情况和真正的网络故障一律报成「豆瓣连接失败」。现在分别显示：接口可达但返回 0 条（限流，附耗时与已自动暂停的剩余秒数）、HTTP 状态码（如 403）、网络不可达（附异常摘要）；直连失败会用已配置的代理再试一次并标注走的是代理；豆瓣开关未启用时也会直接点明。\n- **suggest 被限流时自动改用移动检索接口（#157）**：subject_suggest 返回空数组即改用 m.douban.com 的 rexxar 检索（两套限流互不影响），命中后照常取详情/演员/剧照，封面与元数据不再整批回落。判定与真实取数走同一条路径，测试结果显示「已自动改用移动检索接口」。",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.26/fnmedia-ext-1.4.26.fpk",
+              "sha256": "af8474f527298527336c2d6391504928030dbea75aa4ef0c85d6bf909057b3b3",
+              "size": 30046801,
+              "size_mb": 28.65
+            }
+          }
         }
       },
-      "version": "1.4.25",
-      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.25/fnmedia-ext-1.4.25.fpk",
-      "sha256": "e945489f8abb1ae8ad767db883f4a2153dce9f86f89345fad0cf18fd7ec7b46d",
+      "version": "1.4.26",
+      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.26/fnmedia-ext-1.4.26.fpk",
+      "sha256": "af8474f527298527336c2d6391504928030dbea75aa4ef0c85d6bf909057b3b3",
       "size": 28.65,
-      "updated_at": "2026-12-15T03:27:12Z",
-      "changelog": "- **更新卡死不动（#156）**：更新脚本被 kill/OOM 或 systemd-run 单元异常退出时不会写结果标记，管理页会永久停在「升级脚本已启动，等待执行结果确认…」。现在①状态轮询本身也跑看门狗——超过 600s 仍无结果且单元已退出（或超 1200s）即判失败并给出原因；②生成的升级脚本加了 trap EXIT，任何退出路径（含被 SIGTERM、set -u 报错）都会写 FAIL 标记，管理页显示明确错误而不是一直「请稍候」。",
+      "updated_at": "2026-12-15T04:05:46Z",
+      "changelog": "- **豆瓣测试给出可诊断结论（#157）**：豆瓣被限流/软封禁时仍返回 200 + 空数组，旧实现把这种情况和真正的网络故障一律报成「豆瓣连接失败」。现在分别显示：接口可达但返回 0 条（限流，附耗时与已自动暂停的剩余秒数）、HTTP 状态码（如 403）、网络不可达（附异常摘要）；直连失败会用已配置的代理再试一次并标注走的是代理；豆瓣开关未启用时也会直接点明。\n- **suggest 被限流时自动改用移动检索接口（#157）**：subject_suggest 返回空数组即改用 m.douban.com 的 rexxar 检索（两套限流互不影响），命中后照常取详情/演员/剧照，封面与元数据不再整批回落。判定与真实取数走同一条路径，测试结果显示「已自动改用移动检索接口」。",
       "readme_url": "README.md"
     }
   }
