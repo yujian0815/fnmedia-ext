@@ -36,6 +36,10 @@ _INFLIGHT: set = set()
 _TTL = 7 * 24 * 3600
 _NEG_TTL = 15 * 60
 _LAST_REQ = [0.0]
+_EMPTY_STREAK = [0]
+_COOLDOWN_UNTIL = [0.0]
+_EMPTY_TRIP = 8
+_COOLDOWN_SEC = 300
 
 
 def enabled() -> bool:
@@ -96,6 +100,30 @@ def _new_client(proxy: str = "") -> httpx.Client:
     if proxy:
         kw["proxy"] = proxy
     return httpx.Client(**kw)
+
+
+def _blocked() -> bool:
+    """豆瓣对本机返回空列表（软封禁/限流）时短暂停手，避免越撞越久。"""
+    return time.time() < _COOLDOWN_UNTIL[0]
+
+
+def _note_suggest(rows) -> None:
+    if not isinstance(rows, list):
+        return
+    if rows:
+        _EMPTY_STREAK[0] = 0
+        return
+    _EMPTY_STREAK[0] += 1
+    if _EMPTY_STREAK[0] >= _EMPTY_TRIP:
+        _EMPTY_STREAK[0] = 0
+        _COOLDOWN_UNTIL[0] = time.time() + _COOLDOWN_SEC
+        try:
+            import logging
+            logging.getLogger("fnmedia.douban").info(
+                "douban 连续 %d 次空结果，暂停 %ds 再试（疑似限流）",
+                _EMPTY_TRIP, _COOLDOWN_SEC)
+        except Exception:
+            pass
 
 
 def _get(client: httpx.Client, url: str, referer: str) -> dict | list | None:
@@ -247,6 +275,8 @@ def _fetch_by_id(client: httpx.Client, did: str) -> dict | None:
 
 
 def _fetch(brief: dict) -> dict | None:
+    if _blocked():
+        return None
     did = _douban_id(brief)
     with _new_client() as client:
         if did:
@@ -256,6 +286,7 @@ def _fetch(brief: dict) -> dict | None:
         year = str(brief.get("year") or "")
         rows = _get(client, _SUGGEST + "?" + urllib.parse.urlencode(
             {"q": title}), "https://movie.douban.com/")
+        _note_suggest(rows)
         if not isinstance(rows, list):
             return None
         picked = _pick_suggest(rows, title, year)

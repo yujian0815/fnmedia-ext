@@ -167,11 +167,13 @@ class YueseDriverTests(unittest.TestCase):
 
     def test_get_wraps_http_and_network_errors(self):
         err = urllib.error.HTTPError("https://ys.example.icu/api", 403, "Forbidden", None, None)
-        with mock.patch.object(yuese_mod.urllib.request, "urlopen", side_effect=err):
+        with mock.patch.object(yuese_mod, "_http_client", return_value=None), \
+                mock.patch.object(yuese_mod.urllib.request, "urlopen", side_effect=err):
             with self.assertRaises(DriverError) as ctx:
                 self.drv._raw_get("classification")
         self.assertIn("403", str(ctx.exception))
-        with mock.patch.object(yuese_mod.urllib.request, "urlopen", side_effect=OSError("boom")):
+        with mock.patch.object(yuese_mod, "_http_client", return_value=None), \
+                mock.patch.object(yuese_mod.urllib.request, "urlopen", side_effect=OSError("boom")):
             with self.assertRaises(DriverError) as ctx2:
                 self.drv._raw_get("classification")
         self.assertIn("OSError", str(ctx2.exception))
@@ -182,10 +184,40 @@ class YueseDriverTests(unittest.TestCase):
             {"error": 1, "message": "视频ID不能为空"}).encode()
         resp.__enter__ = lambda s: resp
         resp.__exit__ = lambda *a: False
-        with mock.patch.object(yuese_mod.urllib.request, "urlopen", return_value=resp):
+        with mock.patch.object(yuese_mod, "_http_client", return_value=None), \
+                mock.patch.object(yuese_mod.urllib.request, "urlopen", return_value=resp):
             with self.assertRaises(DriverError) as ctx:
                 self.drv._raw_get("detail", {"video_id": "1"})
         self.assertIn("视频ID不能为空", str(ctx.exception))
+
+    def test_get_reuses_keepalive_client_when_available(self):
+        resp = mock.MagicMock()
+        resp.status_code = 200
+        resp.content = json.dumps({"error": 0, "content": {"ok": 1}}).encode()
+        client = mock.MagicMock()
+        client.get.return_value = resp
+        with mock.patch.object(yuese_mod, "_http_client", return_value=client):
+            self.assertEqual(self.drv._raw_get("classification"), {"ok": 1})
+        headers = client.get.call_args.kwargs["headers"]
+        self.assertEqual(headers["Referer"], "https://ys.example.icu/")
+        self.assertIn("Chrome/131", headers["User-Agent"])
+
+    def test_get_keepalive_client_errors_become_driver_errors(self):
+        client = mock.MagicMock()
+        client.get.side_effect = OSError("boom")
+        with mock.patch.object(yuese_mod, "_http_client", return_value=client):
+            with self.assertRaises(DriverError) as ctx:
+                self.drv._raw_get("classification")
+        self.assertIn("OSError", str(ctx.exception))
+        resp = mock.MagicMock()
+        resp.status_code = 502
+        resp.content = b""
+        client2 = mock.MagicMock()
+        client2.get.return_value = resp
+        with mock.patch.object(yuese_mod, "_http_client", return_value=client2):
+            with self.assertRaises(DriverError) as ctx2:
+                self.drv._raw_get("classification")
+        self.assertIn("502", str(ctx2.exception))
 
     # ------------------------------------------------------------ 信封/解密
     def test_unwrap_passes_plain_content(self):
