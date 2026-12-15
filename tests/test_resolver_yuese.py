@@ -258,6 +258,87 @@ class YueseServerCmsTests(unittest.TestCase):
             f"{ep.title}$http://127.0.0.1:18821/s/yuese/play/182793/{ep.play_ref}.m3u8")
         self.assertIn("/img/yuese?u=", cms["vod_pic"])
 
+    def test_image_hook_prefers_driver_bytes(self):
+        """封面回源走 driver 钩子：白名单图床直连，比统一出口（系统代理）快一个量级。"""
+        class _Drv:
+            def fetch_image(self, url):
+                return b"HOOKBYTES"
+
+        with mock.patch.object(self.server, "http_get_bytes") as fallback:
+            self.assertEqual(self.server._fetch_image(_Drv(), "https://tp/x.aes"),
+                             b"HOOKBYTES")
+        fallback.assert_not_called()
+
+    def test_image_hook_declining_falls_back_to_shared_fetch(self):
+        class _Drv:
+            def fetch_image(self, url):
+                return None
+
+        with mock.patch.object(self.server, "http_get_bytes",
+                               return_value=b"SYS") as fallback:
+            self.assertEqual(self.server._fetch_image(_Drv(), "https://cdn/x.aes"),
+                             b"SYS")
+        fallback.assert_called_once_with("https://cdn/x.aes")
+
+
+class YueseImageFetchTests(unittest.TestCase):
+    """封面图床出口：白名单域名直连（绕系统代理），其余交给统一出口。"""
+
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return b"JPEGBYTES"
+
+    def _opener(self, opened):
+        outer = self
+
+        class _Opener:
+            def open(self, req, timeout=None):
+                opened["url"] = req.full_url
+                opened["timeout"] = timeout
+                opened["headers"] = dict(req.header_items())
+                return outer._Resp()
+
+        return _Opener()
+
+    def test_whitelisted_host_bypasses_system_proxy(self):
+        drv = YueseDriver("yuese", {"name": "月色视频",
+                                   "base": "https://ys.example.icu"})
+        opened: dict = {}
+        with mock.patch.object(yuese_mod.urllib.request, "ProxyHandler") as ph, \
+                mock.patch.object(yuese_mod.urllib.request, "build_opener",
+                                  side_effect=lambda *h: self._opener(opened)) as build:
+            body = drv.fetch_image("https://tp.fdhxwp.com/a/1.jpg.aes")
+        self.assertEqual(body, b"JPEGBYTES")
+        ph.assert_called_once_with({})
+        build.assert_called_once()
+        self.assertEqual(opened["url"], "https://tp.fdhxwp.com/a/1.jpg.aes")
+        self.assertEqual(opened["headers"].get("Referer"), "https://ys.example.icu/")
+
+    def test_unknown_host_is_left_to_shared_fetch(self):
+        drv = YueseDriver("yuese", {"name": "月色视频"})
+        with mock.patch.object(yuese_mod.urllib.request, "build_opener") as build:
+            self.assertIsNone(drv.fetch_image("https://img.example.com/a.jpg"))
+        build.assert_not_called()
+
+    def test_direct_hosts_conf_overrides_default_and_matches_subdomain(self):
+        drv = YueseDriver("yuese", {"name": "月色视频",
+                                   "direct_hosts": ["cdn.example.com"]})
+        self.assertEqual(drv.direct_hosts, ["cdn.example.com"])
+        opened: dict = {}
+        with mock.patch.object(yuese_mod.urllib.request, "ProxyHandler") as ph, \
+                mock.patch.object(yuese_mod.urllib.request, "build_opener",
+                                  side_effect=lambda *h: self._opener(opened)):
+            self.assertEqual(drv.fetch_image("https://a.cdn.example.com/x.aes"),
+                             b"JPEGBYTES")
+            self.assertIsNone(drv.fetch_image("https://tp.fdhxwp.com/x.aes"))
+        ph.assert_called_once_with({})
+
 
 if __name__ == "__main__":
     unittest.main()

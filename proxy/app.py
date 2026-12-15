@@ -4988,8 +4988,9 @@ def _fine_category_cards(coarse: str, client, ancestor_guid: str = "",
     for fc in catalogmod.catalog.fine_categories():
         if fc["cat"] != coarse:
             continue
-        ps = [inj._poster(p)
-              for p in catalog.cached_page_posters(fc["key"], 4)]
+        # 承载封面走统一图源策略：四库条目优先豆瓣封面、死图床降级
+        ps = [inj._poster_for_brief(b)
+              for b in catalog.cached_page_briefs(fc["key"], 4)]
         row = inj._base_item(
             guid=fine_lib_guid(fc["key"]), type="Directory",
             title=fc["title"], parent_guid=ag, parent_title=an,
@@ -5311,7 +5312,7 @@ async def mediadb_list(request: Request):
             for cat, _t, _c in chartmod.CHART_CATEGORIES:
                 ps = []
                 for it in chart_cache.items(cat):
-                    p = inj._poster(it.get("cover") or "")
+                    p = inj.poster_for_chart_item(it)
                     if p:
                         ps.append(p)
                     if len(ps) >= 8:
@@ -5338,7 +5339,8 @@ async def mediadb_list(request: Request):
             for cat, _t, _c in catalogmod.CATALOG_CATEGORIES:
                 if not catalog.available(cat):
                     continue
-                ps = [inj._poster(p) for p in catalog.cached_page_posters(cat, 8)]
+                ps = [inj._poster_for_brief(b)
+                      for b in catalog.cached_page_briefs(cat, 8)]
                 inserts.append({
                     "guid": CATALOG_LIB_GUIDS[cat],
                     "title": catalogmod.catalog_title(cat),
@@ -5517,8 +5519,8 @@ async def mdb_detail(guid: str, request: Request):
         posters = []
         try:
             if catalog.available(cat):
-                posters = [inj._poster(p)
-                           for p in catalog.cached_page_posters(cat, 8)]
+                posters = [inj._poster_for_brief(b)
+                           for b in catalog.cached_page_briefs(cat, 8)]
         except Exception:
             posters = []
         payload = {
@@ -9859,7 +9861,13 @@ async def stream_post(request: Request):
         if target.get("kind") == "episode":
             sl = inj.episode_stream_list(target)
         else:
-            sl = inj.stream_list(store.get_title_by_guid(target["online_guid"]))
+            # T4 影片也可能不在 store（独立库/目录墙），用 _play_brief 兜底；
+            # 仍拿不到就沿用固定线路身份，绝不把 None 传进 stream_list。
+            brief = _play_brief(target["online_guid"])
+            if not brief or not brief.get("guid"):
+                brief = {"guid": target["online_guid"],
+                         "title": target.get("title") or ""}
+            sl = inj.stream_list(brief)
         metadata = await _get_t4_media().metadata.for_playback(
             ext_client(request), playback,
             wait=max(0.0, T4_STREAM_READY_BUDGET - (_clock.monotonic() - started)))
@@ -9903,7 +9911,11 @@ async def stream_post(request: Request):
     if target.get("kind") == "episode":
         sl = inj.episode_stream_list(target)
     else:
-        brief = store.get_title_by_guid(target["online_guid"])
+        # 独立库（月色视频等）影片不在 store，brief 只能来自 catalog 缓存。
+        # 拿不到就回 line_not_ready（410）让播放器切线路，绝不让 None 触发 500。
+        brief = _play_brief(target["online_guid"])
+        if not brief or not brief.get("guid"):
+            return _play_link_gone()
         sl = inj.stream_list(brief)
     f = sl["files"][0]
     v = sl["video_streams"][0]

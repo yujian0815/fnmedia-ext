@@ -72,7 +72,7 @@ class FineCategoryCardPosterTests(unittest.TestCase):
         client = object()
         with patch.object(appmod.catalogmod.catalog, "fine_categories",
                           return_value=fine), \
-                patch.object(appmod.catalog, "cached_page_posters",
+                patch.object(appmod.catalog, "cached_page_briefs",
                              return_value=[]), \
                 patch.object(appmod.catalogmod, "catalog_title",
                              return_value="🎞海量电影"), \
@@ -90,8 +90,9 @@ class FineCategoryCardPosterTests(unittest.TestCase):
         client = object()
         with patch.object(appmod.catalogmod.catalog, "fine_categories",
                           return_value=fine), \
-                patch.object(appmod.catalog, "cached_page_posters",
-                             return_value=["https://pic.jijizyimg.com/a.jpg"]), \
+                patch.object(appmod.catalog, "cached_page_briefs",
+                             return_value=[{"title": "动作片", "year": "",
+                                            "poster": "https://pic.jijizyimg.com/a.jpg"}]), \
                 patch.object(appmod.catalogmod, "catalog_title",
                              return_value="🎞海量电影"), \
                 patch.object(appmod.catalogmod, "catalog_mdb",

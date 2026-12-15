@@ -2658,10 +2658,13 @@ class Catalog:
                         return b
         return None
 
-    def cached_page_posters(self, cat: str, n: int = 8,
-                            scope: str = AGG_SCOPE) -> list[str]:
-        """纯本地、零网络：从已缓存的首页/密集列表取海报，供媒体库卡片秒回。"""
-        out: list[str] = []
+    def cached_page_briefs(self, cat: str, n: int = 8,
+                           scope: str = AGG_SCOPE) -> list[dict]:
+        """纯本地、零网络：取已缓存条目本身（带标题/年份/图源）。
+
+        供调用方按海报图源策略重新取图（四库优先豆瓣封面、死图床降级），
+        避免媒体库封面墙绕过统一策略直接透传慢图床。"""
+        out: list[dict] = []
         with self._lock:
             # 优先已翻好的去重密集列表（最新），其次首页缓存
             dense = self._dense.get(self._scope_key(scope, cat)) or []
@@ -2676,10 +2679,16 @@ class Catalog:
                 p = b.get("poster") or ""
                 if p and p not in seen:
                     seen.add(p)
-                    out.append(p)
+                    out.append(b)
                     if len(out) >= n:
                         break
         return out
+
+    def cached_page_posters(self, cat: str, n: int = 8,
+                            scope: str = AGG_SCOPE) -> list[str]:
+        """纯本地、零网络：从已缓存的首页/密集列表取海报，供媒体库卡片秒回。"""
+        return [b.get("poster") or ""
+                for b in self.cached_page_briefs(cat, n, scope)]
 
     def _scope_filtered(self, scope: str) -> bool:
         """该独立库是否配置了展示口径（catalog_filter）。"""

@@ -98,6 +98,58 @@ class FixedStreamGuidTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["video_stream"]["guid"], expected_vg)
         self.assertEqual(data["video_stream"]["media_guid"], mg)
 
+    async def test_stream_post_uses_catalog_brief_when_store_misses(self):
+        """独立库（月色视频等）影片不在 store：必须靠 catalog brief 出菜单，不能 500。"""
+        brief, target = _brief(), _target()
+        eg = episode_guid("og", "", 0)
+        mg = ep_media_guid(eg, "lzi::lzm3u8")
+        payload = json.dumps({"media_guid": mg}).encode()
+
+        async def receive():
+            return {"type": "http.request", "body": payload, "more_body": False}
+
+        request = Request({
+            "type": "http", "method": "POST", "path": "/v/api/v1/stream",
+            "headers": [(b"user-agent", b"1.13.0 (com.trim.media.ios; build:113)")],
+            "query_string": b"",
+        }, receive)
+        with patch.object(appmod, "_xlib_on", return_value=False, create=True), \
+                patch.object(appmod, "_fixed_media_target", return_value=target), \
+                patch.object(appmod, "_play_brief", return_value=brief), \
+                patch.object(appmod.store, "get_title_by_guid", return_value=None), \
+                patch.object(appmod, "_qualities", return_value=[]), \
+                patch.object(appmod, "_ios_stream_playlist_meta",
+                             new=AsyncMock(return_value={})):
+            response = await appmod.stream_post(request)
+        self.assertEqual(response.status_code, 200)
+        data = json.loads(response.body)["data"]
+        self.assertEqual(data["file_stream"]["guid"], mg)
+        self.assertEqual(data["video_stream"]["media_guid"], mg)
+
+    async def test_stream_post_without_any_brief_returns_gone_not_500(self):
+        """brief 彻底拿不到时给 410 line_not_ready（播放器可切线路），不能抛 500。"""
+        target = _target()
+        eg = episode_guid("og", "", 0)
+        mg = ep_media_guid(eg, "lzi::lzm3u8")
+        payload = json.dumps({"media_guid": mg}).encode()
+
+        async def receive():
+            return {"type": "http.request", "body": payload, "more_body": False}
+
+        request = Request({
+            "type": "http", "method": "POST", "path": "/v/api/v1/stream",
+            "headers": [(b"user-agent", b"1.13.0 (com.trim.media.ios; build:113)")],
+            "query_string": b"",
+        }, receive)
+        with patch.object(appmod, "_xlib_on", return_value=False, create=True), \
+                patch.object(appmod, "_fixed_media_target", return_value=target), \
+                patch.object(appmod, "_play_brief", return_value={}), \
+                patch.object(appmod.store, "get_title_by_guid", return_value=None), \
+                patch.object(appmod, "_qualities", return_value=[]):
+            response = await appmod.stream_post(request)
+        self.assertEqual(response.status_code, 410)
+        self.assertEqual(json.loads(response.body)["reason"], "line_not_ready")
+
     @unittest.skipUnless(hasattr(appmod, "_pansou_register_media"),
                          "公开构建不含 PanSou 注册逻辑")
     async def test_pansou_still_uses_dedicated_guid_and_registration(self):

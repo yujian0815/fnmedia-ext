@@ -94,5 +94,74 @@ class LibPosterTests(unittest.TestCase):
         self.assertIn("doubanio.com", payload["u"])
 
 
+class ChartItemPosterTests(unittest.TestCase):
+    def setUp(self):
+        p = mock.patch("tmdb._lib_whitelist", return_value=["chart", "catalog"])
+        p.start()
+        self.addCleanup(p.stop)
+        inject.set_host_dead_provider(None)
+
+    def test_chart_item_prefers_douban_cover(self):
+        item = {"guid": "c1", "title": "繁花", "year": "2023", "cat": "tv",
+                "cover": "http://slow.example/f.jpg"}
+        with mock.patch("douban.lookup", return_value={
+                "poster": "https://img2.doubanio.com/view/photo/m_ratio_poster/p1.jpg"}):
+            path = inject.poster_for_chart_item(item)
+        self.assertTrue(path.startswith(PREFIX))
+        self.assertIn("doubanio.com", _decode(path))
+
+
+class CatalogWallPosterTests(unittest.IsolatedAsyncioTestCase):
+    """媒体库封面墙（catalog 四库库卡 / mdb detail）必须走统一图源策略。"""
+
+    def setUp(self):
+        from starlette.requests import Request
+        import app as appmod
+        import catalog as catalogmod
+        self.appmod = appmod
+        self.catalogmod = catalogmod
+        self.request = Request({"type": "http", "method": "GET", "path": "/",
+                                "headers": [], "query_string": b""})
+        p = mock.patch("tmdb._lib_whitelist", return_value=["chart", "catalog"])
+        p.start()
+        self.addCleanup(p.stop)
+        inject.set_host_dead_provider(None)
+
+    async def test_mdb_detail_wall_uses_douban_cover(self):
+        brief = _lib_brief(guid="catwall1", poster="http://slow.example/w.jpg",
+                           chart={"cat": "catalog"})
+        with mock.patch.object(self.appmod, "_viewer_can_open_lib",
+                               return_value=True), \
+                mock.patch.object(self.appmod.catalog, "available",
+                                  return_value=True), \
+                mock.patch.object(self.appmod.catalog, "cached_page_briefs",
+                                  return_value=[brief]), \
+                mock.patch("douban.lookup", return_value={
+                    "poster": "https://img3.doubanio.com/w.jpg"}):
+            resp = await self.appmod.mdb_detail(
+                self.appmod.CATALOG_LIB_GUIDS["movie"], self.request)
+        import json
+        data = json.loads(resp.body)["data"]
+        self.assertEqual(len(data["posters"]), 1)
+        self.assertIn("doubanio.com", _decode(data["posters"][0]))
+
+    def test_cached_page_briefs_dedups_by_poster(self):
+        cat = self.catalogmod.catalog
+        key = cat._scope_key(self.catalogmod.AGG_SCOPE, "movie")
+        dense = {key: [
+            {"title": "A", "poster": "http://s/a.jpg"},
+            {"title": "A dup", "poster": "http://s/a.jpg"},
+            {"title": "B", "poster": "http://s/b.jpg"},
+        ]}
+        # 用替换引用而不是原地增删：全局 catalog 单例的 _dense 会被后台线程
+        # 定期落盘，测试里原地 clear 会让门禁的 state 指纹变化（GATE_CRASH）。
+        with mock.patch.object(cat, "_dense", dense), \
+                mock.patch.object(cat, "_page_cache", {}):
+            briefs = cat.cached_page_briefs("movie", 8)
+            posters = cat.cached_page_posters("movie", 8)
+        self.assertEqual([b["title"] for b in briefs], ["A", "B"])
+        self.assertEqual(posters, ["http://s/a.jpg", "http://s/b.jpg"])
+
+
 if __name__ == "__main__":
     unittest.main()
