@@ -19794,7 +19794,7 @@ async def ext_set_config(request: Request):
     if "standalone_fixed_total" in patch:
         try:
             patch["standalone_fixed_total"] = max(
-                0, min(1000, int(float(patch["standalone_fixed_total"]))))
+                0, min(20000, int(float(patch["standalone_fixed_total"]))))
         except (TypeError, ValueError):
             patch.pop("standalone_fixed_total", None)
     if "line_names" in patch:

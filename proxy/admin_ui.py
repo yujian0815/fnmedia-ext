@@ -1621,6 +1621,11 @@ html.ui-smooth{scroll-behavior:auto}
           <span>在一级目录显示伦理片分类
             <span class="sub">默认关闭；打开后一级分类目录才出现「伦理片」。涉未成年/非自愿内容永久屏蔽，不受此开关影响</span></span>
         </label>
+        <label class="field" style="max-width:240px">
+          <span>单个独立库固定条数（0 = 不限制，最多 20000）</span>
+          <input type="number" id="standaloneTotal" min="0" max="20000" step="20"/>
+        </label>
+        <div class="hint">独立库（自定义媒体库、红果短剧等）每张库卡显示的条数与可翻上限。填 0 表示不限制，按源站实际条目自然结束。</div>
         <div class="btn-row">
           <button class="primary small" onclick="saveCatCfg()">保存海量设置</button>
           <button class="small" onclick="rebuildCat()">立即重建海量库</button>
@@ -3058,6 +3063,7 @@ function renderLibrary(){
   try{renderT4Hint();}catch(e){}
   if($("t4Libs"))$("t4Libs").innerHTML=t4?`<div class="lib"><div class="ic">${icon("puzzle")}</div><div><div class="t">${esc(t4.title)}</div><div class="c">${t4.count||0} 个插件</div></div></div>`:'<div class="hint">未配置 T4 源</div>';
   $("hotInterval").value=Math.round((CFG.hot_refresh_interval||21600)/3600);
+  if($("standaloneTotal"))$("standaloneTotal").value=(CFG.standalone_fixed_total===undefined?240:CFG.standalone_fixed_total);
   const c=STATUS.charts&&STATUS.charts.counts||{};
   const cats=(STATUS.catalog&&STATUS.catalog.categories)||{};
   const hotIc={movie:"movie",tv:"tv",anime:"anime",variety:"variety"};
@@ -3101,6 +3107,7 @@ async function saveHotCfg(){
 async function saveCatCfg(){
   const body={catalog_library_enabled:$("catEnabled").checked,
     catalog_ethics_enabled:!!($("catEthics")&&$("catEthics").checked)};
+  if($("standaloneTotal"))body.standalone_fixed_total=Math.max(0,Math.min(20000,parseInt($("standaloneTotal").value)||0));
   const r=await jpost("/v/api/ext/config",body);
   if(r.code===0){Object.assign(CFG,body);toast("海量四库设置已保存");await loadLibs();renderLibrary();}
   else toast(r.msg||"保存失败","fail");

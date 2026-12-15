@@ -56,9 +56,41 @@ COMPAT = Path("server") / "src" / "compat.js"
 _SKIP_NAMES = {".git", "__pycache__", "node_modules", ".DS_Store", "stream-cache"}
 
 
-def _run(args: list[str], *, timeout: int = 30, cwd: Path | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run(args, cwd=str(cwd) if cwd else None,
+def _run(args: list[str], *, timeout: int = 30, cwd: Path | None = None,
+         env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(args, cwd=str(cwd) if cwd else None, env=env,
                           capture_output=True, text=True, timeout=timeout, check=False)
+
+
+def _clean_env() -> dict[str, str]:
+    """探针用干净环境：插件进程可能带着 LD_LIBRARY_PATH，会让缺库的 node 假通过。
+
+    #152 用户机器上 /var/apps/nodejs_v26/target/bin/node 缺 libatomic.so.1：
+    在插件环境里能跑（继承了动态库搜索路径），写进 systemd 单元就挂。
+    """
+    return {k: v for k, v in os.environ.items()
+            if k not in ("LD_LIBRARY_PATH", "LD_PRELOAD", "NODE_OPTIONS")}
+
+
+def _load_error(text: str) -> bool:
+    return "error while loading shared libraries" in (text or "")
+
+
+def _lib_dirs(node: str) -> list[str]:
+    """Node 应用包自带的动态库目录（部分包把 libatomic 之类放在包内）。"""
+    pkg = os.path.dirname(os.path.dirname(os.path.realpath(node)))
+    out: list[str] = []
+    for cand in (os.path.join(pkg, "lib"), os.path.join(pkg, "target", "lib"),
+                 os.path.join(os.path.dirname(pkg), "lib")):
+        if not os.path.isdir(cand) or cand in out:
+            continue
+        try:
+            names = os.listdir(cand)
+        except OSError:
+            continue
+        if any(n.startswith("lib") and ".so" in n for n in names):
+            out.append(cand)
+    return out
 
 
 def _node_candidates() -> list[str]:
@@ -80,11 +112,35 @@ def _node_candidates() -> list[str]:
     return list(found.values())
 
 
+def _probe(cand: str) -> tuple[str, str, str]:
+    """探测一个 node 是否真的可执行：返回 (版本行, 需要追加的动态库路径, 失败原因)。
+
+    先用干净环境跑一遍；报「error while loading shared libraries」时再带上包内
+    lib 目录试一次——成功了就说明这只 node 需要包内动态库，也把路径记下来写进
+    systemd 单元（#152 用户机器缺 libatomic.so.1）。
+    """
+    text = _binary_version(cand, "--version")
+    if text and not _load_error(text) and _version_tuple(text) > (0, 0, 0):
+        return text, "", ""
+    if not _load_error(text):
+        return text, "", ""
+    dirs = _lib_dirs(cand)
+    if not dirs:
+        return "", "", text
+    env = _clean_env()
+    env["LD_LIBRARY_PATH"] = os.pathsep.join(dirs)
+    retry = _binary_version(cand, "--version", env=env)
+    if retry and not _load_error(retry) and _version_tuple(retry) > (0, 0, 0):
+        return retry, env["LD_LIBRARY_PATH"], ""
+    return "", "", text
+
+
 def _node() -> str:
-    """返回最合适的 Node：优先 >= NODE_MIN，其次版本最高。
+    """返回最合适的 Node：优先 >= NODE_MIN，其次版本最高；能跑的优先。
 
     只看 PATH 会选中系统 v18（fnOS 自带），把已装好的 22/24/26 判成「版本过低」
-    ——这就是 #152 红果原生内核部署不上的原因。
+    ——这就是 #152 红果原生内核部署不上的原因。还必须真跑一遍 --version：
+    v26 那只在部分机器缺 libatomic.so.1，写进单元后起不来。
     """
     explicit = os.environ.get("HONGGUO_NODE")
     if explicit:
@@ -92,17 +148,28 @@ def _node() -> str:
     cached = _NODE_CACHE.get("path")
     if cached is not None:
         return cached
-    best, best_ver = "", (0, 0, 0)
-    fallback, fallback_ver = "", (0, 0, 0)
+    best, best_ver, best_lib, best_text = "", (0, 0, 0), "", ""
+    fallback, fallback_ver, fallback_lib, fallback_text = "", (0, 0, 0), "", ""
+    errors: dict[str, str] = {}
     for cand in _node_candidates():
-        ver = _version_tuple(_binary_version(cand, "--version"))
+        text, lib, err = _probe(cand)
+        if err:
+            errors[cand] = err
+        ver = _version_tuple(text)
+        if not text:
+            continue
         if ver >= NODE_MIN:
             if ver > best_ver:
-                best, best_ver = cand, ver
+                best, best_ver, best_lib, best_text = cand, ver, lib, text
         elif ver > fallback_ver:
-            fallback, fallback_ver = cand, ver
-    chosen = best or fallback or (shutil.which("node") or "")
+            fallback, fallback_ver, fallback_lib, fallback_text = cand, ver, lib, text
+    chosen = best or fallback
     _NODE_CACHE["path"] = chosen
+    _NODE_CACHE["lib"] = best_lib if best else fallback_lib
+    _NODE_CACHE["version"] = (best_text if best else fallback_text) if chosen else ""
+    if not chosen and errors:
+        # 全部 node 都跑不起来时，把第一条真实原因带出去，用户能直接照做。
+        _NODE_CACHE["error"] = sorted(errors.items())[0][1]
     return chosen
 
 
@@ -123,11 +190,11 @@ def _version_tuple(text: str) -> tuple[int, int, int]:
     return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
 
 
-def _binary_version(binary: str, *args: str) -> str:
+def _binary_version(binary: str, *args: str, env: dict[str, str] | None = None) -> str:
     if not binary:
         return ""
     try:
-        r = _run([binary, *args], timeout=10)
+        r = _run([binary, *args], timeout=10, env=env if env is not None else _clean_env())
         return (r.stdout or r.stderr or "").splitlines()[0].strip()
     except Exception:
         return ""
@@ -135,9 +202,9 @@ def _binary_version(binary: str, *args: str) -> str:
 
 def preflight() -> dict:
     node = _node()
-    node_version = _binary_version(node, "--version")
+    node_version = _NODE_CACHE.get("version") or _binary_version(node, "--version")
     base = {"native": True, "node": bool(node), "node_version": node_version,
-            "node_path": node,
+            "node_path": node, "node_lib_path": _NODE_CACHE.get("lib") or "",
             "python": bool(_python()), "ffmpeg": bool(_ffmpeg()),
             "home": str(HOME), "asset": CORE.is_dir(),
             "core_version": RUNTIME_VERSION}
@@ -148,6 +215,13 @@ def preflight() -> dict:
         return {"ok": False, "stage": "asset_incomplete",
                 "message": "红果内核不完整（缺少 server/src/main.js 或 compat.js）。", **base}
     if not node:
+        detail = _NODE_CACHE.get("error") or ""
+        if detail:
+            return {"ok": False, "stage": "node_unusable",
+                    "message": f"已找到 Node 但无法执行：{detail}。"
+                               "多为 Node 运行库缺失（例如 libatomic.so.1）；"
+                               "可在 fnOS 应用中心安装 Node 20/22/24/26 后用"
+                               "「重新部署」再试，或切回 Docker 模式。", **base}
         return {"ok": False, "stage": "node_missing",
                 "message": "未检测到 Node.js。原生模式需要 Node.js 20 或更高版本；"
                            "可在 fnOS 应用中心安装 Node 20/22/24/26 后重试，"
@@ -229,6 +303,10 @@ def _unit_text() -> str:
         "Environment=HONGGUO_CACHE_MAX_FILES=30",
         "Environment=HG_OPEN_BROWSER=0",
     ]
+    lib = _NODE_CACHE.get("lib") or ""
+    if lib:
+        # 这只 node 依赖包内动态库（如 libatomic.so.1），单元里补上搜索路径。
+        env.append(f"Environment=LD_LIBRARY_PATH={lib}")
     return (
         "[Unit]\nDescription=fnmedia Hongguo Web core (native, no Docker)\n"
         "After=network-online.target\nWants=network-online.target\n\n"

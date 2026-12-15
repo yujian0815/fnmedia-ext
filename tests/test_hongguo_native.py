@@ -36,7 +36,9 @@ class NativePreflightTests(unittest.TestCase):
                 mock.patch.object(hn, "_node", return_value="/usr/bin/node"), \
                 mock.patch.object(hn, "_python", return_value=""), \
                 mock.patch.object(hn, "_ffmpeg", return_value=""), \
-                mock.patch.object(hn, "_binary_version", return_value=node_version):
+                mock.patch.object(hn, "_binary_version", return_value=node_version), \
+                mock.patch.object(hn, "_NODE_CACHE",
+                                  {"path": "/usr/bin/node", "lib": "", "version": node_version, "error": ""}):
             return hn.preflight()
 
     def test_missing_core_blocks_deploy(self):
@@ -317,6 +319,63 @@ class NodeDiscoveryTests(unittest.TestCase):
                                   side_effect=lambda p, *a: ver[p]):
             os.environ.pop("HONGGUO_NODE", None)
             self.assertEqual(hn._node(), "/usr/bin/node")
+
+    def test_node_with_missing_shared_library_falls_back_to_runnable(self):
+        """#152：v26 缺 libatomic.so.1 起不来 → 换能跑的 v24，而不是写进单元后失败。"""
+        broken = "/vol3/@appcenter/nodejs_v26/bin/node"
+        good = "/vol3/@appcenter/nodejs_v24/bin/node"
+        err = (f"{broken}: error while loading shared libraries: libatomic.so.1: "
+               "cannot open shared object file: No such file or directory")
+
+        def fake(binary, *args, env=None):
+            return err if binary == broken else "v24.22.3"
+
+        with mock.patch.dict(hn._NODE_CACHE, {}, clear=True), \
+                mock.patch.object(hn, "_node_candidates",
+                                  return_value=[broken, good]), \
+                mock.patch.object(hn, "_lib_dirs", return_value=[]), \
+                mock.patch.object(hn, "_binary_version", side_effect=fake):
+            os.environ.pop("HONGGUO_NODE", None)
+            self.assertEqual(hn._node(), good)
+            self.assertEqual(hn._NODE_CACHE["version"], "v24.22.3")
+
+    def test_node_needing_package_libs_gets_library_path(self):
+        """包内 lib 目录能救的 node：选它，并把 LD_LIBRARY_PATH 写进 systemd 单元。"""
+        node = "/vol3/@appcenter/nodejs_v26/bin/node"
+        lib = "/vol3/@appcenter/nodejs_v26/lib"
+        err = (f"{node}: error while loading shared libraries: libatomic.so.1: "
+               "cannot open shared object file: No such file or directory")
+
+        def fake(binary, *args, env=None):
+            if env and env.get("LD_LIBRARY_PATH") == lib:
+                return "v26.4.0"
+            return err
+
+        with mock.patch.dict(hn._NODE_CACHE, {}, clear=True), \
+                mock.patch.object(hn, "_node_candidates", return_value=[node]), \
+                mock.patch.object(hn, "_lib_dirs", return_value=[lib]), \
+                mock.patch.object(hn, "_binary_version", side_effect=fake):
+            os.environ.pop("HONGGUO_NODE", None)
+            self.assertEqual(hn._node(), node)
+            self.assertEqual(hn._NODE_CACHE["lib"], lib)
+            self.assertEqual(hn._NODE_CACHE["version"], "v26.4.0")
+            self.assertIn(f"Environment=LD_LIBRARY_PATH={lib}", hn._unit_text())
+
+    def test_preflight_reports_unusable_node_detail(self):
+        err = ("/usr/bin/node: error while loading shared libraries: "
+               "libatomic.so.1: cannot open shared object file: No such file")
+        with tempfile.TemporaryDirectory() as td:
+            core = Path(td)
+            (core / "server" / "src").mkdir(parents=True)
+            (core / hn.ENTRY).write_text("// main", encoding="utf-8")
+            (core / hn.COMPAT).write_text("// compat", encoding="utf-8")
+            with mock.patch.object(hn, "CORE", core), \
+                    mock.patch.object(hn, "_node", return_value=""), \
+                    mock.patch.dict(hn._NODE_CACHE, {"error": err}, clear=True):
+                res = hn.preflight()
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["stage"], "node_unusable")
+        self.assertIn("libatomic.so.1", res["message"])
 
 
 if __name__ == "__main__":
