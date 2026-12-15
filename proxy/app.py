@@ -19409,20 +19409,37 @@ async def ext_tmdb_test(request: Request):
 
 @app.get("/v/api/ext/douban/test")
 async def ext_douban_test(request: Request):
-    """测试豆瓣移动公开接口（免 Key，仅官方 subject_suggest）。"""
-    import douban
-    import urllib.parse
+    """测试豆瓣移动公开接口（免 Key，仅官方 subject_suggest）。
 
-    def _test():
-        with douban._new_client() as cli:
-            return douban._get(
-                cli, douban._SUGGEST + "?" + urllib.parse.urlencode(
-                    {"q": "Inception"}), "https://movie.douban.com/")
-    rows = await asyncio.to_thread(_test)
-    if isinstance(rows, list) and rows:
-        return {"code": 0, "msg": "豆瓣连接正常（免 Key）",
-                "enabled": douban.enabled()}
-    return {"code": 1, "msg": "豆瓣连接失败"}
+    结论要能区分「网络不可达 / HTTP 错误 / 200 空结果（限流）」：豆瓣被限流时
+    仍回 200 + 空数组，旧实现一律报「豆瓣连接失败」，用户无法判断是网络还是
+    被限流，也无从得知插件会自动暂停重试（#157）。
+    """
+    import douban
+
+    info = await asyncio.to_thread(douban.probe)
+    ok = bool(info.get("ok"))
+    why = str(info.get("reason") or "")
+    rows = int(info.get("rows") or 0)
+    ms = int(info.get("elapsed_ms") or 0)
+    if ok:
+        msg = "豆瓣连接正常（免 Key，%d 条，%dms）" % (rows, ms)
+        if info.get("detail"):
+            msg += "（%s）" % info["detail"]
+    elif why == "empty":
+        left = int(info.get("cooldown_left") or 0)
+        msg = ("豆瓣接口可达，但返回 0 条结果（%dms）——本机 IP 被限流/软封禁时就是这样；"
+               "%s" % (ms, ("已自动暂停 %d 秒后重试。" % left) if left
+                       else "连续空结果会自动暂停 5 分钟再试，封面会先回落到源图或片名海报。"))
+    elif why == "http":
+        msg = "豆瓣接口返回 HTTP %d（%s）" % (
+            int(info.get("status") or 0), info.get("error") or "非 200")
+    else:
+        msg = "豆瓣接口不可达：%s" % (info.get("error") or "DNS/网络/代理问题")
+    on = douban.enabled()
+    if not on:
+        msg += "（注意：元数据设置里豆瓣未启用或 TMDB 总开关关闭，插件不会用豆瓣数据）"
+    return {"code": 0 if ok else 1, "msg": msg, "enabled": on, "data": info}
 
 
 @app.post("/v/api/ext/update/now")
