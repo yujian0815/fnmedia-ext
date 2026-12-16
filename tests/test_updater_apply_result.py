@@ -155,3 +155,73 @@ class WatchdogTests(unittest.TestCase):
         body = script.read_text(encoding="utf-8")
         self.assertIn("trap cleanup EXIT", body)
         self.assertIn('[ ! -s "$MARK" ]', body)
+
+    def test_watchdog_uses_state_mtime_when_install_started_missing(self):
+        # issue #160：旧版本 race 落盘的 installing 没有 install_started。
+        updater._STATE.update(
+            status="installing", progress="正在应用更新，等待脚本结果确认…",
+            last_error="", updated_version="", info=None, finished_at=0.0,
+            install_started=0.0, apply_result_path="", update_unit="")
+        updater._persist()
+        old = time.time() - updater._INSTALL_WATCHDOG_SEC - 100
+        import os
+        os.utime(self.state_file, (old, old))
+        with patch.object(updater, "_unit_active", return_value=False):
+            view = updater.status()
+        self.assertEqual(view["status"], "error")
+        self.assertIn("看门狗", view["last_error"])
+
+    def test_watchdog_fresh_missing_started_stays_installing(self):
+        updater._STATE.update(
+            status="installing", progress="正在应用更新，等待脚本结果确认…",
+            last_error="", updated_version="", info=None, finished_at=0.0,
+            install_started=0.0, apply_result_path="", update_unit="")
+        updater._persist()
+        view = updater.status()
+        self.assertEqual(view["status"], "installing")
+
+    def test_stale_installing_with_version_matches_is_done(self):
+        # issue #160：升级实际已成功到 1.4.31，但结果路径未落盘 → 不能永远卡住。
+        updater._STATE.update(
+            status="installing", progress="正在应用更新，等待脚本结果确认…",
+            last_error="", updated_version="", info={"version": "9.9.9"},
+            finished_at=0.0, install_started=0.0, apply_result_path="")
+        updater._persist()
+        old = time.time() - updater._INSTALL_WATCHDOG_SEC - 100
+        import os
+        os.utime(self.state_file, (old, old))
+        with patch.object(updater, "current_version", return_value="9.9.9"), \
+                patch.object(updater, "_unit_active", return_value=False):
+            view = updater.status()
+        self.assertEqual(view["status"], "done")
+        self.assertEqual(view["updated_version"], "9.9.9")
+        self.assertEqual(view["last_error"], "")
+
+    def test_launch_persists_result_path_before_spawn(self):
+        # issue #160：脚本可能在本函数返回前停服，spawn 前必须已落盘结果路径。
+        import os
+        old_base = updater._BASE_DIR
+        updater._BASE_DIR = Path(self.td.name) / "base"
+        try:
+            captured = {}
+
+            def _fake_popen(cmd, *a, **kw):
+                captured["state"] = json.loads(
+                    self.state_file.read_text(encoding="utf-8"))
+                return object()
+
+            with patch.object(updater.os, "geteuid", return_value=os.geteuid()), \
+                    patch.object(updater.subprocess, "Popen", side_effect=_fake_popen), \
+                    patch.object(updater, "time",
+                                 type("FakeTime", (), {"time": staticmethod(time.time),
+                                                       "sleep": staticmethod(lambda _s: None)})()):
+                meta = updater._launch_transient_updater(
+                    Path(self.td.name) / "pkg.fpk", "9.9.9")
+            st = captured["state"]
+            self.assertEqual(st["status"], "installing")
+            self.assertEqual(st["apply_result_path"], meta["apply_result_path"])
+            self.assertEqual(st["updated_version"], "9.9.9")
+            self.assertTrue(st["install_started"] > 0)
+            self.assertTrue(Path(st["work_dir"]).is_dir())
+        finally:
+            updater._BASE_DIR = old_base

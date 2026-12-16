@@ -873,6 +873,72 @@ class IosRelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(b"NEW-INODE", sent)
         self.assertEqual(Path(path).read_bytes(), replacement)
 
+    async def test_full_stream_waits_for_relay_file_to_appear(self):
+        path = os.path.join(self.tmp.name, "delayed-output.mkv")
+        target = dict(_target(), online_guid="delayed-output")
+        key = appmod._relay_key(dict(target, _relay_start=0))
+        pending = asyncio.create_task(asyncio.sleep(60))
+        self.addCleanup(pending.cancel)
+        job = {"proc": _Proc(), "path": path, "ts": time.time(), "duration": 0,
+               "size_est": 0, "active": 0, "key": key, "start": 0,
+               "has_media": None, "index_task": pending}
+        appmod._RELAY_JOBS[key] = job
+        async def produce():
+            await asyncio.sleep(0.15)  # 父进程先返回、ffmpeg 稍后才创建输出文件
+            _write_index_test_mkv(path, [_index_test_cluster(0)])
+            job["proc"].returncode = 0
+        producer = asyncio.create_task(produce())
+        self.addCleanup(producer.cancel)
+        with patch.object(appmod, "_pick_episode", return_value=target), \
+                patch.object(appmod, "_ensure_relay_job", new=AsyncMock(return_value=job)):
+            response = await appmod.ios_relay("mg", _request())
+        await producer
+        self.assertEqual(response.status_code, 200)
+        body = b"".join([chunk async for chunk in response.body_iterator])
+        self.assertEqual(body, Path(path).read_bytes())
+
+    async def test_full_stream_times_out_when_relay_file_never_appears(self):
+        path = os.path.join(self.tmp.name, "never-created.mkv")
+        target = dict(_target(), online_guid="never-created")
+        key = appmod._relay_key(dict(target, _relay_start=0))
+        pending = asyncio.create_task(asyncio.sleep(60))
+        self.addCleanup(pending.cancel)
+        job = {"proc": _Proc(), "path": path, "ts": time.time(), "duration": 0,
+               "size_est": 0, "active": 0, "key": key, "start": 0,
+               "has_media": None, "index_task": pending}
+        appmod._RELAY_JOBS[key] = job
+        with patch.object(appmod, "_pick_episode", return_value=target), \
+                patch.object(appmod, "_ensure_relay_job", new=AsyncMock(return_value=job)), \
+                patch.object(appmod, "_RELAY_FULL_OPEN_WAIT", 0.2):
+            started = time.monotonic()
+            response = await appmod.ios_relay("mg", _request())
+            elapsed = time.monotonic() - started
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.headers.get("retry-after"), "1")
+        self.assertLess(elapsed, 2.0)
+
+    async def test_full_stream_returns_502_when_relay_process_dies_before_file(self):
+        path = os.path.join(self.tmp.name, "dead-before-output.mkv")
+        target = dict(_target(), online_guid="dead-before-output")
+        key = appmod._relay_key(dict(target, _relay_start=0))
+        pending = asyncio.create_task(asyncio.sleep(60))
+        self.addCleanup(pending.cancel)
+        proc = _Proc()
+        proc.returncode = 1
+        job = {"proc": proc, "path": path, "ts": time.time(), "duration": 0,
+               "size_est": 0, "active": 0, "key": key, "start": 0,
+               "has_media": None, "index_task": pending,
+               "generation": "gen-dead", "stderr_tail": b"input error\n"}
+        appmod._RELAY_JOBS[key] = job
+        with patch.object(appmod, "_pick_episode", return_value=target), \
+                patch.object(appmod, "_ensure_relay_job", new=AsyncMock(return_value=job)):
+            response = await appmod.ios_relay("mg", _request(b"g=gen-dead"))
+        self.assertEqual(response.status_code, 502)
+        payload = json.loads(response.body)
+        self.assertEqual(payload.get("reason"), "remux_failed")
+        self.assertEqual(response.headers.get("x-fnmedia-relay-dead"), "1")
+        self.assertNotIn(key, appmod._RELAY_JOBS)
+
     async def test_evicted_stream_uses_old_fd_and_never_new_path(self):
         path = os.path.join(self.tmp.name, "evicted-stream.mkv")
         _write_index_test_mkv(path, [_index_test_cluster(0)])

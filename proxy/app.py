@@ -5891,6 +5891,204 @@ def _line_speed_badge(og: str, line: str, index: int = 0) -> str:
     return ""
 
 
+
+def _wall_line_speed_key(og: str, line: str) -> tuple[int, float]:
+    """线路墙排序键：有实测证据的线排前面，越快越靠前；没证据落回源优先级。
+
+    只读既有证据（真实播放吞吐 / 本片实测起播延迟 / 源级健康平均延迟），
+    排序本身只读既有证据；缺失的本片证据由展示层 `_wall_speed_probe_kick`
+    有界并发地补（见下方），不参与选线、竞速、清单或分片。
+    0=吞吐（越大越快）、1=本片延迟、2=源级均值、3=无。"""
+    try:
+        ev = linepredict.title_line_speed(og, line)
+        if ev:
+            kind, val = ev
+            if kind == "rate" and val > 0:
+                return (0, -float(val))
+            if kind == "latency" and val > 0:
+                return (1, float(val))
+        st = sourcehealth.stats(sourcehealth.source_key_of(line))
+        if st.get("samples", 0) >= 3 and st.get("avg_latency"):
+            return (2, float(st["avg_latency"]))
+    except Exception:
+        pass
+    return (3, 0.0)
+
+
+# ── 线路墙速度补齐（展示层）：只为「按速度快慢排线路卡」补本片实测证据。
+# 有界并发 + 单飞 + 只探廉价直放线；绝不改选线/竞速/清单/分片，也不阻塞起播。
+_WALL_SPEED_TASKS: dict[tuple[str, int], "asyncio.Task"] = {}
+_WALL_SPEED_SEM = None
+_WALL_PROBE_MAX_LINES = 24
+_WALL_PROBE_SKIP_FLAGS = ("xsrc", "guard", "drpy", "catvod", "spider_src",
+                          "pyspider", "xinmo", "resolve", "redirect", "pan")
+
+
+def _wall_speed_probe_enabled() -> bool:
+    """墙测速探测开关；unittest 进程默认关闭，避免用例互相起后台任务。"""
+    if os.environ.get("FNM_DISABLE_WALL_SPEED_PROBE"):
+        return False
+    if "unittest" in sys.modules and os.environ.get(
+            "FNM_WALL_SPEED_PROBE_IN_TESTS") != "1":
+        return False
+    return True
+
+
+def _wall_speed_wait_sec() -> float:
+    try:
+        v = float(os.environ.get("FNM_WALL_SPEED_WAIT", "0.5") or 0.5)
+    except (TypeError, ValueError):
+        v = 0.5
+    return max(0.0, min(3.0, v))
+
+
+def _wall_speed_probe_timeout() -> float:
+    try:
+        v = float(os.environ.get("FNM_WALL_SPEED_TIMEOUT", "3.0") or 3.0)
+    except (TypeError, ValueError):
+        v = 3.0
+    return max(0.5, min(8.0, v))
+
+
+def _wall_speed_sem():
+    global _WALL_SPEED_SEM
+    if _WALL_SPEED_SEM is None:
+        try:
+            n = int(os.environ.get("FNM_WALL_SPEED_CONCURRENCY", "8") or 8)
+        except (TypeError, ValueError):
+            n = 8
+        _WALL_SPEED_SEM = asyncio.Semaphore(max(1, min(16, n)))
+    return _WALL_SPEED_SEM
+
+
+def _wall_speed_reset() -> None:
+    """测试用：清空单飞表与并发信号量。"""
+    global _WALL_SPEED_SEM
+    for t in list(_WALL_SPEED_TASKS.values()):
+        if not t.done():
+            t.cancel()
+    _WALL_SPEED_TASKS.clear()
+    _WALL_SPEED_SEM = None
+
+
+def _wall_speed_candidates(og: str, index: int, title: str,
+                           lines: list[dict]) -> list[dict]:
+    """挑出需要补测速证据的廉价直放线（跳过解析型/加固型/专用源线）。"""
+    out: list[dict] = []
+    seen: set[str] = set()
+    for t in lines or []:
+        if not isinstance(t, dict):
+            continue
+        line = str(t.get("line") or "")
+        url = str(t.get("url") or "")
+        if not line or not url or line in seen:
+            continue
+        if any(t.get(k) for k in _WALL_PROBE_SKIP_FLAGS):
+            continue
+        if line.startswith(("xiaoya::", "builtin-pansou::", "builtin-xiaoya::")):
+            continue
+        try:
+            if linepredict.title_line_speed(str(og), line):
+                continue
+        except Exception:  # noqa: BLE001
+            pass
+        seen.add(line)
+        out.append(dict(t, online_guid=str(og), index=int(index or 0),
+                        title=str(title or "")))
+        if len(out) >= _WALL_PROBE_MAX_LINES:
+            break
+    return out
+
+
+async def _wall_speed_probe_worker(key: tuple[str, int], og: str, parent: str,
+                                   request, cands: list[dict]) -> bool:
+    """并发探测本片各条廉价线路的首播延迟，登记后丢弃墙快照以便下次按速度重排。"""
+    sem = _wall_speed_sem()
+    timeout = _wall_speed_probe_timeout()
+
+    async def _one(c: dict) -> bool:
+        async with sem:
+            try:
+                lat = await asyncio.wait_for(
+                    _probe_latency(c, request, build_hls=False,
+                                   measure_seg=False), timeout)
+            except Exception:  # noqa: BLE001
+                return False
+            return lat is not None
+
+    recorded = False
+    try:
+        results = await asyncio.gather(
+            *(_one(c) for c in cands), return_exceptions=True)
+        recorded = any(r is True for r in results)
+    except Exception:  # noqa: BLE001
+        recorded = False
+    finally:
+        if recorded:
+            try:
+                _wall_cache_forget(parent)
+            except Exception:  # noqa: BLE001
+                pass
+    return recorded
+
+
+def _wall_speed_probe_kick(parent: str, index: int, brief: dict,
+                           lines: list[dict], request):
+    """为线路墙启动/复用一个后台测速任务（同片同集单飞）。"""
+    try:
+        if not _wall_speed_probe_enabled() or request is None:
+            return None
+        og = str((brief or {}).get("guid") or parent)
+        key = (og, int(index or 0))
+        cur = _WALL_SPEED_TASKS.get(key)
+        if cur is not None and not cur.done():
+            return cur
+        cands = _wall_speed_candidates(
+            og, int(index or 0), str((brief or {}).get("title") or ""), lines)
+        if not cands:
+            return None
+        task = _bg_task(_wall_speed_probe_worker(
+            key, og, str(parent), request, cands))
+        _WALL_SPEED_TASKS[key] = task
+
+        def _done(t, _k=key):
+            if _WALL_SPEED_TASKS.get(_k) is t:
+                _WALL_SPEED_TASKS.pop(_k, None)
+
+        task.add_done_callback(_done)
+        return task
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _wall_speed_kick_cached(parent: str, request):
+    """墙快照命中时若有缺证据的线，后台补测速并在完成后让快照失效。"""
+    try:
+        if not _wall_speed_probe_enabled() or request is None:
+            return None
+        b = store.get_title_by_guid(parent)
+        if not b:
+            return None
+        idx = _vod_resume_index(b)
+        lines = store.target_lines({"online_guid": parent, "index": idx})
+        return _wall_speed_probe_kick(parent, idx, b, lines, request)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+async def _wall_speed_wait(task) -> None:
+    """给首次出墙的本片测速一个很短的等待窗口；超时就走后台补齐。"""
+    if task is None or task.done():
+        return
+    w = _wall_speed_wait_sec()
+    if w <= 0:
+        return
+    try:
+        await asyncio.wait({task}, timeout=w)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _wall_speed_title(title: str) -> str:
     """去掉速度角标后的卡名（同名去重用）。"""
     return _SPEED_HEAD_RE.sub("", title or "")
@@ -6968,7 +7166,7 @@ async def _wall_tiered_wait(refresh, t0: float, read_count, entered: int | None 
     return _exit(bool(not refresh.done()), _reason)
 
 
-async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
+async def _vod_line_folder(parent: str, body: dict, client, request=None) -> JSONResponse:
     """二级线路海报墙：整片/整剧按线路直接播放，不展示每集。
 
     文件夹打开必须快速返回：已有绑定立即出线路；未绑定只给极短等待，后台单飞继续
@@ -6993,6 +7191,7 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
                 _psf, _stf, _enf = _page_args(body, _wtf)
                 _wrf = clientmod.normalize_cards(_wlf[_stf:_enf], client)
                 _register_wall_rows(_wrf)
+                _wall_speed_kick_cached(parent, request)
                 _wall_force_instant_mark(parent)
                 try:
                     _start_folder_bind(parent, force=True)
@@ -7024,6 +7223,7 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
             _ps, _st, _en = _page_args(body, _wt)
             _wr = clientmod.normalize_cards(_wl[_st:_en], client)
             _register_wall_rows(_wr)
+            _wall_speed_kick_cached(parent, request)
             _log.info("needs_full reason=disk_cache cool=0 real=%s rows=%s "
                       "last=ok ttl=%s left=0 guid=%s", _wt, len(_wr),
                       int(_FOLDERS_WALL_TTL * 1000), parent)
@@ -7178,13 +7378,11 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
              and (_wall_real >= int(_FOLDER_WALL_FULL_LINES)
                   or _wall_phase == "provisional"
                   or (_wall_phase == "complete" and _wall_real >= 3)))
+            # 2026-12-16：complete 相位但只有 1 条真线、后台在途补全时，
+            # 旧条件要求 real>=2 → 用户白等满 4~6s。已跑过 QUICK_AGE 就直接
+            # 用已到线路出墙（partial=true），客户端自动补拉新增线。
             or (_wall_real >= 1 and _wall_inflight
-                and _wall_inflight_age >= float(_FOLDER_WALL_QUICK_AGE)
-                # complete 也要放行（2026-12-13 生产实测：快源先提交 2 条并标
-                # complete，客户端 partial 自动补拉时全源聚合正在跑，旧条件被
-                # 相位判断挡掉 → 玩家白等 3.2s 才看到墙）。在途任务已经在补线，
-                # 这里只把"已到线路"先给出去，不新建任何任务。
-                and (_wall_phase != "complete" or _wall_real >= 2))
+                and _wall_inflight_age >= float(_FOLDER_WALL_QUICK_AGE))
             # 无在途任务但已有真线：立即回 LKG 并后台 force 补全。这是冷开
             # 最新鲜的路径——用户不必为"可能多出的几条线"白等 4s；本轮先
             # 看到已有线路，下一次轮询/自动补拉自然拿到新增线路。
@@ -7290,13 +7488,17 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
         new_direct = bool(t.get("m3u8") or not t.get("resolve"))
         if new_direct and not old_direct:
             source_rows[provider] = t
+    _wall_og = str((brief or {}).get("guid") or parent)
     ordered_targets = sorted(
         source_rows.values(),
-        key=lambda t: (-providers.source_priority(
-            {"id": _wall_provider(str(t.get("line") or ""))},
-            config.get().get("source_priority") or {}), str(t.get("line") or "")))
-    rows = [_vod_line_card(brief, t["line"], index, parent)
-            for t in ordered_targets if t.get("line")]
+        key=lambda t: (_wall_line_speed_key(_wall_og, str(t.get("line") or "")),
+                       -providers.source_priority(
+                           {"id": _wall_provider(str(t.get("line") or ""))},
+                           config.get().get("source_priority") or {}),
+                       str(t.get("line") or "")))
+    _wall_speed_task = _wall_speed_probe_kick(
+        parent, index, brief, lines, request)
+    _tail_rows: list[dict] = []
     # 弹幕烧录版（预生成 HLS）：独立手动线，只在这部片已经生成过时出现。
     # 不参与竞速、不改默认线；点击即播服务端烧好的文件（iOS 等无弹幕渲染层
     # 的客户端也能看到弹幕）。
@@ -7311,7 +7513,7 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
                 _bidx = int(index) if int(index) in _beps else int(_bs["first_index"])
                 _BURN_URL[(_bsk, _bidx)] = (
                     _burn_base + dm_burn.playlist_rel(_bsk, _bidx))
-                rows.append(_vod_line_card(
+                _tail_rows.append(_vod_line_card(
                     brief, dm_burn.line_name(_bsk), _bidx, parent))
     except Exception as _be:  # noqa: BLE001
         _log.warning("burn rows failed: %s", _be)
@@ -7329,11 +7531,11 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
                 _xiaoya_show = False
     if _xiaoya_show:
         _xiaoya_manual_target(parent, index)  # 登记虚拟 media/video guid 反查
-        rows.append(_vod_line_card(brief, XIAOYA_LINE, index, parent))
+        _tail_rows.append(_vod_line_card(brief, XIAOYA_LINE, index, parent))
     # 网盘高清手动线作为独立来源卡追加在末尾（仅完整版且 PanSou 可用）。
     pansou_card = _vod_pansou_card(brief, index, parent)
     if pansou_card is not None:
-        rows.append(pansou_card)
+        _tail_rows.append(pansou_card)
     # T4 源手动卡：出墙绝不等外网搜索（可能几秒到几十秒），这一轮只排后台
     # 探测，命中结论下一轮请求才出卡；命中时顺手丢掉旧墙快照，免得等 6h TTL。
     try:
@@ -7344,11 +7546,20 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
         for _t4_info in t4_wall.matches(brief.get("guid") or parent):
             _t4_row = _t4_wall_card(brief, _t4_info, index, parent)
             if _t4_row is not None:
-                rows.append(_t4_row)
+                _tail_rows.append(_t4_row)
     except Exception as _t4e:  # noqa: BLE001
         _log.warning("t4 wall rows failed: %s", _t4e)
     # 不同 owner 可能共用同一个显示名（如 s360 与 custom_ba10… 都叫「360资源」）：
     # 已按源优先级排序，保留第一个（优先级高的），同名卡只出一张。
+    await _wall_speed_wait(_wall_speed_task)
+    # 首次出墙只等很短窗口（_WALL_SPEED_WAIT）：先排已有速度证据的线，
+    # 未测完的线后台补齐；稳定排序保留源优先级兜底。
+    ordered_targets = sorted(
+        [t for t in ordered_targets if t.get("line")],
+        key=lambda t: _wall_line_speed_key(
+            _wall_og, str(t.get("line") or "")))
+    rows = [_vod_line_card(brief, t["line"], index, parent)
+            for t in ordered_targets] + _tail_rows
     rows = _dedupe_wall_rows(rows)
     # 全部线路排序、按源去重后才分页；total 始终是完整线路数，不是当前页条数。
     total = len(rows)
@@ -7496,7 +7707,7 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
     # —— TVBox 式二级线路海报墙：一级影片文件夹，二级固定线路 VOD 卡 ——
     folder_og = _parse_line_folder_guid(parent)
     if folder_og:
-        return await _vod_line_folder(folder_og, body, client)
+        return await _vod_line_folder(folder_og, body, client, request)
 
     # —— 单源独立媒体库：该源四类交错成一条最近更新流 ——
     sscope = standalone_source_of(aguid) if aguid else None
@@ -10111,6 +10322,7 @@ _RELAY_SEEK_METRICS = {"relay_seek_ok": 0, "relay_seek_waited_ok": 0,
 _RELAY_SEEK_WAIT = 1.2  # 播放路径等待窗口：覆盖一两次刷盘，绝不挂分钟级
 _RELAY_PROBE_WAIT = 10.0  # 探针（bytes=0-1）沿用旧的行为预算，语义不变
 _RELAY_RETRY_AFTER = "2"  # 503 建议重试间隔：不猜码率，固定 2s
+_RELAY_FULL_OPEN_WAIT = 12.0  # ffmpeg 需先取到输入清单才会建输出文件；冷清单 3~8s
 _RELAY_PAD_MAX = 4 * 1024 * 1024  # 估值超出实测这么多就不再补 Void，直接收敛
 _RELAY_JOBS: dict = {}
 # Guard 订阅站点后台探测（解除 fnOS 网关 30s 对 home/search/category 探测的限制）。
@@ -12398,9 +12610,60 @@ async def ios_relay(mg: str, request: Request):
                         headers={**_hdr(total), "Content-Range": f"bytes */{total}"})
 
     # full响应必须在返回前绑定原inode；首次迭代才open会把同路径新job误发给旧客户端。
+    # ffmpeg 刚开始 remux 时输出文件可能还没创建（父进程已启动子进程），
+    # iOS 首个整包 GET 会撞上这个短窗口拿 503 被判播放出错；有界等文件出现，
+    # 任务已退出则立即返回 503。
+    stream_file = None
     try:
         stream_file = open(path, "rb")
     except OSError:
+        open_deadline = time.monotonic() + _RELAY_FULL_OPEN_WAIT
+        while (stream_file is None and j["proc"].returncode is None
+               and time.monotonic() < open_deadline):
+            await asyncio.sleep(0.05)
+            try:
+                stream_file = open(path, "rb")
+            except OSError:
+                continue
+    if stream_file is None:
+        _open_rc = j["proc"].returncode
+        if _open_rc not in (None, 0):
+            task = j.get("stderr_task")
+            if task is not None and not task.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), 1.0)
+                except Exception:  # noqa: BLE001 — drain 失败不得改判 502
+                    if task.done():
+                        task.exception()
+            _dead_tail = (j.get("stderr_tail") or b"")[-_RELAY_STDERR_TAIL:].decode(
+                "utf-8", "replace")
+            _log.warning(
+                "iOS relay remux failed rc=%s file=%s stderr=%s",
+                _open_rc, os.path.basename(path), _dead_tail)
+            _dead_key = j.get("key") or ""
+            _dead_generation = str(j.get("generation") or "")
+            _dead_ident = str(j.get("_relay_gid") or "")
+            if not _dead_ident:
+                _dead_ident = next(
+                    (i for i, k in _RELAY_JOB_IDENTITY.items()
+                     if k == _dead_key), "")
+            if _dead_ident and _dead_key:
+                _relay_bind_identity(_dead_ident, _dead_key)
+            j["error"] = j.get("error") or "remux_failed"
+            j["reason"] = str(j.get("reason") or "remux_failed")
+            async with _RELAY_LOCK:
+                _relay_drop(_dead_key)
+            _dead_body = json.dumps({
+                "code": 502,
+                "error": "媒体任务已失败，请重新进入播放",
+                "reason": "remux_failed",
+                "generation": _dead_generation,
+            }, ensure_ascii=False)[:600]
+            return Response(_dead_body, status_code=502,
+                            media_type="application/json",
+                            headers={"Cache-Control": "no-store",
+                                     "x-fnmedia-relay-dead": "1",
+                                     "X-Fnmedia-Relay-Produced": "0"})
         return Response("relay 文件暂不可用", status_code=503,
                         headers={**H, "Retry-After": "1"})
     if _stale_job():
@@ -16711,6 +16974,34 @@ def _ios_playlist_absolute_uris(body: bytes, request: Request) -> bytes:
     return "".join(out).encode("utf-8")
 
 
+def _seg_remember_dec(item: dict) -> None:
+    """把清单里的加密参数按上游 URL 记下来，供下一片接力预取复用。"""
+    try:
+        segprefetch.remember_dec(item.get("u") or "", item.get("dec"))
+    except Exception:
+        pass
+
+
+def _kick_first_seg(request: Request, item: dict) -> None:
+    """首片预取：从清单请求里还原 mg/线路参数，后台先拉首片。"""
+    try:
+        path = request.url.path or ""
+        root = ONLINE_PREFIX + "/"
+        if not path.startswith(root):
+            return
+        mg = path[len(root):].split("/", 1)[0]
+        if not mg or mg.startswith("pan-"):
+            return
+        picked = _pick_episode(mg, request)
+        hdrs = dict((picked or {}).get("headers") or {})
+        for _k in ("Range", "range"):
+            hdrs.pop(_k, None)
+        _seg_kick_prefetch(request, item.get("u") or "", hdrs, item.get("dec"))
+        _seg_remember_dec(item)
+    except Exception:
+        pass
+
+
 def _m3u8_resp(body, request: Request, headers: dict = None) -> Response:
     """返回完整 HLS 文本清单；Range 探测不能切成不可解析的字节片段。"""
     if isinstance(body, str):
@@ -16718,7 +17009,16 @@ def _m3u8_resp(body, request: Request, headers: dict = None) -> Response:
     # 登记清单里的分片先后顺序，供 hls_seg 只预取紧跟当前播放位置的下一片（#159）。
     # 解析失败不影响清单本身，绝不让增量逻辑影响播放主路径。
     try:
-        segprefetch.register_chain(_seg_chain_urls(body))
+        _items = _seg_items(body)
+        segprefetch.register_chain([it["u"] for it in _items])
+        if _items:
+            # 清单里每一片自带 dec/k/iv：全部登记，接力预取才能按下一片自己的
+            # 参数解密（否则会用错 iv 解出垃圾，等于白拉一次）。
+            for _it in _items:
+                _seg_remember_dec(_it)
+            # 清单刚生成就预取首片：播放器拿到清单后通常还要 0.1~0.3s 才请求首片，
+            # 这段空窗足够把首片开端拉起来；预取只写内存缓存，不影响清单响应本身。
+            _kick_first_seg(request, _items[0])
     except Exception:
         pass
     is_ios = _client_of(request).kind == clientmod.IOS
@@ -17925,6 +18225,15 @@ def _seg_src_of(uri: str) -> str:
 
 def _seg_chain_urls(body) -> list:
     """按播放顺序抽出清单里的上游分片 URL；非分片行（#EXT 等）跳过。"""
+    return [it["u"] for it in _seg_items(body)]
+
+
+def _seg_items(body) -> list:
+    """按播放顺序抽出分片信息：{'u': 上游 URL, 'dec': 加密参数或 None}。
+
+    预取加密分片需要 k/iv，而播放器请求里才带这些参数；清单每一行本身带着完整
+    查询串，所以这里一并解析出来，供「清单生成即预取首片」直接使用。
+    """
     if not body:
         return []
     try:
@@ -17939,8 +18248,29 @@ def _seg_chain_urls(body) -> list:
             continue
         src = _seg_src_of(s)
         if src:
-            out.append(src)
+            out.append({"u": src, "dec": _seg_dec_of(s)})
     return out
+
+
+def _seg_dec_of(uri: str) -> dict | None:
+    """从清单行解析 AES-128 参数（dec/k/iv）；明文分片返回 None。"""
+    try:
+        parts = urllib.parse.urlsplit(uri)
+        qs = urllib.parse.parse_qs(parts.query or "")
+        if not qs.get("u") and parts.path.endswith(".ts") and "/seg/" in parts.path:
+            sid = parts.path.rsplit("/", 1)[-1][:-3]
+            hit = hls_short.get_segment(sid)
+            if hit:
+                qs = urllib.parse.parse_qs(hit[2] or "")
+        if (qs.get("dec") or [""])[0] != "1":
+            return None
+        k = (qs.get("k") or [""])[0]
+        iv = (qs.get("iv") or [""])[0]
+        if not k or not iv:
+            return None
+        return {"dec": "1", "k": k, "iv": iv}
+    except Exception:
+        return None
 
 
 def _seg_prefetch_response(request: Request, hit) -> Response:
@@ -17954,7 +18284,8 @@ def _seg_prefetch_response(request: Request, hit) -> Response:
     return Response(content=body, status_code=int(status or 200), headers=hs)
 
 
-async def _seg_prefetch_task(request: Request, url: str, headers: dict) -> None:
+async def _seg_prefetch_task(request: Request, url: str, headers: dict,
+                             dec: dict | None = None) -> None:
     """后台拉下一片进内存。所有异常吞掉：预取只是加速，失败等于没做。"""
     try:
         async with _seg_prefetch_slots():
@@ -17969,11 +18300,27 @@ async def _seg_prefetch_task(request: Request, url: str, headers: dict) -> None:
                 body = r.content
             finally:
                 await r.aclose()
-            if request.query_params.get("dec") == "1":
+            _dec = dec or segprefetch.dec_of(url)
+            if _dec is None and request.query_params.get("dec") == "1":
+                # 只有「播放器要的正是这一片」时才敢用请求里的 k/iv；接力的下一片
+                # 必须用它自己登记的参数，否则 iv 不匹配解出垃圾。
+                try:
+                    _req_src = b64d(request.query_params.get("u", ""))
+                except Exception:
+                    _req_src = ""
+                if _req_src == url:
+                    _dec = {"dec": "1",
+                            "k": request.query_params.get("k", ""),
+                            "iv": request.query_params.get("iv", "")}
+            if _dec is None and request.query_params.get("dec") == "1":
+                # 加密会话但拿不到这一片自己的 k/iv：宁可不预取，也不能把密文当
+                # 明文塞进缓存（命中时会放出无法解码的字节）。
+                return
+            if _dec:
                 # 加密 HLS：只缓存解密后的明文 TS，命中路径与普通分片完全一致。
                 try:
-                    key = bytes.fromhex(b64d(request.query_params.get("k", "")))
-                    iv = bytes.fromhex(b64d(request.query_params.get("iv", "")))
+                    key = bytes.fromhex(b64d(_dec.get("k", "")))
+                    iv = bytes.fromhex(b64d(_dec.get("iv", "")))
                     if len(key) != 16 or len(iv) != 16:
                         return
                     import quality as _quality
@@ -18004,14 +18351,30 @@ async def _seg_prefetch_task(request: Request, url: str, headers: dict) -> None:
         segprefetch.end(url)
 
 
-def _seg_kick_prefetch(request: Request, url: str, headers: dict) -> None:
+def _seg_kick_prefetch(request: Request, url: str, headers: dict,
+                       dec: dict | None = None) -> None:
     """登记并启动一次预取；同一分片同时只允许一次在飞。"""
     if not url or not segprefetch.try_begin(url):
         return
     try:
-        _bg_task(_seg_prefetch_task(request, url, headers))
+        _bg_task(_seg_prefetch_task(request, url, headers, dec))
     except Exception:
         segprefetch.end(url)
+
+
+def _seg_relay_next(mg: str, request: Request, src_url: str) -> None:
+    """命中预取后继续接力预取下一片，避免「命中/回源」交替。"""
+    try:
+        _pn = None if mg.startswith("pan-") else _pick_episode(mg, request)
+        _hn = dict((_pn or {}).get("headers") or {})
+        for _k in ("Range", "range"):
+            _hn.pop(_k, None)
+        _nxt = segprefetch.next_of(src_url)
+        if _nxt:
+            # 加密参数按「下一片自己的 URL」取：k/iv 每片不同，复用当前片的会解错。
+            _seg_kick_prefetch(request, _nxt, _hn, segprefetch.dec_of(_nxt))
+    except Exception:
+        pass
 
 
 def _placeholder_ts_response(request: Request = None) -> Response:
@@ -18110,17 +18473,19 @@ async def hls_seg(mg: str, request: Request):
         _hit = segprefetch.take(src_url)
         if _hit is not None:
             # 命中也要接力预取下一片，否则「命中/回源」交替，每隔一片仍要等源站。
+            _seg_relay_next(mg, request, src_url)
+            return _seg_prefetch_response(request, _hit)
+        # 播放器要的这一片正在后台预取：等它一小会儿，而不是再拉一模一样的第二份
+        # （同一源站上重复拉流会把带宽减半）。等不到就照原路径回源，绝不卡播放。
+        if segprefetch.inflight(src_url):
             try:
-                _pn = None if _is_pan_seg else _pick_episode(mg, request)
-                _hn = dict((_pn or {}).get("headers") or {})
-                for _k in ("Range", "range"):
-                    _hn.pop(_k, None)
-                _nxt = segprefetch.next_of(src_url)
-                if _nxt:
-                    _seg_kick_prefetch(request, _nxt, _hn)
+                if await segprefetch.wait_result(src_url, 1.2):
+                    _hit2 = segprefetch.take(src_url)
+                    if _hit2 is not None:
+                        _seg_relay_next(mg, request, src_url)
+                        return _seg_prefetch_response(request, _hit2)
             except Exception:
                 pass
-            return _seg_prefetch_response(request, _hit)
     if _is_pan_seg:
         picked = None
     else:
@@ -18210,7 +18575,8 @@ async def hls_seg(mg: str, request: Request):
             if _nxt:
                 _fwd_next = {k: v for k, v in fwd.items()
                              if str(k).lower() != "range"}
-                _seg_kick_prefetch(request, _nxt, _fwd_next)
+                _seg_kick_prefetch(request, _nxt, _fwd_next,
+                                   segprefetch.dec_of(_nxt))
         except Exception:
             pass
 

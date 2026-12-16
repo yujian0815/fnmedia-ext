@@ -13,6 +13,7 @@
 """
 import os
 import sys
+import json
 import time
 import unittest
 from pathlib import Path
@@ -24,6 +25,7 @@ for p in (ROOT / "proxy", ROOT / "tests"):
         sys.path.insert(0, str(p))
 
 import app as appmod  # noqa: E402
+import client as clientmod  # noqa: E402
 import linepredict  # noqa: E402
 
 
@@ -129,6 +131,80 @@ class SpeedBadgeTests(unittest.TestCase):
             row = appmod._vod_line_card(brief, "cms::a", 0, "parent")
         self.assertTrue(row["title"].startswith("⚡0.90s · "))
         self.assertTrue(row["title"].endswith("cms｜测试片"))
+
+
+class WallOrderTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        linepredict.reset()
+
+    def tearDown(self):
+        linepredict.reset()
+
+    def test_speed_key_prefers_faster_evidence(self):
+        with patch.object(appmod.sourcehealth, "stats", return_value={}):
+            self.assertEqual(appmod._wall_line_speed_key("og1", "cms::a"), (3, 0.0))
+            linepredict.record_line_latency("og1", 0, "cms::a", 2.0)
+            linepredict.record_line_latency("og1", 0, "cms::b", 0.8)
+            self.assertEqual(appmod._wall_line_speed_key("og1", "cms::b"), (1, 0.8))
+            self.assertLess(appmod._wall_line_speed_key("og1", "cms::b"),
+                            appmod._wall_line_speed_key("og1", "cms::a"))
+            linepredict.record_seg("og1", 0, "cms::a", 1.0, nbytes=3 * 1024 * 1024)
+            linepredict.record_seg("og1", 0, "cms::c", 1.0, nbytes=1024 * 1024)
+            self.assertLess(appmod._wall_line_speed_key("og1", "cms::a"),
+                            appmod._wall_line_speed_key("og1", "cms::c"))
+            self.assertLess(appmod._wall_line_speed_key("og1", "cms::a"),
+                            appmod._wall_line_speed_key("og1", "cms::b"))
+
+    def test_source_health_fallback_ordered(self):
+        def _st(key):
+            return {"samples": 5, "avg_latency": 1.1} if "fast" in key else {
+                "samples": 5, "avg_latency": 3.5} if "slow" in key else {}
+        with patch.object(appmod.sourcehealth, "stats", side_effect=_st):
+            self.assertLess(appmod._wall_line_speed_key("og1", "fast::a"),
+                            appmod._wall_line_speed_key("og1", "slow::a"))
+            self.assertLess(appmod._wall_line_speed_key("og1", "slow::a"),
+                            appmod._wall_line_speed_key("og1", "unknown::a"))
+
+    async def test_wall_cards_sorted_fastest_first(self):
+        from tests.test_vod_line_folders import brief, target
+        b = brief()
+        lines = {"slow::a": [{"title": "正片", "url": "https://a.test/v.m3u8", "direct": True}],
+                 "fast::b": [{"title": "正片", "url": "https://b.test/v.m3u8", "direct": True}],
+                 "mid::c": [{"title": "正片", "url": "https://c.test/v.m3u8", "direct": True}]}
+        b["lines"] = lines
+        tgts = [target("slow::a"), target("fast::b"), target("mid::c")]
+        linepredict.record_line_latency("og", 0, "slow::a", 4.0)
+        linepredict.record_line_latency("og", 0, "fast::b", 0.6)
+        linepredict.record_line_latency("og", 0, "mid::c", 1.5)
+        patches = [
+            patch.object(appmod.store, "get_title_by_guid", return_value=b),
+            patch.object(appmod.store, "target_lines", return_value=tgts),
+            patch.object(appmod.store, "tv_episode_guids", return_value=[]),
+            patch.object(appmod, "_start_folder_bind", return_value=None),
+            patch.object(appmod, "_xiaoya_available", return_value=False),
+            patch.object(appmod, "_vod_pansou_card", return_value=None),
+            patch.object(appmod, "_XIAOYA_MAN_EPS", {}),
+            patch.object(appmod, "_PANSOU_MEDIA_MAP", {}),
+            patch.object(appmod, "_FOLDER_SOURCE_SEEN", {"og": appmod._FOLDER_SOURCE_HASH}),
+            patch.object(appmod, "_FOLDER_FULL_TASKS", {}),
+            patch.object(appmod, "_wall_cooldown_ok", return_value=True),
+            patch.object(appmod, "_wall_soft_used", return_value=0),
+            patch.object(appmod, "_folder_sources_changed", return_value=False),
+            patch.object(appmod.clientmod, "normalize_cards", new=lambda rows, c: rows),
+        ]
+        for p in patches:
+            p.start()
+        try:
+            resp = await appmod._vod_line_folder("og", {}, clientmod.Client(kind="web"))
+        finally:
+            for p in reversed(patches):
+                p.stop()
+        rows = json.loads(resp.body)["data"]["list"]
+        self.assertEqual(len(rows), 3)
+        names = [r["title"] for r in rows]
+        self.assertIn("fast｜", names[0])
+        self.assertIn("mid｜", names[1])
+        self.assertIn("slow｜", names[2])
 
 
 if __name__ == "__main__":

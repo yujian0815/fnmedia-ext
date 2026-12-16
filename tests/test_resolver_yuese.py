@@ -59,8 +59,11 @@ class YueseDriverTests(unittest.TestCase):
         yuese_mod._CACHE.clear()
 
     def _patch(self, mapping):
-        def fake(path, params=None):
+        self.timeouts: list = []
+
+        def fake(path, params=None, timeout=None):
             self.calls.append((path, dict(params or {})))
+            self.timeouts.append(timeout)
             value = mapping[path]
             return value(params or {}) if callable(value) else value
         self.drv._raw_get = fake
@@ -161,9 +164,47 @@ class YueseDriverTests(unittest.TestCase):
     def test_resolve_stream_marks_file_and_rejects_empty(self):
         self._patch({"switch_line": {"video_url": "https://cdn.example/a.mp4"}})
         self.assertEqual(self.drv.resolve_stream("1", "1")["kind"], "file")
-        self.drv._raw_get = lambda path, params=None: {"video_url": ""}
+        self.drv._raw_get = lambda path, params=None, timeout=None: {"video_url": ""}
         with self.assertRaises(DriverError):
             self.drv.resolve_stream("1", "1")
+
+    def test_switch_line_uses_short_budget_and_retries_once(self):
+        attempts = []
+
+        def fake(path, params=None, timeout=None):
+            attempts.append((path, params, timeout))
+            if len(attempts) == 1:
+                raise DriverError("月色视频接口请求失败：ReadTimeout")
+            return {"video_url": "https://cdn.example/x/plist.m3u8?k=2"}
+
+        self.drv._raw_get = fake
+        out = self.drv.resolve_stream("182745", "1")
+        self.assertEqual(out["kind"], "hls")
+        self.assertEqual(len(attempts), 2)          # 起播路径只重试一次
+        self.assertEqual(attempts[0][2], 8.0)       # 短预算，不让插件等到网关超时
+        self.assertEqual(attempts[0][1], {"video_id": "182745"})
+
+    def test_switch_line_reports_error_after_two_failures(self):
+        self.drv._raw_get = mock.Mock(
+            side_effect=DriverError("月色视频接口请求失败：ReadTimeout"))
+        with self.assertRaises(DriverError):
+            self.drv.resolve_stream("182745", "1")
+        self.assertEqual(self.drv._raw_get.call_count, 2)
+
+    def test_switch_line_never_requests_decoy_line(self):
+        # line_idx=1（static.you-hu.com）的分片是伪装成 .jpg 的真实 JPEG 图片，
+        # 播放器/ffmpeg 都解不出画面；所以无论成功失败都只请求默认线路。
+        self._patch({"switch_line": {"video_url": "https://cdn.example/a.m3u8?t=1"}})
+        self.drv.resolve_stream("182745", "1")
+        self.drv.resolve_stream("182745", "1")
+        self.drv._raw_get = mock.Mock(
+            side_effect=DriverError("月色视频接口请求失败：ReadTimeout"))
+        with self.assertRaises(DriverError):
+            self.drv.resolve_stream("182745", "1")
+        for _path, params in self.calls:
+            self.assertNotIn("line_idx", params)
+        for call in self.drv._raw_get.call_args_list:
+            self.assertNotIn("line_idx", call.args[1] if len(call.args) > 1 else {})
 
     def test_get_wraps_http_and_network_errors(self):
         err = urllib.error.HTTPError("https://ys.example.icu/api", 403, "Forbidden", None, None)

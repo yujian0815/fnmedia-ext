@@ -1,6 +1,7 @@
 """分片单步预取（#159）回归：只预取相邻下一片，且绝不改变当前分片路径。"""
 from __future__ import annotations
 
+import asyncio
 import sys
 import time
 import unittest
@@ -209,6 +210,7 @@ class HlsSegPrefetchTests(unittest.IsolatedAsyncioTestCase):
     async def test_decrypt_segment_prefetches_plaintext(self):
         # 加密线（dec=1）同样预取：缓存里只放解密后的明文 TS。
         segprefetch.register_chain([SRC_A, SRC_B])
+        segprefetch.remember_dec(SRC_B, {"dec": "1", "k": appmod.b64e("00" * 16), "iv": appmod.b64e("00" * 16)})
         captured = []
         plain = b"\x47" + b"\x00" * 200
         ps = self._patches()
@@ -224,6 +226,20 @@ class HlsSegPrefetchTests(unittest.IsolatedAsyncioTestCase):
         hit = segprefetch.take(SRC_B)
         self.assertIsNotNone(hit)
         self.assertEqual(hit[2], plain)
+
+    async def test_encrypted_unknown_dec_is_not_cached(self):
+        # 加密会话但拿不到该片自己的 k/iv：宁可不预取，也不把密文塞进缓存。
+        segprefetch.register_chain([SRC_A, SRC_B])
+        captured = []
+        ps = self._patches()
+        with ps[0], ps[1], ps[2], ps[3], ps[4], \
+                patch.object(appmod, "_bg_task", side_effect=lambda c: captured.append(c)), \
+                patch.object(appmod, "ext_get_retry",
+                             new=AsyncMock(return_value=FakeResponse(chunks=(b"cipher",)))):
+            await appmod.hls_seg("mg", _req(extra=self._dec_qs()))
+            self.assertEqual(len(captured), 1)
+            await captured[0]
+        self.assertIsNone(segprefetch.take(SRC_B))
 
     async def test_decrypt_cache_hit_serves_plaintext(self):
         segprefetch.register_chain([SRC_A, SRC_B])
@@ -248,3 +264,131 @@ class HlsSegPrefetchTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+class PlaylistPrefetchTests(unittest.IsolatedAsyncioTestCase):
+    """清单生成即预取首片 + 加密参数登记（起播省掉首片回源）。"""
+
+    def setUp(self):
+        segprefetch.clear()
+
+    def tearDown(self):
+        segprefetch.clear()
+
+    def _req(self):
+        return Request({"type": "http", "method": "GET",
+                        "path": "/v/media/online/mg/main.m3u8",
+                        "headers": [], "query_string": b""})
+
+    async def test_playlist_kicks_first_segment_prefetch(self):
+        body = ("#EXTM3U\n#EXTINF:4.0,\n/v/media/online/mg/seg?u=%s&index=0\n"
+                "#EXTINF:4.0,\n/v/media/online/mg/seg?u=%s&index=1\n"
+                % (appmod.b64e(SRC_A), appmod.b64e(SRC_B))).encode()
+        captured = []
+        with patch.object(appmod, "_pick_episode", return_value={"headers": {}}), \
+                patch.object(appmod, "_bg_task", side_effect=lambda c: captured.append(c)), \
+                patch.object(appmod, "ext_get_retry",
+                             new=AsyncMock(return_value=FakeResponse(chunks=(b"first",)))):
+            appmod._m3u8_resp(body, self._req())
+            self.assertEqual(len(captured), 1)
+            await captured[0]
+        hit = segprefetch.take(SRC_A)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit[2], b"first")
+        self.assertEqual(segprefetch.next_of(SRC_A), SRC_B)
+
+    async def test_playlist_remembers_decryption_params(self):
+        k = appmod.b64e("11" * 16)
+        iv = appmod.b64e("22" * 16)
+        body = ("#EXTM3U\n#EXTINF:4.0,\n/v/media/online/mg/seg?u=%s&dec=1&k=%s&iv=%s\n"
+                % (appmod.b64e(SRC_A), k, iv)).encode()
+        with patch.object(appmod, "_pick_episode", return_value={"headers": {}}), \
+                patch.object(appmod, "_bg_task", side_effect=lambda c: c.close()), \
+                patch.object(appmod, "ext_get_retry",
+                             new=AsyncMock(return_value=FakeResponse())):
+            appmod._m3u8_resp(body, self._req())
+        self.assertEqual(segprefetch.dec_of(SRC_A), {"dec": "1", "k": k, "iv": iv})
+
+    async def test_playlist_without_segments_does_not_prefetch(self):
+        captured = []
+        with patch.object(appmod, "_bg_task", side_effect=lambda c: captured.append(c)):
+            appmod._m3u8_resp(b"#EXTM3U\n#EXT-X-ENDLIST\n", self._req())
+        self.assertEqual(captured, [])
+
+
+class DecTableTests(unittest.TestCase):
+    def setUp(self):
+        segprefetch.clear()
+
+    def tearDown(self):
+        segprefetch.clear()
+
+    def test_remember_and_read_dec(self):
+        segprefetch.remember_dec(SRC_A, {"dec": "1", "k": "kk", "iv": "ii"})
+        self.assertEqual(segprefetch.dec_of(SRC_A), {"dec": "1", "k": "kk", "iv": "ii"})
+        self.assertIsNone(segprefetch.dec_of(SRC_B))
+
+    def test_plain_segment_is_not_remembered(self):
+        segprefetch.remember_dec(SRC_A, None)
+        segprefetch.remember_dec(SRC_B, {"dec": "0", "k": "", "iv": ""})
+        self.assertIsNone(segprefetch.dec_of(SRC_A))
+        self.assertIsNone(segprefetch.dec_of(SRC_B))
+
+    def test_dec_entry_expires(self):
+        segprefetch.remember_dec(SRC_A, {"dec": "1", "k": "kk", "iv": "ii"})
+        ts, val = segprefetch._dec[SRC_A]
+        segprefetch._dec[SRC_A] = (ts - segprefetch._NEXT_TTL - 1, val)
+        self.assertIsNone(segprefetch.dec_of(SRC_A))
+
+    def test_seg_items_parse_dec_and_plain(self):
+        k = appmod.b64e("33" * 16)
+        iv = appmod.b64e("44" * 16)
+        body = ("#EXTM3U\n/v/media/online/mg/seg?u=%s&index=0\n"
+                "/v/media/online/mg/seg?u=%s&dec=1&k=%s&iv=%s\n"
+                % (appmod.b64e(SRC_A), appmod.b64e(SRC_B), k, iv)).encode()
+        items = appmod._seg_items(body)
+        self.assertEqual([it["u"] for it in items], [SRC_A, SRC_B])
+        self.assertIsNone(items[0]["dec"])
+        self.assertEqual(items[1]["dec"], {"dec": "1", "k": k, "iv": iv})
+
+
+class InflightJoinTests(unittest.IsolatedAsyncioTestCase):
+    """播放器要的分片正在预取时，等预取结果而不是重复回源。"""
+
+    def setUp(self):
+        segprefetch.clear()
+        appmod._SEG_PREFETCH_SEM = None
+
+    def tearDown(self):
+        segprefetch.clear()
+        appmod._SEG_PREFETCH_SEM = None
+
+    async def test_waiter_gets_value_put_by_prefetch(self):
+        segprefetch.try_begin(SRC_A)
+        task = asyncio.create_task(segprefetch.wait_result(SRC_A, 2.0))
+        await asyncio.sleep(0)
+        segprefetch.put(SRC_A, 200, {"content-type": "video/mp2t"}, b"join")
+        segprefetch.end(SRC_A)
+        self.assertTrue(await task)
+        self.assertEqual(segprefetch.take(SRC_A)[2], b"join")
+
+    async def test_waiter_returns_false_on_failed_prefetch(self):
+        segprefetch.try_begin(SRC_A)
+        task = asyncio.create_task(segprefetch.wait_result(SRC_A, 2.0))
+        await asyncio.sleep(0)
+        segprefetch.end(SRC_A)
+        self.assertFalse(await task)
+
+    async def test_hls_seg_joins_inflight_instead_of_double_fetch(self):
+        async def _fake_wait(url, timeout=1.2):
+            segprefetch.put(url, 200, {"content-type": "video/mp2t"}, b"joined-body")
+            return True
+
+        ps = HlsSegPrefetchTests._patches(self)
+        with ps[0], ps[1], ps[2] as stream_get, ps[3], ps[4], \
+                patch.object(segprefetch, "inflight", return_value=True), \
+                patch.object(segprefetch, "wait_result", new=_fake_wait):
+            resp = await appmod.hls_seg("mg", _req(SRC_A))
+        self.assertEqual(resp.body, b"joined-body")
+        stream_get.assert_not_called()
+
+
+

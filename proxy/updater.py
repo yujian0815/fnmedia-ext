@@ -151,14 +151,43 @@ def _apply_result_text() -> str:
         return ""
 
 
+def _state_file_mtime() -> float:
+    """落盘进度文件的最后修改时间；用于旧状态缺少 install_started 时的兜底计时。"""
+    try:
+        return _STATE_FILE.stat().st_mtime
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def _matched_release_version(snap: dict) -> str:
+    """当前运行版本是否已是本次更新目标（返回匹配到的目标版本，否则空串）。"""
+    cur = current_version()
+    if not cur:
+        return ""
+    cands = [snap.get("updated_version")]
+    info = snap.get("info")
+    if isinstance(info, dict):
+        cands.append(info.get("version"))
+    for v in cands:
+        v = str(v or "").strip()
+        if v and _vtuple(v) == _vtuple(cur):
+            return v
+    return ""
+
+
 
 def _watchdog_timeout(snap: dict) -> tuple[str, str] | None:
     """安装阶段看门狗：脚本无结果且（单元已退出 / 超时过久）时判定失败。
 
     issue #156：脚本被 kill/OOM 时不会写 apply-result，若不在这里兜底，
     installing 会永久卡住，管理页只能一直显示「等待执行结果确认…」。
+    issue #160：旧版本在升级脚本停服前可能只落盘了 status=installing 而没写
+    install_started/apply_result_path，此时不能返回 None 永久卡死，应以
+    state.json 的 mtime 兜底计时。
     """
     started = float(snap.get("install_started") or 0)
+    if not started:
+        started = _state_file_mtime()
     if not started:
         return None
     elapsed = time.time() - started
@@ -202,8 +231,15 @@ def _restore() -> None:
                     snap["progress"] = "正在应用更新，等待脚本结果确认…"
                     hit = _watchdog_timeout(snap)
                     if hit:
-                        snap.update(status="error", last_error=hit[0],
-                                    progress=hit[1], finished_at=time.time())
+                        ver = _matched_release_version(snap)
+                        if ver:
+                            snap.update(status="done",
+                                        progress="安装完成，服务已重启并确认",
+                                        updated_version=snap.get("updated_version") or ver,
+                                        finished_at=time.time(), last_error="")
+                        else:
+                            snap.update(status="error", last_error=hit[0],
+                                        progress=hit[1], finished_at=time.time())
             _STATE.update(snap)
     except Exception:  # noqa: BLE001
         pass
@@ -501,8 +537,15 @@ def _view() -> dict:
                 # issue #156：轮询期间同样要跑看门狗，否则脚本被杀后永久卡在 installing。
                 hit = _watchdog_timeout(_STATE)
                 if hit:
-                    _STATE.update(status="error", last_error=hit[0],
-                                  progress=hit[1], finished_at=time.time())
+                    ver = _matched_release_version(_STATE)
+                    if ver:
+                        _STATE.update(status="done",
+                                      progress="安装完成，服务已重启并确认",
+                                      updated_version=_STATE.get("updated_version") or ver,
+                                      finished_at=time.time(), last_error="")
+                    else:
+                        _STATE.update(status="error", last_error=hit[0],
+                                      progress=hit[1], finished_at=time.time())
                     changed = True
         if changed:
             _persist()
@@ -747,6 +790,18 @@ def _launch_transient_updater(pkg: Path, target_version: str) -> dict:
     except Exception:  # noqa: BLE001
         pass
     unit = "fnmedia-ext-auto-update.service"
+    meta = {"work_dir": str(work),
+            "apply_result_path": str(work / "apply-result"),
+            "install_started": time.time(),
+            "update_unit": unit if shutil.which("systemd-run") else ""}
+    # issue #160：脚本可能在本函数返回前就停服（解包很快时），必须先把结果
+    # 路径/起始时间落盘，否则重启后的新进程读不到 apply-result_path，永久卡在
+    # 「等待脚本结果确认」。
+    with _LOCK:
+        _STATE.update(status="installing",
+                      progress="升级脚本已启动，等待执行结果确认…",
+                      updated_version=target_version, **meta)
+    _persist()
     if shutil.which("systemd-run"):
         cmd = ["systemd-run", "--unit", unit, "--collect",
                "--description", "fnmedia-ext self update",
@@ -759,10 +814,7 @@ def _launch_transient_updater(pkg: Path, target_version: str) -> dict:
                      start_new_session=True)
     # 给瞬态单元一点启动时间
     time.sleep(1.5)
-    return {"work_dir": str(work),
-            "apply_result_path": str(work / "apply-result"),
-            "install_started": time.time(),
-            "update_unit": unit if shutil.which("systemd-run") else ""}
+    return meta
 
 
 def _blocking_install(info: dict, binp: str) -> None:
