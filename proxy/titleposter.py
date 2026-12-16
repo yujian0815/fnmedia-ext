@@ -48,6 +48,30 @@ def _font_path() -> str | None:
     return None
 
 
+_DIR_MAX = 4000        # 磁盘兜底上限：超出后按 mtime 淘汰最旧的一批
+_prune_tick = [0]
+
+
+def _maybe_prune() -> None:
+    """偶尔（每 200 次渲染）清理一次磁盘缓存，避免片名海报无限增长。"""
+    _prune_tick[0] += 1
+    if _prune_tick[0] % 200:
+        return
+    try:
+        items = [(e.stat().st_mtime, e.path) for e in os.scandir(_CACHE_DIR)
+                 if e.is_file() and e.name.endswith(".jpg")]
+    except OSError:
+        return
+    if len(items) <= _DIR_MAX:
+        return
+    items.sort()
+    for _, path in items[:len(items) - _DIR_MAX + 500]:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
 _FP = _font_path()
 
 
@@ -203,6 +227,7 @@ def render(title: str, year: str = "") -> bytes:
         os.replace(tmp, path)
     except OSError:
         pass
+    _maybe_prune()
 
     with _lock:
         _mem[key] = body

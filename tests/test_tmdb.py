@@ -131,9 +131,12 @@ class LibScopeTests(unittest.TestCase):
             lk.assert_not_called()
 
     def test_enrich_in_scope_fetches(self):
+        # 豆瓣缓存是磁盘状态，测试必须显式隔离，否则本地跑过探针后
+        # douban.enrich 会命中真实缓存把断言撑爆。
         with mock.patch.object(tmdb, "prefetch") as pf, \
                 mock.patch.object(tmdb, "lookup",
                                   return_value={"tmdb_id": 1}) as lk, \
+                mock.patch("douban.enrich", return_value=None), \
                 mock.patch.object(tmdb, "_lib_whitelist",
                                   return_value=["chart", "catalog"]):
             b = {"guid": "x", "title": "T", "year": "2026",

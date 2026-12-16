@@ -206,6 +206,20 @@ def _fallback_proxy() -> str:
         return ""
 
 
+def _explicit_proxy() -> str:
+    """用户为 TMDB 单独配置的代理（配置项 tmdb_proxy）；空=未配置。"""
+    try:
+        import config
+        return str(config.config.get().get("tmdb_proxy") or "").strip()
+    except Exception:
+        return ""
+
+
+def _proxy() -> str:
+    """TMDB 请求使用的代理：优先专用代理，其次资源站/更新代理。"""
+    return _explicit_proxy() or _fallback_proxy()
+
+
 def _get(path: str, params: dict) -> dict | None:
     key = _key()
     if not key:
@@ -215,11 +229,17 @@ def _get(path: str, params: dict) -> dict | None:
     p.setdefault("language", "zh-CN")
     url = _API + path + "?" + urllib.parse.urlencode(p)
     # 先直连；DNS/路由失败再复用已配置代理。429/5xx 退避重试，富化在后台线程。
-    proxy = _fallback_proxy()
-    channels = [None, proxy, None]
-    if proxy and _CHANNEL_GOOD["proxy"] == proxy \
-            and time.time() < float(_CHANNEL_GOOD["until"]):
+    # 用户显式配置 tmdb_proxy 时优先走它（本机到 TMDB 常需代理）；未配置则
+    # 维持「直连优先、失败回退资源站代理」的旧行为。
+    explicit = _explicit_proxy()
+    proxy = explicit or _fallback_proxy()
+    if explicit:
         channels = [proxy, None, proxy]
+    else:
+        channels = [None, proxy, None]
+        if proxy and _CHANNEL_GOOD["proxy"] == proxy \
+                and time.time() < float(_CHANNEL_GOOD["until"]):
+            channels = [proxy, None, proxy]
     for attempt, proxy in enumerate(channels):
         try:
             if proxy:
@@ -444,6 +464,31 @@ def _merge_metadata(db: dict | None, tm: dict | None) -> dict | None:
     return out
 
 
+def cached_poster(brief: dict) -> str:
+    """只读缓存取 TMDB 海报 URL：豆瓣限流/未收录时作为封面兜底（不发网络）。"""
+    if not brief:
+        return ""
+    try:
+        title = _clean_title(brief.get("title", ""))
+        if not title:
+            return ""
+        d = lookup(title, str(brief.get("year", "") or ""),
+                   _is_tv_brief(brief))
+        p = str((d or {}).get("poster") or "")
+        return p if p.startswith("http") else ""
+    except Exception:
+        return ""
+
+
+def prefetch_brief(brief: dict) -> None:
+    """按 brief 后台富化（片名/年份/剧集判定与 enrich 同口径）。"""
+    try:
+        prefetch(_clean_title(brief.get("title", "")),
+                 str(brief.get("year", "") or ""), _is_tv_brief(brief))
+    except Exception:
+        pass
+
+
 def enrich(brief: dict) -> dict | None:
     """豆瓣主用、TMDB 补图与兜底；仍只识别热门四库+海量四库。
 
@@ -455,7 +500,10 @@ def enrich(brief: dict) -> dict | None:
     db = None
     try:
         import douban
-        if douban.enabled():
+        # 豆瓣限流冷却期间直接跳过豆瓣，改由 TMDB 缓存提供简介/演员/封面，
+        # 不再每个详情都去撞一次已限流的接口。
+        if douban.enabled() and not (hasattr(douban, "blocked")
+                                     and douban.blocked()):
             db = douban.enrich(brief)
     except Exception:
         db = None

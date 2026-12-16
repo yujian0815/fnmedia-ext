@@ -1675,13 +1675,16 @@ html.ui-smooth{scroll-behavior:auto}
             <label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="doubanEnabled"> 豆瓣优先（详情/演员，免 Key）</label>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <input type="text" id="tmdbProxy" autocomplete="off" placeholder="TMDB 专用代理（可选）：http://127.0.0.1:7890；留空=直连，失败回退资源站代理" style="flex:1;min-width:220px;padding:6px 8px;border-radius:6px;border:1px solid var(--border,#d0d7de);background:var(--bg,#fff);color:inherit">
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
             <input type="text" id="tmdbKey" autocomplete="off" placeholder="输入新 TMDB API Key；留空保持原配置" style="flex:1;min-width:220px;padding:6px 8px;border-radius:6px;border:1px solid var(--border,#d0d7de);background:var(--bg,#fff);color:inherit">
             <button class="btn primary" id="tmdbSave">保存</button>
             <button class="btn" id="tmdbClear">清空 Key</button>
             <button class="btn" id="tmdbTest">测试 TMDB</button>
             <button class="btn" id="doubanTest">测试豆瓣</button>
           </div>
-          <div class="hint" id="tmdbStatus">API Key 仅存本机，不入包、不上传。可在 themoviedb.org/settings/api 免费申请。</div>
+          <div class="hint" id="tmdbStatus">API Key 仅存本机，不入包、不上传。可在 themoviedb.org/settings/api 免费申请。豆瓣触发限流时详情/演员/封面自动改走 TMDB。</div>
         </div>
       </div>
 
@@ -2654,6 +2657,8 @@ document.addEventListener("DOMContentLoaded",()=>{
     if(en)en.checked=c.tmdb_enabled!==false;
     const db=document.getElementById("doubanEnabled");
     if(db)db.checked=c.douban_enabled!==false;
+    const px=document.getElementById("tmdbProxy");
+    if(px)px.value=c.tmdb_proxy||"";
     renderTmdbKeyState(c);
   }catch(e){}})();
   const tmdbSave=document.getElementById("tmdbSave");
@@ -2662,7 +2667,7 @@ document.addEventListener("DOMContentLoaded",()=>{
     const db=document.getElementById("doubanEnabled").checked;
     const k=(document.getElementById("tmdbKey").value||"").trim();
     if(k && !/^[0-9a-fA-F]{32}$/.test(k)){await uiAlert({title:"提示",body:"TMDB API Key 应为 32 位十六进制字符"});return;}
-    const body={tmdb_enabled:en,douban_enabled:db};if(k)body.tmdb_api_key=k;
+    const body={tmdb_enabled:en,douban_enabled:db,tmdb_proxy:(document.getElementById("tmdbProxy").value||"").trim()};if(k)body.tmdb_api_key=k;
     try{
       const r=await jpost("/v/api/ext/config",body);
       if(r&&r.code===0){if(CFG&&k)CFG.has_tmdb_api_key=true;renderTmdbKeyState(CFG||{});toast("TMDB 设置已保存");const st=document.getElementById("tmdbStatus");if(st)st.textContent=(k?"新 Key 已保存；":"设置已保存，原 Key 保持不变；")+"富化后台异步生效。";}

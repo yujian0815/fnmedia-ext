@@ -188,6 +188,9 @@ DEFAULTS = {
     # API key 仅存本机 state，不入包、不上传；留空则回退资源站数据。
     "tmdb_enabled": True,
     "tmdb_api_key": "",
+    # TMDB 专用代理（可选）：仅用于 api.themoviedb.org 与 image.tmdb.org。
+    # 留空=直连，直连失败仍会回退资源站/更新代理；填了则优先走该代理。
+    "tmdb_proxy": "",
     # 豆瓣移动 API 主源（免 Key）：详情/演员/剧照优先走豆瓣，TMDB 补横幅与兜底。
     "douban_enabled": True,
     # TMDB 识别范围（媒体库白名单）：默认只识别热门四库(chart)+海量四库(catalog)，
@@ -1256,4 +1259,3 @@ def normalize_cms_api(api: str) -> str:
     if lowp in ("", "/api.php", "/api.php/provide", "/api.php/provide/vod"):
         return host + "/api.php/provide/vod/" + tail
     return s
-

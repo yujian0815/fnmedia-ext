@@ -364,6 +364,23 @@ class AssOffsetTests(unittest.TestCase):
 
 class AssOffsetConfigTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        # 配置落盘必须隔离：模块级 _STATE 指向 repo/state/config.json，
+        # 直接 save() 会改写工作树状态，被门禁的零污染守卫判为测试污染。
+        import tempfile
+        import config as configmod
+        temp = tempfile.TemporaryDirectory()
+        self.addAsyncCleanup(temp.cleanup)
+        patcher = patch.object(configmod, "_STATE", Path(temp.name) / "config.json")
+        patcher.start()
+        appmod.config.load()
+
+        async def _restore_cfg():
+            # 先恢复真实 _STATE 再重新载入，否则会把临时配置留在模块级单例里，
+            # 影响后续用例（曾导致 test_danmaku_burn 判定「弹幕组件未启用」）。
+            patcher.stop()
+            appmod.config.load()
+
+        self.addAsyncCleanup(_restore_cfg)
         self.client = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=appmod.app),
             base_url="http://media.example.com")

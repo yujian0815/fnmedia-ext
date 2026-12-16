@@ -61,6 +61,7 @@ import providers
 import sourcehealth
 import hls_short
 import linepredict
+import segprefetch
 import t4
 from t4_service import T4Service
 from t4_media import T4Media
@@ -4824,12 +4825,14 @@ def _brief_poster_badged(brief: dict) -> str:
         except Exception:  # noqa: BLE001
             pass
     pan_label, _health_grade, _ = _brief_line_flags(brief)
+    _t = brief.get("title") or ""
+    _y = brief.get("year") or ""
     try:
         # health_grade / speed_grade 一律不传（None）→ 纯 CMS 片直接透传原图，
         # 零 Pillow 合成开销；仅网盘资源走一次 ☁ 角标合成。
-        return inj._poster_badged(cover, pan_label, None, None)
+        return inj._poster_badged(cover, pan_label, None, None, _t, _y)
     except Exception:  # noqa: BLE001
-        return inj._poster(cover)
+        return inj._poster_titled(cover, _t, _y)
 
 
 def _hot_card(brief: dict, cat: str) -> dict:
@@ -8124,6 +8127,14 @@ async def item_detail(guid: str, request: Request):
         brief = store.get_title_by_guid(guid) or cb
         try:
             _start_folder_bind(guid)
+        except Exception:  # noqa: BLE001
+            pass
+    # store 里的 brief 往往来自搜索聚合、不带库归属；补齐后详情页才能按
+    # 「热门四库/海量四库优先豆瓣图」取封面（纯本地反查，零网络，只补展示
+    # 身份字段，不改 guid/线路/播放链）。
+    if brief and not (brief.get("chart") or brief.get("catalog_scope")):
+        try:
+            _inherit_lib_identity(guid, brief)
         except Exception:  # noqa: BLE001
             pass
     # 缺封面自愈（#147）：详情页刷新时就地重刮一次；仍受 30 分钟负缓存
@@ -16704,6 +16715,12 @@ def _m3u8_resp(body, request: Request, headers: dict = None) -> Response:
     """返回完整 HLS 文本清单；Range 探测不能切成不可解析的字节片段。"""
     if isinstance(body, str):
         body = body.encode("utf-8")
+    # 登记清单里的分片先后顺序，供 hls_seg 只预取紧跟当前播放位置的下一片（#159）。
+    # 解析失败不影响清单本身，绝不让增量逻辑影响播放主路径。
+    try:
+        segprefetch.register_chain(_seg_chain_urls(body))
+    except Exception:
+        pass
     is_ios = _client_of(request).kind == clientmod.IOS
     if is_ios:
         # 新版 fncache 对长查询分片处理不稳。共享缓存仍保存规范长 URL，
@@ -17859,6 +17876,144 @@ def _segment_response_headers(request: Request, headers, drop=None) -> dict:
     return out
 
 
+# ===== 分片单步预取（#159）：只预取紧跟当前播放位置的下一片 =====
+# 约束：内存态、短 TTL、单次取用；失败只记日志，绝不影响当前分片回源路径。
+_SEG_PREFETCH_SEM = None  # type: ignore[assignment]
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+
+def _seg_prefetch_slots() -> asyncio.Semaphore:
+    """预取并发上限（默认 2，可用 FNM_SEG_PREFETCH_CONCURRENCY 调，夹在 1..4）。"""
+    global _SEG_PREFETCH_SEM
+    if _SEG_PREFETCH_SEM is None:
+        try:
+            _n = int(os.environ.get("FNM_SEG_PREFETCH_CONCURRENCY", "2") or 2)
+        except Exception:
+            _n = 2
+        _SEG_PREFETCH_SEM = asyncio.Semaphore(max(1, min(4, _n)))
+    return _SEG_PREFETCH_SEM
+
+
+def _seg_src_of(uri: str) -> str:
+    """把清单里的一行还原成上游分片 URL（兼容长查询与 iOS 短 .ts 两种形态）。"""
+    try:
+        parts = urllib.parse.urlsplit(uri)
+    except ValueError:
+        return ""
+    path = parts.path or ""
+    qs = urllib.parse.parse_qs(parts.query or "")
+    if path.endswith("/seg") and qs.get("u"):
+        try:
+            return b64d(qs["u"][0])
+        except Exception:
+            return ""
+    if path.endswith(".ts") and "/seg/" in path:
+        sid = path.rsplit("/", 1)[-1][:-3]
+        hit = hls_short.get_segment(sid)
+        if hit:
+            try:
+                q2 = urllib.parse.parse_qs(hit[2] or "")
+            except Exception:
+                q2 = {}
+            if q2.get("u"):
+                try:
+                    return b64d(q2["u"][0])
+                except Exception:
+                    return ""
+    return ""
+
+
+def _seg_chain_urls(body) -> list:
+    """按播放顺序抽出清单里的上游分片 URL；非分片行（#EXT 等）跳过。"""
+    if not body:
+        return []
+    try:
+        text = (body.decode("utf-8", "ignore") if isinstance(body, (bytes, bytearray))
+                else str(body))
+    except Exception:
+        return []
+    out = []
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        src = _seg_src_of(s)
+        if src:
+            out.append(src)
+    return out
+
+
+def _seg_prefetch_response(request: Request, hit) -> Response:
+    """用预取字节直接应答：不再回源，头按各端既有契约收敛。"""
+    status, src_headers, body = hit
+    hs = _segment_response_headers(request, src_headers or {})
+    hs.pop("content-length", None)
+    if not any(str(k).lower() == "content-type" for k in hs):
+        hs["Content-Type"] = "video/mp2t"
+    hs["Content-Length"] = str(len(body))
+    return Response(content=body, status_code=int(status or 200), headers=hs)
+
+
+async def _seg_prefetch_task(request: Request, url: str, headers: dict) -> None:
+    """后台拉下一片进内存。所有异常吞掉：预取只是加速，失败等于没做。"""
+    try:
+        async with _seg_prefetch_slots():
+            r = await ext_get_retry(request, url, dict(headers or {}), tries=2,
+                                    timeout=15.0)
+            try:
+                if r.status_code != 200:
+                    return
+                enc = (r.headers.get("content-encoding") or "identity").lower()
+                if enc not in ("", "identity"):
+                    return
+                body = r.content
+            finally:
+                await r.aclose()
+            if request.query_params.get("dec") == "1":
+                # 加密 HLS：只缓存解密后的明文 TS，命中路径与普通分片完全一致。
+                try:
+                    key = bytes.fromhex(b64d(request.query_params.get("k", "")))
+                    iv = bytes.fromhex(b64d(request.query_params.get("iv", "")))
+                    if len(key) != 16 or len(iv) != 16:
+                        return
+                    import quality as _quality
+                    plain = await _quality._aes_cbc_decrypt(body, key, iv)
+                except Exception:
+                    return
+                if not plain or len(plain) < 188 or plain[0] != 0x47:
+                    return
+                body = plain
+                hdrs = {"content-type": "video/mp2t",
+                        "cache-control": "public, max-age=3600"}
+            else:
+                hdrs = _safe_response_headers(r.headers, {"content-security-policy"})
+                if body[:8] == _PNG_MAGIC:
+                    try:
+                        import quality as _quality
+                        body, _suffix = _quality._unwrap_segment(body)
+                    except Exception:
+                        return
+                    hdrs["content-type"] = "video/mp2t"
+            if not body:
+                return
+            segprefetch.put(url, 200, hdrs, body)
+            segprefetch.mark_prefetched()
+    except Exception as exc:  # noqa: BLE001
+        _log.debug("seg prefetch skip %s %s", type(exc).__name__, url[:80])
+    finally:
+        segprefetch.end(url)
+
+
+def _seg_kick_prefetch(request: Request, url: str, headers: dict) -> None:
+    """登记并启动一次预取；同一分片同时只允许一次在飞。"""
+    if not url or not segprefetch.try_begin(url):
+        return
+    try:
+        _bg_task(_seg_prefetch_task(request, url, headers))
+    except Exception:
+        segprefetch.end(url)
+
+
 def _placeholder_ts_response(request: Request = None) -> Response:
     p = _PH_DIR / "placeholder.ts"
     if not p.exists():
@@ -17945,6 +18100,27 @@ async def hls_seg(mg: str, request: Request):
     # pan 播放占位 mg（pan-{provider}-{fid}）不是真媒体：chart 等待与分集解析对它
     # 毫无意义，且属于不可控外部查询 ⇒ 直接跳过，picked=None，Cookie 靠 host 注入。
     _is_pan_seg = mg.startswith("pan-")
+    # 预取命中：直接应答，不回源。只覆盖普通 GET 分片；Range / AES 解密 / 网盘线已排除。
+    _want_prefetch = bool(
+        segprefetch.ENABLED and not _is_pan_seg
+        and request.method == "GET"
+        and "range" not in request.headers
+    )
+    if _want_prefetch:
+        _hit = segprefetch.take(src_url)
+        if _hit is not None:
+            # 命中也要接力预取下一片，否则「命中/回源」交替，每隔一片仍要等源站。
+            try:
+                _pn = None if _is_pan_seg else _pick_episode(mg, request)
+                _hn = dict((_pn or {}).get("headers") or {})
+                for _k in ("Range", "range"):
+                    _hn.pop(_k, None)
+                _nxt = segprefetch.next_of(src_url)
+                if _nxt:
+                    _seg_kick_prefetch(request, _nxt, _hn)
+            except Exception:
+                pass
+            return _seg_prefetch_response(request, _hit)
     if _is_pan_seg:
         picked = None
     else:
@@ -18025,6 +18201,18 @@ async def hls_seg(mg: str, request: Request):
         _log.warning("seg fetch fail %s %s", type(exc).__name__,
                      urllib.parse.urlsplit(src_url).netloc)
         return Response(f"seg fail {type(exc).__name__}", status_code=502)
+
+    # 只预取紧跟当前播放位置的下一片，且放在当前分片回源成功之后：
+    # 起播首个字节的关键路径上绝不与预取抢连接（v0.2.42 秒播底线）。
+    if _want_prefetch and r is not None and r.status_code in (200, 206):
+        try:
+            _nxt = segprefetch.next_of(src_url)
+            if _nxt:
+                _fwd_next = {k: v for k, v in fwd.items()
+                             if str(k).lower() != "range"}
+                _seg_kick_prefetch(request, _nxt, _fwd_next)
+        except Exception:
+            pass
 
     # pan 分片的上游 3xx：既不跟随（上面已关），也不许把外部 Location 透给播放器。
     # 必须在读 body 之前判，否则流式响应已建立、还得手动 aclose。
@@ -18416,7 +18604,32 @@ def _poster_url_unusable(url: str, depth: int = 0) -> bool:
     return False
 
 
-def _poster_fallback() -> Response:
+def _poster_tok_meta(tok: str) -> tuple[str, str]:
+    """从 JSON 海报 token 里取片名/年份（旧 token 没有则空）。"""
+    try:
+        raw = _decode_tok(tok)
+        if raw[:1] == "{":
+            j = json.loads(raw)
+            if isinstance(j, dict):
+                return str(j.get("t") or ""), str(j.get("y") or "")
+    except Exception:  # noqa: BLE001
+        pass
+    return "", ""
+
+
+def _poster_fallback(title: str = "", year: str = "") -> Response:
+    # 优先回本地渲染的片名海报（JPEG，300x450）：豆瓣/源站图床被限流时，
+    # 整墙也不会出现「空卡 / 万用占位」（svg 在部分客户端不渲染）。
+    if (title or "").strip():
+        try:
+            import titleposter
+            body = titleposter.render(str(title).strip()[:60], str(year or "")[:4])
+            # 与 SVG 占位一致的短 TTL：图床恢复后浏览器很快能换回真海报，
+            # 不会把「片名兜底」在客户端钉住一周。
+            return Response(content=body, media_type="image/jpeg",
+                            headers={"Cache-Control": "max-age=3600"})
+        except Exception:  # noqa: BLE001
+            pass
     svg = """<svg xmlns="http://www.w3.org/2000/svg" width="300" height="450" viewBox="0 0 300 450">
   <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
     <stop offset="0" stop-color="#1f6feb"/><stop offset="1" stop-color="#7c3aed"/>
@@ -18453,6 +18666,11 @@ _POSTER_RETRY_ERRORS = (
     httpx.WriteError, httpx.RemoteProtocolError, httpx.PoolTimeout,
 )
 _POSTER_RETRY_TIMEOUT = 3.5
+
+# 海报回源并发上限：豆瓣图床对「同一 IP 同时几十条连接」会丢弃 SYN，
+# 表现为整墙 ConnectTimeout 并被死图床负缓存放大。限到小并发，宁可单张慢一点，
+# 也不要把图床打挂（只影响展示层，不碰播放/清单）。
+_POSTER_SEM = asyncio.Semaphore(int(os.environ.get("FNM_POSTER_CONCURRENCY", "6") or 6))
 
 # 死图床短 TTL 负缓存：单张图连续「连接级」失败（ConnectTimeout/ConnectError 等）
 # 达到阈值后，该主机在 TTL 内直接回占位图，不再每张都等 connect 4s + 重试 3.5s。
@@ -18526,7 +18744,8 @@ async def _poster_fetch(request: Request, url: str, headers: dict,
     # 目标仍是 image.tmdb.org 原始 URL，不改图床、不用第三方镜像。
     if host == "image.tmdb.org":
         try:
-            px = str(config.get().get("source_proxy")
+            px = str(config.get().get("tmdb_proxy")
+                     or config.get().get("source_proxy")
                      or config.get().get("update_proxy") or "").strip()
             if px:
                 async with httpx.AsyncClient(proxy=px, trust_env=False,
@@ -18545,22 +18764,23 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
     # 机制对齐 v0.2.42：纯透传 + 浏览器 max-age 强缓存，服务端不做任何内存/磁盘缓存，
     # 事件循环零额外缓存逻辑，海报墙瞬载。
     tok_path = tok_path.lstrip("/")
+    meta_title, meta_year = _poster_tok_meta(tok_path)
     marker = "online/"
     if marker in tok_path:
         tok_path = tok_path.split(marker, 1)[1]
     try:
         u, pan_label, health_grade, _speed_grade = _decode_poster_tok(tok_path)
     except Exception:
-        return _poster_fallback()
+        return _poster_fallback(meta_title, meta_year)
     # 播放历史横幅：?crop=16x9 时中心裁切成 16:9（在线源只有竖幅封面）。
     want_landscape = request.query_params.get("crop", "") in ("16x9", "1", "landscape")
     if not u.startswith("http"):
-        return _poster_fallback()
+        return _poster_fallback(meta_title, meta_year)
     # 签名 HEIC 封面（红果 human/comic/ai）→ 无签名 byteimg JPEG，Web 可渲染且不过期。
     u = _normalize_poster_url(u)
     # 已过期的签名地址 / 只剩域名根的占位封面：立即占位，不等回源超时。
     if _poster_url_unusable(u):
-        return _poster_fallback()
+        return _poster_fallback(meta_title, meta_year)
     want_badge = bool(pan_label) or health_grade is not None
     headers = {"User-Agent": "Mozilla/5.0"}
     host = urllib.parse.urlsplit(u).netloc.lower()
@@ -18570,12 +18790,13 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
         headers["Referer"] = "https://movie.douban.com/"
     # 刚连续连不上的图床：直接占位，把 7~8s 连接/重试预算还给孩子整墙。
     if _poster_host_dead(host):
-        return _poster_fallback()
+        return _poster_fallback(meta_title, meta_year)
     try:
-        r = await _poster_fetch(request, u, headers, host)
+        async with _POSTER_SEM:
+            r = await _poster_fetch(request, u, headers, host)
         ctype = (r.headers.get("content-type") or "").lower()
         if r.status_code != 200 or not r.content:
-            return _poster_fallback()
+            return _poster_fallback(meta_title, meta_year)
         # 部分图床给 webp/jpg 标成 application/octet-stream，按魔数嗅探真实类型
         sniff = ""
         head = r.content[:12]
@@ -18588,7 +18809,7 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
         elif head[:6] in (b"GIF87a", b"GIF89a"):
             sniff = "image/gif"
         if not (ctype.startswith("image/") or sniff):
-            return _poster_fallback()
+            return _poster_fallback(meta_title, meta_year)
         ctype = ctype if ctype.startswith("image/") else sniff
         _poster_host_ok(host)
     except Exception as exc:
@@ -18600,7 +18821,7 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
         if isinstance(exc, (httpx.ConnectTimeout, httpx.ConnectError,
                             httpx.PoolTimeout, httpx.RemoteProtocolError)):
             _poster_host_failed(host)
-        return _poster_fallback()
+        return _poster_fallback(meta_title, meta_year)
 
     # 角标（网盘资源 / 源健康点）与横幅裁切（播放历史 backdrop）一次完成：
     # 先裁 16:9 再画角标，避免右下健康点被裁掉；只用独立有界线程池，不占
@@ -19697,6 +19918,7 @@ async def ext_set_config(request: Request):
         "pan_cache_cleanup_interval_hours",
         "update_proxy", "update_channel",
         "tmdb_enabled", "tmdb_api_key", "tmdb_libs", "douban_enabled",
+        "tmdb_proxy",
         # 1.4.6 合并上游后新增的配置项
         "play_bitrate_mode", "play_bitrate_cap_kbps",
         "line_names", "standalone_fixed_total",
@@ -19765,6 +19987,13 @@ async def ext_set_config(request: Request):
         if pu and not re.match(r"^(https?|socks5h?)://", pu):
             return JSONResponse({"code": 400, "msg": "更新代理地址无效"}, status_code=400)
         patch["update_proxy"] = pu
+    if "tmdb_proxy" in patch:
+        # TMDB 专用代理（api.themoviedb.org / image.tmdb.org）；空=直连。
+        tp = str(patch["tmdb_proxy"]).strip()[:300]
+        if tp and not re.match(r"^(https?|socks5h?)://", tp):
+            return JSONResponse({"code": 400, "msg": "TMDB 代理地址无效"},
+                                status_code=400)
+        patch["tmdb_proxy"] = tp
     if "update_channel" in patch:
         ch = str(patch["update_channel"]).strip().lower()
         if ch in ("stable", "beta"):

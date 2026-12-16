@@ -27,6 +27,20 @@ def _poster(url: str) -> str:
     return url
 
 
+def _poster_titled(url: str, title: str = "", year: str = "") -> str:
+    """普通海报 token，但把片名/年份一起编进去：图床拉不到时可回退成
+    本地渲染的片名海报，而不是「在线影视」万用占位图（海报墙不再整片空卡）。"""
+    path = _poster(url)
+    if not path.startswith(_IMG_BASE) or not (title or "").strip():
+        return path
+    import json as _json
+    tok = _b64.urlsafe_b64encode(
+        _json.dumps({"u": url, "t": str(title).strip()[:60], "y": str(year or "")[:4]},
+                    ensure_ascii=False).encode()
+    ).decode().rstrip("=")
+    return f"{_IMG_BASE}{tok}.jpg"
+
+
 def _backdrop(url: str) -> str:
     """播放历史/继续观看用的横幅图：复用普通海报 token，仅追加裁切查询参数。
 
@@ -42,7 +56,8 @@ def _backdrop(url: str) -> str:
 
 def _poster_badged(url: str, pan_label: str = "",
                    health_grade: int | None = None,
-                   speed_grade: int | None = None) -> str:
+                   speed_grade: int | None = None,
+                   title: str = "", year: str = "") -> str:
     """带角标的海报：token 编码 JSON{u:图床, p:网盘名, h:健康等级, s:本片速度档}。
 
     无任何角标时退化为普通 _poster（保持与旧缓存/旧链接兼容）。"""
@@ -51,9 +66,13 @@ def _poster_badged(url: str, pan_label: str = "",
     if not url.startswith("http"):
         return url
     if not pan_label and health_grade is None and speed_grade is None:
-        return _poster(url)
+        return _poster_titled(url, title, year)
     import json as _json
     payload = {"u": url}
+    if (title or "").strip():
+        payload["t"] = str(title).strip()[:60]
+    if str(year or "").strip():
+        payload["y"] = str(year or "")[:4]
     if pan_label:
         payload["p"] = pan_label
     if health_grade is not None:
@@ -208,6 +227,18 @@ def _host_of(url: str) -> str:
         return ""
 
 
+# 豆瓣无封面时给的是这张灰色默认图（/f/frodo/…/movie_large.jpg），
+# 它比资源站原图更差，必须当「没有封面」处理。
+_DOUBAN_PLACEHOLDER_MARKS = ("/f/frodo/", "movie_large.jpg", "tv_large.jpg")
+
+
+def _douban_cover_ok(url: str) -> bool:
+    u = str(url or "")
+    if not u.startswith("http"):
+        return False
+    return not any(m in u for m in _DOUBAN_PLACEHOLDER_MARKS)
+
+
 def _lib_poster(b: dict) -> str:
     """热门四库/海量四库条目优先取豆瓣缓存封面。
 
@@ -224,10 +255,24 @@ def _lib_poster(b: dict) -> str:
         return ""
     try:
         import douban
-        hit = douban.lookup(b)
-        if hit and hit.get("poster"):
-            return str(hit["poster"])
-        douban.prefetch(b)   # 异步补豆瓣，下一次加载即可换成真封面
+        blocked = bool(douban.blocked()) if hasattr(douban, "blocked") else False
+    except Exception:  # noqa: BLE001
+        douban, blocked = None, False
+    if douban is not None and not blocked:
+        try:
+            hit = douban.lookup(b)
+            if hit and _douban_cover_ok(hit.get("poster")):
+                return str(hit["poster"])
+            douban.prefetch(b)   # 异步补豆瓣，下一次加载即可换成真封面
+        except Exception:  # noqa: BLE001
+            pass
+    # 豆瓣限流/未收录：改用 TMDB 缓存封面（只读缓存，未命中则后台补一次）。
+    try:
+        import tmdb
+        p = tmdb.cached_poster(b)
+        if p:
+            return p
+        tmdb.prefetch_brief(b)
     except Exception:  # noqa: BLE001
         pass
     return ""
@@ -263,7 +308,7 @@ def _cover(b: dict, url: str) -> str:
     try:
         import douban
         hit = douban.lookup(b)
-        if hit and hit.get("poster"):
+        if hit and _douban_cover_ok(hit.get("poster")):
             return hit["poster"]
         douban.prefetch(b)   # 异步补豆瓣，下一次加载即可换成真海报
     except Exception:  # noqa: BLE001
@@ -272,12 +317,17 @@ def _cover(b: dict, url: str) -> str:
 
 
 def preferred_cover(b: dict) -> str:
-    """卡片应使用的封面 URL：四库命中豆瓣缓存就用豆瓣图，否则用 brief 原图。
+    """卡片应使用的封面 URL：**源站封面优先**，源站没有封面时才用豆瓣图。
 
-    只决定图源，不处理死图床降级与角标——那两件事由调用方各自决定，避免
-    列表卡（_brief_poster_badged）和搜索卡（_poster_for_brief）走岔。"""
+    历史教训：1.4.21 起让列表卡优先豆瓣图，热门四库一屏 160 张全部改抓
+    img1/2/3/9.doubanio.com。豆瓣图床对同 IP 高频请求会丢 SYN/限流，代理端
+    138 张集体 ConnectTimeout → 整墙空卡。而源站封面此前一直是好的。因此
+    列表卡恢复源站封面；豆瓣/TMDB 图只用于详情页（那里是单张，且用户明确
+    要求）与「源站没图/图床已死」的兜底。"""
     cover = _f(b, "poster") or b.get("cover") or ""
     cover = _cover(b, cover)
+    if cover.startswith("http"):
+        return cover
     return _lib_poster(b) or cover
 
 
@@ -287,13 +337,21 @@ def _poster_for_brief(b: dict) -> str:
     不再烧录源健康/测速圆点（逐张 Pillow 合成重编码会拖慢海报墙），速度由
     播放时自动竞速/线路预测体现。"""
     cover = preferred_cover(b)
+    # 片名/年份进 token：图床被限流时 _serve_online_poster 能回本地片名海报，
+    # 而不是整墙「在线影视」万用占位。
+    _t = _f(b, "title") or b.get("title") or ""
+    _y = _f(b, "year") or b.get("year") or ""
     if cover.startswith("http") and _host_dead_provider is not None:
         try:
             dead = bool(_host_dead_provider(_host_of(cover)))
         except Exception:  # noqa: BLE001
             dead = False
         if dead:
-            # 已知死图床：直接给本地片名海报，别把死 URL 发给浏览器。
+            # 已知死图床：先试豆瓣缓存里的封面（图小、走代理可达），
+            # 再退本地片名海报，别把死 URL 发给浏览器。
+            alt = _lib_poster(b)
+            if alt:
+                return _poster_titled(alt, _t, _y)
             return (title_poster_path(_f(b, "title") or b.get("title"),
                                       _f(b, "year") or b.get("year") or "")
                     or _poster(cover))
@@ -304,8 +362,8 @@ def _poster_for_brief(b: dict) -> str:
             try:
                 import douban
                 hit = douban.lookup(b)
-                if hit and hit.get("poster"):
-                    return _poster(hit["poster"])
+                if hit and _douban_cover_ok(hit.get("poster")):
+                    return _poster_titled(hit["poster"], _t, _y)
                 douban.prefetch(b)
             except Exception:  # noqa: BLE001
                 pass
@@ -320,8 +378,25 @@ def _poster_for_brief(b: dict) -> str:
         except Exception:  # noqa: BLE001
             pan = ""
     if pan:
-        return _poster_badged(cover, pan, None, None)
-    return _poster(cover)
+        return _poster_badged(cover, pan, None, None, _t, _y)
+    return _poster_titled(cover, _t, _y)
+
+
+def _detail_cover(b: dict, url: str) -> str:
+    """详情页图源兜底：命中已知死图床时换豆瓣封面/片名海报，别让大图空转 8s。"""
+    u = url or ""
+    if not u.startswith("http") or _host_dead_provider is None:
+        return u
+    try:
+        if not _host_dead_provider(_host_of(u)):
+            return u
+    except Exception:  # noqa: BLE001
+        return u
+    alt = _lib_poster(b)
+    if alt:
+        return alt
+    return (title_poster_path(_f(b, "title") or b.get("title") or "",
+                              _f(b, "year") or b.get("year") or "") or u)
 
 
 def poster_for_chart_item(item: dict) -> str:
@@ -425,10 +500,18 @@ def detail_item(b: dict) -> dict:
     ov = overview + (f"\n\n类型：{_genre_text}" if _genre_text else "") + \
         (f"\n\n主演：{actor}" if actor else "") + \
         (f"\n导演：{director}" if director else "")
-    _poster_url = (_tm.get("poster") if _tm and _tm.get("poster")
-                   else _f(b, "poster"))
-    _backdrop_url = (_tm.get("backdrop") if _tm and _tm.get("backdrop")
-                     else _f(b, "poster"))
+    # 详情页图源与列表卡统一：热门四库/海量四库优先豆瓣/ TMDB 的正式海报，
+    # 未命中再回资源站原图（preferred_cover 内含这条优先级与 TMDB 图床兜底）。
+    _meta_poster = ((_tm.get("poster") if _tm else "") or "")
+    if _meta_poster and not _douban_cover_ok(_meta_poster) \
+            and "image.tmdb.org" not in _meta_poster:
+        # 豆瓣无封面时的灰色默认图，当没有处理，继续用四库/源站策略。
+        _meta_poster = ""
+    _meta_backdrop = (_tm.get("backdrop") if _tm else "") or ""
+    _pref_cover = preferred_cover(b)
+    _poster_url = _detail_cover(b, _meta_poster or _pref_cover)
+    _backdrop_url = _detail_cover(
+        b, _meta_backdrop or _meta_poster or _pref_cover)
     _vote = (str(_tm.get("vote_average")) if _tm and _tm.get("vote_average")
              else (_f(b, "score", "0") or "0"))
     # duration 是客户端进度条的总时长（秒）。此前恒为 0，客户端只能回退到

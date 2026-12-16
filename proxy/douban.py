@@ -107,6 +107,11 @@ def _blocked() -> bool:
     return time.time() < _COOLDOWN_UNTIL[0]
 
 
+def blocked() -> bool:
+    """公开的限流状态：tmdb/inject 据此把元数据与封面改走 TMDB。"""
+    return _blocked()
+
+
 def _note_suggest(rows) -> None:
     if not isinstance(rows, list):
         return
