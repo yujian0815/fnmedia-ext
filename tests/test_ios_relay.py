@@ -917,6 +917,62 @@ class IosRelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.headers.get("retry-after"), "1")
         self.assertLess(elapsed, 2.0)
 
+    async def test_first_range_waits_for_initial_output_like_full_stream(self):
+        """issue #162：首个正式 Range（bytes=0-65535）也要等 ffmpeg 冷启动产出。"""
+        path = os.path.join(self.tmp.name, "first-range-delayed.mkv")
+        target = dict(_target(), online_guid="first-range-delayed")
+        key = appmod._relay_key(dict(target, _relay_start=0))
+        pending = asyncio.create_task(asyncio.sleep(60))
+        self.addCleanup(pending.cancel)
+        job = {"proc": _Proc(), "path": path, "ts": time.time(), "duration": 0,
+               "size_est": 0, "active": 0, "key": key, "start": 0,
+               "has_media": None, "index_task": pending}
+        appmod._RELAY_JOBS[key] = job
+
+        async def produce():
+            await asyncio.sleep(0.25)
+            _write_index_test_mkv(path, [_index_test_cluster(0)])
+            job["proc"].returncode = 0
+
+        producer = asyncio.create_task(produce())
+        self.addCleanup(producer.cancel)
+        request = _request()
+        request.scope["headers"].append((b"range", b"bytes=0-65535"))
+        with patch.object(appmod, "_pick_episode", return_value=target), \
+                patch.object(appmod, "_ensure_relay_job", new=AsyncMock(return_value=job)), \
+                patch.object(appmod, "_RELAY_SEEK_WAIT", 0.05), \
+                patch.object(appmod, "_RELAY_FIRST_RANGE_WAIT", 1.5):
+            response = await appmod.ios_relay("mg", request)
+        await producer
+        self.assertEqual(response.status_code, 206)
+
+    async def test_first_nonprobe_range_uses_open_wait_budget(self):
+        job = self._job(b"", returncode=None, size_est=0)
+        wait = AsyncMock(return_value=0)
+        with patch.object(appmod, "_relay_wait_size", new=wait):
+            await self._serve(job, "bytes=0-65535")
+        self.assertEqual(wait.await_args.args[2], appmod._RELAY_FIRST_RANGE_WAIT)
+        self.assertTrue(wait.await_args.kwargs.get("wait_index"))
+        wait.reset_mock()
+        with patch.object(appmod, "_relay_wait_size", new=wait):
+            await self._serve(self._job(b"abc", returncode=None, size_est=100), "bytes=1-2")
+        self.assertEqual(wait.await_args.args[2], appmod._RELAY_SEEK_WAIT)
+
+    async def test_first_range_of_resume_job_uses_open_wait_budget(self):
+        """issue #165：续播任务冷启动的首个 Range 也要等 ffmpeg 产出首 Cue。"""
+        job = self._job(b"", returncode=None, size_est=0)
+        job.update(start=1200, delivered=0)
+        wait = AsyncMock(return_value=0)
+        with patch.object(appmod, "_relay_wait_size", new=wait):
+            await self._serve(job, "bytes=0-65535")
+        self.assertEqual(wait.await_args.args[2], appmod._RELAY_FIRST_RANGE_WAIT)
+        # 已交付过数据的后续范围请求仍走短窗口，避免拖动长时间挂起。
+        job["delivered"] = 64
+        wait.reset_mock()
+        with patch.object(appmod, "_relay_wait_size", new=wait):
+            await self._serve(job, "bytes=0-65535")
+        self.assertEqual(wait.await_args.args[2], appmod._RELAY_SEEK_WAIT)
+
     async def test_full_stream_returns_502_when_relay_process_dies_before_file(self):
         path = os.path.join(self.tmp.name, "dead-before-output.mkv")
         target = dict(_target(), online_guid="dead-before-output")

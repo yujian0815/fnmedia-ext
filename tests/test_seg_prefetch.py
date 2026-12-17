@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 import app as appmod
 import hls_short
 import segprefetch
+import quality
 from starlette.requests import Request
 from starlette.responses import StreamingResponse
 
@@ -48,6 +49,18 @@ def _req(src=SRC_A, extra=None, headers=None, method="GET"):
     qs = urlencode(extra or {"u": appmod.b64e(src)})
     return Request({"type": "http", "method": method, "path": "/seg",
                     "headers": headers or [], "query_string": qs.encode()})
+
+
+def _mismatched_ts():
+    """PAT 登记 PMT_PID=0x0EFF，但 PMT 实际在 0x0FFF（月色视频的真实形态）。"""
+    def pkt(pid, payload, pusi=False):
+        head = bytes([0x47, (0x40 if pusi else 0) | ((pid >> 8) & 0x1F),
+                      pid & 0xFF, 0x10])
+        return head + payload + b"\xff" * (184 - len(payload))
+    pat = bytes([0x00, 0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00,
+                 0x00, 0x01, 0xEE, 0xFF, 0, 0, 0, 0])
+    pmt = bytes([0x00, 0x02, 0xB0, 0x12, 0x00, 0x01, 0xC1, 0, 0, 0, 0, 0])
+    return pkt(0, pat, pusi=True) + pkt(0x0FFF, pmt, pusi=True) + pkt(0x0100, b"")
 
 
 class ChainTableTests(unittest.TestCase):
@@ -250,6 +263,37 @@ class HlsSegPrefetchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.body, b"plain-ts")
         stream_get.assert_not_called()
 
+    async def test_decrypt_segment_repairs_pmt_pid_for_browser_players(self):
+        segprefetch.register_chain([SRC_A, SRC_B])
+        mismatched = _mismatched_ts()
+        ps = self._patches()
+        with ps[0], ps[1], ps[2], ps[3], ps[4], \
+                patch.object(appmod, "_bg_task", side_effect=lambda c: None), \
+                patch.object(appmod, "ext_get_retry",
+                             new=AsyncMock(return_value=FakeResponse(chunks=(b"cipher",)))), \
+                patch("quality._aes_cbc_decrypt", new=AsyncMock(return_value=mismatched)):
+            resp = await appmod.hls_seg("mg", _req(extra=self._dec_qs()))
+        self.assertEqual(resp.body[189:191], bytes([0x4E, 0xFF]))
+
+    async def test_prefetch_repairs_pmt_pid(self):
+        segprefetch.register_chain([SRC_A, SRC_B])
+        segprefetch.remember_dec(SRC_B, {"dec": "1", "k": appmod.b64e("00" * 16),
+                                         "iv": appmod.b64e("00" * 16)})
+        mismatched = _mismatched_ts()
+        captured = []
+        ps = self._patches()
+        with ps[0], ps[1], ps[2], ps[3], ps[4], \
+                patch.object(appmod, "_bg_task", side_effect=lambda c: captured.append(c)), \
+                patch.object(appmod, "ext_get_retry",
+                             new=AsyncMock(return_value=FakeResponse(chunks=(b"cipher",)))), \
+                patch("quality._aes_cbc_decrypt", new=AsyncMock(return_value=mismatched)):
+            await appmod.hls_seg("mg", _req(extra=self._dec_qs()))
+            self.assertEqual(len(captured), 1)
+            await captured[0]
+        hit = segprefetch.take(SRC_B)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit[2][189:191], bytes([0x4E, 0xFF]))
+
     async def test_pan_segment_never_prefetches(self):
         segprefetch.register_chain([SRC_A, SRC_B])
         captured = []
@@ -389,6 +433,3 @@ class InflightJoinTests(unittest.IsolatedAsyncioTestCase):
             resp = await appmod.hls_seg("mg", _req(SRC_A))
         self.assertEqual(resp.body, b"joined-body")
         stream_get.assert_not_called()
-
-
-

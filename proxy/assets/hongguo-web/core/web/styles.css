@@ -1292,3 +1292,171 @@ body {
 .share-msg { min-height: 18px; margin: 8px 0 0; font-size: 13px; }
 .share-ops { justify-content: flex-end; flex-wrap: wrap; }
 #shareGo:disabled { opacity: .55; cursor: default; }
+
+/* ============================================================
+   手机端（窄屏 / 矮视口）适配
+   ------------------------------------------------------------
+   问题（issue #49）：原来的播放器在手机上仍是「居中卡片 + 16px 外边距
+   + 圆角 + 上下留白」的桌面弹层，视频被挤成一小块，退出靠右上角一个
+   28px 的小 ✕，拇指很难点准。
+
+   这里做的几件事：
+     1) 播放器改成铺满整个视口的一页（无外边距、无圆角、无遮罩），
+        视频横向顶到屏幕左右边缘 —— 竖屏下 16:9 画面能拿到的最大宽度；
+     2) ✕ 放大到 44px 圆钮，并连同标题行固定在顶部，退出更直观；
+     3) 底部控件改成「集数/连播一行 + 状态一行」，按钮加高到好点；
+     4) 选集 / 下载 / 其他季卡片从「贴着按钮的小浮层」改成底部抽屉
+        （缩在拇指区，全宽、只滚自己），定位交给 CSS，JS 不再写坐标；
+     5) 其余弹层减小外边距与内边距，把宽度和高度让给内容。
+
+   断点用 max-width:640px（与上文顶栏/视频断点一致），另加
+   max-height:480px 兜住横屏手机 —— 横屏时宽度超过 640px，
+   但可用高度很矮，同样需要这套「铺满视口」的布局。
+   ============================================================ */
+@media (max-width: 640px), (max-height: 480px) {
+  /* 其余弹层：外边距与内边距各让一步，内容能多显示一行 */
+  .modal { padding: 10px; }
+  .modal-card {
+    padding: 14px;
+    border-radius: 14px;
+    max-height: calc(100vh - 20px);
+    max-height: calc(100dvh - 20px);
+    /* 卡片自己的滚动到头后不要带着页面一起滚 */
+    overscroll-behavior: contain;
+  }
+
+  /* ---------- 播放器：铺满视口 ---------- */
+  #player {
+    padding: 0;
+    /* 不再是半透明遮罩：这一层本身就是播放页，背景用页面底色，
+       手机上没有「多余的一圈暗角」 */
+    background: var(--bg);
+    backdrop-filter: none;
+  }
+  /* 播放器铺满视口时锁住背后的列表页：手指落在标题行/底部控件上滑动
+     不会把列表一起滚走，关掉播放器后仍停在原来的位置。
+     用 :has() 而非 JS 加 class，不支持 :has() 的浏览器只是退回旧行为。 */
+  body:has(#player:not([hidden])) { overflow: hidden; }
+  #player .modal-card {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    max-width: none;
+    height: 100vh;
+    height: 100dvh;
+    max-height: none;
+    padding: 0;
+    border: none;
+    border-radius: 0;
+    background: var(--bg);
+  }
+
+  /* 顶部标题行 + 关闭按钮：始终只占一行，把高度留给画面。
+     窄屏下剧名 + 4 个信息按钮一行放不下，若允许换行标题区会涨到
+     2~3 行（320px 实测 111px，占掉近 1/5 屏）。这里让标题行横向滚动：
+     剧名自己省略号收窄，后面的按钮左右滑动就能点到，高度恒定。 */
+  #player .modal-head {
+    align-items: center;
+    gap: 8px;
+    margin: 0;
+    padding: calc(8px + env(safe-area-inset-top, 0px)) 10px 8px 12px;
+    border-bottom: 1px solid var(--line);
+  }
+  #player .modal-head > div:first-child { flex: 1; min-width: 0; }
+  #player .title-row {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+  #player .title-row::-webkit-scrollbar { display: none; }
+  #player .title-row h3 { flex: 0 1 auto; max-width: 60%; font-size: 15px; }
+  #player .info-btn { padding: 5px 10px; }
+  /* 卡片已经铺满视口，网页全屏在手机上没有意义，省下这块触控区给 ✕ */
+  #player #pFull { display: none; }
+  #player #pClose {
+    width: 44px;
+    height: 44px;
+    border-radius: 999px;
+    font-size: 18px;
+  }
+
+  /* 视频：吃掉头部与底部控件之间的全部高度。
+     aspect-ratio 必须放开（同 .ve-full）：竖屏下容器比 16:9 高得多，
+     画面由 object-fit: contain 保持比例居中，宽度顶满屏幕，
+     这就是竖屏能拿到的最大的画面。 */
+  #player .video-box {
+    flex: 1;
+    min-height: 0;
+    width: 100%;
+    max-height: none;
+    margin: 0;
+    border-radius: 0;
+    aspect-ratio: auto;
+  }
+
+  /* 底部控件：集数/下载与连播同一行，播放状态单独一行 */
+  #player .player-foot {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "eps next"
+      "status status";
+    gap: 8px 10px;
+    margin-top: 10px;
+    padding: 0 12px calc(10px + var(--safe-b));
+  }
+  #player .foot-left { grid-area: eps; }
+  #player .pStatus-wrap { grid-area: status; }
+  #player #autoNextBtn { grid-area: next; }
+  #player .ep-btn,
+  #player #autoNextBtn {
+    min-height: 38px;
+    padding-top: 0;
+    padding-bottom: 0;
+    font-size: 13px;
+  }
+  #player .player-foot #pStatus { font-size: 12px; }
+  #player .retry-btn { padding-top: 7px; padding-bottom: 7px; }
+
+  /* 制作方/简介气泡：贴着按钮定位在窄屏上容易顶出屏幕，改成整块可读区域 */
+  .info-pop,
+  #pMakerPop { width: calc(100vw - 24px); max-height: 45vh; max-height: 45dvh; }
+
+  /* 提示条：手机播放器的底部控件约 92px 高，默认的 74px 会压到状态行上。
+     用兄弟选择器只在播放器打开时抬高，其它弹层不受影响
+     （#player 在 index.html 中位于 #toast 之前）。 */
+  #player:not([hidden]) ~ #toast { bottom: calc(96px + var(--safe-b)); }
+
+  /* ---------- 选集 / 下载 / 其他季：底部抽屉 ----------
+     手机上贴着「第 N 集」按钮向上展开的小卡片离拇指太远、也太窄，
+     改成从屏幕底部升起、通栏的抽屉。坐标由 CSS 接管，
+     app.js 的 placeAnchored 在手机布局下会清掉内联 left/top。 */
+  #player .ep-card,
+  #player .dl-card,
+  #player .season-card {
+    left: 0;
+    right: 0;
+    top: auto;
+    bottom: 0;
+    width: auto;
+    max-width: none;
+    max-height: 70vh;
+    max-height: 70dvh;
+    padding: 12px 12px calc(12px + var(--safe-b));
+    border-width: 1px 0 0;
+    border-radius: 16px 16px 0 0;
+    box-shadow: 0 -10px 30px rgba(0, 0, 0, .45);
+  }
+  /* 抽屉通栏后一行五个固定 44px 会剩一条空隙，改成按可用宽度自动分栏 */
+  #player .ep-grid {
+    grid-template-columns: repeat(auto-fill, minmax(46px, 1fr));
+    max-height: 52vh;
+    max-height: 52dvh;
+    /* 集数很多时抽屉内部滚到尽头，不要把页面一起带着滚 */
+    overscroll-behavior: contain;
+  }
+  #player .epx { height: 40px; }
+  #player .season-list { max-height: 52vh; max-height: 52dvh; }
+  /* 抽屉的关闭按钮同样放大到可点 */
+  #player .ep-card-x { padding: 6px 12px; font-size: 13px; }
+}

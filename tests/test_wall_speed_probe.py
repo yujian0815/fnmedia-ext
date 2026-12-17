@@ -1,7 +1,8 @@
 """线路墙按速度排序补齐（展示层探测）契约。
 
 墙打开时对本片缺少速度证据的廉价直放线做有界并发探活（拿到首播延迟就登记），
-用来让线路墙按实测速度快慢排序；单飞、上限 24 条、全局并发默认 8，
+用来让线路墙按实测速度快慢排序；单飞、上限 24 条、全局并发默认 12，
+已有源级健康画像的源优先探测（死亡冷却沉底），
 只影响墙排序与角标，不改选线/竞速/清单/分片。"""
 import asyncio
 import json
@@ -61,6 +62,27 @@ class CandidateTests(_Base):
                   "m3u8": True} for i in range(40)]
         out = appmod._wall_speed_candidates("og", 0, "片", lines)
         self.assertEqual(len(out), appmod._WALL_PROBE_MAX_LINES)
+
+    def test_orders_candidates_by_source_health(self):
+        lines = [
+            {"line": "dead::a", "url": "https://d/v.m3u8", "m3u8": True},
+            {"line": "slow::a", "url": "https://s/v.m3u8", "m3u8": True},
+            {"line": "new::a", "url": "https://n/v.m3u8", "m3u8": True},
+            {"line": "fast::a", "url": "https://f/v.m3u8", "m3u8": True},
+        ]
+        now = time.time()
+        stats = {
+            "dead": {"n": 5, "ok": 0, "lat": 0.0, "fails": 5,
+                     "last_ok": 0.0, "last_fail": now, "dead_until": now + 120},
+            "slow": {"n": 4, "ok": 4, "lat": 36.0, "fails": 0,
+                     "last_ok": now, "last_fail": 0.0, "dead_until": 0.0},
+            "fast": {"n": 4, "ok": 4, "lat": 0.8, "fails": 0,
+                     "last_ok": now, "last_fail": 0.0, "dead_until": 0.0},
+        }
+        with patch.dict(appmod.sourcehealth._STATS, stats, clear=True):
+            out = appmod._wall_speed_candidates("og", 0, "片", lines)
+        self.assertEqual([c["line"] for c in out],
+                         ["fast::a", "slow::a", "new::a", "dead::a"])
 
 
 class ProbeWorkerTests(_Base):

@@ -48,9 +48,11 @@ def _serve(fetch, token=None):
 class PosterHostHealthTests(unittest.TestCase):
     def setUp(self):
         appmod._POSTER_HOST_FAIL.clear()
+        appmod._POSTER_SLOW_FAIL.clear()
 
     def tearDown(self):
         appmod._POSTER_HOST_FAIL.clear()
+        appmod._POSTER_SLOW_FAIL.clear()
 
     def test_dead_host_short_circuits_after_threshold(self):
         fetch = mock.AsyncMock(side_effect=httpx.ConnectTimeout("dead host"))
@@ -67,13 +69,19 @@ class PosterHostHealthTests(unittest.TestCase):
         self.assertEqual(resp.headers.get("cache-control"), "max-age=3600")
         self.assertNotIn("etag", {k.lower() for k in resp.headers})
 
-    def test_read_timeout_not_counted_as_dead_host(self):
+    def test_read_timeout_uses_slow_cache_not_dead_host(self):
         fetch = mock.AsyncMock(side_effect=httpx.ReadTimeout("slow image"))
-        for _ in range(appmod._POSTER_HOST_FAIL_MIN + 2):
+        for _ in range(appmod._POSTER_SLOW_MIN):
             resp = _serve(fetch)
             self.assertIn(b"<svg", resp.body)
-        self.assertEqual(fetch.await_count, appmod._POSTER_HOST_FAIL_MIN + 2,
-                         "单张图慢不应把整站判死")
+        self.assertEqual(fetch.await_count, appmod._POSTER_SLOW_MIN)
+        self.assertFalse(appmod._poster_host_dead(HOST),
+                         "读超时不按连接失败判死")
+        self.assertTrue(appmod._poster_slow_dead(HOST))
+        resp = _serve(fetch)
+        self.assertEqual(fetch.await_count, appmod._POSTER_SLOW_MIN,
+                         "连续超时后应跳过该图床")
+        self.assertIn(b"<svg", resp.body)
 
     def test_success_clears_failure_record(self):
         for _ in range(appmod._POSTER_HOST_FAIL_MIN):

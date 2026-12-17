@@ -1,13 +1,13 @@
-# 红果短剧内核（hongguo-web 1.4.1）
+# 红果短剧内核（hongguo-web 1.4.2）
 
-本文只讲**红果站点是怎么跑起来的**，以及本轮把运行时从 0.14.33 换成 1.4.1 的边界。
+本文只讲**红果站点是怎么跑起来的**，以及本轮把运行时从 0.14.33 换成 1.4.2 的边界。
 播放主链路（选线/竞速/清单/分片/秒播）见 `docs/PLAYBACK_BASELINE.md`，本文任何改动都不得触碰那里的语义。
 
 ## 1. 组成
 
 | 部分 | 位置 | 作用 |
 |---|---|---|
-| 内核源码 | `proxy/assets/hongguo-web/core/` | hongguo-web 1.4.1（MIT），纯 JS、零第三方依赖 |
+| 内核源码 | `proxy/assets/hongguo-web/core/` | hongguo-web 1.4.2（MIT），纯 JS、零第三方依赖 |
 | 兼容层 | `core/server/src/compat.js` | 把旧 `/api/*` 契约映射到内核接口（本轮新增） |
 | 转码通道 | `core/server/src/compat-tc.js` | 默认走这里：静态 VOD 清单 + 单 ffmpeg 会话按需顺序产出 H.264（2 秒一段）；直出需显式开关 |
 | 装机/单元 | `proxy/hongguo_native.py` | 复制内核到 `state/hongguo-native/app`、写 systemd 单元、健康检查 |
@@ -205,9 +205,20 @@ grep -n "browsePage\|rankPage\|searchPage\|getEpisodes\b" /tmp/up/server/src/ser
 设计上只读：不下载、不替换、不重启，升级仍走「一键修复 / 一键部署」；也不做后台轮询，
 无请求时零网络开销。
 
+「本地内核」读取实际安装的 `state/hongguo-native/app/package.json`（读不到时回退插件内置
+`RUNTIME_VERSION`），因此手动替换过 app 目录时显示的是实际版本而不是内置常量；
+响应同时返回 `bundled`（插件内置版本）。提示文案不再引导用户按 §8 手动改文件：
+插件内置已包含上游版本时请点「一键修复」，上游领先插件时等插件升级，切勿手动替换
+`proxy/assets/hongguo-web/core`（上游发行包不含 `compat.js`/`compat-tc.js`，替换会导致
+`preflight` 报「内核不完整」且一键修复被拦截）。
+
+「一键修复」在 `app/` 缺失、缺少 `compat.js` 或实际安装版本与插件内置版本不一致时，会按内置
+`CORE` 重装（保留 `server/config/apikeys.json`）；只有版本与文件都一致时才仅重启服务。
+
 ## 9. 上游版本变动记录
 
 | 版本 | 日期 | 变化 | 兼容层影响 |
 |---|---|---|---|
+| 1.4.2 | 2026-12-16 | 手机端播放器铺满整屏、选集/下载/其他季改底部抽屉；仅 `web/app.js`/`web/styles.css`/`package.json`/`README.md` 变更 | 无（`server/` 与 compat 层未变） |
 | 1.4.1 | 2026-12-09 | 清理遗留：`pure-sign.js` 转发 `thl-sign.js`、删 `playback-sign.js` 与未用导出、`/health` 的 `probe` 改 `thl-sign` | 无（`Client` 导出未变） |
 | 1.4.0 | 2026-12-03 | 修复剧集详情获取失败 | 无 |

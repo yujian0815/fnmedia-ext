@@ -938,6 +938,14 @@
   let closeEpCard = () => {};
 
   /**
+   * 手机端布局判定：与 styles.css 末尾的
+   * `@media (max-width:640px), (max-height:480px)` 保持一致。
+   * 该布局下选集/下载/其他季卡片是「底部抽屉」，坐标由 CSS 接管，
+   * 因此 placeAnchored 不再写内联 left/top（内联样式会盖掉 CSS 规则）。
+   */
+  const mobileMq = window.matchMedia('(max-width: 640px), (max-height: 480px)');
+
+  /**
    * 把贴附卡片定位到锚点按钮旁边。
    *
    * 四张卡片（简介/制作方气泡、选集、下载范围、其他季）共用同一份
@@ -950,9 +958,16 @@
    * @param {object} [opts]
    * @param {number} [opts.gap]  与锚点的间距，默认 8
    * @param {'down'|'up'} [opts.prefer] 优先展开方向，默认 'down'
+   * @param {boolean} [opts.bottomSheet] 手机端为 true 时该卡片是底部抽屉，
+   *   不做坐标计算（位置由 CSS 决定），仅清掉上一轮留下的内联 left/top
    */
   function placeAnchored(el, anchor, opts = {}) {
     if (el.hidden) return;
+    if (opts.bottomSheet && mobileMq.matches) {
+      el.style.left = '';
+      el.style.top = '';
+      return;
+    }
     const gap = opts.gap === undefined ? 8 : opts.gap;
     const prefer = opts.prefer || 'down';
     const b = anchor.getBoundingClientRect();
@@ -1514,7 +1529,7 @@
     const epCard = $('pEpCard');
 
     function placeEpCard() {
-      placeAnchored(epCard, epBtn, { prefer: 'up' });
+      placeAnchored(epCard, epBtn, { prefer: 'up', bottomSheet: true });
     }
 
     function openEpCard() {
@@ -1608,7 +1623,7 @@
 
   /** 下载范围卡片定位：与选集卡片同款（fixed 贴附「下载」按钮，向上优先）。 */
   function placeDlCard() {
-    placeAnchored(dlModal, $('pDlBtn'), { prefer: 'up' });
+    placeAnchored(dlModal, $('pDlBtn'), { prefer: 'up', bottomSheet: true });
   }
 
   /** 打开范围选择卡片；本剧已有任务在跑时，仅提示去顶栏查看进度。 */
@@ -1964,7 +1979,7 @@
   }
 
   function placeSeasonCard() {
-    placeAnchored(seasonCard, $('pRelBtn'), { prefer: 'down' });
+    placeAnchored(seasonCard, $('pRelBtn'), { prefer: 'down', bottomSheet: true });
   }
 
   function toggleSeasonCard() {

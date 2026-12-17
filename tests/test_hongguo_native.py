@@ -68,7 +68,7 @@ class NativePreflightTests(unittest.TestCase):
         self.assertEqual(pre["stage"], "ready")
         self.assertFalse(pre["python"])
         self.assertFalse(pre["ffmpeg"])
-        self.assertIn("1.4.1", pre["message"])
+        self.assertIn(hn.RUNTIME_VERSION, pre["message"])
 
 
 class NativeRuntimeTests(unittest.TestCase):
@@ -376,6 +376,52 @@ class NodeDiscoveryTests(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertEqual(res["stage"], "node_unusable")
         self.assertIn("libatomic.so.1", res["message"])
+
+
+class NativeRepairTests(unittest.TestCase):
+    def _app(self, root: Path, *, version: str = "1.4.1", with_compat: bool = True) -> Path:
+        app = root / "app"
+        (app / "server" / "src").mkdir(parents=True)
+        (app / "server" / "src" / "main.js").write_text("//entry\n", encoding="utf-8")
+        if with_compat:
+            (app / "server" / "src" / "compat.js").write_text("//compat\n", encoding="utf-8")
+        (app / "package.json").write_text('{"version": "%s"}' % version, encoding="utf-8")
+        return app
+
+    def test_repair_reinstalls_when_installed_version_differs(self):
+        with tempfile.TemporaryDirectory() as td:
+            app = self._app(Path(td), version="1.4.1")
+            with mock.patch.object(hn, "APP", app), \
+                    mock.patch.object(hn, "preflight", return_value={"ok": True, "message": ""}), \
+                    mock.patch.object(hn, "deploy") as deploy:
+                hn.repair()
+            deploy.assert_called_once_with()
+
+    def test_repair_reinstalls_when_compat_missing(self):
+        with tempfile.TemporaryDirectory() as td:
+            app = self._app(Path(td), version=hn.RUNTIME_VERSION, with_compat=False)
+            with mock.patch.object(hn, "APP", app), \
+                    mock.patch.object(hn, "preflight", return_value={"ok": True, "message": ""}), \
+                    mock.patch.object(hn, "deploy") as deploy:
+                hn.repair()
+            deploy.assert_called_once_with()
+
+    def test_repair_only_restarts_when_version_matches(self):
+        with tempfile.TemporaryDirectory() as td:
+            app = self._app(Path(td), version=hn.RUNTIME_VERSION)
+            restart = mock.Mock(stdout="active", stderr="", returncode=0)
+            with mock.patch.object(hn, "APP", app), \
+                    mock.patch.object(hn, "preflight", return_value={"ok": True, "message": ""}), \
+                    mock.patch.object(hn, "deploy") as deploy, \
+                    mock.patch.object(hn, "write_unit") as write_unit, \
+                    mock.patch.object(hn, "_systemctl", return_value=restart) as systemctl, \
+                    mock.patch.object(hn, "_wait_health"), \
+                    mock.patch.object(hn, "status", return_value={"healthy": True}):
+                res = hn.repair()
+            self.assertTrue(res["healthy"])
+            deploy.assert_not_called()
+            write_unit.assert_called_once_with()
+            self.assertEqual(systemctl.call_args.args, ("restart", hn.UNIT_NAME))
 
 
 if __name__ == "__main__":

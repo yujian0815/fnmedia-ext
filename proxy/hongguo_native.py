@@ -23,7 +23,7 @@ from pathlib import Path
 
 import httpx
 
-RUNTIME_VERSION = "1.4.1"
+RUNTIME_VERSION = "1.4.2"
 UNIT_NAME = "hongguo-web.service"
 PORT = int(os.environ.get("HONGGUO_NATIVE_PORT", "8787"))
 # 内核 package.json 声明 engines.node >= 18；这里留一点余量要求 20+，
@@ -213,7 +213,9 @@ def preflight() -> dict:
                 "message": "插件包缺少红果内核源码（assets/hongguo-web/core），请重新安装完整版。", **base}
     if not (CORE / ENTRY).is_file() or not (CORE / COMPAT).is_file():
         return {"ok": False, "stage": "asset_incomplete",
-                "message": "红果内核不完整（缺少 server/src/main.js 或 compat.js）。", **base}
+                "message": "插件内置红果内核不完整（缺少 server/src/main.js 或 compat.js）。"
+                           "通常是手动替换或删改了 proxy/assets/hongguo-web/core；"
+                           "请不要手动替换插件文件，升级/重装完整版 FPK 后可恢复并再点「一键修复」。", **base}
     if not node:
         detail = _NODE_CACHE.get("error") or ""
         if detail:
@@ -403,7 +405,14 @@ def deploy(log=None) -> dict:
 
 
 def repair() -> dict:
-    if not APP.is_dir() or not (APP / ENTRY).is_file():
+    pre = preflight()
+    if not pre["ok"]:
+        raise RuntimeError(pre["message"])
+    # APP 目录存在时不代表版本一致：升级插件内置内核后（或用户手动替换过 app
+    # 丢了 compat.js），「一键修复」必须真正按内置 CORE 重装，而不是只重启旧进程。
+    if (not APP.is_dir() or not (APP / ENTRY).is_file()
+            or not (APP / COMPAT).is_file()
+            or installed_version() != RUNTIME_VERSION):
         return deploy()
     write_unit()
     r = _systemctl("restart", UNIT_NAME)
@@ -485,6 +494,18 @@ def _fetch_latest_release(timeout: float = 6.0) -> tuple:
     return None, "", last or "无法访问 GitHub"
 
 
+def installed_version() -> str:
+    """实际安装在 state/hongguo-native/app 的内核版本；读不到时回退内置版本。"""
+    try:
+        data = json.loads((APP / "package.json").read_text(encoding="utf-8"))
+        version = str(data.get("version") or "").strip()
+        if version:
+            return version
+    except Exception:  # noqa: BLE001 - 文件缺失/损坏都按未安装处理
+        pass
+    return RUNTIME_VERSION
+
+
 def kernel_status(force: bool = False) -> dict:
     """查询上游最新内核版本并与本地比对（纯读取，不落地、不安装）。"""
     now = time.time()
@@ -493,8 +514,10 @@ def kernel_status(force: bool = False) -> dict:
         return dict(data, cached=True)
 
     payload, endpoint, error = _fetch_latest_release()
+    local_version = installed_version()
     out = {
-        "local": RUNTIME_VERSION,
+        "local": local_version,
+        "bundled": RUNTIME_VERSION,
         "latest": "",
         "published_at": "",
         "html_url": KERNEL_RELEASES_URL,
@@ -521,20 +544,30 @@ def kernel_status(force: bool = False) -> dict:
         "notes": body[:600],
         "atom": KERNEL_ATOM_URL,
     })
-    local_t, latest_t = _version_tuple(RUNTIME_VERSION), _version_tuple(latest)
+    local_t, latest_t = _version_tuple(local_version), _version_tuple(latest)
+    bundled_t = _version_tuple(RUNTIME_VERSION)
     if not latest_t:
         out.update({"status": "unknown", "update_available": False,
                     "message": "上游返回的版本号无法解析（%s）。" % tag})
     elif latest_t > local_t:
+        if bundled_t >= latest_t and bundled_t > local_t:
+            message = ("插件内置内核 v%s 已包含上游 v%s（本地 v%s）；"
+                       "请点「一键修复」安装，不要手动替换插件文件。"
+                       % (RUNTIME_VERSION, latest, local_version))
+        else:
+            message = ("上游有新版 v%s（本地 v%s，插件内置 v%s）；"
+                       "请升级插件后使用「一键修复」，不要手动替换插件文件。"
+                       % (latest, local_version, RUNTIME_VERSION))
         out.update({"status": "new", "update_available": True,
-                    "message": "上游有新版 v%s（本地 v%s），可按 docs/HONGGUO_CORE.md §8 升级。"
-                               % (latest, RUNTIME_VERSION)})
+                    "message": message})
     elif latest_t < local_t:
         out.update({"status": "ahead", "update_available": False,
                     "message": "本地 v%s 比上游 v%s 还新（可能是自编译版本）。"
-                               % (RUNTIME_VERSION, latest)})
+                               % (local_version, latest)})
     else:
+        suffix = ("" if bundled_t <= local_t else
+                  "插件内置 v%s，可用「一键修复」对齐。" % RUNTIME_VERSION)
         out.update({"status": "same", "update_available": False,
-                    "message": "已是最新（v%s）。" % RUNTIME_VERSION})
+                    "message": "已是最新（v%s）。%s" % (local_version, suffix)})
     _kernel_cache.update({"ts": now, "data": out})
     return out

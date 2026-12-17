@@ -931,6 +931,10 @@ def _search_progress_done(progress: dict | None, source: dict,
         status[sid] = "success_rows" if rows else "success_empty"
     if sid in pending:
         pending.remove(sid)
+    if status[sid] == "success_rows":
+        for signal in progress.get("_first_row_waiters", ()):
+            if not signal.done():
+                signal.set_result(None)
 
 
 _KW_PUNCT_RE = re.compile(r"[\s·・:：,，.。!！?？'’\"\-—_()（）\[\]【】]+")

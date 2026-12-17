@@ -17,6 +17,9 @@ _LOCK = threading.RLock()
 _TRIMS: dict[str, "callable"] = {}
 _WATCH: dict = {"thread": None, "stop": False, "last": 0.0, "trims": 0}
 _LOG = None
+# 看门狗轮询间隔。原 30s 在 catalog 刷新这类瞬时涨内存的场景下，会让占用先
+# 冲到 MemoryHigh 再裁剪；缩到 10s 更早介入，且空转开销只有几毫秒。
+DEFAULT_WATCH_INTERVAL = 10.0
 
 
 def _log() -> None:
@@ -278,39 +281,57 @@ def trim(level: int = 1) -> dict:
     return out
 
 
+def _check_once() -> tuple[int, int, int]:
+    """做一次内存检查并按需裁剪，返回 (level, used, after)。"""
+    used = usage_mb()
+    target = target_mb()
+    level = _level_for(used, target)
+    if not level:
+        return 0, used, used
+    res = trim(level)
+    after = usage_mb()
+    with _LOCK:
+        _WATCH["trims"] += 1
+        _WATCH["last_used"] = after
+    if level >= 2:
+        _log().warning("内存 %sMB ≥ 目标线 %sMB，已激进裁剪缓存（%sMB）：%s",
+                       used, target, after, res)
+    else:
+        _log().info("内存 %sMB ≥ 目标线 %sMB，已裁剪缓存（%sMB）：%s",
+                    used, target, after, res)
+    if os.environ.get("FNM_MEM_TRACE") == "1":
+        try:
+            _log().info("堆内最大类型：%s", "; ".join(_trace_top()))
+        except Exception:
+            pass
+    return level, used, after
+
+
+def check_now() -> int:
+    """在刷新/建库等已知会涨内存的长任务里主动触发一次检查，返回裁剪等级。"""
+    try:
+        level, _, _ = _check_once()
+        return int(level)
+    except Exception:
+        return 0
+
+
 def _watch_loop(interval: float) -> None:
     stall = 0
     while not _WATCH["stop"]:
-        time.sleep(max(5.0, float(interval) * (1 + min(3, stall))))
+        time.sleep(max(2.0, float(interval) * (1 + min(3, stall))))
         try:
-            used = usage_mb()
-            target = target_mb()
-            level = _level_for(used, target)
+            level, used, after = _check_once()
             if not level:
                 stall = 0
                 continue
-            res = trim(level)
-            after = usage_mb()
-            _WATCH["trims"] += 1
-            _WATCH["last_used"] = after
-            if level >= 2:
-                _log().warning("内存 %sMB ≥ 目标线 %sMB，已激进裁剪缓存（%sMB）：%s",
-                               used, target, after, res)
-            else:
-                _log().info("内存 %sMB ≥ 目标线 %sMB，已裁剪缓存（%sMB）：%s",
-                            used, target, after, res)
-            if os.environ.get("FNM_MEM_TRACE") == "1":
-                try:
-                    _log().info("堆内最大类型：%s", "; ".join(_trace_top()))
-                except Exception:
-                    pass
             # 裁完没回落说明占用不在可裁缓存里：拉长间隔，避免每 30s 空跑。
             stall = stall + 1 if after >= used - 8 and level >= 2 else 0
         except Exception:
             pass
 
 
-def start_watchdog(interval: float = 30.0) -> None:
+def start_watchdog(interval: float = DEFAULT_WATCH_INTERVAL) -> None:
     with _LOCK:
         if _WATCH["thread"] is not None and _WATCH["thread"].is_alive():
             return

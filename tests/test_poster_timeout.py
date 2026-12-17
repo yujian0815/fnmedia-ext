@@ -85,3 +85,35 @@ class TestPosterBudget:
                 appmod._poster_fetch(_request(), "https://img.test/c.jpg", {}, "img.test"))
         assert resp.status_code == 200
         assert rc.calls == 1
+
+    def test_total_timeout_bounds_slow_upstream(self):
+        import time
+        async def slow_fetch(*a, **k):
+            await __import__("asyncio").sleep(10)
+            raise AssertionError("should be cancelled")
+        tok = appmod.b64e("https://img.test/slow.jpg")
+        start = time.monotonic()
+        with mock.patch.object(appmod, "_poster_host_dead", return_value=False), \
+                mock.patch.object(appmod, "_poster_slow_dead", return_value=False), \
+                mock.patch.object(appmod, "_POSTER_TOTAL_TIMEOUT", 0.08), \
+                mock.patch.object(appmod, "_poster_fallback",
+                                  return_value=appmod.Response(content=b"fallback",
+                                                               media_type="image/jpeg")), \
+                mock.patch.object(appmod, "_poster_slow_failed") as slow_failed, \
+                mock.patch.object(appmod, "_poster_fetch", side_effect=slow_fetch):
+            resp = __import__("asyncio").run(
+                appmod._serve_online_poster(tok, _request()))
+        elapsed = time.monotonic() - start
+        assert resp.status_code == 200
+        assert elapsed < 0.6, elapsed
+        assert slow_failed.call_count == 1
+
+    def test_douban_and_other_hosts_have_separate_semaphores(self):
+        assert appmod._poster_sem_for("img3.doubanio.com") is appmod._POSTER_SEM
+        assert appmod._poster_sem_for("movie.douban.com") is appmod._POSTER_SEM
+        assert appmod._poster_sem_for("pic.jijizyimg.com") is appmod._POSTER_OTHER_SEM
+        assert appmod._poster_sem_for("image.tmdb.org") is appmod._POSTER_OTHER_SEM
+        assert appmod._POSTER_READ_TIMEOUT <= 3
+        assert appmod._POSTER_TOTAL_TIMEOUT <= 4
+        want = int(os.environ.get("FNM_POSTER_OTHER_CONCURRENCY", "3") or 3)
+        assert appmod._POSTER_OTHER_SEM._value == want

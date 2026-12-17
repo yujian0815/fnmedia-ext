@@ -186,6 +186,30 @@ class TrimTests(unittest.TestCase):
             memguard.stop_watchdog()
             first.join(timeout=5)
 
+    def test_check_now_trims_when_over_target(self):
+        calls = []
+        memguard.register("a", lambda level: calls.append(level) or {})
+        with patch.object(memguard, "usage_mb", side_effect=[1500, 900]), \
+                patch.object(memguard, "target_mb", return_value=1000), \
+                patch.object(memguard, "_release_os"):
+            level = memguard.check_now()
+        self.assertEqual(level, 2)
+        self.assertEqual(calls, [2])
+        self.assertEqual(memguard._WATCH["trims"], 1)
+
+    def test_check_now_noop_below_target(self):
+        calls = []
+        memguard.register("a", lambda level: calls.append(level))
+        with patch.object(memguard, "usage_mb", return_value=500), \
+                patch.object(memguard, "target_mb", return_value=1000):
+            self.assertEqual(memguard.check_now(), 0)
+        self.assertEqual(calls, [])
+        self.assertEqual(memguard._WATCH["trims"], 0)
+
+    def test_watchdog_default_interval_shortened(self):
+        self.assertLessEqual(memguard.DEFAULT_WATCH_INTERVAL, 10.0)
+        self.assertGreater(memguard.DEFAULT_WATCH_INTERVAL, 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

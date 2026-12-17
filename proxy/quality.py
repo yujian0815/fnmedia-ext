@@ -100,6 +100,83 @@ def _unwrap_segment(data: bytes) -> tuple[bytes, str]:
     return data, ".ts"
 
 
+def _repair_pmt_pid(data: bytes) -> bytes:
+    """把 PMT 所在 TS 包的 PID 对齐到 PAT 里登记的 PMT_PID。
+
+    少数源的 TS 里 PAT 写的 PMT_PID 与实际承载 PMT 的 PID 不一致（例如月色
+    视频：PAT 写 0x0eff，PMT 包实际在 0x0fff）。ffmpeg 宽容能解，但浏览器
+    hls.js 的 mux.js 严格按 PAT 找 PMT，找不到轨道就报 fragParsingError
+    "Found no media in fragment"，播放器表现为「播放出错」。只改 PMT 包
+    头的 PID 字段（PSI CRC 只覆盖 section payload，不含 TS 头），字节长度、
+    payload 与时间戳一律不动。PID 已一致或数据不是 TS 时原样返回。"""
+    if not data or len(data) < 188 * 3 or len(data) % 188 or data[0] != 0x47:
+        return data
+
+    def _payload(pkt: bytes) -> bytes:
+        afc = (pkt[3] >> 4) & 3
+        if not (afc & 1):
+            return b""
+        off = 4
+        if afc & 2:
+            if len(pkt) < 5:
+                return b""
+            off = 5 + pkt[4]
+        return pkt[off:] if off < 188 else b""
+
+    def _section(pkt: bytes) -> bytes | None:
+        if not (pkt[1] & 0x40):
+            return None
+        pl = _payload(pkt)
+        if not pl:
+            return None
+        ptr = pl[0]
+        if ptr + 1 >= len(pl):
+            return None
+        return pl[1 + ptr:]
+
+    npkts = min(len(data) // 188, 64)
+    pmt_pid = None
+    for i in range(npkts):
+        pkt = data[i * 188:(i + 1) * 188]
+        if pkt[0] != 0x47:
+            return data
+        pid = ((pkt[1] & 0x1F) << 8) | pkt[2]
+        if pid != 0:
+            continue
+        sec = _section(pkt)
+        if not sec or len(sec) < 12 or sec[0] != 0x00:
+            continue
+        seclen = ((sec[1] & 0x0F) << 8) | sec[2]
+        if len(sec) < 3 + seclen:
+            continue
+        pos = 8
+        end = 3 + seclen - 4
+        while pos + 4 <= end:
+            prog = (sec[pos] << 8) | sec[pos + 1]
+            ppid = ((sec[pos + 2] & 0x1F) << 8) | sec[pos + 3]
+            if prog != 0:
+                pmt_pid = ppid
+                break
+            pos += 4
+        break
+    if pmt_pid is None:
+        return data
+    out = None
+    for i in range(npkts):
+        pkt = data[i * 188:(i + 1) * 188]
+        pid = ((pkt[1] & 0x1F) << 8) | pkt[2]
+        if pid == 0 or pid == pmt_pid:
+            continue
+        sec = _section(pkt)
+        if not sec or len(sec) < 8 or sec[0] != 0x02:
+            continue
+        if out is None:
+            out = bytearray(data)
+        out[i * 188 + 1] = (out[i * 188 + 1] & 0xE0) | ((pmt_pid >> 8) & 0x1F)
+        out[i * 188 + 2] = pmt_pid & 0xFF
+    return bytes(out) if out is not None else data
+
+
 async def _probe_bytes(data: bytes, suffix: str = ".ts") -> tuple[int, int] | None:
     data, suffix = _unwrap_segment(data)
     fd, path = tempfile.mkstemp(suffix=suffix)

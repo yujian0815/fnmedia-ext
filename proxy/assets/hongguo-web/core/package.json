@@ -1,6 +1,6 @@
 {
   "name": "hongguo-web",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "description": "红果短剧 · 网页版（Node.js 后端 + 浏览器前端，零第三方依赖）",
   "main": "server/src/main.js",
   "scripts": {

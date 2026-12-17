@@ -1450,6 +1450,13 @@ class Catalog:
             # 一级细分类目录：源自带叶子分类跨源归一聚合（复用已加载 _classes，
             # 不新增探测）。pagecount 沿用 coarse 探测结果（同 type_id），其余
             # MAX_PAGES 兜底；取页/翻页/缓存全部复用现有 (scope,cat) 机制。
+            # 建库/探测阶段会产生大量临时对象；主动做一次内存检查，别等
+            # 看门狗下一轮（10s）才裁剪缓存，降低刷新期间的瞬时峰值。
+            try:
+                import memguard as _memguard
+                _memguard.check_now()
+            except Exception:
+                pass
             fine: dict[str, list[dict]] = {}
             fine_meta: dict[str, dict] = {}
             pc_by_tid = {(sid, str(r["type_id"])): int(r.get("pagecount") or 0)

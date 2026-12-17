@@ -4,6 +4,7 @@
 10 分钟缓存与 force 重查。全部走 mock，不联网。
 """
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -42,9 +43,10 @@ class KernelStatusTests(unittest.TestCase):
         hn._kernel_cache.update({"ts": 0.0, "data": None})
         self.addCleanup(hn._kernel_cache.update, {"ts": 0.0, "data": None})
 
-    def _status(self, payload, error="", local="1.4.1", fetch=None):
+    def _status(self, payload, error="", local="1.4.1", bundled=None, fetch=None):
         fetcher = fetch or mock.Mock(return_value=(payload, "direct", error))
-        with mock.patch.object(hn, "RUNTIME_VERSION", local), \
+        with mock.patch.object(hn, "RUNTIME_VERSION", bundled or local), \
+                mock.patch.object(hn, "installed_version", return_value=local), \
                 mock.patch.object(hn, "_fetch_latest_release", fetcher):
             data = hn.kernel_status()
         return data, fetcher
@@ -94,6 +96,19 @@ class KernelStatusTests(unittest.TestCase):
         data, _ = self._status(_release("v1.4.2", body="x" * 5000))
         self.assertLessEqual(len(data["notes"]), 600)
 
+    def test_bundled_newer_than_installed_recommends_one_click_repair(self):
+        data, _ = self._status(_release("v1.4.2"), local="1.4.1", bundled="1.4.2")
+        self.assertTrue(data["update_available"])
+        self.assertEqual(data["bundled"], "1.4.2")
+        self.assertIn("一键修复", data["message"])
+        self.assertIn("不要手动替换插件文件", data["message"])
+
+    def test_upstream_newer_than_bundled_tells_user_to_upgrade_plugin(self):
+        data, _ = self._status(_release("v1.4.3"), local="1.4.2", bundled="1.4.2")
+        self.assertTrue(data["update_available"])
+        self.assertIn("升级插件", data["message"])
+        self.assertNotIn("docs/HONGGUO_CORE.md", data["message"])
+
     def test_cache_short_circuits_within_ttl(self):
         fetcher = mock.Mock(return_value=(_release("v1.4.1"), "direct", ""))
         self._status(None, fetch=fetcher)
@@ -111,6 +126,15 @@ class KernelStatusTests(unittest.TestCase):
 
 
 class KernelSurfaceTests(unittest.TestCase):
+    def test_installed_version_reads_app_package_and_falls_back(self):
+        with tempfile.TemporaryDirectory() as td:
+            app = Path(td)
+            (app / "package.json").write_text('{"version": "1.4.2"}', encoding="utf-8")
+            with mock.patch.object(hn, "APP", app):
+                self.assertEqual(hn.installed_version(), "1.4.2")
+            with mock.patch.object(hn, "APP", Path(td) / "missing"):
+                self.assertEqual(hn.installed_version(), hn.RUNTIME_VERSION)
+
     def test_route_registered(self):
         src = (ROOT / "proxy" / "app.py").read_text(encoding="utf-8")
         self.assertIn('/v/api/ext/hongguo/kernel"', src)
