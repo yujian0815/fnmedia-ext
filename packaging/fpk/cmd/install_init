@@ -1,6 +1,9 @@
 #!/bin/bash
-# 落盘前硬前置检查。
+# 落盘前硬前置检查：免责声明、官方影视服务 socket（有界等待）、python3。
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; . "${SELF_DIR}/_common"
+_t0=${SECONDS:-0}
+fnmedia_log "BEGIN install_init"
+fnmedia_log_env
 
 # —— 免责声明确认（由 wizard/install 收集为环境变量）——
 # 未明确同意一律中止安装。兼容向导 checkbox 序列化出的多种取值：
@@ -16,7 +19,15 @@ _norm="$(printf '%s' "${agree_raw}" | tr -d '[]"[:space:]' | tr 'A-Z' 'a-z')"
 if [ "${agree_ok}" -ne 1 ]; then
   fnmedia_fail "请先阅读并勾选同意《免责声明》后再安装。本插件仅供学习交流，本身不内置任何影视资源。"
 fi
+fnmedia_log "wizard terms accepted"
 
-[ -S /var/run/trim_media.sock ] || fnmedia_fail "未检测到官方\"飞牛影视\"：请先安装并启动飞牛影视"
-command -v python3 >/dev/null 2>&1 || fnmedia_fail "需要 python3"
+# install_dep_apps=trim.media 只保证依赖已安装/启用，服务启动和 socket 创建可能稍晚。
+# 这里做有界等待，默认 30s（FNMEDIA_DEP_WAIT_SEC 可调），超时给出明确原因与日志路径。
+fnmedia_require_media_sock
+
+if ! command -v python3 >/dev/null 2>&1; then
+  fnmedia_fail "未找到 python3：请确认系统 python3 可用（终端执行 python3 -V）后重试安装；详见 ${FNMEDIA_LOG}"
+fi
+fnmedia_log "python3=$(command -v python3) ($(python3 -V 2>&1 | head -n 1 || true))"
+fnmedia_log "DONE install_init elapsed=$((${SECONDS:-0} - _t0))s"
 exit 0

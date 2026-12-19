@@ -2,29 +2,51 @@
 # 升级落盘后：恢复 state，补齐 venv，重新渲染并启动接管服务。
 set -uo pipefail
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; . "${SELF_DIR}/_common"
-[ -n "${FNMEDIA_REPO_DIR}" ] || fnmedia_fail "应用文件缺失（deploy/install.sh 不存在）"
+_t0=${SECONDS:-0}
+fnmedia_log "BEGIN upgrade_callback"
+fnmedia_log_env
+[ -n "${FNMEDIA_REPO_DIR}" ] || fnmedia_fail "应用文件缺失（deploy/install.sh 不存在）：请重新下载完整安装包后重试；详见 ${FNMEDIA_LOG}"
 
 BACKUP_DIR="${TRIM_PKGVAR:-/tmp}/upgrade-backup"
 if [ -f "${BACKUP_DIR}/state.tar.gz" ]; then
   tar -xzf "${BACKUP_DIR}/state.tar.gz" -C "${FNMEDIA_REPO_DIR}" >> "${FNMEDIA_LOG}" 2>&1 \
-    || fnmedia_fail "恢复播放记录/资源缓存失败：${BACKUP_DIR}/state.tar.gz"
+    || fnmedia_fail "恢复播放记录/资源缓存失败：${BACKUP_DIR}/state.tar.gz；详见 ${FNMEDIA_LOG}"
+  fnmedia_log "state restored from ${BACKUP_DIR}/state.tar.gz"
+else
+  fnmedia_log "no state backup found at ${BACKUP_DIR}/state.tar.gz"
 fi
 
-cd "${FNMEDIA_REPO_DIR}" || fnmedia_fail "无法进入应用目录"
+cd "${FNMEDIA_REPO_DIR}" || fnmedia_fail "无法进入应用目录 ${FNMEDIA_REPO_DIR}；详见 ${FNMEDIA_LOG}"
+fnmedia_log "repo=${FNMEDIA_REPO_DIR}"
+fnmedia_log "disk=$(df -Pk "${FNMEDIA_REPO_DIR}" 2>/dev/null | tail -n 1 || true)"
 # 依赖：venv 缺失或核心包 import 失败时统一引导（离线 wheelhouse 优先、国内镜像兜底）。
-need_deps=1
 if [ -x ".venv/bin/python" ] && .venv/bin/python -c 'import fastapi,uvicorn,httpx' >/dev/null 2>&1; then
-  need_deps=0
+  fnmedia_log "deps: existing venv ready"
+else
+  fnmedia_log "deps: bootstrap start"
+  _dep_t0=${SECONDS:-0}
+  bash deploy/bootstrap_deps.sh
+  _dep_rc=$?
+  fnmedia_log "deps: bootstrap exit=${_dep_rc} elapsed=$((${SECONDS:-0} - _dep_t0))s"
+  if [ "${_dep_rc}" -ne 0 ]; then
+    fnmedia_log_tail 25 >&2 || true
+    fnmedia_fail "Python 运行环境准备失败（bootstrap_deps.sh exit=${_dep_rc}；已尝试内置离线包与多个国内镜像），详见 ${FNMEDIA_LOG}"
+  fi
+  if ! .venv/bin/python -c 'import fastapi,uvicorn,httpx' >/dev/null 2>&1; then
+    fnmedia_log "deps: import check failed after bootstrap"
+    fnmedia_fail "Python 运行环境准备失败（bootstrap 完成但核心依赖 import 失败），详见 ${FNMEDIA_LOG}"
+  fi
+  fnmedia_log "deps: ready"
 fi
-if [ "$need_deps" = "1" ]; then
-  bash deploy/bootstrap_deps.sh || {
-    tail -n 14 "${FNMEDIA_LOG}" >&2 2>/dev/null || true
-    fnmedia_fail "Python 运行环境准备失败（已尝试内置离线包与多个国内镜像），详见 ${FNMEDIA_LOG}"
-  }
+fnmedia_log "install.sh start"
+_inst_t0=${SECONDS:-0}
+bash deploy/install.sh >> "${FNMEDIA_LOG}" 2>&1
+_inst_rc=$?
+fnmedia_log "install.sh exit=${_inst_rc} elapsed=$((${SECONDS:-0} - _inst_t0))s"
+if [ "${_inst_rc}" -ne 0 ]; then
+  fnmedia_log_tail 25 >&2 || true
+  fnmedia_fail "升级后接管服务启动失败（deploy/install.sh exit=${_inst_rc}），详见 ${FNMEDIA_LOG}"
 fi
-bash deploy/install.sh >> "${FNMEDIA_LOG}" 2>&1 || {
-  tail -n 12 "${FNMEDIA_LOG}" >&2 || true
-  fnmedia_fail "升级后接管服务启动失败，详见 ${FNMEDIA_LOG}"
-}
 rm -rf "${BACKUP_DIR}"
+fnmedia_log "DONE upgrade_callback elapsed=$((${SECONDS:-0} - _t0))s"
 exit 0

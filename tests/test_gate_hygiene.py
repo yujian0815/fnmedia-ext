@@ -54,7 +54,7 @@ class GateFixtureHygieneTests(unittest.TestCase):
                                capture_output=True, text=True).stdout
         self.assertEqual(result.returncode, 0,
                          f"只读 cwd 下夹具应全绿：\n{result.stdout}\n{result.stderr}")
-        self.assertIn("Ran 3 tests", result.stderr + result.stdout)
+        self.assertIn("Ran 4 tests", result.stderr + result.stdout)
         self.assertEqual(before, after, "测试不得改变仓库工作树状态")
 
     def test_release_scripts_fixture_uses_env_dir(self):

@@ -106,12 +106,12 @@ class ProbeWorkerTests(_Base):
 
         brief = {"guid": "og", "title": "测试片"}
         with patch.object(appmod, "_probe_latency", side_effect=fake_probe), \
-                patch.object(appmod, "_wall_cache_forget") as forget:
+                patch.object(appmod, "_wall_cache_reorder") as reorder:
             task = appmod._wall_speed_probe_kick(
                 "parent", 0, brief, self._lines(9), object())
             self.assertIsNotNone(task)
             await task
-            forget.assert_called_once_with("parent")
+            reorder.assert_called_once_with("parent")
         self.assertEqual(peak, 3)
         self.assertEqual(appmod._WALL_SPEED_TASKS, {})
         self.assertAlmostEqual(
@@ -120,12 +120,14 @@ class ProbeWorkerTests(_Base):
     async def test_failed_probe_does_not_invalidate_cache(self):
         brief = {"guid": "og", "title": "片"}
         with patch.object(appmod, "_probe_latency", new=AsyncMock(return_value=None)), \
-                patch.object(appmod, "_wall_cache_forget") as forget:
+                patch.object(appmod, "_wall_cache_forget") as forget, \
+                patch.object(appmod, "_wall_cache_reorder") as reorder:
             task = appmod._wall_speed_probe_kick(
                 "parent", 0, brief, self._lines(2), object())
             self.assertIsNotNone(task)
             await task
             forget.assert_not_called()
+            reorder.assert_not_called()
 
     async def test_single_flight_returns_same_task(self):
         started = asyncio.Event()

@@ -3,8 +3,12 @@
 # App Center 升级会重建 repo 目录；titles/history/config 都在 state/ 内。
 set -uo pipefail
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; . "${SELF_DIR}/_common"
+_t0=${SECONDS:-0}
+fnmedia_log "BEGIN upgrade_init"
+fnmedia_log_env
 
 systemctl stop fnmedia-ext.service >> "${FNMEDIA_LOG}" 2>&1 || true
+fnmedia_log "stopped fnmedia-ext.service"
 
 # 迁卷/换目录自愈：旧 unit 指向其他副本时，后续 install.sh 会渲染新路径。
 UNIT_FILE="/etc/systemd/system/fnmedia-ext.service"
@@ -15,10 +19,15 @@ if [ -n "${FNMEDIA_REPO_DIR}" ] && [ -f "${UNIT_FILE}" ]; then
   if [ -n "${unit_wd_real}" ] && [ "${unit_wd_real}" != "${repo_real}/proxy" ]; then
     rm -f "${UNIT_FILE}"
     systemctl daemon-reload >> "${FNMEDIA_LOG}" 2>&1 || true
+    fnmedia_log "removed stale unit (unit_wd=${unit_wd} repo=${FNMEDIA_REPO_DIR})"
   fi
 fi
 
-[ -n "${FNMEDIA_REPO_DIR}" ] || exit 0
+if [ -z "${FNMEDIA_REPO_DIR}" ]; then
+  fnmedia_log "DONE upgrade_init skipped: repo dir not found elapsed=$((${SECONDS:-0} - _t0))s"
+  exit 0
+fi
+fnmedia_log "repo=${FNMEDIA_REPO_DIR}"
 # 可选下载前的捆绑 Guard 引擎先迁入 state；新版 repo 不再携带引擎。
 if [ -f "${FNMEDIA_REPO_DIR}/proxy/assets/guard-engine/build/guard-engine.jar" ] && \
    [ ! -e "${FNMEDIA_REPO_DIR}/state/guard-engine/current" ] && \
@@ -41,4 +50,6 @@ if [ -d "${FNMEDIA_REPO_DIR}/state" ]; then
   tar --ignore-failed-read -czf "${BACKUP_DIR}/state.tar.gz" \
     -C "${FNMEDIA_REPO_DIR}" state >> "${FNMEDIA_LOG}" 2>&1 || true
 fi
+fnmedia_log "state backup=${BACKUP_DIR}/state.tar.gz present=$([ -f "${BACKUP_DIR}/state.tar.gz" ] && echo yes || echo no)"
+fnmedia_log "DONE upgrade_init elapsed=$((${SECONDS:-0} - _t0))s"
 exit 0

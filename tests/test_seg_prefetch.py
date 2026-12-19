@@ -433,3 +433,37 @@ class InflightJoinTests(unittest.IsolatedAsyncioTestCase):
             resp = await appmod.hls_seg("mg", _req(SRC_A))
         self.assertEqual(resp.body, b"joined-body")
         stream_get.assert_not_called()
+
+    async def test_hls_seg_waits_briefly_for_prefetch(self):
+        # 预取已接近完成时仍可等短暂窗口直接命中，避免重复拉第二份。
+        seen = {}
+        async def _fake_wait(url, timeout=1.2):
+            seen["timeout"] = timeout
+            segprefetch.put(url, 200, {"content-type": "video/mp2t"}, b"slow-body")
+            return True
+
+        ps = HlsSegPrefetchTests._patches(self)
+        with ps[0], ps[1], ps[2] as stream_get, ps[3], ps[4], \
+                patch.object(segprefetch, "inflight", return_value=True), \
+                patch.object(segprefetch, "wait_result", new=_fake_wait):
+            resp = await appmod.hls_seg("mg", _req(SRC_A))
+        self.assertEqual(resp.body, b"slow-body")
+        self.assertEqual(seen.get("timeout"), appmod._SEG_PREFETCH_JOIN_WAIT)
+        self.assertGreaterEqual(appmod._SEG_PREFETCH_JOIN_WAIT, 0.05)
+        self.assertLessEqual(appmod._SEG_PREFETCH_JOIN_WAIT, 2.0)
+        stream_get.assert_not_called()
+
+    async def test_hls_seg_cancels_slow_prefetch_and_streams(self):
+        # 慢源整段预取常 10s+：播放器来取时必须取消后台整段下载并走原流式回源。
+        async def _fake_wait(url, timeout=1.2):
+            return False
+
+        ps = HlsSegPrefetchTests._patches(self)
+        with ps[0], ps[1], ps[2] as stream_get, ps[3], ps[4], \
+                patch.object(segprefetch, "inflight", return_value=True), \
+                patch.object(segprefetch, "wait_result", new=_fake_wait), \
+                patch.object(appmod, "_seg_cancel_prefetch") as cancel:
+            resp = await appmod.hls_seg("mg", _req(SRC_A))
+        cancel.assert_called_once_with(SRC_A)
+        stream_get.assert_called_once()
+        self.assertEqual(resp.status_code, 200)

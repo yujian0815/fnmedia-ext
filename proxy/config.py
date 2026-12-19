@@ -352,8 +352,20 @@ def _is_android_source(source: dict) -> bool:
 
 
 
-def _normalize_no_android(cfg: dict) -> None:
+def _native_status_once(source, checker, statuses):
+    # guard_native_source_status 只依赖本机引擎与 JAR 路径；不得跨加载或保存复用。
+    if not source.get("guard_native"):
+        return checker(source)
+    jar = str(source.get("guard_jar") or "").strip()
+    if jar not in statuses:
+        statuses[jar] = checker(source)
+    return statuses[jar]
+
+
+def _normalize_no_android(cfg: dict, *, statuses=None) -> None:
     """在读取与每次持久化时统一停用旧安卓入口，不删除历史源记录。"""
+    if statuses is None:
+        statuses = {}
     cfg["guard_native_enabled"] = False
     cfg["guard_zone_enabled"] = False
     cfg["guard_playback_fallback"] = False
@@ -370,7 +382,7 @@ def _normalize_no_android(cfg: dict) -> None:
                 source["runtime_unavailable"] = True
                 source["runtime_reason"] = "当前构建不含 Guard 原生引擎"
                 continue
-            ready, reason = checker(source)
+            ready, reason = _native_status_once(source, checker, statuses)
             if ready:
                 source.pop("runtime_unavailable", None)
                 source.pop("runtime_reason", None)
@@ -401,6 +413,7 @@ class Config:
 
     def load(self):
         with _LOCK:
+            statuses = {}
             try:
                 j = json.loads(_STATE.read_text())
             except FileNotFoundError:
@@ -492,7 +505,7 @@ class Config:
             # 历史 Guard/普通 csp 记录保留但不再进入可用源集合；加载时不主动
             # 回写旧文件，后续正常保存配置会把统一的停用状态一并落盘。
             cfg["sources"] = merged
-            _normalize_no_android(cfg)
+            _normalize_no_android(cfg, statuses=statuses)
             cfg["removed_ids"] = sorted(removed)
             # 旧版本（单库/小数量）保存过的热门参数自动升级到深度爬取规模；
             # 仅在检测到旧小值时迁移一次，用户之后自定义的大值不会被覆盖。
@@ -1101,7 +1114,7 @@ class Config:
         """{源id 或 源名: 秒数}，非法项自动丢弃。"""
         try:
             self.maybe_reload()   # 管理页改完无需重启即生效
-            raw = self.get().get("hls_head_trim") or {}
+            raw = self.peek().get("hls_head_trim") or {}
         except Exception:
             return {}
         if not isinstance(raw, dict):

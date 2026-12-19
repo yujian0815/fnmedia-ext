@@ -1124,7 +1124,17 @@ def _folders_state_load() -> dict:
                 _FOLDERS_STATE[str(guid)] = {"title": title,
                                              "year": str(rec.get("year") or ""),
                                              "at": float(rec.get("at") or 0.0)}
-        return _FOLDERS_STATE
+        _loaded = list(_FOLDERS_STATE)
+    # 目录/线路墙引用过的片名快照必须在 titles 裁剪时优先保留：进程重启后
+    # 若 brief 被 4MB 上限淘汰，墙缓存校验会丢卡并触发 7s+ 全源补全（#169 后
+    # 用户反馈线路墙再次变慢）。store.pin_titles 在此接线，失败绝不影响
+    # 主流程。
+    if _loaded:
+        try:
+            store.pin_titles(_loaded)
+        except Exception:  # noqa: BLE001
+            pass
+    return _FOLDERS_STATE
 
 
 def _folders_state_save() -> None:
@@ -1177,6 +1187,118 @@ def _wall_cache_load() -> dict:
     return out
 
 
+# 线路墙缓存内存快照 + 防抖落盘（用户 m59952 重构）：
+# 旧实现每次 item/list 都同步读整份 line_folders.json（500 条上限），
+# 慢磁盘上会阻塞事件循环；这里按 (path, mtime, size) 校验内存快照，
+# 写入合并到独立 Timer 线程原子替换。测试/探针保持同步写，避免脏状态。
+_WALL_CACHE_MEM = None
+_WALL_CACHE_WLOCK = threading.Lock()
+_WALL_CACHE_DIRTY = False
+_WALL_CACHE_TIMER = None
+_WALL_CACHE_WRITE_DELAY = 0.4
+
+
+def _wall_cache_sig(path) -> tuple:
+    try:
+        st = path.stat()
+        return (str(path), st.st_mtime_ns, st.st_size)
+    except Exception:
+        return (str(path), None, None)
+
+
+def _wall_cache_sync_write() -> bool:
+    try:
+        if os.environ.get("FNM_WALL_CACHE_SYNC"):
+            return True
+        return (os.environ.get("PYTEST_CURRENT_TEST") is not None
+                or "unittest" in sys.modules)
+    except Exception:
+        return True
+
+
+def _wall_cache_load() -> dict:
+    """线路墙磁盘缓存：损坏/缺失一律空表，绝不影响主流程。"""
+    global _WALL_CACHE_MEM
+    path = _FOLDERS_WALL_PATH
+    sig = _wall_cache_sig(path)
+    mem = _WALL_CACHE_MEM
+    if isinstance(mem, dict) and mem.get("sig") == sig and \
+            isinstance(mem.get("data"), dict):
+        return mem["data"]
+    try:
+        raw = json.loads(path.read_text("utf-8"))
+    except Exception:
+        raw = {}
+    out = {}
+    if isinstance(raw, dict):
+        now = _clock.time()
+        for guid, rec in raw.items():
+            if not isinstance(rec, dict):
+                continue
+            try:
+                at = float(rec.get("at") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if now - at > _FOLDERS_WALL_TTL:
+                continue
+            if not isinstance(rec.get("list"), list) or not rec["list"]:
+                continue
+            out[str(guid)] = rec
+    _WALL_CACHE_MEM = {"sig": sig, "data": out}
+    return out
+
+
+def _wall_cache_write_sync(path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
+    os.replace(tmp, path)
+
+
+def _wall_cache_store_mem(cur: dict):
+    global _WALL_CACHE_MEM
+    path = _FOLDERS_WALL_PATH
+    sig = _wall_cache_sig(path)
+    with _WALL_CACHE_WLOCK:
+        _WALL_CACHE_MEM = {"sig": sig, "data": cur}
+
+
+def _wall_cache_flush() -> None:
+    global _WALL_CACHE_DIRTY, _WALL_CACHE_TIMER, _WALL_CACHE_MEM
+    with _WALL_CACHE_WLOCK:
+        _WALL_CACHE_TIMER = None
+        if not _WALL_CACHE_DIRTY:
+            return
+        mem = _WALL_CACHE_MEM
+        data = dict(mem["data"]) if isinstance(mem, dict) else {}
+        _WALL_CACHE_DIRTY = False
+    path = _FOLDERS_WALL_PATH
+    try:
+        _wall_cache_write_sync(path, data)
+        sig = _wall_cache_sig(path)
+        with _WALL_CACHE_WLOCK:
+            if _WALL_CACHE_MEM is mem:
+                _WALL_CACHE_MEM = {"sig": sig, "data": data}
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("wall cache save failed path=%s err=%r", path, exc)
+
+
+def _wall_cache_schedule_write() -> None:
+    global _WALL_CACHE_DIRTY, _WALL_CACHE_TIMER
+    with _WALL_CACHE_WLOCK:
+        _WALL_CACHE_DIRTY = True
+        if _WALL_CACHE_TIMER is not None:
+            try:
+                if _WALL_CACHE_TIMER.is_alive():
+                    return
+            except Exception:
+                pass
+        t = threading.Timer(_WALL_CACHE_WRITE_DELAY, _wall_cache_flush)
+        t.daemon = True
+        _WALL_CACHE_TIMER = t
+        t.start()
+
+
 _WALL_FORCE_SERVED: dict[str, float] = {}
 _WALL_FORCE_GAP = 20.0   # 同片刷新快出间隔：更近的补拉走正常等待
 _WALL_FORCE_MAX = 300
@@ -1206,7 +1328,12 @@ def _wall_cache_get(parent: str) -> dict | None:
     if not _wall_cache_enabled():
         return None
     rec = _wall_cache_load().get(str(parent))
-    return rec if isinstance(rec, dict) else None
+    if not isinstance(rec, dict):
+        return None
+    out = dict(rec)
+    if isinstance(rec.get("list"), list):
+        out["list"] = list(rec["list"])
+    return out
 
 
 
@@ -1216,13 +1343,17 @@ def _wall_cache_forget(parent: str) -> None:
     T4 探测是后台任务：这一轮出墙时还没有结论，墙已被缓存成「无 T4 卡」的完整
     快照；命中后不清掉，用户要等 6 小时 TTL 才看得到新卡。"""
     try:
-        raw = json.loads(_FOLDERS_WALL_PATH.read_text("utf-8"))
+        raw = _wall_cache_load()
         if not isinstance(raw, dict) or str(parent) not in raw:
             return
-        raw.pop(str(parent), None)
-        tmp = _FOLDERS_WALL_PATH.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(raw, ensure_ascii=False), "utf-8")
-        os.replace(tmp, _FOLDERS_WALL_PATH)
+        cur = dict(raw)
+        cur.pop(str(parent), None)
+        if _wall_cache_sync_write():
+            _wall_cache_write_sync(_FOLDERS_WALL_PATH, cur)
+            _wall_cache_store_mem(cur)
+        else:
+            _wall_cache_store_mem(cur)
+            _wall_cache_schedule_write()
     except Exception:  # noqa: BLE001
         pass
 
@@ -1258,9 +1389,13 @@ def _wall_cache_superseded(parent: str, rec: dict) -> bool:
     只判"变多"：线路减少（源被删/临时失败）继续用旧墙到 TTL/手动刷新，
     避免一次失败把用户可用的墙抖没。
     """
+    rec_hash = str(rec.get("source_hash") or "")
+    if rec_hash and _FOLDER_SOURCE_HASH and rec_hash != _FOLDER_SOURCE_HASH:
+        return True
     rec_n = 0
     try:
-        rec_n = int(rec.get("lines") or 0)
+        rec_n = int(rec.get("raw_lines") if rec.get("raw_lines") is not None
+                    else (rec.get("lines") or 0))
     except (TypeError, ValueError):
         rec_n = 0
     brief = store.get_title_by_guid(str(parent)) or {}
@@ -1268,8 +1403,35 @@ def _wall_cache_superseded(parent: str, rec: dict) -> bool:
     return cur_n > rec_n
 
 
+def _wall_cache_mark_generation(parent: str, rec: dict) -> None:
+    """A fresh on-disk wall already represents a completed aggregation round.
+
+    Speed probes forget the row snapshot after re-sorting, and every process
+    restart starts with an empty source-seen set.  Without this hand-off the
+    next wall request fans out all providers again just to rediscover the
+    lines already present in the store snapshot.  Only trust a record written
+    for the current source hash, with enough raw lines to have been a full
+    wall; stale/degraded records keep the old refresh path.
+    """
+    if not _FOLDER_SOURCE_HASH or not isinstance(rec, dict):
+        return
+    if str(rec.get("source_hash") or "") != _FOLDER_SOURCE_HASH:
+        return
+    try:
+        rec_n = int(rec.get("raw_lines") if rec.get("raw_lines") is not None
+                    else (rec.get("lines") or 0))
+    except (TypeError, ValueError):
+        rec_n = 0
+    if rec_n < int(_FOLDER_WALL_FULL_LINES):
+        return
+    _FOLDER_SOURCE_SEEN[str(parent)] = _FOLDER_SOURCE_HASH
+    _FOLDER_FULL_DONE.add(str(parent))
+
+
 def _wall_cache_put(parent: str, title: str, total: int,
-                    rows: list[dict], category: str, lines: int = 0) -> None:
+                    rows: list[dict], category: str, lines: int = 0,
+                    raw_lines: int | None = None,
+                    source_hash: str = "") -> None:
     """只缓存完整墙；LRU 按 at 淘汰，落盘原子替换。
 
     ``lines`` 记快照当时的源线数，供 ``_wall_cache_superseded`` 判新提交
@@ -1278,21 +1440,138 @@ def _wall_cache_put(parent: str, title: str, total: int,
     if not _wall_cache_enabled():
         return
     try:
-        cur = _wall_cache_load()
-        cur[str(parent)] = {"title": title, "total": int(total),
-                            "list": rows, "category": category,
-                            "lines": int(lines or 0),
-                            "at": _clock.time()}
+        cur = dict(_wall_cache_load())
+        rec = {"title": title, "total": int(total),
+               "list": rows, "category": category,
+               "lines": int(lines or 0),
+               "at": _clock.time()}
+        if raw_lines is not None:
+            rec["raw_lines"] = int(raw_lines or 0)
+        _sh = str(source_hash or _FOLDER_SOURCE_HASH or "")
+        if _sh:
+            rec["source_hash"] = _sh
+        cur[str(parent)] = rec
         if len(cur) > _FOLDERS_WALL_MAX:
             keep = sorted(cur.items(), key=lambda kv: float(kv[1].get("at") or 0))[-_FOLDERS_WALL_MAX:]
             cur = dict(keep)
-        _FOLDERS_WALL_PATH.parent.mkdir(parents=True, exist_ok=True)
-        tmp = _FOLDERS_WALL_PATH.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(cur, ensure_ascii=False), "utf-8")
-        os.replace(tmp, _FOLDERS_WALL_PATH)
+        if _wall_cache_sync_write():
+            _wall_cache_write_sync(_FOLDERS_WALL_PATH, cur)
+            _wall_cache_store_mem(cur)
+        else:
+            _wall_cache_store_mem(cur)
+            _wall_cache_schedule_write()
+        try:
+            store.pin_titles([str(parent)])
+        except Exception:  # noqa: BLE001
+            pass
     except Exception as exc:  # noqa: BLE001
         _log.warning("wall cache save failed path=%s err=%r",
                      _FOLDERS_WALL_PATH, exc)
+
+
+def _wall_cache_reorder(parent: str) -> bool:
+    """按最新线路证据原地重排墙快照里的线路卡；不再整份丢弃。
+
+    后台测速完成后若 forget，下一次墙请求又得走 51–87 行全量投影（并发
+    6 个请求串行占满事件循环，小雅 80ms 等待被拖到 300–600ms）。这里只
+    重排已有行并刷新速度/状态角标，保留完整快照供下一次命中。
+    """
+    if not _wall_cache_enabled():
+        return False
+    try:
+        cur = dict(_wall_cache_load())
+        rec = cur.get(str(parent))
+        if not isinstance(rec, dict) or not isinstance(rec.get("list"), list):
+            return False
+        rows = list(rec["list"])
+        cards: list[tuple[tuple, int, dict]] = []
+        others: list[dict] = []
+        for pos, row in enumerate(rows):
+            if not isinstance(row, dict):
+                others.append(row)
+                continue
+            parts = _parse_line_item_parts(
+                str(row.get("guid") or row.get("play_item_guid") or ""))
+            if not parts:
+                others.append(row)
+                continue
+            og2, line, index = parts[0], parts[1], int(parts[2] or 0)
+            new_row = dict(row)
+            try:
+                tail = _wall_speed_title(str(row.get("title") or ""))
+                if tail:
+                    new_row["title"] = _line_speed_badge(og2, line, index) + tail
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                sk = _wall_line_speed_key(og2, line, index)
+            except Exception:  # noqa: BLE001
+                sk = (3, 0.0)
+            cards.append((sk, pos, new_row))
+        if not cards:
+            return False
+        cards.sort(key=lambda item: (item[0], item[1]))
+        new_rec = dict(rec)
+        new_rec["list"] = [item[2] for item in cards] + others
+        cur[str(parent)] = new_rec
+        if _wall_cache_sync_write():
+            _wall_cache_write_sync(_FOLDERS_WALL_PATH, cur)
+            _wall_cache_store_mem(cur)
+        else:
+            _wall_cache_store_mem(cur)
+            _wall_cache_schedule_write()
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _wall_cache_append_xiaoya(parent: str) -> bool:
+    """小雅预检晚到命中后，把卡片追加进现有墙快照而不是丢弃整份。
+
+    旧逻辑在预检超过 80ms 后完成后调用 forget：下一次墙又走全量投影（5–6
+    个并发请求各 90ms 串行占满事件循环，小雅等待再次超时），形成「每次都
+    重建、每次都忘记」的循环。这里只追加一张卡并保留已缓存快照。
+    """
+    if not _wall_cache_enabled():
+        return False
+    try:
+        cur = dict(_wall_cache_load())
+        rec = cur.get(str(parent))
+        if not isinstance(rec, dict) or not isinstance(rec.get("list"), list):
+            return False
+        brief = store.get_title_by_guid(str(parent))
+        if not brief:
+            return False
+        rows = list(rec["list"])
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            parts = _parse_line_item_parts(
+                str(row.get("guid") or row.get("play_item_guid") or ""))
+            if parts and str(parts[1]) == XIAOYA_LINE:
+                return False
+        index = _vod_resume_index(brief)
+        try:
+            _xiaoya_manual_target(str(parent), index)
+        except Exception:  # noqa: BLE001
+            pass
+        rows.append(_vod_line_card(brief, XIAOYA_LINE, index, str(parent)))
+        new_rec = dict(rec)
+        new_rec["list"] = rows
+        try:
+            new_rec["total"] = int(rec.get("total") or 0) + 1
+        except Exception:  # noqa: BLE001
+            pass
+        cur[str(parent)] = new_rec
+        if _wall_cache_sync_write():
+            _wall_cache_write_sync(_FOLDERS_WALL_PATH, cur)
+            _wall_cache_store_mem(cur)
+        else:
+            _wall_cache_store_mem(cur)
+            _wall_cache_schedule_write()
+        return True
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _folder_remember_title(guid: str, title: str, year: str = "",
@@ -1315,6 +1594,10 @@ def _folder_remember_title(guid: str, title: str, year: str = "",
             for old in sorted(st, key=lambda g: st[g].get("at") or 0.0)[:len(st) - _FOLDERS_STATE_MAX]:
                 st.pop(old, None)
     _folders_state_save()
+    try:
+        store.pin_titles([str(guid)])
+    except Exception:  # noqa: BLE001
+        pass
     if src == "commit":
         _log.info("folder title remember src=commit guid=%s lines=%d at=%r",
                   guid, int(lines), _at)
@@ -3341,15 +3624,33 @@ def self_client(req: Request | None = None) -> httpx.AsyncClient:
     return cli
 
 
-def _poster_http(req: Request) -> httpx.AsyncClient:
+def _poster_http(req: Request | None = None) -> httpx.AsyncClient:
     """海报专用客户端（连接池与预热/播放隔离）；未就绪时回退 ext。"""
-    try:
-        c = req.app.state.poster_http
-        if c is not None and not c.is_closed:
-            return c
-    except Exception:
-        pass
-    return req.app.state.ext
+    st = None
+    if req is not None:
+        try:
+            st = req.app.state
+        except Exception:
+            st = None
+    if st is None:
+        try:
+            st = app.state
+        except Exception:
+            st = None
+    if st is not None:
+        try:
+            c = getattr(st, "poster_http", None)
+            if c is not None and not c.is_closed:
+                return c
+        except Exception:
+            pass
+        try:
+            c = getattr(st, "ext", None)
+            if c is not None and not c.is_closed:
+                return c
+        except Exception:
+            pass
+    raise RuntimeError("poster http client unavailable")
 
 
 def src_client(req: Request) -> httpx.AsyncClient:
@@ -5501,6 +5802,10 @@ async def mediadb_list(request: Request):
             # 即便我们已改成 code=0，严格客户端仍可能把 message 当错误弹出来。
             payload.pop("message", None)
         payload["data"] = dbs
+        try:
+            _poster_warm_kick(payload, 24)
+        except Exception:  # noqa: BLE001
+            pass
         return JSONResponse(payload)
     except Exception as exc:
         _log.warning("inject virtual mediadb failed: %s", exc)
@@ -5900,34 +6205,41 @@ def _line_episode_count(og: str, line: str) -> int:
 
 
 _SPEED_HEAD_RE = re.compile(r"^[⚡🕒](?:均)?\d+(?:\.\d+)?(?:KB/s|MB/s|s) · ")
+_STATE_HEAD_RE = re.compile(r"^(?:🟢已就绪|🔵可播放|🟡解析中|🔴暂不可用) · ")
 
 
 def _line_speed_badge(og: str, line: str, index: int = 0) -> str:
-    """线路墙卡片上的速度角标（只读已有实测证据，绝不发起探测）。
+    """线路墙卡片上的状态/速度角标（只读已有实测证据，绝不发起探测）。
 
-    优先级：该片该线真实播放吞吐 → 该片该线实测起播延迟 → 源级健康平均延迟。
+    先拼动态状态（已就绪/可播放/解析中/暂不可用），再拼原有的速度角标：
+    该片该线真实播放吞吐 → 该片该线实测起播延迟 → 源级健康平均延迟。
     都没有就返回空串（不显示，避免给用户“未测也像很快”的错觉）。"""
+    state = ""
+    try:
+        state = _line_state_badge(og, line, index)
+    except Exception:  # noqa: BLE001
+        state = ""
     try:
         ev = linepredict.title_line_speed(og, line)
         if ev:
             kind, val = ev
             if kind == "rate" and val > 0:
                 if val >= 1024 * 1024:
-                    return f"⚡{val / 1048576:.1f}MB/s · "
-                return f"⚡{max(1.0, val / 1024):.0f}KB/s · "
+                    return state + f"⚡{val / 1048576:.1f}MB/s · "
+                return state + f"⚡{max(1.0, val / 1024):.0f}KB/s · "
             if kind == "latency" and val > 0:
-                return f"{'⚡' if val < 1.5 else '🕒'}{val:.2f}s · "
+                return state + f"{'⚡' if val < 1.5 else '🕒'}{val:.2f}s · "
         st = sourcehealth.stats(sourcehealth.source_key_of(line))
         if st.get("samples", 0) >= 3 and st.get("avg_latency"):
             lat = float(st["avg_latency"])
-            return f"{'⚡' if lat < 1.5 else '🕒'}均{lat:.2f}s · "
+            return state + f"{'⚡' if lat < 1.5 else '🕒'}均{lat:.2f}s · "
     except Exception:
         pass
-    return ""
+    return state
 
 
 
-def _wall_line_speed_key(og: str, line: str) -> tuple[int, float]:
+def _wall_line_speed_key(og: str, line: str, index: int = 0) -> tuple[int, float]:
     """线路墙排序键：有实测证据的线排前面，越快越靠前；没证据落回源优先级。
 
     只读既有证据（真实播放吞吐 / 本片实测起播延迟 / 源级健康平均延迟），
@@ -5935,6 +6247,8 @@ def _wall_line_speed_key(og: str, line: str) -> tuple[int, float]:
     有界并发地补（见下方），不参与选线、竞速、清单或分片。
     0=吞吐（越大越快）、1=本片延迟、2=源级均值、3=无。"""
     try:
+        if _line_is_bad(dict(online_guid=og, line=line, index=index)):
+            return (4, 0.0)
         ev = linepredict.title_line_speed(og, line)
         if ev:
             kind, val = ev
@@ -5955,8 +6269,86 @@ def _wall_line_speed_key(og: str, line: str) -> tuple[int, float]:
 _WALL_SPEED_TASKS: dict[tuple[str, int], "asyncio.Task"] = {}
 _WALL_SPEED_SEM = None
 _WALL_PROBE_MAX_LINES = 24
+# Short-lived, single-use handoff from a successful direct VOD probe.
+_WALL_VOD = {}
+# 线路墙返回后对当前页前四张直放卡做清单/首片预热（后台、有界、冷却去重）。
+_WALL_PREWARM_AT: dict[str, float] = {}
+_WALL_PREWARM_MAX = 4
+_WALL_PREWARM_COOLDOWN = 20.0
+
+
+def _wall_vod_key(cand, url, headers):
+    if not cand.get("online_guid") or not cand.get("line") or not url.startswith(("http://", "https://")):
+        return None
+    if any(k.lower() not in ("referer", "user-agent", "origin", "accept") for k in headers):
+        return None
+    return (_playlist_cache_key(cand), url, tuple(sorted(headers.items())))
+
 _WALL_PROBE_SKIP_FLAGS = ("xsrc", "guard", "drpy", "catvod", "spider_src",
                           "pyspider", "xinmo", "resolve", "redirect", "pan")
+
+
+def _wall_prewarm_rows(rows, request, og, index, title) -> None:
+    """线路墙返回当前页后，对前四张直放卡后台预热清单与首片。
+
+    有界：最多 4 张、20s 冷却、缓存/在途跳过；仅 http(s) m3u8 直放卡，排除
+    网盘/小雅/T4/特殊解析。不因慢速/角标标签跳过：用户看到的头两张卡先热
+    清单，首片预取仍由 ``_kick_first_seg_for_picked`` 里的 ``_startup_direct``
+    把关。不改变选线、竞速与清单展示。
+    """
+    try:
+        if not rows or request is None:
+            return
+        now = time.time()
+        n = 0  # 前四张直放卡（无论是否在冷却）计入名额，避免冷却后滑到后面的卡
+        for row in rows:
+            if n >= _WALL_PREWARM_MAX:
+                break
+            mg = str(row.get("media_guid") or "")
+            parts = _parse_line_item_parts(
+                str(row.get("play_item_guid") or row.get("guid") or ""))
+            if not mg or not parts:
+                continue
+            og2, line, idx, _season = parts
+            if og2 != og or not line:
+                continue
+            try:
+                t = store.resolve_episode(og2, line, idx)
+            except Exception:
+                t = None
+            if not t or str(t.get("line") or "") != line or not t.get("url"):
+                continue
+            cand = dict(t, online_guid=og2, index=idx,
+                        title=title or t.get("title") or "")
+            _url = str(cand.get("url") or "")
+            if not segprefetch.ENABLED or os.environ.get("FNM_DISABLE_STARTUP_WARM"):
+                continue
+            if not _url.startswith(("http://", "https://")) or not _url.split("?", 1)[0].lower().endswith(".m3u8"):
+                continue
+            if any(cand.get(k) for k in _WALL_PROBE_SKIP_FLAGS) or cand.get("t4"):
+                continue
+            if str(line).startswith(("xiaoya::", "builtin-pansou::", "builtin-xiaoya::")):
+                continue
+            try:
+                if _line_is_bad(cand):
+                    continue
+            except Exception:  # noqa: BLE001
+                pass
+            n += 1
+            key = _playlist_cache_key(cand)
+            last = _WALL_PREWARM_AT.get(key)
+            if last and now - last < _WALL_PREWARM_COOLDOWN:
+                continue
+            hit = _PLAYLIST_CACHE.get(key)
+            if (hit and now - hit[0] < _PLAYLIST_TTL) or key in _PLAYLIST_FUT:
+                continue
+            _WALL_PREWARM_AT[key] = now
+            if len(_WALL_PREWARM_AT) > 300:
+                for old_k in list(_WALL_PREWARM_AT)[:100]:
+                    _WALL_PREWARM_AT.pop(old_k, None)
+            _warm_playlist(mg, cand, request)
+    except Exception:
+        pass
 
 
 def _wall_speed_probe_enabled() -> bool:
@@ -6003,6 +6395,10 @@ def _wall_speed_reset() -> None:
         if not t.done():
             t.cancel()
     _WALL_SPEED_TASKS.clear()
+    _WALL_VOD.clear()
+    _WALL_PREWARM_AT.clear()
+    _STARTUP_FETCHES.clear()
+    _NEXT_VOD.clear()
     _WALL_SPEED_SEM = None
 
 
@@ -6046,18 +6442,31 @@ def _wall_speed_candidates(og: str, index: int, title: str,
 
 async def _wall_speed_probe_worker(key: tuple[str, int], og: str, parent: str,
                                    request, cands: list[dict]) -> bool:
-    """并发探测本片各条廉价线路的首播延迟，登记后丢弃墙快照以便下次按速度重排。"""
+    """并发探测本片各条廉价线路的首播延迟，登记后重排墙快照（不整份丢弃）。"""
     sem = _wall_speed_sem()
     timeout = _wall_speed_probe_timeout()
+    warm = _startup_pair(cands)
 
     async def _one(c: dict) -> bool:
         async with sem:
+            snapshots = {}
+            token = _RACE_VOD.set(snapshots)
             try:
                 lat = await asyncio.wait_for(
-                    _probe_latency(c, request, build_hls=False,
-                                   measure_seg=False), timeout)
+                    _startup_probe(c, request, id(c) in warm),
+                    timeout + (1.5 if id(c) in warm else 0))
             except Exception:  # noqa: BLE001
                 return False
+            finally:
+                _RACE_VOD.reset(token)
+            hit = snapshots.get(id(c))
+            if lat is not None and hit:
+                url, headers, text, base = hit
+                k = _wall_vod_key(c, url, headers)
+                if k is not None:
+                    if len(_WALL_VOD) >= 12:
+                        _WALL_VOD.pop(next(iter(_WALL_VOD)))
+                    _WALL_VOD[k] = (_clock.monotonic(), text, base)
             return lat is not None
 
     recorded = False
@@ -6070,7 +6479,7 @@ async def _wall_speed_probe_worker(key: tuple[str, int], og: str, parent: str,
     finally:
         if recorded:
             try:
-                _wall_cache_forget(parent)
+                _wall_cache_reorder(parent)
             except Exception:  # noqa: BLE001
                 pass
     return recorded
@@ -6129,6 +6538,11 @@ def _wall_wait_remaining(started: float, limit: float, ready: bool) -> float:
 
 def _wall_xiaoya_done(task, parent: str) -> None:
     if not task.cancelled() and task.exception() is None and task.result():
+        try:
+            if _wall_cache_append_xiaoya(parent):
+                return
+        except Exception:  # noqa: BLE001
+            pass
         _wall_cache_forget(parent)
 
 
@@ -6149,7 +6563,11 @@ async def _wall_speed_wait(task, *, started=None) -> None:
 
 def _wall_speed_title(title: str) -> str:
     """去掉速度角标后的卡名（同名去重用）。"""
-    return _SPEED_HEAD_RE.sub("", title or "")
+    out = title or ""
+    for _ in range(2):
+        out = _STATE_HEAD_RE.sub("", out)
+        out = _SPEED_HEAD_RE.sub("", out)
+    return out
 
 
 _WALL_BASE_ROW: dict | None = None
@@ -6436,7 +6854,7 @@ def _catalog_fixed_target(og: str, line: str, index: int) -> dict | None:
         "m3u8": _m3u8, "direct": bool(e.get("direct")),
         "resolve": bool(e.get("resolve")), "redirect": bool(e.get("redirect")),
         "xsrc": bool(e.get("xsrc")), "catvod": False, "drpy": False,
-        "guard": False, "t4": False, "pyspider": False,
+        "guard": False, "t4": False, "pyspider": bool(e.get("pyspider")),
         "play_from": str(e.get("play_from") or ""),
         "title": str(brief.get("title") or ""),
         "type_name": str(brief.get("type_name") or ""),
@@ -6498,6 +6916,47 @@ def _register_wall_rows(rows) -> None:
             continue
         _register_line_media(_mg, _parts[0], _parts[1], _parts[2],
                              _parts[3] if len(_parts) > 3 else 1)
+
+
+def _wall_row_playable(row: dict) -> bool:
+    """磁盘墙快照中的固定线卡当前是否仍能解析到可播目标。
+
+    快照可能来自上一代：进程重启后 store 重建、目录线尚未回填时旧卡还在，
+    用户点击会落入固定线入口并得到 410「线路已失效」，前端只显示播放出错。
+    出墙前按点击时同一套解析器校验；解析不到就暂不出卡，等后台补全后
+    重新投影。T4 伪线由 T4 自身管线处理，不走固定线解析。
+    """
+    if not isinstance(row, dict):
+        return True
+    guid = str(row.get("guid") or "")
+    parts = _parse_line_item_parts(guid)
+    if not parts:
+        return True
+    line = str(parts[1] or "")
+    try:
+        if line.startswith(str(t4_wall._LINE_PREFIX)):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        return _fixed_media_target(guid) is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _filter_wall_cache_rows(parent: str, rows: list[dict]) -> tuple[list[dict], int]:
+    """丢掉当前解析不到目标的旧墙卡，返回 (保留行, 丢弃数)。"""
+    kept: list[dict] = []
+    dropped = 0
+    for row in rows or []:
+        if _wall_row_playable(row):
+            kept.append(row)
+        else:
+            dropped += 1
+    if dropped:
+        _log.warning("wall_cache skip_unresolved guid=%s dropped=%s kept=%s",
+                     parent, dropped, len(kept))
+    return kept, dropped
 
 
 def _line_media_ref(mg: str):
@@ -7109,7 +7568,8 @@ async def _wall_tiered_wait(refresh, t0: float, read_count, entered: int | None 
                             caller: str = "route",
                             count: bool = True,
                             elapsed: float = 0.0,
-                            growth_floor: int | None = None) -> tuple[bool, str]:
+                            growth_floor: int | None = None,
+                            quick_after: float | None = None) -> tuple[bool, str]:
     """W2：单次响应内分档等待绑定，返回"仍有源在跑"（partial 判据）。
 
     全局预算（L23）：`elapsed` 为本墙请求此前已耗时间（如 ensure_folder_bound
@@ -7139,6 +7599,7 @@ async def _wall_tiered_wait(refresh, t0: float, read_count, entered: int | None 
     # （收敛用例 6 轮全 refreshing）。切片求和与真实睡眠一一对应，两种时钟下同义。
     # L23：请求起点已耗时间（ensure join 等）计入总预算，档1/档2 只花剩余份额。
     _spent = max(0.0, min(float(elapsed), float(_hard)))
+    _entry_spent = _spent
 
     # 计数只在 `_exit` 一处（QA 11:02 根因 / 言 11:03 定案）：入口再 bump 一次
     # 会让同一请求 +2（入口 gen 与退出 gen 不等时幂等表挡不住），"连续 3 次"
@@ -7192,6 +7653,11 @@ async def _wall_tiered_wait(refresh, t0: float, read_count, entered: int | None 
         if (growth_floor is not None and _cnt >= int(growth_floor)
                 and _cnt > _entered_n):
             return _exit(True, "grew")
+        # 首次冷开只有 1 条线且在途补全：到了既有的 QUICK_AGE 就先出这条，
+        # 不要在同一请求里继续等满 2~4s；后续补拉自然拿到更多线路。
+        if (quick_after is not None and _cnt >= 1
+                and (_spent - _entry_spent) >= float(quick_after) - _FOLDER_REMAINING_EPS):
+            return _exit(True, "quick_age")
     _reason = "done"
     if not refresh.done() and int(read_count()) < int(_FOLDER_WALL_FULL_LINES):
         hard_left = _hard - _spent
@@ -7242,6 +7708,14 @@ async def _vod_line_folder(parent: str, body: dict, client, request=None) -> JSO
     _wall_stopped = False  # 乙：本代软超时计满，墙停在 LKG（不再等、不再举牌）
     # 手动刷新只 bypass 缓存并 join/启动新代；保留 LKG，失败时不得清空可用线路。
     _force = str(body.get("refresh") or body.get("force") or "") in ("1", "true", "yes")
+    # 先校验源配置签名，保证后面的墙缓存命中判定与当前代一致；保留调用前的
+    # seen 集合，供下面区分"进程刚重启"与"运行中源配置真的变更"。
+    _wall_had_seen_before = bool(_FOLDER_SOURCE_SEEN)
+    _wall_src_changed_now = False
+    try:
+        _wall_src_changed_now = bool(_folder_sources_changed())
+    except Exception:  # noqa: BLE001
+        pass
     # 用户下拉/客户端自动刷新也会带 refresh=1：旧实现直接跳过缓存、等满整轮全源
     # 聚合（生产近 6h 的 path=full 均值 3438ms，多半就是这一下）。有新鲜快照时
     # 先出快照 + 后台真刷新，让「刷新」变成「立刻看到墙、几秒后自己变新」。
@@ -7250,11 +7724,16 @@ async def _vod_line_folder(parent: str, body: dict, client, request=None) -> JSO
     if _force and _wall_force_instant_ok(parent):
         _wcf = _wall_cache_get(parent)
         if _wcf and not _wall_cache_superseded(parent, _wcf):
+            _wall_cache_mark_generation(parent, _wcf)
             _wlf = _dedupe_wall_rows(list(_wcf.get("list") or []))
+            _wlf, _wlf_dropped = _filter_wall_cache_rows(parent, _wlf)
             _wtf = len(_wlf)
             if _wtf >= 1:
                 _psf, _stf, _enf = _page_args(body, _wtf)
-                _wrf = clientmod.normalize_cards(_wlf[_stf:_enf], client)
+                _wforce_rows = _wlf[_stf:_enf]
+                _wall_prewarm_rows(_wforce_rows, request, parent, 0,
+                                   str(_wcf.get("title") or ""))
+                _wrf = clientmod.normalize_cards(_wforce_rows, client)
                 _register_wall_rows(_wrf)
                 _wall_speed_kick_cached(parent, request)
                 _wall_force_instant_mark(parent)
@@ -7283,21 +7762,36 @@ async def _vod_line_folder(parent: str, body: dict, client, request=None) -> JSO
                           or {}))
             _wc = None
         if _wc:
+            _wall_cache_mark_generation(parent, _wc)
             _wl = _dedupe_wall_rows(list(_wc.get("list") or []))
+            _wl, _w_dropped = _filter_wall_cache_rows(parent, _wl)
             _wt = len(_wl)
             _ps, _st, _en = _page_args(body, _wt)
-            _wr = clientmod.normalize_cards(_wl[_st:_en], client)
-            _register_wall_rows(_wr)
-            _wall_speed_kick_cached(parent, request)
-            _log.info("needs_full reason=disk_cache cool=0 real=%s rows=%s "
-                      "last=ok ttl=%s left=0 guid=%s", _wt, len(_wr),
-                      int(_FOLDERS_WALL_TTL * 1000), parent)
-            return JSONResponse({"code": 0, "msg": "", "data": {
-                "mdb_name": f"{_wc.get('title') or '线路'} · {_wt}条线路",
-                "mdb_category": _wc.get("category") or "Movie",
-                "top_dir": "", "dir": parent, "total": _wt,
-                "list": _wr, "jump_list": None, "partial": False}},
-                headers=_folder_response_headers(parent, _wt))
+            if _wt > 0 or not _w_dropped:
+                _wcache_rows = _wl[_st:_en]
+                _wall_prewarm_rows(_wcache_rows, request, parent, 0,
+                                   str(_wc.get("title") or ""))
+                _wr = clientmod.normalize_cards(_wcache_rows, client)
+                _register_wall_rows(_wr)
+                _wall_speed_kick_cached(parent, request)
+                if _w_dropped:
+                    # 旧快照里有当前解析不到目标的线路：先只展示可播卡，
+                    # 并后台强制补全/持久化，让这些线路恢复后再自然出现。
+                    try:
+                        _start_folder_bind(parent, force=True)
+                    except Exception:  # noqa: BLE001
+                        pass
+                _log.info("needs_full reason=disk_cache cool=0 real=%s rows=%s "
+                          "last=ok ttl=%s left=0 guid=%s", _wt, len(_wr),
+                          int(_FOLDERS_WALL_TTL * 1000), parent)
+                return JSONResponse({"code": 0, "msg": "", "data": {
+                    "mdb_name": f"{_wc.get('title') or '线路'} · {_wt}条线路",
+                    "mdb_category": _wc.get("category") or "Movie",
+                    "top_dir": "", "dir": parent, "total": _wt,
+                    "list": _wr, "jump_list": None,
+                    "partial": bool(_w_dropped)}},
+                    headers=_folder_response_headers(parent, _wt))
+            # 所有缓存行当前都无法解析：不复用空旧墙，落入下面的重建路径。
     brief = store.get_title_by_guid(parent)
     _brief_from_catalog = False
     if not brief and not _force:
@@ -7385,8 +7879,8 @@ async def _vod_line_folder(parent: str, body: dict, client, request=None) -> JSO
         # 源配置真的变了（且此前已有墙）时，旧 LKG 可能已经把被删/被换的
         # 资源站线路带进播放器；这一代必须等新源收口再出墙。进程刚重启时
         # _FOLDER_SOURCE_SEEN 本来就是空的，不能把它误判成"源刚变更"。
-        _wall_had_seen = bool(_FOLDER_SOURCE_SEEN)
-        _wall_source_changed = bool(_folder_sources_changed() and _wall_had_seen)
+        _wall_had_seen = _wall_had_seen_before
+        _wall_source_changed = bool(_wall_src_changed_now and _wall_had_seen)
         source_stale = _FOLDER_SOURCE_SEEN.get(parent) != _FOLDER_SOURCE_HASH
         # W2（beta.5）：先判要不要聚合，避免每条都白起一次 bind（≥4 条应零聚合）。
         _wall_real = len(lines)
@@ -7462,7 +7956,13 @@ async def _vod_line_folder(parent: str, body: dict, client, request=None) -> JSO
                           and (source_stale or _wall_inflight
                                or (_wall_real < int(_FOLDER_WALL_FULL_LINES)
                                    and _wall_cool_ok)))
-        if _wall_quick and not _wall_inflight and _wall_cool_ok:
+        # A completed wall already represents this generation. Automatic
+        # item/list polls must not force all providers to repeat the search.
+        if (_wall_quick and not _wall_inflight and _wall_cool_ok
+                and not _wall_local_complete
+                and (source_stale or _wall_real < _FOLDER_WALL_FULL_LINES
+                     or parent not in _FOLDER_FULL_DONE
+                     or parent in _FOLDER_DONE_DEGRADED)):
             # 无在途任务时必须真的补全：普通 _start_folder_bind 对已有 title
             # 会直接返回已 resolved 的旧任务，force 才会重新扇出（仅后台，不阻塞
             # 本次响应；单飞表保证同片只有一轮）。
@@ -7492,6 +7992,16 @@ async def _vod_line_folder(parent: str, body: dict, client, request=None) -> JSO
                       str(_FOLDER_SOURCE_HASH or "")[:8], _wall_gen_now,
                       len(lines))
         _wall_waited = bool(needs_full and refresh is not None and not _wall_stopped)
+        _wall_quick_after = None
+        if (_wall_waited and not _force and not _wall_source_changed
+                and not _wall_local_complete and len(lines) == 1):
+            # 已到 1 条真线时，最多再把本请求扣在等待里到 QUICK_AGE；
+            # 到点先出墙（partial=true），后台补全继续，避免首开白等 2~4s。
+            _q_age = float(_wall_inflight_age)
+            _q_start = _FOLDER_FULL_START.get(parent)
+            if _q_start is not None:
+                _q_age = max(0.0, _clock.monotonic() - float(_q_start))
+            _wall_quick_after = max(0.0, float(_FOLDER_WALL_QUICK_AGE) - _q_age)
         if _wall_waited:
             def _wall_read_lines() -> int:
                 nonlocal brief, index, lines
@@ -7509,7 +8019,8 @@ async def _vod_line_folder(parent: str, body: dict, client, request=None) -> JSO
                 refresh, _wall_t0, _wall_read_lines, _wall_real, parent,
                 _wall_gen_now, caller="route", count=not _force,
                 elapsed=_clock.monotonic() - _wall_t0,
-                growth_floor=None if _force else 1)
+                growth_floor=None if _force else 1,
+                quick_after=_wall_quick_after)
             refreshed = store.get_title_by_guid(parent)
             if refreshed:
                 brief = refreshed
@@ -7554,12 +8065,13 @@ async def _vod_line_folder(parent: str, body: dict, client, request=None) -> JSO
         if new_direct and not old_direct:
             source_rows[provider] = t
     _wall_og = str((brief or {}).get("guid") or parent)
+    _wall_priority = config.get().get("source_priority") or {}
     ordered_targets = sorted(
         source_rows.values(),
-        key=lambda t: (_wall_line_speed_key(_wall_og, str(t.get("line") or "")),
+        key=lambda t: (_wall_line_speed_key(_wall_og, str(t.get("line") or ""), index),
                        -providers.source_priority(
                            {"id": _wall_provider(str(t.get("line") or ""))},
-                           config.get().get("source_priority") or {}),
+                           _wall_priority),
                        str(t.get("line") or "")))
     _wall_speed_task = _wall_speed_probe_kick(
         parent, index, brief, lines, request)
@@ -7643,7 +8155,7 @@ async def _vod_line_folder(parent: str, body: dict, client, request=None) -> JSO
     ordered_targets = sorted(
         [t for t in ordered_targets if t.get("line")],
         key=lambda t: _wall_line_speed_key(
-            _wall_og, str(t.get("line") or "")))
+            _wall_og, str(t.get("line") or ""), index))
     global _WALL_BASE_ROW
     _wall_base_row = None
     try:
@@ -7662,6 +8174,8 @@ async def _vod_line_folder(parent: str, body: dict, client, request=None) -> JSO
     _rows_full = list(rows)
     _page_size, _start, _end = _page_args(body, total)
     rows = rows[_start:_end]
+    _wall_prewarm_rows(rows, request, _wall_og, index,
+                       str((brief or {}).get("title") or ""))
     rows = clientmod.normalize_cards(rows, client)
     # 电视剧线路墙仍归入 TV，保证客户端加载剧集模型与选集入口。
     mdb_category = "TV" if inj.is_tv(brief) else "Movie"
@@ -7714,8 +8228,16 @@ async def _vod_line_folder(parent: str, body: dict, client, request=None) -> JSO
                                               or _wall_inflight)))) \
         or ((str(parent), str(_FOLDER_SOURCE_HASH)) in _FOLDER_NO_MATCH)
     if not _wall_partial:
+        _raw_lines = len([ln for ln in ((brief or {}).get("lines") or {})
+                          if ln])
         _wall_cache_put(parent, str(brief.get("title") or title or ""),
-                        total, _rows_full, mdb_category, lines=len(lines))
+                        total, _rows_full, mdb_category, lines=len(lines),
+                        raw_lines=_raw_lines,
+                        source_hash=_FOLDER_SOURCE_HASH)
+    try:
+        store.pin_titles([str(parent)])
+    except Exception:  # noqa: BLE001
+        pass
     return JSONResponse({"code": 0, "msg": "", "data": {
         "mdb_name": f"{brief.get('title', '')} · {total}条线路",
         "mdb_category": mdb_category, "top_dir": "", "dir": parent,
@@ -7991,6 +8513,10 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
                     _bg_task(_prefetch_catalog_page2(ccat))
                 except Exception:  # noqa: BLE001
                     pass
+        try:
+            _poster_warm_kick(rows, 24)
+        except Exception:  # noqa: BLE001
+            pass
         return JSONResponse({"code": 0, "msg": "", "data": {
             "mdb_name": mdb_name, "mdb_category": mdb_cat, "top_dir": "",
             "dir": "", "total": total, "list": rows,
@@ -8045,6 +8571,10 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
         "list": out_rows,
         "jump_list": None,
     }}
+    try:
+        _poster_warm_kick(out_rows, 24)
+    except Exception:  # noqa: BLE001
+        pass
     return JSONResponse(_payload)
 
 
@@ -9518,6 +10048,15 @@ def _vod_play_info(guid: str, client, request: Request = None) -> JSONResponse |
         if not target:
             return _vod_play_info_from_snapshot(
                 og, line, index, client, request, fixed_season)
+    if (request is not None and client.kind == clientmod.WEB and target
+            and target.get("line") == line and target.get("m3u8")
+            and str(target.get("url") or "").startswith(("https://", "http://"))
+            and not any(target.get(k) for k in _WALL_PROBE_SKIP_FLAGS)
+            and not (is_pansou or is_xiaoya or is_burn)):
+        # Join the same future from main.m3u8. No new race for a fixed card.
+        _eg = episode_guid(og, "", index)
+        _warm_playlist(ep_media_guid(_eg, line),
+                       dict(target, online_guid=og, index=index, _fixed_line=True), request)
     is_tv = inj.is_tv(brief)
     eg = (_xiaoya_episode_guid(og, index, fixed_season)
           if is_tv and is_xiaoya else episode_guid(og, "", index))
@@ -10296,6 +10835,10 @@ async def stream_post(request: Request):
         v["resolution_type"] = cur["resolution"]
         v["bps"] = cur["bitrate"]
     await _apply_hongguo_wrapper(target, request)
+    try:
+        _schedule_next_episode_prewarm(target, request)
+    except Exception:  # noqa: BLE001
+        pass
     return JSONResponse({"code": 0, "msg": "", "data": {
         "file_stream": f, "video_stream": v,
         "audio_streams": sl.get("audio_streams", []), "subtitle_streams": [],
@@ -13194,14 +13737,18 @@ async def play_play(request: Request):
                      and not any(t.get(k) for k in ("catvod", "drpy", "guard"))
                      and (t.get("m3u8") or
                           re.search(r"\.m3u8(\?|$)", str(t.get("url") or ""), re.I))]
+            # 目标线路本身始终单飞预热；其余线路是否预热仍由 _warm_preset_lines 决定。
+            _warm_playlist(mg, target, request)
             if _tgts:
                 _warm_preset_lines(mg, _tgts, request)
-            else:
-                _warm_playlist(mg, target, request)
         except Exception:
             pass
     else:
         play_link = _play_link_for(request, f"{ONLINE_PREFIX}/{mg}/direct?{q}")
+    try:
+        _schedule_next_episode_prewarm(target, request)
+    except Exception:  # noqa: BLE001
+        pass
     # 官方 iOS play/play 返回相对路径；真机使用绝对 http://nas.local 地址时曾在
     # fncache 发起 media/range 之前报 HTTP Error。相对路径复用 App 当前服务器会话。
     return JSONResponse({"code": 0, "msg": "", "data": {
@@ -14496,7 +15043,7 @@ async def _resolve_xinmo(picked: dict) -> bool:
         pf = str(picked.get("play_from") or "")
         flag = pf.split(":", 1)[1] if ":" in pf else ""
         res = await asyncio.wait_for(
-            asyncio.to_thread(xinmo.play, cfg, flag, vid), timeout=20)
+            netutil.run_playback_source(xinmo.play, cfg, flag, vid), timeout=20)
         url = str((res or {}).get("url") or "")
         if not url:
             return False
@@ -14787,11 +15334,42 @@ _PROBE_RANGE = "bytes=0-2047"
 
 async def _read_probe_head(response: httpx.Response) -> bytes:
     """部分源忽略 Range，返回 200 和整片。验活只需要前 2 KiB。"""
-    if response.status_code != 200:
-        return await response.aread()
-    async for block in response.aiter_bytes(chunk_size=2048):
-        return block
-    return b""
+    buf = bytearray()
+    try:
+        async for block in response.aiter_bytes():
+            buf.extend(block[:2048-len(buf)])
+            if len(buf) == 2048:
+                break
+    except httpx.RemoteProtocolError:
+        # 部分站点按 Range 声明长度，实际只发了更短的 JSON。只允许据此判错。
+        if not buf or not _probe_document(buf):
+            raise
+    return bytes(buf)
+
+
+def _probe_document(data):
+    prefix = data[:2048].lstrip()
+    if prefix.startswith(b"\xef\xbb\xbf"):
+        prefix = prefix[3:].lstrip()
+    return prefix.startswith((b"<", b"{", b"["))
+
+
+def _invalid_drpy_response():
+    return Response("所选线路返回了网页或剧集信息，请切换线路", status_code=502,
+                    headers={"Cache-Control": "no-store", "Access-Control-Allow-Origin": "*"})
+
+
+def _fixed_drpy_metadata(cand, data):
+    if not (cand.get("_fixed_line") and
+            (cand.get("drpy") or str(cand.get("line", "")).startswith("drpy-"))):
+        return False
+    try:
+        doc = json.loads(data)
+    except (ValueError, RecursionError):
+        return False
+    return (isinstance(doc, dict) and "showId" in doc
+            and ("serisesList" in doc or "seriesList" in doc)
+            and not any(doc.get(k) for k in ("url", "playUrl", "m3u8")))
 
 
 def _line_bad_key(picked: dict) -> str:
@@ -14801,6 +15379,8 @@ def _line_bad_key(picked: dict) -> str:
 def _mark_line_bad(picked: dict) -> None:
     if not picked or not picked.get("line"):
         return
+    if picked.get("_fixed_line") and picked.get("online_guid") and not _line_is_bad(picked):
+        _wall_cache_forget(picked["online_guid"])
     _LINE_BAD[_line_bad_key(picked)] = time.time()
     if len(_LINE_BAD) > 1000:
         for k in list(_LINE_BAD)[:500]:
@@ -14876,8 +15456,7 @@ async def _latency_from_playlist(body: str, cand: dict,
                                  request: Request) -> float | None:
     """从改写后的播放列表取首个分片，经本代理实测其完整下载耗时。"""
     try:
-        first = next((ln.strip() for ln in body.splitlines()
-                      if ln.strip() and not ln.lstrip().startswith("#")), "")
+        first = _first_playlist_uri(body)
         if not first:
             return None
         url = _self_url(first) if first.startswith("/") else first
@@ -14958,6 +15537,366 @@ async def _first_seg_download_latency(
 
 # 仅同一轮竞速可移交原始 VOD 文本。分片、直播和未验活清单不进入这里。
 _RACE_VOD = ContextVar("race_vod", default=None)
+_AUTO_STARTUP = ContextVar("auto_startup", default=False)
+_STARTUP_PROBE = ContextVar("startup_probe", default=None)
+# 线路墙/点击预热的清单构建可复用同集同线已验证的 _WALL_VOD（仍需未过期、无加密）
+_PREWARM_BUILD = ContextVar("prewarm_build", default=False)
+_STARTUP_FETCHES = {}
+_STARTUP_SEGMENTS = set()
+# 线路墙动态状态：只读内存，供卡片展示与调试。key 为 (online_guid, line, index)。
+_STARTUP_READY: dict[tuple[str, str, int], tuple[float, str]] = {}
+_LINE_VERIFIED: dict[tuple[str, str, int], float] = {}
+_LINE_RESOLVING: dict[tuple[str, str, int], float] = {}
+_LINE_STATE_TTL = 300.0
+_LINE_RESOLVING_TTL = 25.0
+
+
+def _line_state_key(og, line, index=0) -> tuple[str, str, int]:
+    return (str(og or ""), str(line or ""), int(index or 0))
+
+
+def _startup_mark_ready(cand: dict, seg_url: str) -> None:
+    key = _line_state_key(cand.get("online_guid"), cand.get("line"),
+                          cand.get("index", 0))
+    if key[1] and seg_url:
+        now = time.time()
+        _STARTUP_READY[key] = (now, str(seg_url))
+        _LINE_VERIFIED[key] = now
+        if len(_STARTUP_READY) > 400:
+            for k in list(_STARTUP_READY)[:100]:
+                _STARTUP_READY.pop(k, None)
+
+
+def _mark_line_verified(cand: dict) -> None:
+    key = _line_state_key(cand.get("online_guid"), cand.get("line"),
+                          cand.get("index", 0))
+    if not key[1]:
+        return
+    now = time.time()
+    _LINE_VERIFIED[key] = now
+    if len(_LINE_VERIFIED) > 2000:
+        for k in list(_LINE_VERIFIED)[:500]:
+            _LINE_VERIFIED.pop(k, None)
+
+
+def _line_resolving_begin(picked: dict) -> bool:
+    if not isinstance(picked, dict):
+        return False
+    if not any(picked.get(k) for k in (
+            "catvod", "drpy", "guard", "spider_src", "xinmo", "pyspider", "xsrc")):
+        return False
+    key = _line_state_key(picked.get("online_guid"), picked.get("line"),
+                          picked.get("index", 0))
+    if not key[1]:
+        return False
+    _LINE_RESOLVING[key] = time.time()
+    return True
+
+
+def _line_resolving_end(picked: dict) -> None:
+    if not isinstance(picked, dict):
+        return
+    key = _line_state_key(picked.get("online_guid"), picked.get("line"),
+                          picked.get("index", 0))
+    _LINE_RESOLVING.pop(key, None)
+
+
+def _line_wall_state(og: str, line: str, index: int = 0) -> str:
+    """返回 ready / playable / resolving / bad / ''，只读不探测。"""
+    key = _line_state_key(og, line, index)
+    if not key[1]:
+        return ""
+    now = time.time()
+    try:
+        if _line_is_bad(dict(online_guid=key[0], line=key[1], index=key[2])):
+            return "bad"
+        sk = sourcehealth.source_key_of(key[1])
+        if sk and sourcehealth.is_dead(sk):
+            return "bad"
+    except Exception:  # noqa: BLE001
+        pass
+    ent = _STARTUP_READY.get(key)
+    if ent:
+        ts, seg_url = ent
+        try:
+            if (now - float(ts) <= getattr(segprefetch, "CACHE_TTL", 8.0)
+                    and segprefetch.ready(seg_url)):
+                return "ready"
+        except Exception:  # noqa: BLE001
+            pass
+        _STARTUP_READY.pop(key, None)
+    if now - float(_LINE_RESOLVING.get(key) or 0) < _LINE_RESOLVING_TTL:
+        return "resolving"
+    vt = float(_LINE_VERIFIED.get(key) or 0)
+    if vt and now - vt <= _LINE_STATE_TTL:
+        return "playable"
+    return ""
+
+
+_LINE_STATE_TEXT = {
+    "ready": "🟢已就绪",
+    "playable": "🔵可播放",
+    "resolving": "🟡解析中",
+    "bad": "🔴暂不可用",
+}
+
+
+def _line_state_badge(og: str, line: str, index: int = 0) -> str:
+    state = _line_wall_state(og, line, index)
+    text = _LINE_STATE_TEXT.get(state)
+    return f"{text} · " if text else ""
+
+
+def _startup_direct(cand):
+    url = str(cand.get("url") or "")
+    return (segprefetch.ENABLED and not os.environ.get("FNM_DISABLE_STARTUP_WARM")
+            and url.startswith(("https://", "http://"))
+            and url.split("?", 1)[0].lower().endswith(".m3u8")
+            and not any(cand.get(k) for k in _WALL_PROBE_SKIP_FLAGS)
+            and not cand.get("t4") and not _is_slow_line(cand)
+            and not _line_is_bad(cand)
+            and "/v/api/ext/" not in url
+            and _wall_vod_key(cand, url, cand.get("headers") or {}) is not None)
+
+
+def _startup_pair(cands):
+    chosen = set()
+    for c in cands:
+        if _startup_direct(c):
+            chosen.add(id(c))
+            if len(chosen) == 2:
+                break
+    return chosen
+
+
+_NEXT_VOD = {}  # At most two ready episodes; no disk or additional download.
+
+
+def _expire_next_vod(key, stamp):
+    saved = _NEXT_VOD.get(key)
+    if saved and saved[0] == stamp:
+        _NEXT_VOD.pop(key, None)
+
+
+def _wall_startup_manifest(key, *, next_episode=False, require_ready=True):
+    """Only reuse the exact VOD while it has a verified first TS URL (or ready bytes)."""
+    saved = (_NEXT_VOD if next_episode else _WALL_VOD).get(key)
+    if not saved:
+        return None
+    stamp, text, base = saved
+    if not 0 <= _clock.monotonic() - stamp < min(15, segprefetch.CACHE_TTL):
+        return None
+    if ("#EXT-X-ENDLIST" not in text or "#EXT-X-KEY" in text
+            or "#EXT-X-BYTERANGE" in text or "#EXT-X-MAP" in text):
+        return None
+    first = _first_playlist_uri(text)
+    if not first:
+        return None
+    seg = urllib.parse.urljoin(base, first)
+    if (seg.startswith(("http://", "https://"))
+            and seg.split("?", 1)[0].lower().endswith(".ts")
+            and (not require_ready or segprefetch.ready(seg))):
+        return text, base
+    return None
+
+
+async def _startup_manifest(cand, request, url, headers):
+    """Only a wall or race probe can create a flight. A click can join it."""
+    key = _wall_vod_key(cand, url, headers) if _startup_direct(cand) else None
+    if key is None:
+        return await _fetch_playlist(request, url, headers)
+    task = _STARTUP_FETCHES.get(key)
+    if task is not None and task.get_loop() is not asyncio.get_running_loop():
+        _STARTUP_FETCHES.pop(key, None)
+        task = None
+    if task is None:
+        if key in _NEXT_VOD:
+            prepared = _wall_startup_manifest(key, next_episode=True)
+            if prepared is not None:
+                return prepared
+            _NEXT_VOD.pop(key, None)
+        if (not cand.get("_fixed_line")
+                and ((_AUTO_STARTUP.get() and _STARTUP_PROBE.get() == id(cand))
+                     or _PREWARM_BUILD.get())):
+            # 线路墙探活已成功验证过原始清单与首片；没有完整首片缓存时也直接
+            # 交接清单文本，让播放器立刻拿 main 并流式取首片，不再冷藏整份清单。
+            prepared = _wall_startup_manifest(key, require_ready=False)
+            if prepared is not None:
+                return prepared
+        if _STARTUP_PROBE.get() != id(cand) or len(_STARTUP_FETCHES) >= 8:
+            return await _fetch_playlist(request, url, headers)
+
+        async def load():
+            try:
+                return await asyncio.wait_for(_fetch_playlist(request, url, headers), 5)
+            except asyncio.TimeoutError:
+                return None, url
+
+        def release(done):
+            if _STARTUP_FETCHES.get(key) is done:
+                _STARTUP_FETCHES.pop(key, None)
+
+        def finished(done):
+            # Retain the raw VOD only while the first segment is being checked.
+            # A click in this interval still runs its own normal validation.
+            if not done.cancelled() and done.exception() is None:
+                text, _ = done.result()
+                if (text and len(text) <= 512 * 1024 and "#EXT-X-ENDLIST" in text
+                        and _is_media_playlist(text)):
+                    asyncio.get_running_loop().call_later(2, release, done)
+                    return
+            release(done)
+
+        task = _bg_task(load())
+        _STARTUP_FETCHES[key] = task
+        task.add_done_callback(finished)
+    return await asyncio.shield(task)
+
+
+async def _startup_ts(cli, url, headers):
+    """Two foreground candidates at most. Reject bogus 200s and cap each stream."""
+    if segprefetch.ready(url):
+        return True
+    if segprefetch.inflight(url):
+        return True if await segprefetch.wait_result(url, 1.0) else None
+    if len(_STARTUP_SEGMENTS) >= 2 or not segprefetch.try_begin(url):
+        return None
+    _STARTUP_SEGMENTS.add(url)
+    try:
+        async with cli.stream("GET", url, headers=headers, follow_redirects=True) as r:
+            if r.status_code != 200:
+                return None
+            cap = 3 * 1024 * 1024
+            if int(r.headers.get("content-length") or 0) > cap:
+                return None
+            data = bytearray()
+            async for block in r.aiter_bytes(65536):
+                if len(data) + len(block) > cap:
+                    return None
+                data.extend(block)
+            if not data or _probe_document(data):
+                return False
+            if len(data) < 376 or len(data) % 188 or data[0] != 0x47 or data[188] != 0x47:
+                return None
+            return segprefetch.put(url, 200, {"content-type": "video/mp2t"}, data, startup=True)
+    finally:
+        _STARTUP_SEGMENTS.discard(url)
+        segprefetch.end(url)
+
+
+async def _startup_probe(cand, request, warm):
+    token = _STARTUP_PROBE.set(id(cand) if warm else None)
+    try:
+        return await _probe_latency(cand, request, build_hls=False, measure_seg=False)
+    finally:
+        _STARTUP_PROBE.reset(token)
+
+
+_NEXT_EP_PREFETCH: dict[tuple[str, str, int], float] = {}
+_NEXT_EP_COOLDOWN = 45.0
+_NEXT_EP_SEM = None
+
+
+def _next_episode_cand(picked: dict) -> dict | None:
+    """取下一集同一线路的目标；无下一集/非剧集/线路没有该集时返回 None。"""
+    if not isinstance(picked, dict):
+        return None
+    og = str(picked.get("online_guid") or "")
+    line = str(picked.get("line") or "")
+    if not og or not line:
+        return None
+    try:
+        idx = int(picked.get("index", 0) or 0)
+        brief = store.get_title_by_guid(og)
+        if not brief or not inj.is_tv(brief):
+            return None
+        nxt = store.resolve_episode(og, line, idx + 1)
+    except Exception:  # noqa: BLE001
+        return None
+    if not nxt or not nxt.get("url"):
+        return None
+    if nxt.get("line") != line or int(nxt.get("index", -1) or -1) != idx + 1:
+        return None
+    out = dict(nxt)
+    out.update(online_guid=og, kind="episode", index=idx + 1)
+    if not out.get("title"):
+        out["title"] = picked.get("title") or ""
+    if not out.get("headers"):
+        out["headers"] = dict(picked.get("headers") or {})
+    return out
+
+
+def _next_ep_sem() -> asyncio.Semaphore:
+    global _NEXT_EP_SEM
+    if _NEXT_EP_SEM is None:
+        _NEXT_EP_SEM = asyncio.Semaphore(1)
+    return _NEXT_EP_SEM
+
+
+async def _next_episode_prefetch_task(cand: dict, request: Request) -> None:
+    """单飞预取下一集首片：纯内存、最多 1 个并发、失败静默。"""
+    try:
+        async with _next_ep_sem():
+            url = str(cand.get("url") or "")
+            headers = dict(cand.get("headers") or {})
+            token = _STARTUP_PROBE.set(id(cand))
+            try:
+                text, cur = await asyncio.wait_for(
+                    _startup_manifest(cand, request, url, headers), timeout=7)
+                if not text or not _is_media_playlist(text):
+                    return
+                if ("#EXT-X-ENDLIST" not in text or "#EXT-X-KEY" in text
+                        or "#EXT-X-BYTERANGE" in text or "#EXT-X-MAP" in text):
+                    return
+                first = _first_playlist_uri(text)
+                if not first:
+                    return
+                seg_url = urllib.parse.urljoin(cur or url, first)
+                if (not seg_url.startswith(("http://", "https://"))
+                        or not seg_url.split("?", 1)[0].lower().endswith(".ts")):
+                    return
+                cli = _self_or(src_client(request), request, seg_url)
+                ready = await asyncio.wait_for(
+                    _startup_ts(cli, seg_url, headers), timeout=5)
+                if ready:
+                    _startup_mark_ready(cand, seg_url)
+                    if len(text) <= 512 * 1024 and _startup_direct(cand):
+                        key = _wall_vod_key(cand, url, headers)
+                        if key is not None:
+                            if key not in _NEXT_VOD and len(_NEXT_VOD) >= 2:
+                                _NEXT_VOD.pop(next(iter(_NEXT_VOD)))
+                            stamp = _clock.monotonic()
+                            _NEXT_VOD[key] = (stamp, text, cur or url)
+                            asyncio.get_running_loop().call_later(
+                                segprefetch.CACHE_TTL, _expire_next_vod, key, stamp)
+            finally:
+                _STARTUP_PROBE.reset(token)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _schedule_next_episode_prewarm(picked: dict, request: Request) -> None:
+    """当前集起播后，有界后台准备下一集首片；固定线路沿用同线。"""
+    try:
+        if _client_of(request).kind == clientmod.IOS:
+            return
+        cand = _next_episode_cand(picked)
+        if cand is None or not _startup_direct(cand):
+            return
+        key = (str(cand.get("online_guid") or ""), str(cand.get("line") or ""),
+               int(cand.get("index", 0) or 0))
+        now = time.time()
+        last = _NEXT_EP_PREFETCH.get(key)
+        if last and now - float(last) < _NEXT_EP_COOLDOWN:
+            return
+        _NEXT_EP_PREFETCH[key] = now
+        if len(_NEXT_EP_PREFETCH) > 200:
+            for k in list(_NEXT_EP_PREFETCH)[:100]:
+                _NEXT_EP_PREFETCH.pop(k, None)
+        _bg_task(_next_episode_prefetch_task(cand, request))
+    except Exception:  # noqa: BLE001
+        pass
+
 
 
 async def _probe_latency_raw(cand: dict, request: Request,
@@ -15021,10 +15960,13 @@ async def _probe_latency_raw(cand: dict, request: Request,
                         pass
             except Exception:
                 return None
-            if status >= 400:
+            if status not in (200, 206) or not body:
                 return None
             # 小雅/AList 对“目录或不存在文件”回 200 + JSON 错误（假活），判死
-            if "json" in ctype or body[:1] in (b"{", b"["):
+            if "json" in ctype or _probe_document(body):
+                if ("json" in ctype and _fixed_drpy_metadata(cand, body)
+                        and hasattr(request, "state")):
+                    request.state._drpy_metadata_target = (_line_bad_key(cand), raw_url)
                 return None
             return time.time() - t0
 
@@ -15064,16 +16006,14 @@ async def _probe_latency_raw(cand: dict, request: Request,
                     return None
                 return time.time() - t0
         # 轻量验活：抓原始清单（跟随嵌套 master），不做分片改写
-        text, _cur = await _fetch_playlist(request, url, headers)
+        text, _cur = await _startup_manifest(cand, request, url, headers)
         if text is None or not _is_media_playlist(text):
             return None
         # 分片级验活：部分加固源（海绵/糯米的 yximgs PNG 伪装流等）清单能下、
         # 但所有分片在源站 404（清单活、分片死）。只验清单会误判可播，起播即报错。
         # 取首个分片 Range 2KB 复核：4xx/5xx 或空体即判死，触发自动换线。
         try:
-            first_seg = next(
-                (ln.strip() for ln in text.splitlines()
-                 if ln.strip() and not ln.lstrip().startswith("#")), "")
+            first_seg = _first_playlist_uri(text)
             if first_seg:
                 seg_url = urllib.parse.urljoin(_cur, first_seg)
                 if measure_seg:
@@ -15082,29 +16022,52 @@ async def _probe_latency_raw(cand: dict, request: Request,
                     if seg_lat is None:
                         return None
                     return seg_lat
-                sreq = cli.build_request(
-                    "GET", seg_url, headers={**headers, "Range": _PROBE_RANGE})
-                sr = await cli.send(sreq, stream=True, follow_redirects=True)
-                try:
-                    if sr.status_code >= 400:
-                        _log.info("线路首分片%d判死: %s 《%s》%s",
-                                  sr.status_code, cand.get("line"),
-                                  cand.get("title"),
-                                  urllib.parse.urlsplit(seg_url).netloc)
-                        return None
-                    head = b""
+                ready = None
+                if (_STARTUP_PROBE.get() == id(cand) and _startup_direct(cand)
+                        and "#EXT-X-ENDLIST" in text and "#EXT-X-KEY" not in text
+                        and "#EXT-X-BYTERANGE" not in text and "#EXT-X-MAP" not in text
+                        and seg_url.startswith(("http://", "https://"))
+                        and seg_url.split("?", 1)[0].lower().endswith(".ts")):
                     try:
-                        head = await _read_probe_head(sr)
+                        ready = await asyncio.wait_for(_startup_ts(cli, seg_url, headers), 1.5)
                     except Exception:
-                        pass
-                    # 源站对失效分片常回 200/404 + XML/HTML 错误页（非媒体）
-                    if not head or head[:1] in (b"<", b"{", b"["):
-                        return None
-                finally:
+                        ready = None
+                if ready is False:
+                    return None
+                if ready and hasattr(request, "state"):
+                    request.state._startup_ready = getattr(
+                        request.state, "_startup_ready", set()) | {id(cand)}
+                if ready:
                     try:
-                        await sr.aclose()
-                    except Exception:
+                        _startup_mark_ready(cand, seg_url)
+                    except Exception:  # noqa: BLE001
                         pass
+                if not ready:
+                    sreq = cli.build_request(
+                        "GET", seg_url, headers={**headers, "Range": _PROBE_RANGE})
+                    sr = await cli.send(sreq, stream=True, follow_redirects=True)
+                    try:
+                        if sr.status_code >= 400:
+                            _log.info("线路首分片%d判死: %s 《%s》%s",
+                                      sr.status_code, cand.get("line"),
+                                      cand.get("title"),
+                                      urllib.parse.urlsplit(seg_url).netloc)
+                            return None
+                        head = b""
+                        try:
+                            head = await _read_probe_head(sr)
+                        except Exception:
+                            pass
+                        # 源站对失效分片常回 200/404 + XML/HTML 错误页（非媒体）
+                        if not head or _probe_document(head):
+                            return None
+                    finally:
+                        try:
+                            await sr.aclose()
+                        except Exception:
+                            pass
+            else:
+                return None  # 仅含标签的清单不能赢得竞速
         except Exception:
             return None
         elapsed = time.time() - t0
@@ -15121,7 +16084,7 @@ async def _probe_latency_raw(cand: dict, request: Request,
 def _note_line_latency(cand: dict, lat: float | None) -> None:
     """把一次真实探测的起播延迟登记到本片线路速度记忆（线路墙角标读它）。
 
-    只记录，不参与选线、竞速或清单构建；失败/无延迟不记。"""
+    Web 自动竞速也可读取同集延迟；失败/无延迟不记。"""
     if lat is None or not isinstance(cand, dict):
         return
     og = cand.get("online_guid") or cand.get("og") or ""
@@ -15147,6 +16110,10 @@ async def _probe_latency(cand: dict, request: Request,
                                    measure_seg=measure_seg)
     if lat is not None:
         _note_line_latency(cand, lat)
+        try:
+            _mark_line_verified(cand)
+        except Exception:  # noqa: BLE001
+            pass
     return lat
 
 
@@ -15179,9 +16146,10 @@ async def _verify_rewritten_first_seg(body: str, request: Request,
     except Exception:
         pass
     try:
-        first = next((ln.strip() for ln in body.splitlines()
-                      if ln.strip() and not ln.lstrip().startswith("#")), "")
-        if not first or first.startswith("hls?"):
+        first = _first_playlist_uri(body)
+        if not first:
+            return False
+        if first.startswith("hls?"):
             return True  # 紧凑分片/无分片信息：交由实际分片端点处理，不预判
         qs = urllib.parse.urlparse(first if first.startswith("http")
                                    else _self_url(first)).query
@@ -15190,6 +16158,10 @@ async def _verify_rewritten_first_seg(body: str, request: Request,
             return True
         real = b64d(u)
         now = time.time()
+        if segprefetch.ready(real):
+            return True
+        if real in _STARTUP_SEGMENTS and await segprefetch.wait_result(real, .45):
+            return True
         if _SEG_OK_CACHE.get(real) and now - _SEG_OK_CACHE[real] < _SEG_OK_TTL:
             return True
         headers = dict((picked or {}).get("headers") or
@@ -15197,29 +16169,51 @@ async def _verify_rewritten_first_seg(body: str, request: Request,
         headers["Range"] = _PROBE_RANGE
         cli = ext_client(request)
         req = cli.build_request("GET", real, headers=headers)
-        r = await cli.send(req, stream=True, follow_redirects=True)
-        try:
-            if r.status_code >= 400:
-                return False
-            b = b""
-            try:
-                b = await _read_probe_head(r)
-            except Exception:
-                return True  # 读体失败不判死
-            if not b or b[:1] in (b"<", b"{", b"["):
-                return False
-        finally:
-            try:
-                await r.aclose()
-            except Exception:
-                pass
-        _SEG_OK_CACHE[real] = now
-        if len(_SEG_OK_CACHE) > 1500:
-            for old in list(_SEG_OK_CACHE)[:700]:
-                _SEG_OK_CACHE.pop(old, None)
-        return True
+        if real not in _STARTUP_SEGMENTS:
+            return await _check_first_range(cli, req, real, now)
+        # 预取跨过 450ms 窗口时，原有 Range 仍按时发出。完整首片先到就结束等待。
+        return await _check_while_prefetching(cli, req, real, now)
     except Exception:
         return True  # 探测本身异常：保守放行，避免误伤好线
+
+
+async def _check_while_prefetching(cli, req, real, now):
+    check = asyncio.create_task(_check_first_range(cli, req, real, now))
+    warmed = asyncio.create_task(segprefetch.wait_result(real, 1.5))
+    try:
+        done, _ = await asyncio.wait((check, warmed), return_when=asyncio.FIRST_COMPLETED)
+        if warmed in done and warmed.result():
+            return True
+        return await check
+    finally:
+        for job in (check, warmed):
+            if not job.done():
+                job.cancel()
+        await asyncio.gather(check, warmed, return_exceptions=True)
+
+
+async def _check_first_range(cli, req, real, now):
+    r = await cli.send(req, stream=True, follow_redirects=True)
+    try:
+        if r.status_code >= 400:
+            return False
+        b = b""
+        try:
+            b = await _read_probe_head(r)
+        except Exception:
+            return True  # 读体失败不判死
+        if not b or _probe_document(b):
+            return False
+    finally:
+        try:
+            await r.aclose()
+        except Exception:
+            pass
+    _SEG_OK_CACHE[real] = now
+    if len(_SEG_OK_CACHE) > 1500:
+        for old in list(_SEG_OK_CACHE)[:700]:
+            _SEG_OK_CACHE.pop(old, None)
+    return True
 
 
 async def _find_playable(picked: dict, request: Request,
@@ -15450,7 +16444,43 @@ def _predict_order_lines(cands: list[dict], picked: dict) -> list[dict]:
     return sorted(cands, key=lambda c: c.get("line") != fast)
 
 
-def _race_candidates(picked: dict) -> list[dict]:
+def _web_race_priority(cand, now):
+    """只为自动竞速的非固定直连候选排序；不发网络请求、不改线路健康状态。"""
+    neutral = (2, 0, 0)
+    try:
+        if not _startup_direct(cand):
+            return neutral
+        line = cand["line"]
+        og = cand.get("online_guid")
+        index = int(cand.get("index") or 0)
+        if not og or not line:
+            return neutral
+        if _WALL_VOD or _NEXT_VOD:
+            key = _wall_vod_key(cand, cand["url"], cand.get("headers") or {})
+            if key and (_wall_startup_manifest(key) or
+                        _wall_startup_manifest(key, next_episode=True)):
+                return (0, 0, 0)
+        sk = sourcehealth.source_key_of(line, cand)
+        stats = sourcehealth.stats(sk) if sk else {}
+        last = max(stats.get("last_ok", 0), stats.get("last_fail", 0))
+        if (stats.get("samples", 0) >= sourcehealth.MIN_SAMPLES
+                and 0 <= now - last < 1800
+                and stats.get("success_rate", 1) < 1 - sourcehealth.DEGRADED_FAIL_RATE):
+            return (4, 0, 0)
+        latency = linepredict.line_latency(og, index, line)
+        # 缓存命中的近零耗时不能代表源站速度。相近耗时才比较本集实播吞吐。
+        if latency is None or not .01 <= latency <= 120:
+            return neutral
+        rate = linepredict.throughput(og, index, line) or 0
+        tier = 1 if latency <= 1.5 else 3 if latency >= 3 else 2
+        if tier == 2:
+            return neutral
+        return (tier, int(latency * 4), -rate)
+    except Exception:
+        return neutral
+
+
+def _race_candidates(picked: dict, *, adaptive=False) -> list[dict]:
     """竞速候选：预测/默认线最前；其余名额优先【直链 m3u8】且【跨资源站取样】，
     坏线排除（除非全坏）。
 
@@ -15503,7 +16533,12 @@ def _race_candidates(picked: dict) -> list[dict]:
     # 避免“源被熔断→候选只剩 1 条且恰好是死链→起播直接失败”。
     picked_list = list(pinned)
     seen = {_prov(c) for c in picked_list}
-    rest.sort(key=lambda c: (_src_dead(c), not _is_direct(c)))
+    if adaptive and not picked.get("_fixed_line"):
+        now = time.time()
+        rest.sort(key=lambda c: (_src_dead(c), not _is_direct(c),
+                                 _web_race_priority(c, now)))
+    else:
+        rest.sort(key=lambda c: (_src_dead(c), not _is_direct(c)))
     for prefer_direct in (True, False):
         for c in rest:
             if len(picked_list) >= n:
@@ -15523,9 +16558,11 @@ def _race_candidates(picked: dict) -> list[dict]:
 async def _race_fastest(picked: dict, request: Request) -> dict | None:
     snapshots = {}
     token = _RACE_VOD.set(snapshots)
+    auto_token = _AUTO_STARTUP.set(not picked.get("_fixed_line"))
     try:
         return await _race_and_build(picked, request)
     finally:
+        _AUTO_STARTUP.reset(auto_token)
         snapshots.clear()
         _RACE_VOD.reset(token)
 
@@ -15534,34 +16571,60 @@ async def _race_and_build(picked: dict, request: Request) -> dict | None:
     """并行竞速探测候选线路，选首字节延迟最低者（默认高质量线给小幅领先优势）。
 
     返回胜出的已解析目标（HLS 胜者会再构建播放列表缓存）；全部失败返回 None。"""
-    cands = _race_candidates(picked)
+    web_auto = (_AUTO_STARTUP.get() and not picked.get("_fixed_line")
+                and hasattr(request, "headers") and _client_of(request).kind == clientmod.WEB
+                and not os.environ.get("FNM_DISABLE_ADAPTIVE_RACE"))
+    cands = _race_candidates(picked, adaptive=web_auto)
     if not cands:
         return None
     default = store.best_line(picked.get("online_guid", ""))
     try:
-        # 复刻 v0.2.17：单条探活预算 4s，gather 等全部候选跑完再选最快，不做“总预算
-        # 提前截断”。0.2.17 实测秒播且稳——慢/死线各占自己的 4s，快线几十毫秒即返回，
-        # 竞速结束后胜者【当场把播放清单建好】，main 紧接着命中缓存一次出真片。
         timeout = float(config.get().get("line_fastest_timeout", 4.0))
         prefer = float(config.get().get("line_fastest_prefer", 0.25))
     except Exception:
         timeout, prefer = 4.0, 0.25
     sem = asyncio.Semaphore(_RACE_CONCURRENCY)
 
+    warm = _startup_pair(cands) if len(cands) > 1 else set()
+    if hasattr(request, "state"):
+        request.state._startup_ready = set()
+
     async def run(cand: dict):
         async with sem:
-            # 复刻 v0.2.17：起播竞速只做轻量验活（抓清单 + 2KB 分片头），
-            # 不下载 384KB 测吞吐——多候选在慢网下整段探测会把竞速拖到数秒，
-            # 这正是新版起播比 0.2.17 慢的根因。吞吐惩罚仅用于海报预热阶段。
             lat = await asyncio.wait_for(
-                _probe_latency(cand, request, build_hls=False, measure_seg=False),
-                timeout=timeout)
+                _startup_probe(cand, request, id(cand) in warm), timeout=timeout)
         return cand, lat
 
-    # gather 等全部候选（各自有 4s 上限），用 return_exceptions 吞掉慢/死线异常，
-    # 不再到点 cancel——这正是 v0.2.17 “一次竞速选全、胜者当场建清单”的秒播关键。
-    results = await asyncio.gather(*[run(c) for c in cands],
-                                   return_exceptions=True)
+    # Use a bounded grace period for a complete segment or the preferred
+    # default. A slow unrelated source must never hold up a verified winner.
+    jobs = {asyncio.create_task(run(c)): c for c in cands}
+    pending = set(jobs)
+    results = []
+    deadline = None
+    loop = asyncio.get_running_loop()
+    try:
+        while pending:
+            left = None if deadline is None else max(0, deadline - loop.time())
+            done, pending = await asyncio.wait(
+                pending, timeout=left, return_when=asyncio.FIRST_COMPLETED)
+            if not done:
+                break
+            for job in done:
+                if not job.cancelled() and job.exception() is None:
+                    results.append(job.result())
+            if any(lat is not None for _, lat in results):
+                ready = getattr(getattr(request, "state", None), "_startup_ready", set())
+                complete = any(id(c) in ready for c, lat in results if lat is not None)
+                wait_default = default and any(jobs[t]["line"] == default for t in pending)
+                wait_warm = not complete and any(id(jobs[t]) in warm for t in pending)
+                if not wait_default and not wait_warm:
+                    break
+                if deadline is None:
+                    deadline = loop.time() + max(0, min(prefer, timeout, .25))
+    finally:
+        for job in pending:
+            job.cancel()
+        await asyncio.gather(*jobs, return_exceptions=True)
     ok = [r for r in results
           if isinstance(r, tuple) and r[1] is not None]
     for c, _ in ok:
@@ -15575,7 +16638,9 @@ async def _race_and_build(picked: dict, request: Request) -> dict | None:
         c, lat = item
         return lat - (prefer if default and c["line"] == default else 0.0)
 
-    winner, wlat = min(ok, key=eff)
+    ready = getattr(getattr(request, "state", None), "_startup_ready", set())
+    complete = [pair for pair in ok if id(pair[0]) in ready]
+    winner, wlat = min(complete or ok, key=eff)
     _remember_fast(picked, winner["line"], wlat)
     # 竞速阶段已对所有成功候选做过 Range 2KB 分片头验活（轻量探测），登记到请求级
     # 标记，后续 _verify_rewritten_first_seg 对这些线直接放行，避免重复一次串行 Range
@@ -16091,7 +17156,7 @@ async def _ensure_playable(picked: dict, request: Request,
     return await _try_guard_fallback(picked) or picked
 
 
-async def _resolve_if_needed(picked: dict, request: Request) -> dict:
+async def _resolve_if_needed_inner(picked: dict, request: Request) -> dict:
     """把播放页(/share/<id>)或 302 跳转地址解析成真实媒体地址（原地更新）。"""
     if not picked:
         return picked
@@ -16113,6 +17178,16 @@ async def _resolve_if_needed(picked: dict, request: Request) -> dict:
             picked["url"] = real
             picked["resolve"] = False
     return picked
+
+
+async def _resolve_if_needed(picked: dict, request: Request) -> dict:
+    """给重解析线路标记「解析中」状态，线路墙刷新时可见；不改变解析本身。"""
+    marked = _line_resolving_begin(picked)
+    try:
+        return await _resolve_if_needed_inner(picked, request)
+    finally:
+        if marked:
+            _line_resolving_end(picked)
 
 
 # ===== 起播速度优化：播放列表短时缓存/预热 =====
@@ -16493,23 +17568,29 @@ def _source_head_trim(picked: dict) -> int:
         line = str(picked.get("line") or "")
         sid = line.split("::", 1)[0] if "::" in line else ""
         lname = line.split("::", 1)[1] if "::" in line else line
-        name = _provider_display(sid) if sid else ""
-        hit = int(config.head_trim_seconds(sid, line, lname, name))
-        if hit:
-            return hit
+        trims = config.head_trim_map()
+        if not trims:
+            return 0
+        for key in (sid, line, lname):
+            if key and key in trims:
+                return int(trims[key])
+        if sid:
+            name = _provider_display(sid)
+            if name and name in trims:
+                return int(trims[name])
         # 兜底：线路名格式不一（无 "::" 前缀、独立库自造名等），按配置 key 在
         # 线路名中的最长包含匹配命中，避免漏裁。
         cands = [line, str(picked.get("play_from") or ""),
                  str(picked.get("provider") or ""),
                  str(picked.get("source") or "")]
         best_key, best_len = "", 0
-        for k in (config.head_trim_map() or {}):
+        for k in trims:
             if len(k) < 4:
                 continue
             if any(k in c for c in cands if c) and len(k) > best_len:
                 best_key, best_len = k, len(k)
         if best_key:
-            return int(config.head_trim_seconds(best_key))
+            return int(trims[best_key])
         return 0
     except Exception:
         return 0
@@ -16657,7 +17738,6 @@ def _apply_cached_ad_drops(key: str, body: str) -> str:
 async def _build_playlist_body(mg: str, picked: dict, request: Request):
     """抓取该线路的上游媒体列表，并把分片改写为经本代理的绝对地址。
     返回 (body_text, base_url)；失败返回 (None, None)。"""
-    headers = picked.get("headers") or {}
     was_redirect = bool(picked.get("redirect"))
     # 烧录版：清单就在本机磁盘上，直接读，绝不回环 HTTP 抓自己。
     if picked.get("_burn_manual") or dm_burn.is_line(str(picked.get("line") or "")):
@@ -16674,6 +17754,7 @@ async def _build_playlist_body(mg: str, picked: dict, request: Request):
             _log.info("burn playlist read failed", exc_info=True)
             return None, None
     await _resolve_if_needed(picked, request)
+    headers = picked.get("headers") or {}
     src_url = _self_url(picked["url"])
     # 红果 resolver 的 .m3u8 是伪 HLS：实测返回 video/mp4 + ftyp。先探测一次，
     # 是直出 MP4 就交调用方 302 /direct，绝不能进入清单/首片校验（必失败）。
@@ -16704,8 +17785,12 @@ async def _build_playlist_body(mg: str, picked: dict, request: Request):
         verified = snapshots.pop(id(picked), None) if snapshots else None
         if verified and verified[0] == src_url and verified[1] == headers:
             text, cur = verified[2:]
+        elif (picked.get("_fixed_line") and not was_redirect
+              and (saved := _WALL_VOD.pop(_wall_vod_key(picked, src_url, headers), None))
+              and _clock.monotonic() - saved[0] < 15):
+            _, text, cur = saved
         else:
-            text, cur = await _fetch_playlist(request, src_url, headers)
+            text, cur = await _startup_manifest(picked, request, src_url, headers)
     # 跳转型源站极慢且间歇抖动：解析后的真实地址抓取失败时，对原始跳转地址
     # 强制重新解析一次再抓，避免整列表 502。
     if text is None and was_redirect:
@@ -16780,7 +17865,9 @@ async def _build_playlist_body(mg: str, picked: dict, request: Request):
 
     # 先收集所有分片绝对地址（与下方输出顺序一致：URI 标签按出现序，分片行按出现序）
     seg_urls: list[str] = []
-    for raw0 in text.splitlines():
+    playlist_lines = text.splitlines()
+    plain_segments = "#EXT-X-KEY" not in text and "#EXT-X-MAP" not in text
+    for raw0 in playlist_lines:
         ln0 = raw0.strip()
         if ln0.startswith("#"):
             if ln0.startswith("#EXT-X-MAP") or ln0.startswith("#EXT-X-KEY"):
@@ -16819,7 +17906,7 @@ async def _build_playlist_body(mg: str, picked: dict, request: Request):
     compact_i = 0
     # 直连模式下按出现顺序消费已绝对化的源站地址（与 seg_urls 收集顺序一致）。
     direct_iter = iter(direct_segment_urls) if direct_segments else None
-    for raw in text.splitlines():
+    for raw in playlist_lines:
         line = raw.strip()
         if line.startswith("#EXT-X-KEY") and decrypt_key is not None:
             # 服务端已解密：客户端无需也不能再拿到密钥标签
@@ -16860,7 +17947,9 @@ async def _build_playlist_body(mg: str, picked: dict, request: Request):
                     extra = "&".join(parts)
                 else:
                     extra = sel_qs
-                out_lines.append(_seg_url(mg, urllib.parse.urljoin(cur, line), extra))
+                # 普通点播分片的绝对地址上面已经按顺序解析，复用以免重复 urljoin。
+                absolute = seg_urls[seg_index] if plain_segments else urllib.parse.urljoin(cur, line)
+                out_lines.append(_seg_url(mg, absolute, extra))
             seg_index += 1
     _body = "\n".join(out_lines) + "\n"
     return _inject_hls_start(_body, picked), cur
@@ -16992,17 +18081,79 @@ def _refresh_playlist(key: str, mg: str, picked: dict, request: Request) -> None
         pass
 
 
+def _kick_first_seg_for_picked(request: Request, picked: dict, body) -> None:
+    """清单已在内存就绪后，后台把首片开端拉进预取缓存（不阻塞 main）。"""
+    try:
+        if request is None or _client_of(request).kind == clientmod.IOS:
+            return
+        if not _startup_direct(picked):
+            return  # 仅直放 HLS 预取首片；慢线/加密/解析型/wall 探活管线外不扩散
+        items = _seg_items(body)
+        if not items:
+            return
+        segprefetch.register_chain([it["u"] for it in items])
+        for _it in items:
+            _seg_remember_dec(_it)
+        first = items[0]["u"]
+        if segprefetch.ready(first) or segprefetch.inflight(first):
+            return  # 墙探活/上次预热已就绪或在飞，不重复拉
+        hdrs = dict((picked or {}).get("headers") or {})
+        for _k in ("Range", "range"):
+            hdrs.pop(_k, None)
+        _seg_kick_prefetch(request, first, hdrs, items[0].get("dec"))
+    except Exception:
+        pass
+
+
 def _warm_playlist(mg: str, picked: dict, request: Request) -> None:
-    """点击播放时后台预热默认线路播放列表（单飞，真正取 main 时并入同一任务）。"""
+    """点击/入墙时后台预热该线路播放列表，并在清单就绪后预取首片。
+
+    单飞：真正取 main 时并入同一个 _PLAYLIST_FUT，不重复打上游。
+    """
     if picked.get("t4"):
         return
     key = _playlist_cache_key(picked)
+    # 仅网页/预热路径复用墙探活清单；iOS 显式线路保持原语义。
+    try:
+        _allow_reuse = (request is not None
+                        and _client_of(request).kind != clientmod.IOS)
+    except Exception:
+        _allow_reuse = False
     hit = _PLAYLIST_CACHE.get(key)
     if hit and time.time() - hit[0] < _PLAYLIST_TTL:
+        # 复播/退出再进时清单经常已新鲜命中：仍要尽早预取首片，否则播放器
+        # 拿到秒回 main 后只能等首片完整回源（实测复播首字节 2.5s）。
+        _body = hit[1]
+        if _allow_reuse and _body is not None and _body is not _NOT_HLS:
+            _kick_first_seg_for_picked(request, picked, _body)
         return
     if key in _PLAYLIST_FUT:
+        # 在途任务可能由 iOS 或别的路径启动（当时不允许复用）：网页侧补一个
+        # 首片预取接力，与原有 _run 的 kick 幂等（已就绪/在飞会直接跳过）。
+        _fut = _PLAYLIST_FUT[key]
+        if _allow_reuse and _fut is not None:
+            async def _kick_after() -> None:
+                try:
+                    _body = await asyncio.shield(_fut)
+                    if _body is not None and _body is not _NOT_HLS:
+                        _kick_first_seg_for_picked(request, picked, _body)
+                except Exception:
+                    pass
+            _bg_task(_kick_after())
         return  # 已在途
-    _bg_task(_get_playlist_cached(mg, picked, request))
+
+    async def _run() -> None:
+        token = _PREWARM_BUILD.set(_allow_reuse)
+        try:
+            body = await _get_playlist_cached(mg, picked, request)
+            if _allow_reuse and body is not None and body is not _NOT_HLS:
+                _kick_first_seg_for_picked(request, picked, body)
+        except Exception:
+            pass
+        finally:
+            _PREWARM_BUILD.reset(token)
+
+    _bg_task(_run())
 
 
 def _ios_prepare_playlist(mg: str, target: dict, request: Request) -> bool:
@@ -17769,11 +18920,16 @@ def _playlist_has_segment(text: str) -> bool:
     不剩任何分片——这种“200 空清单”会让播放器无分片可拉、直接判播放失败。"""
     if not text or not _is_media_playlist(text):
         return False
-    for raw in text.splitlines():
-        s = raw.strip()
-        if s and not s.startswith("#"):
-            return True
-    return False
+    return bool(_first_playlist_uri(text))
+
+
+# 只读取首个 URI，避免长片每次验活都拆分数千行代理地址。
+_FIRST_URI = re.compile(r"(?:\A|[\r\n])[^\S\r\n]*([^\s#][^\r\n]*)")
+
+
+def _first_playlist_uri(text: str) -> str:
+    match = _FIRST_URI.search(text, 1 if text.startswith("\ufeff#") else 0)
+    return match[1].strip() if match else ""
 
 
 def _first_variant(text: str, base: str) -> str | None:
@@ -17805,6 +18961,14 @@ async def _fetch_playlist(request: Request, url: str, headers: dict,
         if r.status_code != 200:
             return None, cur
         text = r.text
+        if not text.strip():
+            _log.info("empty upstream playlist status=%s", r.status_code)
+            return None, cur
+        # 剧集元数据或错误网页不能当作子清单地址继续拼接。
+        if text.lstrip("\ufeff \t\r\n").startswith(("{", "[", "<")):
+            if isinstance(request, Request):
+                request.state.invalid_manifest_url = url
+            return None, cur
         if _is_media_playlist(text):
             break
         nxt = _first_variant(text, cur)
@@ -17846,6 +19010,23 @@ def _cached_sibling_playlist(picked: dict, *, prefer: str | None = None):
         elif best is None:
             best = body
     return pref if pref is not None else best
+
+
+def _warm_playlist_reusable(picked: dict) -> bool:
+    """同集同线已有预热完成的清单或在飞构建任务时，可跳过重复探活。"""
+    try:
+        if not _startup_direct(picked):
+            return False
+        key = _playlist_cache_key(picked)
+        ent = _PLAYLIST_CACHE.get(key)
+        if (ent and ent[1] and ent[1] is not _NOT_HLS
+                and time.time() - ent[0] < _PLAYLIST_TTL
+                and _playlist_has_segment(ent[1])):
+            return True
+        fut = _PLAYLIST_FUT.get(key)
+        return fut is not None and not fut.done()
+    except Exception:
+        return False
 
 
 @app.get(f"{ONLINE_PREFIX}/{{mg}}/main.m3u8")
@@ -18092,7 +19273,12 @@ async def _hls_main_impl(mg: str, request: Request):
                 return _m3u8_resp(_ready, request, {"Cache-Control": "no-cache"})
         # 线路健康探测 + 自动选最快线（含为胜者建清单，可能耗时）：必须在总预算内，
         # 否则自动竞速慢源时首个 main 仍可能超过客户端~3s 超时。
-        if _autofail_on():
+        # 线路墙/详情/点击预热已在同集同线建立新鲜清单（或在飞单飞任务）时，
+        # 直接复用该清单，跳过 _ensure_playable 的重复上游探活；清单抓取失败、
+        # 首片验活失败、坏线换线的既有语义全部保留在下方。
+        if _autofail_on() and _warm_playlist_reusable(_p):
+            _mark("warm")
+        elif _autofail_on():
             _p = await _ensure_playable(_p, request, auto=auto_play)
             _mark("probe")
             # 若自动换到了别的线路，后续 _pick_episode 仍按 query 的旧线解析；用换好的目标
@@ -18108,6 +19294,10 @@ async def _hls_main_impl(mg: str, request: Request):
                                          "Access-Control-Allow-Origin": "*"})
             return Response("fetch fail upstream", status_code=502)
         _PY_LINE_WAIT.pop((mg, str(_p.get("line") or "")), None)
+        if (_p.get("_fixed_line") and _p.get("url")
+                and getattr(request.state, "_drpy_metadata_target", None)
+                == (_line_bad_key(_p), _p["url"])):
+            return _invalid_drpy_response()
         body = await _get_playlist_cached(mg, _p, request)
         _mark("playlist")
         if body is not None and body is not _NOT_HLS and not _playlist_has_segment(body):
@@ -18158,6 +19348,11 @@ async def _hls_main_impl(mg: str, request: Request):
                 if body is None:
                     return Response("fetch fail upstream", status_code=502)
             # 加固/爬虫等慢源仍保留占位自愈通道。
+            if (_p.get("_fixed_line") and _p.get("url")
+                    and (_p.get("drpy") or str(_p.get("line", "")).startswith("drpy-"))
+                    and getattr(request.state, "invalid_manifest_url", None) == _p["url"]):
+                _mark_line_bad(_p)
+                return _invalid_drpy_response()
             if _is_slow_line(_p):
                 return _placeholder_playlist_response(mg, request=request)
             if _is_hongguo_line(_p):
@@ -18329,6 +19524,15 @@ def _segment_response_headers(request: Request, headers, drop=None) -> dict:
 # ===== 分片单步预取（#159）：只预取紧跟当前播放位置的下一片 =====
 # 约束：内存态、短 TTL、单次取用；失败只记日志，绝不影响当前分片回源路径。
 _SEG_PREFETCH_SEM = None  # type: ignore[assignment]
+# 播放器要的分片正在预取时只短暂等它（默认 0.4s，可用 env 调，夹在 0.05..2s）。
+# 旧值 12s 让播放器等整段慢源下载完才回源，2MB 首片在慢 CDN 上会卡 10s+。
+# 超时即取消后台预取，改走下方原有的流式回源；失败会由 segprefetch.end 立刻唤醒。
+try:
+    _SEG_PREFETCH_JOIN_WAIT = max(0.05, min(2.0, float(
+        os.environ.get("FNM_SEG_PREFETCH_JOIN_WAIT", "0.4") or 0.4)))
+except (TypeError, ValueError):
+    _SEG_PREFETCH_JOIN_WAIT = 0.4
+_SEG_PREFETCH_TASKS: dict[str, asyncio.Task] = {}
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 
@@ -18378,6 +19582,11 @@ def _seg_chain_urls(body) -> list:
     return [it["u"] for it in _seg_items(body)]
 
 
+# 只匹配 _seg_url 生成的无加密标准地址。短链、加密参数等仍走原解析。
+_PLAIN_SEG = re.compile(re.escape(ONLINE_PREFIX) +
+                        r"/[a-zA-Z0-9_-]+/seg\?u=([A-Za-z0-9_-]+)(?:&line=[^&?#\s]*&index=[0-9]+)?")
+
+
 def _seg_items(body) -> list:
     """按播放顺序抽出分片信息：{'u': 上游 URL, 'dec': 加密参数或 None}。
 
@@ -18395,6 +19604,15 @@ def _seg_items(body) -> list:
     for line in text.splitlines():
         s = line.strip()
         if not s or s.startswith("#"):
+            continue
+        plain = _PLAIN_SEG.fullmatch(s)
+        if plain:
+            try:
+                src = b64d(plain[1])
+            except (ValueError, UnicodeError):
+                continue
+            if src:
+                out.append({"u": src, "dec": None})
             continue
         src = _seg_src_of(s)
         if src:
@@ -18508,9 +19726,23 @@ def _seg_kick_prefetch(request: Request, url: str, headers: dict,
     if not url or not segprefetch.try_begin(url):
         return
     try:
-        _bg_task(_seg_prefetch_task(request, url, headers, dec))
+        task = _bg_task(_seg_prefetch_task(request, url, headers, dec))
+        _SEG_PREFETCH_TASKS[url] = task
+
+        def _drop(done, _u=url, _t=task):
+            if _SEG_PREFETCH_TASKS.get(_u) is _t:
+                _SEG_PREFETCH_TASKS.pop(_u, None)
+
+        task.add_done_callback(_drop)
     except Exception:
         segprefetch.end(url)
+
+
+def _seg_cancel_prefetch(url: str) -> None:
+    """播放器已亲自来取该片：取消后台整段预取，释放带宽给当前流。"""
+    task = _SEG_PREFETCH_TASKS.get(url)
+    if task is not None and not task.done():
+        task.cancel()
 
 
 def _seg_relay_next(mg: str, request: Request, src_url: str) -> None:
@@ -18630,13 +19862,23 @@ async def hls_seg(mg: str, request: Request):
         # （同一源站上重复拉流会把带宽减半）。等不到就照原路径回源，绝不卡播放。
         if segprefetch.inflight(src_url):
             try:
-                if await segprefetch.wait_result(src_url, 1.2):
+                if await segprefetch.wait_result(src_url, _SEG_PREFETCH_JOIN_WAIT):
                     _hit2 = segprefetch.take(src_url)
                     if _hit2 is not None:
                         _seg_relay_next(mg, request, src_url)
                         return _seg_prefetch_response(request, _hit2)
             except Exception:
                 pass
+            # 预取未在短暂窗口内完成：播放器已经来要这一片，取消后台整段预取，
+            # 立刻按原流式路径回源（不白等整段下载，也不让两份请求互相抢带宽）。
+            _seg_cancel_prefetch(src_url)
+            try:
+                _hit3 = segprefetch.take(src_url) if segprefetch.ready(src_url) else None
+            except Exception:
+                _hit3 = None
+            if _hit3 is not None:
+                _seg_relay_next(mg, request, src_url)
+                return _seg_prefetch_response(request, _hit3)
     if _is_pan_seg:
         picked = None
     else:
@@ -19325,6 +20567,312 @@ async def _poster_fetch(request: Request, url: str, headers: dict,
     raise RuntimeError("poster fetch failed")
 
 
+# ---- 海报服务端缓存 / 按图床隔离并发 / 列表预热 ----
+# 2026-12-19 用户（m59952）明确授权打破 v0.2.42 海报纯透传底线，对海报墙
+# 加载链路做全面重构。缓存只加速展示层：任何异常都回退原回源/占位逻辑，
+# 不触碰播放清单、分片与选线。
+_POSTER_HOST_LIMIT = max(1, int(os.environ.get("FNM_POSTER_HOST_CONCURRENCY", "4") or 4))
+_POSTER_GLOBAL_LIMIT = max(1, int(os.environ.get("FNM_POSTER_GLOBAL_CONCURRENCY", "16") or 16))
+_POSTER_GLOBAL_SEM = asyncio.Semaphore(_POSTER_GLOBAL_LIMIT)
+_POSTER_HOST_SEMS: dict[str, asyncio.Semaphore] = {}
+_POSTER_CACHE = None
+_POSTER_CACHE_LOCK = threading.Lock()
+_POSTER_INFLIGHT: dict[str, asyncio.Task] = {}
+_POSTER_WARM_SEM = asyncio.Semaphore(3)
+_POSTER_WARM_TASKS: set = set()
+_POSTER_WARM_PENDING: set = set()
+
+
+def _poster_cache_enabled() -> bool:
+    if os.environ.get("FNM_DISABLE_POSTER_CACHE"):
+        return False
+    if os.environ.get("FNM_FORCE_POSTER_CACHE"):
+        return True
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    return "unittest" not in sys.modules
+
+
+def _poster_cache():
+    """进程级海报缓存单例；单测/探针默认关闭，避免污染回源计数。"""
+    if not _poster_cache_enabled():
+        return None
+    global _POSTER_CACHE
+    if _POSTER_CACHE is None:
+        with _POSTER_CACHE_LOCK:
+            if _POSTER_CACHE is None:
+                import posterstore
+                import state_paths
+                try:
+                    _POSTER_CACHE = posterstore.PosterStore(
+                        state_paths.data_dir("poster-cache"))
+                except Exception:
+                    _POSTER_CACHE = None
+    return _POSTER_CACHE
+
+
+def _poster_host_sem(host: str) -> asyncio.Semaphore:
+    sem = _POSTER_HOST_SEMS.get(host)
+    if sem is None:
+        sem = asyncio.Semaphore(_POSTER_HOST_LIMIT)
+        _POSTER_HOST_SEMS[host] = sem
+    return sem
+
+
+class _PosterSlot:
+    __slots__ = ("_host",)
+
+    def __init__(self, host: str):
+        self._host = _poster_host_sem(host)
+
+    async def __aenter__(self):
+        await _POSTER_GLOBAL_SEM.acquire()
+        try:
+            await self._host.acquire()
+        except BaseException:
+            _POSTER_GLOBAL_SEM.release()
+            raise
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        self._host.release()
+        _POSTER_GLOBAL_SEM.release()
+        return False
+
+
+def _poster_slot(host: str) -> _PosterSlot:
+    return _PosterSlot(host)
+
+
+def _poster_cache_key(u: str, want_landscape: bool, pan_label: str,
+                      health_grade, want_badge: bool) -> str:
+    crop = "l" if want_landscape else "p"
+    if want_badge:
+        badge = str(pan_label or "") + "\x1f" + (
+            "" if health_grade is None else str(health_grade))
+    else:
+        badge = ""
+    return f"{u}\n{crop}\n{badge}"
+
+
+async def _poster_singleflight(key: str, loop, factory):
+    task = _POSTER_INFLIGHT.get(key)
+    if task is None or task.done() or task.get_loop() is not loop:
+        task = loop.create_task(factory())
+        _POSTER_INFLIGHT[key] = task
+
+        def _clear(t, k=key):
+            if _POSTER_INFLIGHT.get(k) is t:
+                _POSTER_INFLIGHT.pop(k, None)
+
+        task.add_done_callback(_clear)
+    return await asyncio.shield(task)
+
+
+def _poster_inm_matches(request, tag: str) -> bool:
+    if not tag:
+        return False
+    try:
+        inm = request.headers.get("if-none-match")
+    except Exception:
+        inm = ""
+    if not inm:
+        return False
+    for part in str(inm).split(","):
+        p = part.strip()
+        if not p:
+            continue
+        if p == "*" or p == tag:
+            return True
+        if p.startswith("W/"):
+            p = p[2:].strip()
+        if p == tag:
+            return True
+    return False
+
+
+def _poster_cached_response(request, ctype: str, data: bytes, tag: str) -> Response:
+    headers = {
+        "Cache-Control": "public, max-age=604800, stale-while-revalidate=86400",
+        "ETag": tag,
+        "Access-Control-Allow-Origin": "*",
+    }
+    if _poster_inm_matches(request, tag):
+        return Response(status_code=304, headers=headers)
+    return Response(content=data, status_code=200,
+                    media_type=(ctype or "image/jpeg"), headers=headers)
+
+
+async def _poster_build(request, u: str, headers: dict, host: str,
+                        pan_label: str, health_grade, want_badge: bool,
+                        want_landscape: bool):
+    """回源抓取 + 装饰，返回 (ctype, bytes, etag)；失败返回 None。"""
+    import posterstore
+    try:
+        async with _poster_slot(host):
+            r = await asyncio.wait_for(
+                _poster_fetch(request, u, headers, host),
+                timeout=_POSTER_TOTAL_TIMEOUT)
+        ctype = (r.headers.get("content-type") or "").lower()
+        if r.status_code != 200 or not r.content:
+            return None
+        sniff = posterstore.sniff_image_type(r.content)
+        if not (ctype.startswith("image/") or sniff):
+            return None
+        ctype = ctype if ctype.startswith("image/") else sniff
+        _poster_host_ok(host)
+        _poster_slow_ok(host)
+    except Exception as exc:
+        _log.info("poster upstream failed host=%s err=%s: %s",
+                  host, type(exc).__name__, str(exc)[:180])
+        if isinstance(exc, (httpx.ConnectTimeout, httpx.ConnectError,
+                            httpx.PoolTimeout, httpx.RemoteProtocolError)):
+            _poster_host_failed(host)
+        elif isinstance(exc, (httpx.ReadTimeout, asyncio.TimeoutError,
+                              TimeoutError)):
+            _poster_slow_failed(host)
+        return None
+    out_bytes, out_type = r.content, (ctype or "image/jpeg")
+    if (want_badge or want_landscape) and "gif" not in out_type:
+        try:
+            import posterbadge
+            if posterbadge.available():
+                decorated = await posterbadge.decorate_async(
+                    r.content,
+                    pan_label if want_badge else "",
+                    health_grade if want_badge else None,
+                    (16 / 9) if want_landscape else None)
+                if decorated:
+                    out_bytes, out_type = decorated, "image/jpeg"
+        except Exception:  # noqa: BLE001
+            pass
+    return out_type, out_bytes, posterstore._etag(out_bytes)
+
+
+def _poster_warm_looks_like(raw) -> bool:
+    if not isinstance(raw, str) or len(raw) > 1600:
+        return False
+    p = raw.split("?", 1)[0]
+    return p.endswith(".jpg") and ("/sys/img/online/" in p or "/online/" in p)
+
+
+def _poster_warm_urls(payload, limit: int = 30) -> list:
+    found = []
+    seen = set()
+    stack = [payload]
+    nodes = 0
+    while stack and len(found) < limit and nodes < 8000:
+        cur = stack.pop()
+        nodes += 1
+        if isinstance(cur, str):
+            if _poster_warm_looks_like(cur) and cur not in seen:
+                seen.add(cur)
+                found.append(cur)
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                if isinstance(k, str) and _poster_warm_looks_like(k):
+                    if k not in seen:
+                        seen.add(k)
+                        found.append(k)
+                if isinstance(v, str):
+                    if _poster_warm_looks_like(v) and v not in seen:
+                        seen.add(v)
+                        found.append(v)
+                elif isinstance(v, (dict, list, tuple)):
+                    stack.append(v)
+        elif isinstance(cur, (list, tuple)):
+            for v in cur:
+                if isinstance(v, str):
+                    if _poster_warm_looks_like(v) and v not in seen:
+                        seen.add(v)
+                        found.append(v)
+                elif isinstance(v, (dict, list, tuple)):
+                    stack.append(v)
+    return found
+
+
+async def _poster_warm_run(key: str, u: str, headers: dict, host: str,
+                           pan_label: str, health_grade, want_badge: bool,
+                           want_landscape: bool, cache) -> None:
+    try:
+        async with _POSTER_WARM_SEM:
+            if cache.memory_get(key) is not None:
+                return
+            loop = asyncio.get_running_loop()
+            rec = await _poster_singleflight(
+                key, loop,
+                lambda: _poster_build(None, u, headers, host, pan_label,
+                                      health_grade, want_badge, want_landscape))
+            if rec is not None:
+                cache.schedule_put(key, rec[0], rec[1])
+    except Exception:
+        pass
+    finally:
+        _POSTER_WARM_PENDING.discard(key)
+
+
+def _poster_warm_one(raw: str) -> None:
+    cache = _poster_cache()
+    if cache is None:
+        return
+    key = None
+    try:
+        crop = ""
+        path = raw
+        if "?" in raw:
+            path, qs = raw.split("?", 1)
+            for kv in qs.split("&"):
+                if kv.startswith("crop="):
+                    crop = urllib.parse.unquote(kv[5:])
+        marker = "online/"
+        if marker not in path:
+            return
+        tok_path = path.split(marker, 1)[1].lstrip("/")
+        u, pan_label, health_grade, _speed_grade = _decode_poster_tok(tok_path)
+        if not u or not u.startswith("http"):
+            return
+        u = _normalize_poster_url(u)
+        if _poster_url_unusable(u):
+            return
+        want_landscape = crop in ("16x9", "1", "landscape")
+        want_badge = bool(pan_label) or health_grade is not None
+        host = urllib.parse.urlsplit(u).netloc.lower()
+        if _poster_host_dead(host) or _poster_slow_dead(host):
+            return
+        key = _poster_cache_key(u, want_landscape, pan_label, health_grade,
+                                want_badge)
+        if cache.memory_get(key) is not None or key in _POSTER_WARM_PENDING:
+            return
+        headers = {"User-Agent": "Mozilla/5.0"}
+        if (host.endswith("doubanio.com") or host.endswith("douban.com")
+                or host.endswith("doubanio.viki.moe")):
+            headers["Referer"] = "https://movie.douban.com/"
+        loop = asyncio.get_running_loop()
+        _POSTER_WARM_PENDING.add(key)
+        task = loop.create_task(_poster_warm_run(
+            key, u, headers, host, pan_label, health_grade, want_badge,
+            want_landscape, cache))
+        _POSTER_WARM_TASKS.add(task)
+
+        def _done(t):
+            _POSTER_WARM_TASKS.discard(t)
+
+        task.add_done_callback(_done)
+    except Exception:
+        if key is not None:
+            _POSTER_WARM_PENDING.discard(key)
+
+
+def _poster_warm_kick(payload, limit: int = 30) -> None:
+    try:
+        if not _poster_cache_enabled():
+            return
+        for raw in _poster_warm_urls(payload, limit):
+            _poster_warm_one(raw)
+    except Exception:
+        pass
+
+
 async def _serve_online_poster(tok_path: str, request: Request) -> Response:
     # 兼容 /online/<token>.jpg 与官方图片前缀 /v/api/v1/sys/img/online/<token>.jpg
     # 机制对齐 v0.2.42：纯透传 + 浏览器 max-age 强缓存，服务端不做任何内存/磁盘缓存，
@@ -19357,6 +20905,25 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
     # 刚连续连不上/连续超时的图床：直接占位，把连接/重试预算还给整墙。
     if _poster_host_dead(host) or _poster_slow_dead(host):
         return _poster_fallback(meta_title, meta_year)
+    key = _poster_cache_key(u, want_landscape, pan_label, health_grade,
+                            want_badge)
+    cache = _poster_cache()
+    if cache is not None:
+        try:
+            hit = await cache.get(key)
+        except Exception:  # noqa: BLE001
+            hit = None
+        if hit is not None:
+            return _poster_cached_response(request, hit[0], hit[1], hit[2])
+        loop = asyncio.get_running_loop()
+        rec = await _poster_singleflight(
+            key, loop,
+            lambda: _poster_build(request, u, headers, host, pan_label,
+                                  health_grade, want_badge, want_landscape))
+        if rec is None:
+            return _poster_fallback(meta_title, meta_year)
+        cache.schedule_put(key, rec[0], rec[1])
+        return _poster_cached_response(request, rec[0], rec[1], rec[2])
     try:
         async with _poster_sem_for(host):
             r = await asyncio.wait_for(
@@ -22654,6 +24221,33 @@ async def ext_subscriptions_refresh_days(request: Request):
         url, body.get("refresh_days", 0))}
 
 
+_SUB_REFRESH_JOBS: dict = {}
+
+
+async def _run_sub_refresh(url: str) -> None:
+    """后台刷新一个订阅：完整复跑导入并探测 guard 站点，避免网关 30s 超时。"""
+    import subscriptions as _subs
+    job = _SUB_REFRESH_JOBS.setdefault(url, {})
+    job.update({"status": "running", "finished": 0.0, "error": ""})
+
+    class _Req:
+        async def json(self):
+            return {"url": url}
+
+    try:
+        resp = await ext_import_subscription(_Req())
+        if resp.get("code") != 0:
+            raise RuntimeError(resp.get("msg") or "订阅刷新失败")
+        job["status"] = "done"
+    except Exception as exc:  # noqa: BLE001
+        _subs.mark_failure(url, str(exc))
+        job["status"] = "done"
+        job["error"] = str(exc)[:200]
+        _log.warning("subscription refresh failed url=%s err=%s", url, exc)
+    finally:
+        job["finished"] = time.time()
+
+
 @app.post("/v/api/ext/subscriptions/refresh")
 async def ext_subscriptions_refresh_now(request: Request):
     import subscriptions as _subs
@@ -22675,15 +24269,30 @@ async def ext_subscriptions_refresh_now(request: Request):
         if not _subs.get(one):
             return JSONResponse({"code": 404, "msg": "订阅不存在", "data": None},
                                 status_code=404)
-        try:
-            await _refresh(one)
-        except Exception as exc:  # noqa: BLE001
-            _subs.mark_failure(one, str(exc))
-            return {"code": 502, "msg": f"刷新失败：{str(exc)[:200]}", "data": None}
-        rec = _subs.get(one)
-        return {"code": 0, "msg": "", "data": {"refreshed": 1,
-                                               "subscription": _subs.get(one)}}
+        job = _SUB_REFRESH_JOBS.get(one) or {}
+        if job.get("status") in ("queued", "running"):
+            return {"code": 0, "msg": "", "data": {
+                "async": True, "job": one, "running": True,
+                "started": job.get("started")}}
+        # 单订阅刷新同步探测 guard 站点常超过网关 30s 而返回 HTML 错误页，
+        # 管理页会看到 JSON 解析失败。改为后台 job，由管理页轮询进度。
+        _SUB_REFRESH_JOBS[one] = {"status": "queued", "started": time.time(),
+                                  "finished": 0.0, "error": "", "task": None}
+        task = asyncio.create_task(_run_sub_refresh(one))
+        _SUB_REFRESH_JOBS[one]["task"] = task
+        return {"code": 0, "msg": "", "data": {
+            "async": True, "job": one, "total": 1,
+            "started": _SUB_REFRESH_JOBS[one]["started"]}}
     return {"code": 0, "msg": "", "data": await _subs.refresh_due(_refresh)}
+
+
+@app.get("/v/api/ext/subscriptions/refresh-status")
+async def ext_subscriptions_refresh_status(url: str = ""):
+    job = _SUB_REFRESH_JOBS.get(str(url or "").strip()) or {}
+    if not job:
+        return {"code": 0, "msg": "", "data": {"status": "none"}}
+    return {"code": 0, "msg": "", "data": {
+        k: job.get(k) for k in ("status", "started", "finished", "error")}}
 
 
 @app.post("/v/api/ext/subscriptions/update")

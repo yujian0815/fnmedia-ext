@@ -15,6 +15,7 @@ import contextvars
 import json
 import threading
 import time
+from itertools import islice
 from pathlib import Path
 
 import state_paths
@@ -87,7 +88,7 @@ def build_snapshot(brief: dict, item_guid: str = "",
     """从 store 里的完整 brief 构造精简、可重建播放的历史快照。
 
     - 元信息字段直接保留（海报/标题/年份/locator 等，体积小）。
-    - 剧集只保留「当前集」在各线路的播放条目（限前 N 条线路），不存整剧几百集，
+    - 剧集只保留「当前集」在各线路的播放条目（最多 N 条，为实播线路保留名额），不存整剧几百集，
       控制单条快照体积；电影保留其（通常单条）线路条目。
     - 集序号优先取 ep 元数据（真实 ep guid 是 hash 无法反解），其次解析明文 guid。
     - 超过软上限则丢弃 lines，只留元信息（续播时仍可重新搜索补线）。
@@ -111,25 +112,43 @@ def build_snapshot(brief: dict, item_guid: str = "",
         if isinstance(ep, dict):
             snap["_ep_guid"] = ep.get("ep_guid", item_guid)
     slim_lines: dict = {}
+    original = None
     if isinstance(lines, dict):
-        for line_name, eps in list(lines.items())[:_SNAPSHOT_EP_LINES]:
-            if not isinstance(eps, list) or not eps:
-                continue
-            if ep_idx is None:
-                kept = [dict(e) for e in eps[:1] if isinstance(e, dict)]
-            elif 0 <= ep_idx < len(eps):
-                kept = [dict(eps[ep_idx])]
-            else:
-                kept = []
-            if kept:
-                slim_lines[line_name] = kept
+        idx = 0 if ep_idx is None else ep_idx
+
+        def entry(eps):
+            if (isinstance(eps, list) and 0 <= idx < len(eps)
+                    and isinstance(eps[idx], dict) and eps[idx]):
+                return [dict(eps[idx])]
+            return None
+
+        for name, eps in islice(lines.items(), _SNAPSHOT_EP_LINES):
+            if kept := entry(eps):
+                slim_lines[name] = kept
+        # Keep the displayed order. A late manual pick replaces only the last
+        # backup, and only when this exact episode exists on that source.
+        if isinstance(line, str) and line and line not in slim_lines:
+            if played := entry(lines.get(line)):
+                original = slim_lines.copy()
+                if len(slim_lines) >= _SNAPSHOT_EP_LINES:
+                    slim_lines.popitem()
+                slim_lines[line] = played
     snap["lines"] = slim_lines
     # 记录用户当时实际播放的线路（含二级目录墙手切的固定线）。续播/选集时
     # 若该线仍存在就沿用它，避免被 best_line 重新选优跳到别的源。
     if line:
         snap["_line"] = str(line)
+
+    def fits():
+        return len(json.dumps(snap, ensure_ascii=False).encode("utf-8")) <= _SNAPSHOT_MAX_BYTES
+
     try:
-        if len(json.dumps(snap, ensure_ascii=False).encode("utf-8")) > _SNAPSHOT_MAX_BYTES:
+        if not fits():
+            # A large, newly included URL must not erase usable fallback lines.
+            if original is not None:
+                snap["lines"] = original
+                if fits():
+                    return snap
             snap["lines"] = {}
             snap["_slim"] = True
     except (TypeError, ValueError):

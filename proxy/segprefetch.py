@@ -34,6 +34,7 @@ CACHE_BYTES_MAX = 24 * 1024 * 1024
 
 _next: "OrderedDict[str, tuple[float, str]]" = OrderedDict()
 _cache: "OrderedDict[str, tuple[float, int, dict, bytes]]" = OrderedDict()
+_startup_urls: set[str] = set()
 _inflight: "set[str]" = set()
 _waiters: "dict[str, list]" = {}
 # 加密参数表：上游分片 URL → (写入时刻, {"dec","k","iv"})
@@ -75,18 +76,22 @@ def next_of(url: str) -> str:
     return hit[1]
 
 
-def put(url: str, status: int, headers: dict, body: bytes) -> bool:
+def put(url: str, status: int, headers: dict, body: bytes, *, startup=False) -> bool:
     """写入预取结果；超过条数/字节上限按最旧淘汰。"""
     if not url or not body:
         return False
     _cache[url] = (time.time(), int(status), dict(headers or {}), bytes(body))
     _cache.move_to_end(url)
+    _startup_urls.discard(url)
+    if startup:
+        _startup_urls.add(url)
     while len(_cache) > CACHE_MAX:
         _cache.popitem(last=False)
     total = sum(len(v[3]) for v in _cache.values())
     while total > CACHE_BYTES_MAX and len(_cache) > 1:
         _k, _v = _cache.popitem(last=False)
         total -= len(_v[3])
+    _startup_urls.intersection_update(_cache)
     _notify(url, True)
     if _prefetched and _prefetched % 20 == 0:
         _log.info("seg prefetch stats next=%d cached=%d hits=%d misses=%d "
@@ -96,17 +101,23 @@ def put(url: str, status: int, headers: dict, body: bytes) -> bool:
 
 
 def take(url: str):
-    """取用预取结果（单次，取后即删）；过期返回 None。"""
+    """普通分片取后即删，点播首片保留一次重播机会；过期返回 None。"""
     global _hits, _misses
     if not url:
         return None
     hit = _cache.pop(url, None)
+    replay = url in _startup_urls
+    _startup_urls.discard(url)
     if not hit:
         _misses += 1
         return None
     if time.time() - hit[0] > CACHE_TTL:
         _misses += 1
         return None
+    # Only a validated VOD start segment gets one replay. Do not renew its
+    # TTL or allocate a second copy. Sequential prefetch stays single-use.
+    if replay:
+        _cache[url] = hit
     _hits += 1
     if _hits % 20 == 0:
         _log.info("seg prefetch stats next=%d cached=%d hits=%d misses=%d "
@@ -115,9 +126,15 @@ def take(url: str):
     return hit[1], hit[2], hit[3]
 
 
+def ready(url: str) -> bool:
+    """Non-consuming check used before scheduling another fetch."""
+    hit = _cache.get(url)
+    return bool(hit and time.time() - hit[0] <= CACHE_TTL)
+
+
 def try_begin(url: str) -> bool:
     """同一分片只允许一个预取在飞，避免播放器并发切换时重复回源。"""
-    if not url or url in _inflight:
+    if not url or url in _inflight or ready(url):
         return False
     _inflight.add(url)
     return True
@@ -151,7 +168,7 @@ async def wait_result(url: str, timeout: float = 1.2) -> bool:
     """等一个在飞预取的结果；超时或失败返回 False（绝不会抛给调用方）。"""
     if not url:
         return False
-    if url in _cache:
+    if ready(url):
         return True
     if url not in _inflight:
         return False
@@ -173,7 +190,7 @@ async def wait_result(url: str, timeout: float = 1.2) -> bool:
                 pass
             if not lst:
                 _waiters.pop(url, None)
-    return url in _cache
+    return ready(url)
 
 
 def remember_dec(url: str, dec) -> None:
@@ -222,6 +239,7 @@ def clear() -> None:
     global _hits, _misses, _prefetched
     _next.clear()
     _cache.clear()
+    _startup_urls.clear()
     _inflight.clear()
     _dec.clear()
     _waiters.clear()

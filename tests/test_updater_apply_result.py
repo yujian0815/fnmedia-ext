@@ -85,6 +85,55 @@ class ApplyResultTests(unittest.TestCase):
         self.assertEqual(updater._STATE["status"], "done")
         self.assertEqual(updater._STATE["updated_version"], "1.2.3")
 
+    def test_check_reconciles_result_instead_of_stale_installing(self):
+        """issue #169：管理页重新检测走 /update/check，必须核对 apply-result。"""
+        updater._STATE.update(
+            status="installing", progress="正在应用更新，等待脚本结果确认…",
+            updated_version="9.9.9", install_started=time.time() - 30,
+            finished_at=0.0, apply_result_path=str(self.result_file),
+            info={"version": "9.9.9", "current_version": "9.9.9",
+                  "update_available": False},
+            last_check=time.time(), update_unit="fnmedia-ext-auto-update.service")
+        self.result_file.write_text("OK 9.9.9")
+        view = updater.check_sync(False)
+        self.assertEqual(view["status"], "done")
+        self.assertEqual(view["updated_version"], "9.9.9")
+
+        # 强制检查走 busy 分支也不能回显旧的 installing。
+        updater._STATE.update(status="installing", progress="等待中", finished_at=0.0)
+        view = updater.check_sync(True)
+        self.assertEqual(view["status"], "done")
+
+    def test_restore_matching_version_completes_without_watchdog_wait(self):
+        """issue #169：新版本进程已启动、结果标记缺失时立即完成，不等 600s。"""
+        started = time.time() - 60
+        self.state_file.write_text(json.dumps({
+            "status": "installing", "progress": "正在应用更新，等待脚本结果确认…",
+            "updated_version": "9.9.9", "install_started": started,
+            "info": None, "apply_result_path": "", "update_unit": ""}))
+        with patch.object(updater, "_PROCESS_STARTED_AT", time.time()), \
+                patch.object(updater, "current_version", return_value="9.9.9"), \
+                patch.object(updater, "_unit_active", return_value=False):
+            updater._restore()
+        self.assertEqual(updater._STATE["status"], "done")
+        self.assertEqual(updater._STATE["updated_version"], "9.9.9")
+        self.assertEqual(updater._STATE["last_error"], "")
+
+    def test_view_version_match_completes_after_restart(self):
+        started = time.time() - 60
+        updater._STATE.update(
+            status="installing", progress="正在应用更新，等待脚本结果确认…",
+            updated_version="9.9.9", install_started=started,
+            finished_at=0.0, last_error="", info=None,
+            apply_result_path=str(self.result_file),
+            update_unit="fnmedia-ext-auto-update.service")
+        with patch.object(updater, "_PROCESS_STARTED_AT", time.time()), \
+                patch.object(updater, "current_version", return_value="9.9.9"), \
+                patch.object(updater, "_unit_active", return_value=False):
+            view = updater.status()
+        self.assertEqual(view["status"], "done")
+        self.assertEqual(view["updated_version"], "9.9.9")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -73,6 +73,8 @@ _SAFE_UPDATE_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
 _INSTALL_WATCHDOG_SEC = 600
 # “安装完成”只作为短暂提示；过期后回到 idle，避免管理页永久显示“正在重启”。
 _DONE_TTL = 180
+# 本进程启动时刻；用于判断 installing 状态是否已经历过一次服务重启（新进程启动会晚于脚本 install_started）。
+_PROCESS_STARTED_AT = time.time()
 
 
 def _check_update_name(name: str, kind: str) -> str:
@@ -175,6 +177,22 @@ def _matched_release_version(snap: dict) -> str:
     return ""
 
 
+def _restarted_into_target(snap: dict) -> str:
+    """服务已在升级脚本启动后重启，且当前运行版本已是目标版本 → 安装实际完成。
+
+    有些环境（旧状态残留、结果文件被清理、脚本结果路径丢失）下 apply-result
+    可能不存在；此时只要新版本进程已经跑起来，就不该再让用户等 600s 看门狗。
+    只认本进程启动晚于 install_started 的情况，避免旧进程在停服前误判完成。
+    """
+    try:
+        started = float(snap.get("install_started") or 0)
+    except Exception:  # noqa: BLE001
+        started = 0.0
+    if not started or started > _PROCESS_STARTED_AT:
+        return ""
+    return _matched_release_version(snap)
+
+
 
 def _watchdog_timeout(snap: dict) -> tuple[str, str] | None:
     """安装阶段看门狗：脚本无结果且（单元已退出 / 超时过久）时判定失败。
@@ -229,17 +247,21 @@ def _restore() -> None:
                     # 看门狗：脚本无结果时校验瞬态单元是否仍活跃 + 是否超时，
                     # 避免 installing 永久卡死（脚本被杀 / systemd-run 失败）。
                     snap["progress"] = "正在应用更新，等待脚本结果确认…"
-                    hit = _watchdog_timeout(snap)
-                    if hit:
-                        ver = _matched_release_version(snap)
-                        if ver:
-                            snap.update(status="done",
-                                        progress="安装完成，服务已重启并确认",
-                                        updated_version=snap.get("updated_version") or ver,
-                                        finished_at=time.time(), last_error="")
-                        else:
-                            snap.update(status="error", last_error=hit[0],
-                                        progress=hit[1], finished_at=time.time())
+                    ver = _restarted_into_target(snap)
+                    hit = None
+                    if not ver:
+                        hit = _watchdog_timeout(snap)
+                        if hit:
+                            # 旧版本状态可能缺少 install_started；超时后仍按版本判定。
+                            ver = _matched_release_version(snap)
+                    if ver:
+                        snap.update(status="done",
+                                    progress="安装完成，服务已重启并确认",
+                                    updated_version=snap.get("updated_version") or ver,
+                                    finished_at=time.time(), last_error="")
+                    elif hit:
+                        snap.update(status="error", last_error=hit[0],
+                                    progress=hit[1], finished_at=time.time())
             _STATE.update(snap)
     except Exception:  # noqa: BLE001
         pass
@@ -446,17 +468,22 @@ def _normalize(release: dict, full: bool) -> dict:
 def check_sync(force: bool = False) -> dict:
     """检查更新（同步、带缓存）。仅在工作线程执行，避免网络阻塞事件循环。"""
     now = time.time()
+    cached = False
+    busy = False
     with _LOCK:
         if (not force and _STATE["info"]
                 and now - _STATE["last_check"] < CHECK_TTL):
-            # 缓存命中也按当前 VERSION 重算，避免升级完成后还提示可更新。
-            if _reconcile_info(_STATE["info"], current_version()):
-                _persist()
-            return _snapshot()
-        if _STATE["status"] in ("checking", "downloading", "installing"):
-            return _snapshot()
-        _STATE["status"] = "checking"
-        _STATE["progress"] = "正在检查 GitHub 更新…"
+            cached = True
+        elif _STATE["status"] in ("checking", "downloading", "installing"):
+            busy = True
+        else:
+            _STATE["status"] = "checking"
+            _STATE["progress"] = "正在检查 GitHub 更新…"
+    if cached or busy:
+        # issue #169：管理页重新检测走的是 /update/check，而不是 /update/status。
+        # 这里必须像 status() 一样核对 apply-result / 看门狗 / 版本完成状态，
+        # 否则升级完成后重新检测会永远回显旧的 installing。
+        return _view()
 
     full = edition_full()
     try:
@@ -535,17 +562,21 @@ def _view() -> dict:
                     changed = True
             else:
                 # issue #156：轮询期间同样要跑看门狗，否则脚本被杀后永久卡在 installing。
-                hit = _watchdog_timeout(_STATE)
-                if hit:
-                    ver = _matched_release_version(_STATE)
-                    if ver:
-                        _STATE.update(status="done",
-                                      progress="安装完成，服务已重启并确认",
-                                      updated_version=_STATE.get("updated_version") or ver,
-                                      finished_at=time.time(), last_error="")
-                    else:
-                        _STATE.update(status="error", last_error=hit[0],
-                                      progress=hit[1], finished_at=time.time())
+                ver = _restarted_into_target(_STATE)
+                hit = None
+                if not ver:
+                    hit = _watchdog_timeout(_STATE)
+                    if hit:
+                        ver = _matched_release_version(_STATE)
+                if ver:
+                    _STATE.update(status="done",
+                                  progress="安装完成，服务已重启并确认",
+                                  updated_version=_STATE.get("updated_version") or ver,
+                                  finished_at=time.time(), last_error="")
+                    changed = True
+                elif hit:
+                    _STATE.update(status="error", last_error=hit[0],
+                                  progress=hit[1], finished_at=time.time())
                     changed = True
         if changed:
             _persist()

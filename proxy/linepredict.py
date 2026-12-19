@@ -141,7 +141,7 @@ def _seg_key(og: str, index: int, line: str) -> str:
 
 def record_seg(og: str, index: int, line: str, seconds: float,
                nbytes: int = 0) -> None:
-    """记录实际播放分片耗时与字节数；吞吐仅供诊断，不改变选线。"""
+    """记录实际播放分片耗时与字节数；同集吞吐也用于 Web 自动竞速相近候选的排序。"""
     if not og or not line or seconds is None or seconds < 0:
         return
     key = _seg_key(og, index, line)

@@ -50,6 +50,30 @@ class StoreFlushRaceTests(unittest.TestCase):
             self.assertIn("new-cms::m3u8", saved["new"]["lines"])
             self.assertEqual(saved["new"]["title"], "新片")
 
+    def test_pinned_wall_title_survives_snapshot_byte_cap(self):
+        with tempfile.TemporaryDirectory(prefix="store-pin-") as folder:
+            state = Path(folder) / "titles.json"
+            with patch.object(storemod, "_STATE", state):
+                store = storemod.Store()
+                store._titles["wall-pinned"] = {
+                    "guid": "wall-pinned", "title": "墙片", "lines": {}}
+                store._orig["wall-pinned"] = "id"
+                for n in range(80):
+                    g = f"normal-{n:03d}"
+                    store._titles[g] = {
+                        "guid": g, "title": "普通片" + "x" * 80,
+                        "lines": {}}
+                    store._orig[g] = "id"
+                store.pin_titles(["wall-pinned"])
+                with patch.object(storemod, "_cache_cfg",
+                                  return_value=(100, 2000, 0.0)):
+                    titles, orig = store._snapshot_capped()
+                self.assertIn("wall-pinned", titles,
+                              "线路墙引用的 brief 不能被字节裁剪淘汰")
+                self.assertIn("wall-pinned", orig)
+                self.assertLess(len(titles), 80,
+                                "测试必须真正触发字节上限裁剪")
+
     def test_snapshot_exception_keeps_batch_retryable(self):
         with tempfile.TemporaryDirectory(prefix="store-snapshot-error-") as folder:
             state = Path(folder) / "titles.json"

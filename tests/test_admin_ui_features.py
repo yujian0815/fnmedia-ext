@@ -276,6 +276,18 @@ class AdminUiFeatureTests(unittest.TestCase):
         self.assertIn('j.code===403', html)
         self.assertIn('adminNeedLogin(', html)
 
+    def test_update_poll_survives_service_restart(self):
+        # issue #169：升级重启期间轮询失败不能静默停止；重新检测发现仍在安装要恢复轮询。
+        html = admin_ui.ADMIN_HTML
+        self.assertIn('let UPD_TIMER=null,UPD_FAILS=0;', html)
+        poll = html[html.index('async function pollUpdate()'):]
+        poll = poll[:poll.index('document.addEventListener("DOMContentLoaded"')]
+        self.assertIn('UPD_FAILS<=150', poll)
+        self.assertIn('setTimeout(pollUpdate,2000)', poll)
+        load = html[html.index('async function loadUpdate(force)'):]
+        load = load[:load.index('function renderUpdate(r)')]
+        self.assertIn('if(!UPD_TIMER)UPD_TIMER=setTimeout(pollUpdate,800)', load)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -101,6 +101,70 @@ def test_routes_update_delete_and_refresh_single(tmp_path, monkeypatch):
     assert subscriptions.get("http://s.example/tv") == {}
 
 
+def test_single_subscription_refresh_runs_as_background_job(tmp_path, monkeypatch):
+    _isolate(tmp_path, monkeypatch)
+    import app as appmod
+    monkeypatch.setattr(appmod, "_SUB_REFRESH_JOBS", {})
+    monkeypatch.setattr(subscriptions, "_STATE", tmp_path / "subscriptions.json")
+    subscriptions.register("http://s.example/tv", name="s", refresh_days=1, lines=LINES)
+    calls = []
+
+    async def fake_import(req):
+        body = await req.json()
+        calls.append(body)
+        await asyncio.sleep(0.01)
+        return {"code": 0, "msg": "", "data": {}}
+
+    monkeypatch.setattr(appmod, "ext_import_subscription", fake_import)
+
+    async def run():
+        resp = await appmod.ext_subscriptions_refresh_now(
+            _Req({"url": "http://s.example/tv"}))
+        assert resp["code"] == 0
+        assert resp["data"]["async"] is True
+        assert resp["data"]["job"] == "http://s.example/tv"
+        job = appmod._SUB_REFRESH_JOBS["http://s.example/tv"]
+        assert job["status"] in ("queued", "running")
+        # 同一订阅刷新进行中再次点击：复用同一个后台任务，不重复探测。
+        again = await appmod.ext_subscriptions_refresh_now(
+            _Req({"url": "http://s.example/tv"}))
+        assert again["data"].get("running") is True
+        await job["task"]
+        st = await appmod.ext_subscriptions_refresh_status(url="http://s.example/tv")
+        assert st["data"]["status"] == "done"
+        assert st["data"]["error"] == ""
+        assert calls == [{"url": "http://s.example/tv"}]
+
+    asyncio.run(run())
+
+
+def test_single_subscription_refresh_failure_is_reported_and_counted(tmp_path, monkeypatch):
+    _isolate(tmp_path, monkeypatch)
+    import app as appmod
+    monkeypatch.setattr(appmod, "_SUB_REFRESH_JOBS", {})
+    monkeypatch.setattr(subscriptions, "_STATE", tmp_path / "subscriptions.json")
+    subscriptions.register("http://s.example/tv", name="s", refresh_days=1, lines=LINES)
+
+    async def fake_fail(req):
+        raise RuntimeError("upstream boom")
+
+    monkeypatch.setattr(appmod, "ext_import_subscription", fake_fail)
+
+    async def run():
+        resp = await appmod.ext_subscriptions_refresh_now(
+            _Req({"url": "http://s.example/tv"}))
+        assert resp["data"]["async"] is True
+        await appmod._SUB_REFRESH_JOBS["http://s.example/tv"]["task"]
+        st = await appmod.ext_subscriptions_refresh_status(url="http://s.example/tv")
+        assert st["data"]["status"] == "done"
+        assert "upstream boom" in st["data"]["error"]
+        rec = subscriptions.get("http://s.example/tv")
+        assert rec["fail_streak"] == 1
+        assert "upstream boom" in rec["last_error"]
+
+    asyncio.run(run())
+
+
 def test_admin_ui_exposes_subscription_manager():
     src = (ROOT / "proxy" / "admin_ui.py").read_text(encoding="utf-8")
     for token in ('id="subMgmt"', "async function loadSubMgmt()",
@@ -109,9 +173,11 @@ def test_admin_ui_exposes_subscription_manager():
                   "/v/api/ext/subscriptions/update",
                   "/v/api/ext/subscriptions/delete",
                   "/v/api/ext/subscriptions/refresh",
+                  "/v/api/ext/subscriptions/refresh-status",
                   "/v/api/ext/subscriptions/check",
                   "/v/api/ext/subscriptions/prune",
-                  "function checkSubs(", "function pruneDeadSubs("):
+                  "function checkSubs(", "function pruneDeadSubs(",
+                  "function _jsonBody(", "非 JSON"):
         assert token in src, token
     # 订阅入口已并入引擎管理页：旧地址重定向，引擎页加载订阅列表。
     assert 'if(page==="importsub")page="engine"' in src

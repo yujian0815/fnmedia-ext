@@ -17,6 +17,9 @@ class LiveSessionLineTests(unittest.TestCase):
     def setUp(self):
         live.reset()
 
+    def tearDown(self):
+        live.reset()
+
     def _rec(self, title, line, stage="seg", status=200, path="/v/media/x"):
         live.record(UA, "10.0.0.8", "GET", path, "", status, "local",
                     title=title, stage=stage, note="", line=line)

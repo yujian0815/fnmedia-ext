@@ -23,6 +23,8 @@ import client as clientmod
 MAX_EVENTS_PER_DEVICE = 60
 MAX_DEVICES = 32
 SESSION_TTL = 600
+# 后台搜索降优先只认最近仍在实际拉流的会话；暂停 25s 后即恢复原并发。
+PLAYING_TTL = 25.0
 # 当前播放会话按“线路”留一整段日志：切换线路/影片才重置，不随设备事件环形缓冲丢弃。
 MAX_SESSION_EVENTS = 400
 MAX_SESSION_ERRORS = 40
@@ -178,3 +180,23 @@ def snapshot() -> dict:
             })
     out.sort(key=lambda d: d["seen"], reverse=True)
     return {"now": round(now, 1), "devices": out}
+
+
+def is_playing(now: float | None = None) -> bool:
+    """是否有端在最近 PLAYING_TTL 秒内成功拉取清单/分片/媒体。
+
+    只读内存会话，供后台搜索降优先使用；不做任何阻塞或外呼。
+    """
+    now = time.time() if now is None else float(now)
+    with _LOCK:
+        for dev in _DEVICES.values():
+            sess = dev.get("session")
+            if not sess:
+                continue
+            if now - float(sess.get("at", 0)) > PLAYING_TTL:
+                continue
+            if int(sess.get("status") or 0) >= 400:
+                continue
+            if sess.get("stage") in ("hls", "seg", "media", "direct"):
+                return True
+    return False

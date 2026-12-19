@@ -132,6 +132,9 @@ def is_online_guid(guid: str) -> bool:
     return store.get_title_by_guid(guid) is not None
 
 
+_UNSET = object()
+
+
 class Store:
     def __init__(self, state_path: str | Path | None = None):
         self._lock = threading.RLock()
@@ -214,9 +217,10 @@ class Store:
         return [e for e in brief.get("lines", {}).get(line, [])
                 if e.get("direct") or e.get("resolve") or e.get("t4")]
 
-    def _t4_rows(self, brief: dict) -> list[dict]:
+    def _t4_rows(self, brief: dict, default=_UNSET) -> list[dict]:
         rows = {}
-        default = self.best_line(brief["guid"])
+        if default is _UNSET:
+            default = self._best_line_of_brief(brief)
         lines = ([default] if default else []) + [
             ln for ln in brief.get("lines", {}) if ln != default]
         for line in lines:
@@ -245,8 +249,8 @@ class Store:
         return _h(f"t4ep:{og}:{key}")
 
     def _index_t4(self, g: str, brief: dict, ep_index: dict,
-                  media_index: dict, t4_guids: dict):
-        rows = self._t4_rows(brief)
+                  media_index: dict, t4_guids: dict, default_line=_UNSET):
+        rows = self._t4_rows(brief, default=default_line)
         t4_guids[g] = []
         numbered = any(t4.episode_number(row["key"]) for row in rows)
         positions = {}
@@ -261,7 +265,7 @@ class Store:
             ep_index[eg] = {
                 "ep_guid": eg, "online_guid": g, "index": index, "season": season,
                 "episode_number": t4.episode_number(row["key"]) or positions[season],
-                "season_guid": season_guid(g, season), "title": brief["title"],
+                "season_guid": season_guid(g, season), "title": brief.get("title", ""),
                 "default_line": default, "lines": list(per), "_per": {
                     ln: dict(e, ep_title=e["title"]) for ln, e in per.items()},
                 "ep_title": row["title"], "line": default, "t4": True,
@@ -283,6 +287,71 @@ class Store:
                 self._rebuild_index()
                 self._index_dirty = False
 
+    def _build_title_index(self, g: str, brief: dict, default_line=_UNSET):
+        """只构建一个标题的 ep/media/t4 增量（不读取 self._titles，可用于旧快照反索引）。"""
+        ep_index: dict[str, dict] = {}
+        media_index: dict[str, str] = {}
+        title_meta = "t:" + json.dumps({"og": g, "line": ""})
+        media_index[media_guid(g)] = title_meta
+        media_index[video_guid(g)] = title_meta
+        t4_guids: dict[str, list[str]] | None = None
+        if brief.get("locator", {}).get("kind") == "t4":
+            t4_guids = {}
+            self._index_t4(g, brief, ep_index, media_index, t4_guids,
+                           default_line=default_line)
+        else:
+            default = (self._best_line_of_brief(brief)
+                       if default_line is _UNSET else default_line)
+            if default:
+                line_names = list(brief.get("lines", {}).keys())
+                # 以默认线路的集数为基准建立集身份，聚合各线路
+                # Each line is filtered once per rebuild, not once per episode.
+                by_line = {ln: self._direct_eps(brief, ln) for ln in line_names}
+                for i, base_e in enumerate(by_line.get(default, ())):
+                    eg = episode_guid(g, "", i)
+                    per_line = {}
+                    for ln, eps in by_line.items():
+                        if i < len(eps):
+                            e = eps[i]
+                            per_line[ln] = {"url": e["url"],
+                                            "headers": e.get("headers", {}),
+                                            "ep_title": e.get("title", ""),
+                                            "resolve": bool(e.get("resolve")),
+                                            "redirect": bool(e.get("redirect")),
+                                            "xsrc": bool(e.get("xsrc") or e.get("dduo")),
+                                            "xinmo": bool(e.get("xinmo")),
+                                            "play_from": e.get("play_from", "")}
+                    ep_index[eg] = {
+                        "ep_guid": eg, "online_guid": g, "index": i, "season": 1,
+                        "season_guid": season_guid(g), "title": brief.get("title", ""),
+                        "default_line": default, "lines": list(per_line.keys()),
+                        "_per": per_line,
+                        "ep_title": base_e.get("title", ""), "line": default,
+                    }
+                    # 每个有该集的线路都映射一个 media/video guid
+                    for ln in per_line:
+                        media_index[ep_media_guid(eg, ln)] = \
+                            "e:" + json.dumps({"ep": eg, "line": ln})
+                        media_index[ep_video_guid(eg, ln)] = \
+                            "e:" + json.dumps({"ep": eg, "line": ln})
+                    # 空线路=默认线路（兼容）
+                    media_index[ep_media_guid(eg, "")] = \
+                        "e:" + json.dumps({"ep": eg, "line": default})
+                    media_index[ep_video_guid(eg, "")] = \
+                        "e:" + json.dumps({"ep": eg, "line": default})
+        season_index: dict[str, dict] = {}
+        t4_seasons: dict[str, list[str]] = {}
+        for key, guids in (t4_guids or {}).items():
+            for eg in guids:
+                ep = ep_index[eg]
+                sg = ep["season_guid"]
+                if sg not in season_index:
+                    t4_seasons.setdefault(key, []).append(sg)
+                season_index.setdefault(sg, {
+                    "online_guid": key, "season": ep["season"], "episode_guids": [],
+                })["episode_guids"].append(eg)
+        return ep_index, media_index, t4_guids, season_index, t4_seasons
+
     def _rebuild_index(self):
         """重建 ep / media 反查索引（集身份与线路解耦，media guid 携带线路）。
 
@@ -292,69 +361,79 @@ class Store:
         ep_index: dict[str, dict] = {}
         media_index: dict[str, str] = {}
         t4_guids: dict[str, list[str]] = {}
-        for g, brief in self._titles.items():
-            # 标题（电影=整段；剧集默认线路第一集）
-            media_index[media_guid(g)] = "t:" + json.dumps({"og": g, "line": ""})
-            media_index[video_guid(g)] = "t:" + json.dumps({"og": g, "line": ""})
-            if brief.get("locator", {}).get("kind") == "t4":
-                self._index_t4(g, brief, ep_index, media_index, t4_guids)
-                continue
-            default = self.best_line(g)
-            if not default:
-                continue
-            line_names = list(brief.get("lines", {}).keys())
-            # 以默认线路的集数为基准建立集身份，聚合各线路
-            base = self._direct_eps(brief, default)
-            for i, base_e in enumerate(base):
-                eg = episode_guid(g, "", i)
-                per_line = {}
-                for ln in line_names:
-                    eps = self._direct_eps(brief, ln)
-                    if i < len(eps):
-                        e = eps[i]
-                        per_line[ln] = {"url": e["url"],
-                                        "headers": e.get("headers", {}),
-                                        "ep_title": e.get("title", ""),
-                                        "resolve": bool(e.get("resolve")),
-                                        "redirect": bool(e.get("redirect")),
-                                        "xsrc": bool(e.get("xsrc") or e.get("dduo")),
-                                        "xinmo": bool(e.get("xinmo")),
-                                        "play_from": e.get("play_from", "")}
-                ep_index[eg] = {
-                    "ep_guid": eg, "online_guid": g, "index": i, "season": 1,
-                    "season_guid": season_guid(g), "title": brief.get("title", ""),
-                    "default_line": default, "lines": list(per_line.keys()),
-                    "_per": per_line,
-                    "ep_title": base_e.get("title", ""), "line": default,
-                }
-                # 每个有该集的线路都映射一个 media/video guid
-                for ln in per_line:
-                    media_index[ep_media_guid(eg, ln)] = \
-                        "e:" + json.dumps({"ep": eg, "line": ln})
-                    media_index[ep_video_guid(eg, ln)] = \
-                        "e:" + json.dumps({"ep": eg, "line": ln})
-                # 空线路=默认线路（兼容）
-                media_index[ep_media_guid(eg, "")] = \
-                    "e:" + json.dumps({"ep": eg, "line": default})
-                media_index[ep_video_guid(eg, "")] = \
-                    "e:" + json.dumps({"ep": eg, "line": default})
         season_index: dict[str, dict] = {}
         t4_seasons: dict[str, list[str]] = {}
-        for g, guids in t4_guids.items():
-            for eg in guids:
-                ep = ep_index[eg]
-                sg = ep["season_guid"]
-                if sg not in season_index:
-                    t4_seasons.setdefault(g, []).append(sg)
-                season_index.setdefault(sg, {
-                    "online_guid": g, "season": ep["season"], "episode_guids": [],
-                })["episode_guids"].append(eg)
+        for g, brief in self._titles.items():
+            ep_part, media_part, t4_part, season_part, t4_seasons_part = \
+                self._build_title_index(g, brief, default_line=self.best_line(g))
+            ep_index.update(ep_part)
+            media_index.update(media_part)
+            if t4_part is not None:
+                t4_guids.update(t4_part)
+            season_index.update(season_part)
+            t4_seasons.update(t4_seasons_part)
         with self._lock:
             self._ep_index = ep_index
             self._media_index = media_index
             self._t4_episode_guids = t4_guids
             self._season_index = season_index
             self._t4_seasons = t4_seasons
+
+    def _drop_title_index(self, g: str, brief: dict | None) -> None:
+        """从当前索引移除一个标题的贡献（裁剪/删除用）。"""
+        if not brief:
+            return
+        ep_part, media_part, t4_guids, season_part, _ = self._build_title_index(g, brief)
+        for k in media_part:
+            self._media_index.pop(k, None)
+        for k in ep_part:
+            self._ep_index.pop(k, None)
+        if t4_guids is not None:
+            self._t4_episode_guids.pop(g, None)
+            self._t4_seasons.pop(g, None)
+            for sg in season_part:
+                self._season_index.pop(sg, None)
+
+    def _update_title_index(self, g: str, old_brief: dict | None,
+                            new_brief: dict | None) -> None:
+        """对单个标题做增量索引更新；先加新条目再删旧条目，避免读者看到悬空映射。"""
+        old_ep, old_media, old_t4, old_seasons, _ = (
+            self._build_title_index(g, old_brief) if old_brief
+            else ({}, {}, None, {}, {}))
+        new_ep, new_media, new_t4, new_seasons, new_t4_seasons = (
+            self._build_title_index(g, new_brief) if new_brief
+            else ({}, {}, None, {}, {}))
+        self._ep_index.update(new_ep)
+        self._media_index.update(new_media)
+        if old_t4 is not None or new_t4 is not None:
+            for sg in old_seasons:
+                if sg not in new_seasons:
+                    self._season_index.pop(sg, None)
+            if new_seasons:
+                self._season_index.update(new_seasons)
+            if new_t4 is not None:
+                self._t4_episode_guids[g] = new_t4.get(g, [])
+            else:
+                self._t4_episode_guids.pop(g, None)
+            if g in new_t4_seasons:
+                self._t4_seasons[g] = new_t4_seasons[g]
+            else:
+                self._t4_seasons.pop(g, None)
+        for k in old_media:
+            if k not in new_media:
+                self._media_index.pop(k, None)
+        for k in old_ep:
+            if k not in new_ep:
+                self._ep_index.pop(k, None)
+
+    def _apply_index_changes(self, changed: dict[str, dict | None]) -> None:
+        """把一批标题的 old brief 应用到索引；索引若为脏态则退回一次全量重建。"""
+        if self._index_dirty:
+            self._rebuild_index()
+            self._index_dirty = False
+            return
+        for g, old_brief in changed.items():
+            self._update_title_index(g, old_brief, self._titles.get(g))
 
     def media_guid_known(self, mg: str) -> bool:
         """只判归属不打散解析：该 guid 是否由本插件生成（用于区分官方 guid）。"""
@@ -570,8 +649,10 @@ class Store:
                 if k not in keep_guards and k not in self._pinned]
         drop_n = len(self._titles) - max_n
         for k in keys[:max(0, drop_n)]:
-            self._titles.pop(k, None)
+            b = self._titles.pop(k, None)
             self._orig.pop(k, None)
+            if b is not None and not self._index_dirty:
+                self._drop_title_index(k, b)
         return True
 
     def pin_titles(self, guids) -> None:
@@ -678,10 +759,12 @@ class Store:
         import inject
         now = time.time()
         briefs = []
+        changed: dict[str, dict | None] = {}
         with self._lock:
             for t in titles:
                 g = make_guid(t)
                 b = inject.brief_of(t)
+                changed.setdefault(g, self._titles.get(g))
                 self._titles[g] = b
                 self._orig[g] = t.online_id
                 self._detail_cache[t.online_id] = t
@@ -690,16 +773,13 @@ class Store:
             self._prune_memory_locked({make_guid(t) for t in titles})
             self._dirty = True
             self._schedule_flush()
-            # T4 索引依赖写入时的内存数据，必须立即重建；普通 CMS 走惰性合并。
-            if any(b.get("locator", {}).get("kind") == "t4" for b in briefs):
-                self._rebuild_index()
-                self._index_dirty = False
-            else:
-                self._index_dirty = True
+            # 索引按变更标题增量更新，不再整库重建（3468 标题全重建约 440s）。
+            self._apply_index_changes(changed)
         return briefs
 
     def remember_merged(self, briefs: list[dict]) -> list[dict]:
         """保存跨源合并后的 brief（guid 已在 brief 内确定）。"""
+        changed: dict[str, dict | None] = {}
         with self._lock:
             for b in briefs:
                 old = self._titles.get(b["guid"])
@@ -727,18 +807,13 @@ class Store:
                         merged[key] = value
                     merged["guid"] = b["guid"]
                     b = merged
+                changed.setdefault(b["guid"], old)
                 self._titles[b["guid"]] = b
                 self._orig.setdefault(b["guid"], b.get("online_id", ""))
             self._prune_memory_locked({b["guid"] for b in briefs})
             self._dirty = True
             self._schedule_flush()
-            # T4 索引依赖写入时的内存数据，必须立即重建；普通 CMS 走惰性合并，
-            # 把并发冷片绑定的多次全量重建（单次 100ms+）合并为读取时一次。
-            if any(b.get("locator", {}).get("kind") == "t4" for b in briefs):
-                self._rebuild_index()
-                self._index_dirty = False
-            else:
-                self._index_dirty = True
+            self._apply_index_changes(changed)
         return briefs
 
     @staticmethod
@@ -1076,11 +1151,7 @@ class Store:
                 self._prune_memory_locked({guid})
                 self._dirty = True
                 self._schedule_flush()
-                if base.get("locator", {}).get("kind") == "t4":
-                    self._rebuild_index()
-                    self._index_dirty = False
-                else:
-                    self._index_dirty = True
+                self._apply_index_changes({guid: old})
             self._folder_states[guid] = state
             after = len(lines)
             added = sorted(set(lines) - set(before_lines))
@@ -1121,18 +1192,18 @@ class Store:
                 for key in list(self._folder_empty):
                     if key[2] == title:
                         self._folder_empty.pop(key, None)
+            if old is not None:
+                self._drop_title_index(guid, old)
             if existed:
                 self._dirty = True
                 self._schedule_flush()
-                self._rebuild_index()
-                self._index_dirty = False
             return existed
 
     def remove_source(self, source_id: str) -> int:
         """源被禁用/删除时清理其所有线路与固定线哈希，不动其它源 LKG。"""
         if not source_id:
             return 0
-        changed = 0
+        changed = {}
         with self._lock:
             for guid, brief in self._titles.items():
                 lines = dict(brief.get("lines") or {})
@@ -1140,8 +1211,9 @@ class Store:
                         if self._line_source_id(line) != source_id}
                 if len(kept) == len(lines):
                     continue
+                old_brief = dict(brief)
                 brief["lines"] = kept
-                changed += 1
+                changed[guid] = old_brief
             # timeout/error 源可能没有自有线路，仍须清掉 degraded/retry 状态。
             for state in self._folder_states.values():
                 state.get("sources", {}).pop(source_id, None)
@@ -1151,21 +1223,19 @@ class Store:
             if changed:
                 self._dirty = True
                 self._schedule_flush()
-                self._rebuild_index()
-                self._index_dirty = False
-            return changed
+                self._apply_index_changes(changed)
+            return len(changed)
 
     def replace_t4_detail(self, guid: str, title: providers.OnlineTitle) -> dict:
         import inject
         with self._lock:
+            old = self._titles.get(guid)
             brief = dict(inject.brief_of(title), guid=guid)
             self._titles[guid] = brief
             self._orig[guid] = title.online_id
             self._dirty = True
             self._schedule_flush()
-            # T4 索引依赖写入时的内存数据，必须立即重建。
-            self._rebuild_index()
-            self._index_dirty = False
+            self._apply_index_changes({guid: old})
             return brief
 
     def folder_phase_revision(self, guid: str) -> tuple[str, int]:
@@ -1212,15 +1282,14 @@ class Store:
         import inject
         with self._lock:
             g = make_guid(t)
+            old = self._titles.get(g)
             self._titles[g] = inject.brief_of(t)
             self._orig[g] = t.online_id
             self._detail_cache[t.online_id] = t
             self._prune_memory_locked({g})
             self._dirty = True
             self._schedule_flush()
-            # T4 索引依赖写入时的内存数据，必须立即重建（后续不允许重扫文件）。
-            self._rebuild_index()
-            self._index_dirty = False
+            self._apply_index_changes({g: old})
         return g
 
     def get_detail(self, online_id: str) -> Optional[providers.OnlineTitle]:
@@ -1239,10 +1308,8 @@ class Store:
     def _playable(eps: list[dict]) -> list[dict]:
         return [e for e in eps if e.get("direct") or e.get("resolve") or e.get("t4")]
 
-    def best_line(self, guid: str) -> str | None:
-        brief = self.get_title_by_guid(guid)
-        if not brief:
-            return None
+    def _best_line_of_brief(self, brief: dict) -> str | None:
+        """不查 self._titles 的默认线计算（增量索引对旧快照反索引时也要正确）。"""
         # 直链线路优先于仅可解析的线路
         best, bestn, best_direct = None, -1, False
         for ln, eps in brief.get("lines", {}).items():
@@ -1258,6 +1325,12 @@ class Store:
                (direct == best_direct and len(play) > bestn):
                 best, bestn, best_direct = ln, len(play), direct
         return best
+
+    def best_line(self, guid: str) -> str | None:
+        brief = self.get_title_by_guid(guid)
+        if not brief:
+            return None
+        return self._best_line_of_brief(brief)
 
     def episode_count(self, guid: str, line: str | None = None) -> int:
         brief = self.get_title_by_guid(guid)

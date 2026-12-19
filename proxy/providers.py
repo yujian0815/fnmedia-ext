@@ -989,7 +989,22 @@ async def _search_cms(keyword: str, sources,
     # 至少等待这么久，避免快源结果太少时过早收手漏掉更多源
     early_min_wait = early_min_wait if early_min_wait is not None else 0.8
     async with netutil.async_client() as client:
+        play_sem = None
+        try:
+            from live import is_playing as _live_playing
+            if _live_playing():
+                play_sem = asyncio.Semaphore(max(
+                    4, int(_os.environ.get("FNM_PLAYBACK_SEARCH_CONCURRENCY", "24") or 24)))
+        except Exception:  # noqa: BLE001
+            play_sem = None
+
         async def one(source):
+            if play_sem is None:
+                return await _one_source(source)
+            async with play_sem:
+                return await _one_source(source)
+
+        async def _one_source(source):
             try:
                 if progress is None:
                     rows = await search_source(client, source, keyword)
@@ -1081,6 +1096,13 @@ async def search_all(keyword: str, sources=None,
     # Fast CMS tasks start immediately.  Only heavy sources consume the bounded
     # heavy semaphore, so a fleet of stuck devices cannot starve the fast pool.
     heavy_sem = asyncio.Semaphore(8)
+    try:
+        from live import is_playing as _live_playing
+        if _live_playing():
+            heavy_sem = asyncio.Semaphore(max(
+                1, int(_os.environ.get("FNM_PLAYBACK_HEAVY_SEARCH_CONCURRENCY", "2") or 2)))
+    except Exception:  # noqa: BLE001
+        pass
     # drpy 只受本地/runner 的 Node 进程池容量约束：池满时排在信号量上，
     # 计时从拿到进程才开始，不会被墙预算提前判死（排队时间是测量出来的坑）。
     drpy_sem = None

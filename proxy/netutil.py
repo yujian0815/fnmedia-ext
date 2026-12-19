@@ -33,6 +33,15 @@ _BLOCKING_SOURCE_EXECUTOR = ThreadPoolExecutor(
     max_workers=4, thread_name_prefix="blocking-source")
 
 
+_PLAYBACK_EXECUTOR = ThreadPoolExecutor(max_workers=3, thread_name_prefix="fnm-play")
+
+
+async def run_playback_source(func, *args):
+    """Keep synchronous playback RPCs independent of search workers and DNS."""
+    return await asyncio.get_running_loop().run_in_executor(
+        _PLAYBACK_EXECUTOR, functools.partial(func, *args))
+
+
 async def run_blocking_source(func, *args):
     """在独立小线程池运行同步源适配器，避免饿死全局 asyncio 工作线程。"""
     loop = asyncio.get_running_loop()

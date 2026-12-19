@@ -9,9 +9,70 @@ for _cand in "${TRIM_APPDEST:-}/repo" "${FNMEDIA_APP_ROOT}/target/repo" "${FNMED
   fi
 done
 unset _cand
-FNMEDIA_LOG="${TRIM_PKGVAR:-/tmp}/fnmedia-app.log"
+FNMEDIA_LOG="${FNMEDIA_LOG:-${TRIM_PKGVAR:-/tmp}/fnmedia-app.log}"
 mkdir -p "$(dirname "${FNMEDIA_LOG}")" 2>/dev/null || true
+# 子进程（deploy/bootstrap_deps.sh、deploy/install.sh 等）必须拿到同一个日志文件；
+# 早期版本只把它设成 shell 局部变量，导致 bootstrap 日志写到 /tmp 而不是 TRIM_PKGVAR。
+export FNMEDIA_LOG
+FNMEDIA_SCRIPT="${FNMEDIA_SCRIPT:-$(basename "${0:-fnmedia}")}"
+FNMEDIA_MEDIA_SOCK="${FNMEDIA_MEDIA_SOCK:-/var/run/trim_media.sock}"
+FNMEDIA_VERSION="$(sed -n 's/^version="\(.*\)"/\1/p' "${FNMEDIA_APP_ROOT}/manifest" 2>/dev/null | head -n 1)"
+case "${FNMEDIA_VERSION}" in ''|'@VERSION@') FNMEDIA_VERSION=unknown ;; esac
+
+fnmedia_now() { date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true; }
+fnmedia_log() {
+  [ -n "${FNMEDIA_LOG:-}" ] || return 0
+  printf '[%s] [%s] %s\n' "$(fnmedia_now)" "${FNMEDIA_SCRIPT}" "$*" >> "${FNMEDIA_LOG}" 2>/dev/null || true
+  return 0
+}
+fnmedia_log_env() {
+  fnmedia_log "env: version=${FNMEDIA_VERSION} uid=$(id -u 2>/dev/null || true) kernel=$(uname -srm 2>/dev/null || true) python3=$(command -v python3 2>/dev/null || echo missing) script=${SELF_DIR} app_root=${FNMEDIA_APP_ROOT} repo=${FNMEDIA_REPO_DIR:-} TRIM_APPDEST=${TRIM_APPDEST:-} TRIM_PKGVAR=${TRIM_PKGVAR:-} TRIM_TEMP_LOGFILE=${TRIM_TEMP_LOGFILE:-} log=${FNMEDIA_LOG}"
+}
+fnmedia_log_tail() {
+  local n="${1:-20}"
+  [ -f "${FNMEDIA_LOG:-}" ] || return 0
+  tail -n "$n" "${FNMEDIA_LOG}" 2>/dev/null || true
+}
 fnmedia_fail() {
-  [ -n "${TRIM_TEMP_LOGFILE:-}" ] && echo "$1" > "${TRIM_TEMP_LOGFILE}" 2>/dev/null || true
-  echo "[fnmedia-ext] $1" >&2; exit 1
+  local msg="$1" tail_n="${FNMEDIA_FAIL_TAIL_LINES:-20}" temp="${TRIM_TEMP_LOGFILE:-}" block=""
+  fnmedia_log "FAIL: ${msg}"
+  echo "[fnmedia-ext] ${msg}" >&2
+  if [ -n "${temp}" ]; then
+    if [ "${temp}" = "${FNMEDIA_LOG}" ]; then
+      printf '\n[fnmedia-ext] %s\n' "${msg}" >> "${temp}" 2>/dev/null || true
+    else
+      block="$(printf '%s\n' "${msg}" "----- 最近生命周期日志（${FNMEDIA_LOG}）-----"; fnmedia_log_tail "${tail_n}")"
+      printf '%s\n' "${block}" > "${temp}" 2>/dev/null || echo "${msg}" > "${temp}" 2>/dev/null || true
+    fi
+  fi
+  exit 1
+}
+# 官方影视依赖只保证“已安装并启用”，不保证其服务已经启动并创建 socket。
+# 有界等待依赖 socket，避免依赖启动较慢时直接判定安装失败。
+fnmedia_wait_media_sock() {
+  local timeout="${1:-${FNMEDIA_DEP_WAIT_SEC:-30}}"
+  case "${timeout}" in ''|*[!0-9]*) timeout=30 ;; esac
+  local sock="${FNMEDIA_MEDIA_SOCK:-/var/run/trim_media.sock}"
+  if [ -S "${sock}" ]; then
+    fnmedia_log "dependency socket ready: ${sock}"
+    return 0
+  fi
+  fnmedia_log "waiting for dependency socket: ${sock} (timeout=${timeout}s)"
+  local i=0 loops=$((timeout * 2))
+  while [ "$i" -lt "$loops" ]; do
+    sleep 0.5
+    i=$((i + 1))
+    if [ -S "${sock}" ]; then
+      fnmedia_log "dependency socket ready after $((i / 2))s: ${sock}"
+      return 0
+    fi
+  done
+  fnmedia_log "dependency socket missing after ${timeout}s: ${sock}"
+  return 1
+}
+fnmedia_require_media_sock() {
+  local timeout="${1:-${FNMEDIA_DEP_WAIT_SEC:-30}}"
+  case "${timeout}" in ''|*[!0-9]*) timeout=30 ;; esac
+  fnmedia_wait_media_sock "${timeout}" && return 0
+  fnmedia_fail "未检测到官方「飞牛影视」(trim.media) 服务：等待 ${timeout} 秒后仍未出现 ${FNMEDIA_MEDIA_SOCK:-/var/run/trim_media.sock}。请在应用中心确认「影视」已安装并启用且正在运行（进程名 trim-media），然后重试安装；详见 ${FNMEDIA_LOG}"
 }

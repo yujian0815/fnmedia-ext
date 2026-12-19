@@ -2409,12 +2409,22 @@ const FEAT_DDUO=false,FEAT_ADULT=false;
 function toast(m,kind){const t=$("toast");t.textContent=m;t.className="show "+(kind==="fail"?"fail":"ok");
   clearTimeout(window._tt);window._tt=setTimeout(()=>t.className="",2200);}
 function esc(s){return String(s==null?"":s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));}
+async function _jsonBody(r,p){
+  let txt="";
+  try{txt=await r.text();}catch(e){throw new Error("读取服务器响应失败，请稍后重试");}
+  try{return JSON.parse(txt);}catch(e){
+    const html=/^\s*</.test(txt)||String(r.headers.get("content-type")||"").toLowerCase().includes("html");
+    if(html)throw new Error("请求超时或网关返回了非 JSON 响应（HTTP "+r.status+"），请稍后重试");
+    throw new Error("服务器返回了非 JSON 响应（HTTP "+r.status+"）");
+  }
+}
 async function jget(p){const r=await fetch(p);
-  if(r.status===403){const j=await r.json().catch(()=>null);
+  if(r.status===403){let j=null;try{j=JSON.parse(await r.text());}catch(e){}
     if(j&&String(j.msg||"").includes("管理员")){
       return await new Promise(res=>adminNeedLogin(()=>jget(p).then(res)));
-    }}
-  if(!r.ok)throw new Error(p+" "+r.status);return r.json();}
+    }
+    throw new Error(p+" "+r.status);}
+  if(!r.ok)throw new Error(p+" "+r.status);return _jsonBody(r,p);}
 let _adminRetry=null,_adminPoll=null;
 function openMediaLogin(){window.open("/v/","fnmedia_login");}
 async function adminNeedLogin(retry){
@@ -2440,7 +2450,7 @@ async function adminNeedLogin(retry){
   },1500);
 }
 async function jpost(p,b){const r=await fetch(p,{method:"POST",headers:{"Content-Type":"application/json"},
-  body:JSON.stringify(b||{})});const j=await r.json();
+  body:JSON.stringify(b||{})});const j=await _jsonBody(r,p);
   if(j&&j.code===403&&String(j.msg||"").includes("管理员")){
     adminNeedLogin(()=>jpost(p,b).then(x=>{
       if(x&&x.code===0)toast("登录已恢复，操作成功");
@@ -2506,7 +2516,7 @@ function toggleMoreNav(){const m=$("moreNav");if(!m)return;const show=m.classLis
 $$("[data-page]").forEach(b=>b.addEventListener("click",()=>switchPage(b.dataset.page)));
 
 /* ---------- 版本更新 ---------- */
-let UPD_TIMER=null;
+let UPD_TIMER=null,UPD_FAILS=0;
 function $u(id){return document.getElementById(id);}
 function renderUpdateProxyState(c){
   const configured=!!(c&&c.has_update_proxy),inp=$u("updProxy"),clear=$u("updProxyClear");
@@ -2530,6 +2540,12 @@ async function loadUpdate(force){
   try{
     const r=await jget("/v/api/ext/update/check"+(force?"?force=1":""));
     renderUpdate(r);
+    // issue #169：重新检测/刷新页面时如果服务端仍在 downloading/installing，
+    // 必须恢复轮询，否则页面会永久停在旧的「等待执行结果确认」。
+    if(["downloading","installing"].includes(r.status)){
+      UPD_FAILS=0;
+      if(!UPD_TIMER)UPD_TIMER=setTimeout(pollUpdate,800);
+    }else if(UPD_TIMER){clearTimeout(UPD_TIMER);UPD_TIMER=null;}
     if(force){
       const u=r.update;
       if(r.status==="error")toast("检查失败："+(r.last_error||"无法访问 GitHub"),"fail");
@@ -2594,11 +2610,22 @@ function renderUpdate(r){
 async function pollUpdate(){
   try{
     const r=await jget("/v/api/ext/update/status");
+    UPD_FAILS=0;
     renderUpdate(r);
     if(["downloading","installing"].includes(r.status)){
       UPD_TIMER=setTimeout(pollUpdate,1500);
     }else{UPD_TIMER=null;}
-  }catch(e){}
+  }catch(e){
+    // 升级脚本会停服重启，轮询请求短暂失败是正常现象；继续重试直到服务恢复，
+    // 而不是像旧实现那样静默退出，让页面永远停在上一帧进度。
+    UPD_FAILS++;
+    if(UPD_FAILS<=150){UPD_TIMER=setTimeout(pollUpdate,2000);}
+    else{
+      UPD_TIMER=null;
+      const prog=$u("updProgress");
+      if(prog)prog.textContent="等待服务重启超时，请刷新页面查看更新结果。";
+    }
+  }
 }
 document.addEventListener("DOMContentLoaded",()=>{
   const btn=document.getElementById("updBtn"),rf=document.getElementById("updRefresh");
@@ -4246,8 +4273,28 @@ async function subRefresh(i){
   toast("正在更新订阅并探测线路…");
   try{
     const r=await jpost("/v/api/ext/subscriptions/refresh",{url:rec.url});
-    if(r.code===0){delete _SUB_CHECK[rec.url];toast("订阅已更新");await Promise.all([loadSubMgmt(),refreshSources()]);try{await loadDrpyMgmt();}catch(e){}}
-    else toast(r.msg||"更新失败","fail");
+    if(r.code!==0){toast(r.msg||"更新失败","fail");return;}
+    const d=r.data||{};
+    if(d.async){
+      const started=Date.now();
+      let st=null;
+      for(let n=0;n<450;n++){
+        await new Promise(res=>setTimeout(res,2000));
+        try{
+          const s=await jget("/v/api/ext/subscriptions/refresh-status?url="+encodeURIComponent(rec.url));
+          st=s.data||{};
+        }catch(e){continue;}
+        if(st.status==="running"||st.status==="queued"){
+          const cnt=$("subMgCount");
+          if(cnt)cnt.textContent="更新中…已等待 "+Math.round((Date.now()-started)/1000)+"s";
+          continue;
+        }
+        break;
+      }
+      if(!st||st.status!=="done"){toast("订阅仍在后台更新，请稍后刷新查看","fail");return;}
+      if(st.error){toast("更新失败："+st.error,"fail");await loadSubMgmt();return;}
+    }
+    delete _SUB_CHECK[rec.url];toast("订阅已更新");await Promise.all([loadSubMgmt(),refreshSources()]);try{await loadDrpyMgmt();}catch(e){}
   }catch(e){toast(String(e),"fail");}
 }
 async function subDelete(i){
