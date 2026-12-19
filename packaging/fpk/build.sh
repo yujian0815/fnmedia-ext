@@ -120,20 +120,49 @@ echo "[fpk] 组装完成: ${STAGE} (version=${VERSION})"
 [ "${STAGE_ONLY}" -eq 1 ] && exit 0
 
 if [ -z "${FNPACK_BIN}" ]; then
-  if command -v fnpack >/dev/null 2>&1; then FNPACK_BIN="$(command -v fnpack)"; else
+  # 开发者证书签名需要 fnpack 1.3.3+（1.2.3 没有 cert 命令，会静默产出未签名包）。
+  fnpack_has_cert() { "$1" --help 2>&1 | grep -qE '^[[:space:]]+cert[[:space:]]'; }
+  if command -v fnpack >/dev/null 2>&1 && fnpack_has_cert "$(command -v fnpack)"; then
+    FNPACK_BIN="$(command -v fnpack)"
+  else
     case "$(uname -m)" in x86_64) A=amd64;; aarch64|arm64) A=arm64;; *) echo "不支持的架构" >&2; exit 1;; esac
     FNPACK_BIN="${REPO_ROOT}/.tools/fnpack"; mkdir -p "$(dirname "${FNPACK_BIN}")"
-    [ -x "${FNPACK_BIN}" ] || curl -fsSL -o "${FNPACK_BIN}" "https://static2.fnnas.com/fnpack/fnpack-1.2.3-linux-${A}"
-    chmod +x "${FNPACK_BIN}"
+    if [ ! -x "${FNPACK_BIN}" ] || ! fnpack_has_cert "${FNPACK_BIN}"; then
+      echo "[fpk] 下载支持开发者证书签名的 fnpack 1.3.3 …" >&2
+      curl -fsSL -o "${FNPACK_BIN}" "https://static2.fnnas.com/fnpack/fnpack-1.3.3-linux-${A}"
+      chmod +x "${FNPACK_BIN}"
+    fi
   fi
+fi
+if ! "${FNPACK_BIN}" --help 2>&1 | grep -qE '^[[:space:]]+cert[[:space:]]'; then
+  echo "ERROR: 需要 fnpack 1.3.3+（当前 ${FNPACK_BIN} 不支持开发者证书签名）" >&2
+  exit 1
+fi
+SIGN_ARGS=()
+if "${FNPACK_BIN}" cert status >/dev/null 2>&1; then
+  echo "[fpk] 检测到已导入开发者证书，将签名安装包"
+else
+  echo "[fpk] 未导入可用开发者证书，产出未签名包（仅本地调试）" >&2
+  SIGN_ARGS+=(--nosign)
 fi
 WORK_TMP="${FNM_TMPDIR:-${REPO_ROOT}/.work/tmp}"
 mkdir -p "${WORK_TMP}"
 export TMPDIR="${WORK_TMP}"
 WORK="$(mktemp -d -p "${WORK_TMP}" fnpack.XXXXXX)"; trap 'rm -rf "${WORK}"' EXIT
-( cd "${WORK}" && "${FNPACK_BIN}" build --directory "${STAGE}" )
+( cd "${WORK}" && "${FNPACK_BIN}" build --directory "${STAGE}" "${SIGN_ARGS[@]}" )
 BUILT="$(find "${WORK}" "${STAGE}" -maxdepth 2 -name '*.fpk' -print -quit 2>/dev/null || true)"
 [ -n "${BUILT}" ] || { echo "ERROR: fnpack 未产出 .fpk" >&2; exit 1; }
+if [ "${#SIGN_ARGS[@]}" -eq 0 ]; then
+  tar -tf "${BUILT}" > "${WORK}/fpk-toc.txt"
+  for _sig in signature.json checksums.json developer.crt; do
+    if ! grep -qx "META-INF/${_sig}" "${WORK}/fpk-toc.txt"; then
+      echo "ERROR: 已导入开发者证书但安装包缺少 META-INF/${_sig}，拒绝产出未签名包" >&2
+      rm -f "${BUILT}"
+      exit 1
+    fi
+  done
+  echo "[fpk] 开发者证书签名校验通过"
+fi
 mkdir -p "${OUT_DIR}"
 SUFFIX=""; [ "${PUBLIC}" -eq 1 ] && SUFFIX="-public"
 FINAL="${OUT_DIR}/fnmedia-ext-${VERSION}${SUFFIX}.fpk"

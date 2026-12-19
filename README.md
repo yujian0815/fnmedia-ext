@@ -293,6 +293,8 @@
 
 使用 fnOS 开发者证书签名：
 
+需要 fnpack 1.3.3 或更新版本（旧版 1.2.3 不支持签名，会产出未签名包）；`packaging/fpk/build.sh` 会自动检测并下载 1.3.3。
+
     fnpack cert import -key developer.key -crt developer.crt
     fnpack cert status
     bash packaging/fpk/build.sh
