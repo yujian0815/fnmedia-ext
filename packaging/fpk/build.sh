@@ -35,7 +35,7 @@ mkdir -p "${STAGE}/app/repo" "${STAGE}/app/ui"
 
 rsync -a --delete \
   --exclude='.venv/' --exclude='__pycache__/' --exclude='*.pyc' \
-  --exclude='.git/' --exclude='dist/' --exclude='logs/' \
+  --exclude='.git' --exclude='.git/' --exclude='dist/' --exclude='logs/' \
   --exclude='state/' --exclude='packaging/fpk/.build/' \
   --exclude='.release/' --exclude='.agents/' --exclude='*.fpk' \
   --exclude='.DS_Store' --exclude='.work/' --exclude='.botharness/' \
