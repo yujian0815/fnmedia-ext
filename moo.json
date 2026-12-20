@@ -551,14 +551,26 @@
               "size_mb": 28.78
             }
           }
+        },
+        "1.4.65": {
+          "updated_at": "2026-12-20T03:27:54Z",
+          "changelog": "## 1.4.65 — 2026-12-20（修复清缓存后搜索空/详情与历史封面退回紫色占位，#173）\n\n修复清理缓存或客户端签名失效后在线搜索整包被上游错误码挡掉、以及图床不可达时详情/线路卡/历史封面只显示紫色「在线影视」占位的问题（issue #173）：\n\n- **在线搜索结果不再被上游错误信封丢弃**：`search/list` 并行等待官方库转发与在线聚合；当客户端清理缓存后签名失效，官方库会返回 `code=5000 / invalid sign`，但 `data` 中已经合入了可用的在线检索结果。现只要在线结果非空，就把外层 `code/msg` 归一化为成功并记录日志，客户端不再因错误码丢弃整包；在线结果为空时仍保留上游原始错误，不掩盖真实故障。\n- **详情页/线路卡/历史卡海报携带片名兜底**：`inject.detail_item` 的 `posters/backdrops`、`episode_list` 集卡、历史/继续观看横幅以及线路墙/海量库/网盘卡片的海报 token 均改为带片名与年份；源图床失败或无封面时，海报代理直接本地渲染片名 JPEG，不再退回 728 字节的紫色「在线影视 fnmedia-ext」占位图。只有 URL 的旧 token 与无片名场景保持原有兜底。\n- 新增/更新回归：上游错误码 + 在线结果非空/为空的信封契约、详情/历史/线路卡标题 token、无封面仅片名 token 与 `?crop=16x9` 横幅参数。",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.65/fnmedia-ext-1.4.65.fpk",
+              "sha256": "afaa9d7ed69535252641cc8eb6c6dd06ff807cba24b4fd90eea9b7cb7e0f9a31",
+              "size": 30179253,
+              "size_mb": 28.78
+            }
+          }
         }
       },
-      "version": "1.4.64",
-      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.64/fnmedia-ext-1.4.64.fpk",
-      "sha256": "b3fc428f1b8a5d9ecb56c1c24db759fa1a0a8cf015249d399f5b5634852191af",
+      "version": "1.4.65",
+      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.65/fnmedia-ext-1.4.65.fpk",
+      "sha256": "afaa9d7ed69535252641cc8eb6c6dd06ff807cba24b4fd90eea9b7cb7e0f9a31",
       "size": 28.78,
-      "updated_at": "2026-12-20T02:14:11Z",
-      "changelog": "",
+      "updated_at": "2026-12-20T03:27:54Z",
+      "changelog": "## 1.4.65 — 2026-12-20（修复清缓存后搜索空/详情与历史封面退回紫色占位，#173）\n\n修复清理缓存或客户端签名失效后在线搜索整包被上游错误码挡掉、以及图床不可达时详情/线路卡/历史封面只显示紫色「在线影视」占位的问题（issue #173）：\n\n- **在线搜索结果不再被上游错误信封丢弃**：`search/list` 并行等待官方库转发与在线聚合；当客户端清理缓存后签名失效，官方库会返回 `code=5000 / invalid sign`，但 `data` 中已经合入了可用的在线检索结果。现只要在线结果非空，就把外层 `code/msg` 归一化为成功并记录日志，客户端不再因错误码丢弃整包；在线结果为空时仍保留上游原始错误，不掩盖真实故障。\n- **详情页/线路卡/历史卡海报携带片名兜底**：`inject.detail_item` 的 `posters/backdrops`、`episode_list` 集卡、历史/继续观看横幅以及线路墙/海量库/网盘卡片的海报 token 均改为带片名与年份；源图床失败或无封面时，海报代理直接本地渲染片名 JPEG，不再退回 728 字节的紫色「在线影视 fnmedia-ext」占位图。只有 URL 的旧 token 与无片名场景保持原有兜底。\n- 新增/更新回归：上游错误码 + 在线结果非空/为空的信封契约、详情/历史/线路卡标题 token、无封面仅片名 token 与 `?crop=16x9` 横幅参数。",
       "readme_url": "README.md"
     }
   }
