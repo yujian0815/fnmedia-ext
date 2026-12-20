@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
@@ -128,13 +129,24 @@ class LatestEpisodeRecordTests(unittest.TestCase):
                 "_ep_guid": ep_guid, "lines": {"L": [{"url": "u"}]}}
 
     def test_find_latest_episode_by_online_guid(self):
-        self.h.record({"item_guid": "ep1", "ts": 100},
-                      snapshot=self._tv_snap(1, "ep1"))
-        self.h.record({"item_guid": "ep5", "ts": 1243},
-                      snapshot=self._tv_snap(4, "ep5"))
-        # 影片级旧记录（无 ep_index）不应干扰
-        self.h.record({"item_guid": "showguid", "ts": 980},
-                      snapshot={"guid": "showguid", "lines": {}})
+        class _FakeTime:
+            def __init__(self):
+                self.t = 1000.0
+
+            def time(self):
+                self.t += 0.01
+                return self.t
+
+        # Windows 的 time.time() 粒度较粗，连续写入会得到相同 updated_at；
+        # 这里用递增时钟保证「最近交互」语义可确定复现。
+        with mock.patch.object(hmod, "time", _FakeTime()):
+            self.h.record({"item_guid": "ep1", "ts": 100},
+                          snapshot=self._tv_snap(1, "ep1"))
+            self.h.record({"item_guid": "ep5", "ts": 1243},
+                          snapshot=self._tv_snap(4, "ep5"))
+            # 影片级旧记录（无 ep_index）不应干扰
+            self.h.record({"item_guid": "showguid", "ts": 980},
+                          snapshot={"guid": "showguid", "lines": {}})
         got = self.h.latest_episode_record("showguid")
         self.assertIsNotNone(got)
         self.assertEqual(got["item_guid"], "ep5")

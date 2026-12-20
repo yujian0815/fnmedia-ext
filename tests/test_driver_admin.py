@@ -211,9 +211,10 @@ class DriverAdminTests(unittest.TestCase):
     def test_state_dir_is_private(self):
         self._unlock()
         base = Path(self.tmp.name)
-        self.assertEqual((base / "driver").stat().st_mode & 0o777, 0o700)
-        self.assertEqual((base / "driver" / "driver_admin.json")
-                         .stat().st_mode & 0o777, 0o600)
+        if os.name == "posix":
+            self.assertEqual((base / "driver").stat().st_mode & 0o777, 0o700)
+            self.assertEqual((base / "driver" / "driver_admin.json")
+                             .stat().st_mode & 0o777, 0o600)
 
     def test_session_survives_restart(self):
         token = self._unlock()
@@ -221,7 +222,8 @@ class DriverAdminTests(unittest.TestCase):
         raw = sessions.read_text("utf-8")
         self.assertNotIn(token, raw)          # 只存 sha256，不存明文令牌
         self.assertIn(da._token_key(token), raw)
-        self.assertEqual(sessions.stat().st_mode & 0o777, 0o600)
+        if os.name == "posix":
+            self.assertEqual(sessions.stat().st_mode & 0o777, 0o600)
         with da._LOCK:                        # 模拟服务重启：内存清空后从磁盘恢复
             da._SESSIONS.clear()
             da._SESSIONS_LOADED = False

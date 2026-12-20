@@ -259,7 +259,9 @@ class WatchdogTests(unittest.TestCase):
                     self.state_file.read_text(encoding="utf-8"))
                 return object()
 
-            with patch.object(updater.os, "geteuid", return_value=os.geteuid()), \
+            fake_euid = os.geteuid() if hasattr(os, "geteuid") else 0
+            with patch.object(updater.os, "geteuid", return_value=fake_euid,
+                              create=True), \
                     patch.object(updater.subprocess, "Popen", side_effect=_fake_popen), \
                     patch.object(updater, "time",
                                  type("FakeTime", (), {"time": staticmethod(time.time),

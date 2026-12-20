@@ -121,6 +121,7 @@ class NativeRuntimeTests(unittest.TestCase):
             self.assertTrue(kept.is_file())
             self.assertEqual(kept.read_text(encoding="utf-8"), '{"keys": []}')
 
+    @unittest.skipUnless(os.name == "posix", "systemd 单元仅 Linux")
     def test_unit_runs_core_entry_without_venv(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

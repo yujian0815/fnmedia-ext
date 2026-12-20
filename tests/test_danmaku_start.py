@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 import unittest
@@ -139,6 +140,7 @@ class DanmakuStartTests(unittest.TestCase):
         self.assertEqual(st["node_version"], "22.23.1")
         self.assertTrue(st["node_ok"])
 
+    @unittest.skipUnless(os.name == "posix", "node 扫描路径按 fnOS/Linux 布局")
     def test_node_paths_scans_any_app_package(self):
         """#148 用户的 /vol3 上根本没有 nodejs_* 目录（应用包目录名不保证带前缀）。
 
@@ -156,6 +158,7 @@ class DanmakuStartTests(unittest.TestCase):
         self.assertEqual(len(ac), 2)          # target/bin/node 与 bin/node 两种包内布局
         self.assertTrue(all("*" in g for g in ac))
 
+    @unittest.skipUnless(os.name == "posix", "node 扫描路径按 fnOS/Linux 布局")
     def test_node_paths_covers_package_without_target_dir(self):
         """#148 用户实测是 /vol3/@appcenter/nodejs_v24/bin/node —— 没有 target 这一层。
 
@@ -166,6 +169,7 @@ class DanmakuStartTests(unittest.TestCase):
         pat = str(self.root / "*" / "bin" / "node")
         self.assertIn(str(fake), danmaku._node_paths((pat,)))
 
+    @unittest.skipUnless(os.name == "posix", "node 扫描路径按 fnOS/Linux 布局")
     def test_node_paths_dedupes_same_file_via_volume_paths(self):
         fake = self.root / "nodejs_v22" / "target" / "bin" / "node"
         fake.parent.mkdir(parents=True)

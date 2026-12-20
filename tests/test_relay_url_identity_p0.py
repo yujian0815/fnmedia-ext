@@ -10,6 +10,7 @@ import asyncio
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.parse
@@ -324,13 +325,31 @@ class RelayGenerationIdentityLedgerTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(limit, 4096, "尾部缓冲必须有界（不超过 4KB）")
 
         read_fd, write_fd = os.pipe()
-        try:
-            os.write(write_fd, b"HEAD-MARKER" + b"A" * 5000)
-            os.write(write_fd, b"-TAIL-MARKER" + b"Z" * 100)
-        finally:
-            os.close(write_fd)
+        writer_errors: list = []
+
+        def _write_all() -> None:
+            try:
+                for chunk in (b"HEAD-MARKER" + b"A" * 5000,
+                              b"-TAIL-MARKER" + b"Z" * 100):
+                    view = memoryview(chunk)
+                    while view:
+                        view = view[os.write(write_fd, view):]
+            except BaseException as exc:  # pragma: no cover - 失败时透传
+                writer_errors.append(exc)
+            finally:
+                os.close(write_fd)
+
+        # Windows 管道缓冲区约 4KB，必须在后台线程写入并与 drain 并发消费，
+        # 否则同步写 5KB+ 会永久阻塞在 os.write。
+        writer = threading.Thread(target=_write_all, daemon=True)
+        writer.start()
         drained: dict = {}
-        await appmod._relay_drain_stderr_fd(read_fd, drained)
+        try:
+            await appmod._relay_drain_stderr_fd(read_fd, drained)
+        finally:
+            writer.join(timeout=5)
+        self.assertFalse(writer.is_alive(), "drain 超时：stderr 写入线程未结束")
+        self.assertEqual(writer_errors, [], f"stderr 写入失败：{writer_errors}")
         kept = drained["stderr_tail"]
         tail = b"-TAIL-MARKER" + b"Z" * 100
         self.assertIsInstance(kept, bytes)

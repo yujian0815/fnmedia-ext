@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CMD_SRC = ROOT / "packaging/fpk/cmd"
 
 
+@unittest.skipUnless(os.name == "posix", "FPK 生命周期脚本仅 POSIX/Linux")
 class FpkLifecycleTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="fnmedia-fpk-")

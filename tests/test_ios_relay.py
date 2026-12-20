@@ -848,6 +848,7 @@ class IosRelayTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(job.get("size_finalized"))
                 self.assertEqual(os.path.getsize(path), expected_total)
 
+    @unittest.skipUnless(os.name == "posix", "iOS 中继依赖 POSIX 文件描述符/信号语义")
     async def test_full_stream_binds_inode_before_first_iteration(self):
         path = os.path.join(self.tmp.name, "pre-first-evicted.mkv")
         _write_index_test_mkv(path, [_index_test_cluster(0)])
@@ -995,6 +996,7 @@ class IosRelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.headers.get("x-fnmedia-relay-dead"), "1")
         self.assertNotIn(key, appmod._RELAY_JOBS)
 
+    @unittest.skipUnless(os.name == "posix", "iOS 中继依赖 POSIX 文件描述符/信号语义")
     async def test_evicted_stream_uses_old_fd_and_never_new_path(self):
         path = os.path.join(self.tmp.name, "evicted-stream.mkv")
         _write_index_test_mkv(path, [_index_test_cluster(0)])
@@ -1198,6 +1200,7 @@ class IosRelayTests(unittest.IsolatedAsyncioTestCase):
         await appmod._relay_refresh_index(job, force=True)
         self.assertEqual(Path(path).read_bytes(), original)
 
+    @unittest.skipUnless(os.name == "posix", "iOS 中继依赖 POSIX 文件描述符/信号语义")
     def test_non_keyframe_cluster_is_not_added_to_cues(self):
         path = os.path.join(self.tmp.name, "non-keyframe.mkv")
         _write_index_test_mkv(path, [
@@ -1211,6 +1214,7 @@ class IosRelayTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(appmod._mkv_update_index(job))
         self.assertEqual(job["cues"], [(80, job["cues"][0][1])])
 
+    @unittest.skipUnless(os.name == "posix", "iOS 中继依赖 POSIX 文件描述符/信号语义")
     def test_large_cluster_is_indexed_without_payload_read_limit(self):
         path = os.path.join(self.tmp.name, "large-cluster.mkv")
         first = _index_test_cluster(40, 9 * 1024 * 1024)
@@ -1233,6 +1237,7 @@ class IosRelayTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(appmod._mkv_update_index(job))
         self.assertEqual([cue[0] for cue in job["cues"]], [40, 80, 120])
 
+    @unittest.skipUnless(os.name == "posix", "iOS 中继依赖 POSIX 文件描述符/信号语义")
     def test_late_ffmpeg_final_cues_are_never_overwritten(self):
         path = os.path.join(self.tmp.name, "late-final.mkv")
         _write_index_test_mkv(path, [_index_test_cluster(40), _index_test_cluster(80)])
@@ -1258,6 +1263,7 @@ class IosRelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call.args[1] for call in pause.call_args_list],
                          [appmod.signal.SIGSTOP, appmod.signal.SIGCONT])
 
+    @unittest.skipUnless(os.name == "posix", "iOS 中继依赖 POSIX 文件描述符/信号语义")
     def test_unconfirmed_sigstop_never_writes_index(self):
         path = os.path.join(self.tmp.name, "not-stopped.mkv")
         _write_index_test_mkv(path, [_index_test_cluster(40), _index_test_cluster(80)])
