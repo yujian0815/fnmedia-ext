@@ -9693,6 +9693,9 @@ async def _stream_list_impl(guid: str, request: Request):
         for _v in sl.get("video_streams") or []:
             _v["guid"] = _p_vg
             _v["media_guid"] = _p_mg
+        if _is_pansou_line_name(_p_line):
+            # 与 play/play 一致：网盘高清是 MP4 直放，菜单/流信息里不能报 HLS。
+            _pansou_stream_contract(sl, target, _p_mg)
         if _is_xiaoya_line_name(_p_line):
             # 小雅是直连文件（MP4/MKV），绝非 HLS。必须返回直连文件元数据（真实
             # wrapper/size/扩展名、play_link 指向 /direct），否则播放器按 CMS 的
@@ -11068,6 +11071,30 @@ async def stream_post(request: Request):
                 _relay_spawn_background(target, request)
             except Exception:  # noqa: BLE001
                 pass
+    elif _is_pansou_line_name(target.get("line", "")):
+        # 网盘高清是虚拟手动线：stream 与 play/play 保持同一契约（MP4 + /direct）。
+        # Web 直接读 stream 的 play_link 时也要有用户点选意图与标题，否则 /direct
+        # 等不到转存任务、或空标题搜索 0 结果。
+        try:
+            _pansou_mark_user_pick(mg)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            _pidx = int(target.get("index", 0) or 0)
+            _t0 = target.get("title") or target.get("ep_title") or ""
+            if not _t0:
+                _og0 = target.get("online_guid") or store.online_guid_by_media(mg)
+                _rec0 = _play_brief(_og0) if _og0 else None
+                _t0 = (_rec0 or {}).get("title") or ""
+            if _t0 and _pansou_manual_state(mg) in ("", "armed"):
+                _pansou_manual_arm(mg, _t0, _pidx)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            _pansou_manual_kick(mg)
+        except Exception:  # noqa: BLE001
+            pass
+        _pansou_stream_contract(sl, target, mg)
     elif _client_of(request).kind == clientmod.IOS and _guess_wrapper(target)[1]:
         # iOS HLS(fncache) 零分片坏路径 → 渐进式 MKV relay。镜像本地契约：
         # wrapper MKV + 非零 duration/size + .mkv path；预热 remux 掩盖起播延迟。
@@ -13634,6 +13661,44 @@ async def ios_relay(mg: str, request: Request):
                              background=BackgroundTask(_finish_stream))
 
 
+def _pansou_stream_contract(sl: dict, target: dict, mg: str) -> None:
+    """PanSou 网盘高清卡在 stream/list、stream 中与 play/play 对齐：
+    统一 MP4 直放契约（.mp4 文件、wrapper=MP4、play_link=/direct）。
+    stream/list 用 files/video_streams，POST 用 file_stream/video_stream；两个视图必须同对象。
+    """
+    if not isinstance(sl, dict):
+        return
+    f = sl.get("file_stream")
+    if not isinstance(f, dict):
+        files = sl.get("files")
+        if not isinstance(files, list) or not files:
+            files = [{}]
+            sl["files"] = files
+        f = files[0]
+    else:
+        sl["files"] = [f]
+    videos = sl.get("video_streams")
+    if not isinstance(videos, list) or not videos:
+        videos = [{}]
+        sl["video_streams"] = videos
+    v = videos[0]
+    sl["file_stream"] = f
+    sl["video_stream"] = v
+    if not isinstance(target, dict):
+        target = {}
+    title = str(target.get("title") or target.get("ep_title") or "").strip()
+    if not title:
+        try:
+            brief = _play_brief(target.get("online_guid") or "") or {}
+            title = str(brief.get("title") or "").strip()
+        except Exception:  # noqa: BLE001
+            title = ""
+    title = title or "网盘高清"
+    f["file_name"] = title + ".mp4"
+    f["path"] = "在线/" + title + ".mp4"
+    v["wrapper"] = "MP4"
+
+
 def _guess_wrapper(target: dict) -> tuple[str, bool]:
     """不发起任何网络请求，预判该线路该用 HLS 还是 MP4 包装。
     返回 (wrapper, is_hls)。预判可能失误：main/direct 入口在真正解析后会做
@@ -13641,6 +13706,9 @@ def _guess_wrapper(target: dict) -> tuple[str, bool]:
     # 小雅虚拟占位尚未带文件扩展名，但它始终走原画 direct，不可误入 HLS/preset。
     if target.get("_xiaoya_manual"):
         return _xiaoya_file_meta(target)[1], False
+    # PanSou 网盘高清是转存后原画直放，play/play 统一返回 MP4 + /direct。
+    if _is_pansou_line_name(target.get("line", "")):
+        return "MP4", False
     url = (target.get("url") or "")
     path = url.split("?", 1)[0].lower()
     # 裸 mp4 直链（非跳转/解析页）才直接判 MP4
@@ -13762,7 +13830,8 @@ def _stream_play_link(target: dict, mg: str, request: Request = None) -> str:
     path = f"{ONLINE_PREFIX}/{mg}/" + ep + q
     # iOS relay 与官方 play/play 一致返回相对路径，复用 App 当前服务器会话；
     # 绝对 http://nas.local 地址曾在 fncache 取流前报 HTTP Error。
-    if request is not None and not (is_hls and _ios):
+    if request is not None and not (is_hls and _ios) \
+            and not _is_pansou_line_name(target.get("line", "")):
         return _absolute_media_url(request, path)
     return path
 
@@ -14061,6 +14130,21 @@ async def direct_proxy(mg: str, request: Request):
     # 跟随 302 播放、pan/play 自带 Range）；转码 HLS → 回 preset 走 HLS 管道。
     _fx_pan = _fixed_media_target(mg, request)
     if _fx_pan and _fx_pan.get("_pansou_manual"):
+        try:
+            _pansou_mark_user_pick(mg)
+            if _pansou_manual_state(mg) in ("", "armed"):
+                _pidx = int(request.query_params.get("index", 0)
+                            or _fx_pan.get("index", 0) or 0)
+                _t0 = _fx_pan.get("title") or _fx_pan.get("ep_title") or ""
+                if not _t0:
+                    _og0 = (_fx_pan.get("online_guid")
+                            or store.online_guid_by_media(mg))
+                    _rec0 = _play_brief(_og0) if _og0 else None
+                    _t0 = (_rec0 or {}).get("title") or ""
+                if _t0:
+                    _pansou_manual_arm(mg, _t0, _pidx)
+        except Exception:  # noqa: BLE001
+            pass
         _retry = int(request.query_params.get("retry", 0) or 0)
         # 重试跳缩短单跳等待：6 跳×30s=180s 重定向链远超播放器耐心（审计 P2）；
         # 首跳 30s、后续每跳 8s，总预算 ≤70s，且每跳都远小于 Lavf 30s 超时。
