@@ -13,9 +13,11 @@ assets/jsrender/render.mjs）把「执行完 JS 的 DOM」取回来，交给规�
 import glob
 import os
 import shutil
+import signal
 import subprocess
 import threading
 import time
+import uuid
 from pathlib import Path
 
 _LOCK = threading.RLock()
@@ -74,6 +76,78 @@ def _kill_group(proc) -> None:
         proc.wait(timeout=5)
     except Exception:  # noqa: BLE001
         pass
+
+
+def _terminate_group(proc, grace: float = 1.0) -> None:
+    """先 SIGTERM 让 node 自行收掉 chromium 树，超时再按进程组强杀。
+
+    直接 SIGKILL node 会让 render.mjs 的 finally/cleanup 永远没有机会执行，
+    detached 启动的 chromium 因此逃逸成孤儿（实测每个约 100MB 常驻数小时）。
+    """
+    if proc is None:
+        return
+    try:
+        if proc.poll() is not None:
+            return
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    except Exception:  # noqa: BLE001
+        try:
+            proc.terminate()
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        proc.wait(timeout=max(0.05, float(grace)))
+        return
+    except Exception:  # noqa: BLE001
+        pass
+    _kill_group(proc)
+
+
+def _kill_profile_tree(root) -> int:
+    """强杀命令行带指定唯一 profile 根目录的所有进程（含其进程组）。
+
+    只用于本次渲染独占的 ``run-<随机>`` 目录：绝不碰其它在途渲染。
+    """
+    marker = b"--user-data-dir=" + str(root).encode("utf-8", "replace")
+    killed = 0
+    try:
+        pids = [int(p) for p in os.listdir("/proc") if p.isdigit()]
+    except OSError:
+        return 0
+    groups: set[int] = set()
+    own = os.getpid()
+    for pid in pids:
+        if pid == own:
+            continue
+        try:
+            cmd = Path("/proc/%d/cmdline" % pid).read_bytes()
+        except OSError:
+            continue
+        if marker not in cmd:
+            continue
+        killed += 1
+        try:
+            groups.add(os.getpgid(pid))
+        except OSError:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    try:
+        own_group = os.getpgid(0)
+    except OSError:
+        own_group = -1
+    for gid in groups:
+        if gid <= 0 or gid == own_group:
+            continue
+        try:
+            os.killpg(gid, signal.SIGKILL)
+        except OSError:
+            pass
+    return killed
 
 
 def sweep_profiles(max_age: float | None = None) -> int:
@@ -233,6 +307,7 @@ def render(url: str, *, wait_ms: int | None = None, timeout: float | None = None
     if not _SEM.acquire(timeout=0.5):
         return ""
     proc = None
+    run_root = None
     try:
         # 惰性回收：上一次异常退出留下的 chromium 与 profile 不能一直攒着。
         try:
@@ -247,7 +322,10 @@ def render(url: str, *, wait_ms: int | None = None, timeout: float | None = None
         env = {k: v for k, v in os.environ.items()
                if k.upper() not in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")}
         env["FNM_JS_CHROME"] = chrome
-        env["FNM_JS_PROFILE_ROOT"] = str(profile_root())
+        # 每次渲染独占一个 profile 根：超时后可按该唯一路径精确清掉逃逸的
+        # chromium 进程树，不影响其它并发渲染。
+        run_root = profile_root() / ("run-" + uuid.uuid4().hex[:8])
+        env["FNM_JS_PROFILE_ROOT"] = str(run_root)
         # start_new_session=True：node + chromium 进独立进程组，超时按组回收，
         # 不会再出现「只杀 node、chromium 子进程变孤儿」的内存泄漏。
         proc = subprocess.Popen(
@@ -258,7 +336,7 @@ def render(url: str, *, wait_ms: int | None = None, timeout: float | None = None
         try:
             out, _err = proc.communicate(timeout=timeout or _TIMEOUT)
         except subprocess.TimeoutExpired:
-            _kill_group(proc)
+            _terminate_group(proc)
             out = ""
         html = ""
         try:
@@ -276,7 +354,16 @@ def render(url: str, *, wait_ms: int | None = None, timeout: float | None = None
             _ACTIVE.discard(proc.pid)
             try:
                 if proc.poll() is None:
-                    _kill_group(proc)
+                    _terminate_group(proc)
+            except Exception:  # noqa: BLE001
+                pass
+        if run_root is not None:
+            try:
+                _kill_profile_tree(run_root)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                shutil.rmtree(run_root, ignore_errors=True)
             except Exception:  # noqa: BLE001
                 pass
         _SEM.release()

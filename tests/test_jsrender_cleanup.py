@@ -54,6 +54,92 @@ class TestKillGroup:
                 proc.kill()
 
 
+class TestTerminateGroup:
+    def test_sigterm_grace_runs_cleanup_handler(self, tmp_path):
+        marker = tmp_path / "term.txt"
+        ready = tmp_path / "ready.txt"
+        code = (
+            "import signal,sys,time\n"
+            "signal.signal(signal.SIGTERM, lambda *a: "
+            "(open(sys.argv[1], 'w').write('ok'), sys.exit(0)))\n"
+            "open(sys.argv[2], 'w').write('1')\n"
+            "time.sleep(60)\n"
+        )
+        proc = subprocess.Popen([sys.executable, "-c", code, str(marker), str(ready)],
+                                start_new_session=True)
+        try:
+            for _ in range(100):
+                if ready.exists():
+                    break
+                time.sleep(0.02)
+            assert ready.exists()
+            jsrender._terminate_group(proc, grace=2.0)
+            assert marker.read_text() == "ok"
+            assert proc.poll() is not None
+        finally:
+            if proc.poll() is None:
+                jsrender._kill_group(proc)
+
+
+class TestKillProfileTree:
+    def test_kills_detached_chrome_by_unique_profile(self, tmp_path):
+        root = tmp_path / "run-unique"
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time;time.sleep(60)",
+             "--user-data-dir=" + str(root / "run-x")], start_new_session=True)
+        try:
+            assert jsrender._kill_profile_tree(root) >= 1
+            proc.wait(timeout=3)
+            assert proc.poll() is not None
+        finally:
+            if proc.poll() is None:
+                jsrender._kill_group(proc)
+
+
+class TestRenderTimeoutCleanup:
+    def test_timeout_kills_detached_child_tree(self, tmp_path, monkeypatch):
+        script = tmp_path / "fake_node.py"
+        script.write_text(
+            "import os, subprocess, sys, time\n"
+            "root = os.environ['FNM_JS_PROFILE_ROOT']\n"
+            "os.makedirs(root, exist_ok=True)\n"
+            "child = subprocess.Popen([sys.executable, '-c', "
+            "'import time;time.sleep(60)', "
+            "'--user-data-dir=' + root + '/run-x/chrome'], start_new_session=True)\n"
+            "open(os.environ['TEST_PID_FILE'], 'w').write(str(child.pid))\n"
+            "time.sleep(60)\n"
+        )
+        monkeypatch.setattr(jsrender, "_SCRIPT", script)
+        monkeypatch.setattr(jsrender, "node_binary", lambda: sys.executable)
+        monkeypatch.setattr(jsrender, "chrome_binary", lambda: "/bin/true")
+        monkeypatch.setattr(jsrender, "_PROFILE_ROOT", tmp_path / "profiles")
+        pid_file = tmp_path / "child.pid"
+        monkeypatch.setenv("TEST_PID_FILE", str(pid_file))
+        try:
+            assert jsrender.render("https://timeout.test/page", timeout=0.8) == ""
+            pid = int(pid_file.read_text())
+
+            def alive():
+                try:
+                    state = Path("/proc/%d/stat" % pid).read_text(
+                        "utf-8", "replace").rsplit(")", 1)[1].split()[0]
+                    return state != "Z"
+                except OSError:
+                    return False
+
+            for _ in range(40):
+                if not alive():
+                    break
+                time.sleep(0.05)
+            assert not alive(), "timeout left detached chromium child alive"
+        finally:
+            if pid_file.exists():
+                try:
+                    os.kill(int(pid_file.read_text()), 9)
+                except OSError:
+                    pass
+
+
 class TestReapOrphans:
     def _spawn(self, root):
         return subprocess.Popen(

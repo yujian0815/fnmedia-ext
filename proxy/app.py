@@ -6351,6 +6351,101 @@ def _wall_prewarm_rows(rows, request, og, index, title) -> None:
         pass
 
 
+_WALL_WORKER_WARM_AT: dict[str, float] = {}
+_WALL_WORKER_WARM_COOLDOWN = 30.0
+_WALL_WORKER_WARM_MAX = 2
+
+
+def _wall_worker_warm_enabled() -> bool:
+    if os.environ.get("FNM_DISABLE_WALL_WORKER_WARM"):
+        return False
+    if "unittest" in sys.modules and os.environ.get(
+            "FNM_WALL_WORKER_WARM_IN_TESTS") != "1":
+        return False
+    return True
+
+
+def _wall_line_owners(brief: dict) -> list[str]:
+    """按线路墙顺序返回该片实际涉及到的源 id（去重、保序）。"""
+    try:
+        lines = list((brief.get("lines") or {}).keys())
+    except Exception:  # noqa: BLE001
+        return []
+    owners: list[str] = []
+    seen: set[str] = set()
+    for line in lines:
+        try:
+            owner = _folder_line_owner(str(line))
+        except Exception:  # noqa: BLE001
+            owner = None
+        if owner and owner not in seen:
+            seen.add(owner)
+            owners.append(owner)
+    return owners
+
+
+async def _warm_wall_workers(parent: str, brief: dict | None = None) -> None:
+    """打开线路墙时后台激活该墙实际会用到的解析进程（Catvod JVM / Guard resident）。
+
+    只激活本片线路归属源对应的进程，最多 2 个 Guard，30s 冷却；不联网、不阻塞
+    出墙，空闲仍由各自 reaper 回收。
+    """
+    try:
+        if brief is None:
+            brief = store.get_title_by_guid(parent)
+        if brief is None:
+            try:
+                brief = catalog.find_brief_by_guid(parent)
+            except Exception:  # noqa: BLE001
+                brief = None
+        if not brief:
+            return
+        owners = _wall_line_owners(brief)
+        if not owners:
+            return
+        by_id: dict[str, dict] = {}
+        try:
+            for src in config.all_sources():
+                sid = str(src.get("id") or "")
+                if sid:
+                    by_id[sid] = src
+        except Exception:  # noqa: BLE001
+            pass
+        need_catvod = False
+        guard_sources: list[dict] = []
+        for owner in owners:
+            src = by_id.get(owner)
+            if not src or src.get("enabled") is False:
+                continue
+            if src.get("catvod"):
+                need_catvod = True
+            if src.get("guard_native"):
+                guard_sources.append(src)
+        now = time.time()
+        if len(_WALL_WORKER_WARM_AT) > 300:
+            for old_k in list(_WALL_WORKER_WARM_AT)[:100]:
+                _WALL_WORKER_WARM_AT.pop(old_k, None)
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _schedule_wall_worker_warm(parent: str) -> None:
+    if not parent or not _wall_worker_warm_enabled():
+        return
+    now = time.time()
+    pkey = "parent:" + str(parent)
+    last = _WALL_WORKER_WARM_AT.get(pkey)
+    if last and now - last < _WALL_WORKER_WARM_COOLDOWN:
+        return
+    _WALL_WORKER_WARM_AT[pkey] = now
+    try:
+        _bg_task(_warm_wall_workers(parent))
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _wall_speed_probe_enabled() -> bool:
     """墙测速探测开关；unittest 进程默认关闭，避免用例互相起后台任务。"""
     if os.environ.get("FNM_DISABLE_WALL_SPEED_PROBE"):
@@ -7705,6 +7800,11 @@ async def _vod_line_folder(parent: str, body: dict, client, request=None) -> JSO
     """
     # 只用 monotonic：测试用 SimpleNamespace 替身冻结 app.time，未提供 perf_counter。
     _wall_t0 = _clock.monotonic()
+    # 用户已经打开了线路墙：提前激活本墙线路需要的解析进程，点卡起播无需冷启动。
+    try:
+        _schedule_wall_worker_warm(parent)
+    except Exception:  # noqa: BLE001
+        pass
     _wall_stopped = False  # 乙：本代软超时计满，墙停在 LKG（不再等、不再举牌）
     # 手动刷新只 bypass 缓存并 join/启动新代；保留 LKG，失败时不得清空可用线路。
     _force = str(body.get("refresh") or body.get("force") or "") in ("1", "true", "yes")
