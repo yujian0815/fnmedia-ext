@@ -7057,6 +7057,82 @@ def _filter_wall_cache_rows(parent: str, rows: list[dict]) -> tuple[list[dict], 
     return kept, dropped
 
 
+def _wall_row_is_pansou(row: dict) -> bool:
+    if not isinstance(row, dict):
+        return False
+    for key in ("guid", "play_item_guid"):
+        try:
+            parts = _parse_line_item_parts(str(row.get(key) or ""))
+        except Exception:  # noqa: BLE001
+            parts = None
+        if parts and _is_pansou_line_name(str(parts[1] or "")):
+            return True
+    return _is_pansou_line_name(str(row.get("line") or ""))
+
+
+def _wall_rows_with_pansou(parent: str, rows: list[dict],
+                           title: str = "", category: str = "") -> list[dict]:
+    """按当前 PanSou 可用性投影缓存墙的网盘卡，避免旧快照永久缺卡/留失效卡。
+
+    线路墙快照可能建于 PanSou 未启用、模块未加载或旧版本时期；命中缓存时
+    若不重新投影，网盘卡要等 6h TTL 或手动刷新才会出现。反向若用户关掉
+    PanSou，旧快照里的网盘卡也应立即消失。"""
+    out: list[dict] = []
+    for row in rows or []:
+        if _wall_row_is_pansou(row):
+            continue
+        out.append(row)
+    try:
+        if not _pansou_available():
+            return out
+        brief = None
+        for _loader in (
+                lambda: store.get_title_by_guid(parent),
+                lambda: catalog.find_brief_by_guid(parent)):
+            try:
+                _cand = _loader()
+            except Exception:  # noqa: BLE001
+                _cand = None
+            if isinstance(_cand, dict) and _cand.get("guid") and _cand.get("title"):
+                brief = _cand
+                break
+        if not isinstance(brief, dict):
+            _fallback = {}
+            try:
+                _chart = chart_cache.get_guid(parent)
+            except Exception:  # noqa: BLE001
+                _chart = None
+            if isinstance(_chart, dict) and _chart.get("title"):
+                _fallback.update(_chart)
+            if not _fallback and title:
+                _fallback["title"] = title
+            if not _fallback:
+                return out
+            _fallback["guid"] = str(_fallback.get("guid") or parent)
+            _eps = 0
+            for _r in out:
+                if isinstance(_r, dict):
+                    try:
+                        _eps = max(_eps, int(_r.get("number_of_episodes") or 0))
+                    except (TypeError, ValueError):
+                        pass
+            _is_tv_hint = str(category or "").upper() == "TV" or _eps > 1
+            if _is_tv_hint:
+                _fallback.setdefault("type_name", "电视剧")
+                if not _fallback.get("lines"):
+                    _fallback["lines"] = {
+                        "__wall__": [{} for _ in range(max(1, _eps))]}
+            else:
+                _fallback.setdefault("type_name", "电影")
+            brief = _fallback
+        card = _vod_pansou_card(brief, _vod_resume_index(brief), parent)
+        if isinstance(card, dict):
+            out.append(card)
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("wall pansou projection failed guid=%s err=%r", parent, exc)
+    return out
+
+
 def _line_media_ref(mg: str):
     return _LINE_MEDIA_MAP.get(str(mg or ""))
 
@@ -7832,6 +7908,9 @@ async def _vod_line_folder(parent: str, body: dict, client, request=None) -> JSO
         if _wcf and not _wall_cache_superseded(parent, _wcf):
             _wall_cache_mark_generation(parent, _wcf)
             _wlf = _dedupe_wall_rows(list(_wcf.get("list") or []))
+            _wlf = _wall_rows_with_pansou(
+                parent, _wlf, str(_wcf.get("title") or ""),
+                str(_wcf.get("category") or ""))
             _wlf, _wlf_dropped = _filter_wall_cache_rows(parent, _wlf)
             _wtf = len(_wlf)
             if _wtf >= 1:
@@ -7870,6 +7949,9 @@ async def _vod_line_folder(parent: str, body: dict, client, request=None) -> JSO
         if _wc:
             _wall_cache_mark_generation(parent, _wc)
             _wl = _dedupe_wall_rows(list(_wc.get("list") or []))
+            _wl = _wall_rows_with_pansou(
+                parent, _wl, str(_wc.get("title") or ""),
+                str(_wc.get("category") or ""))
             _wl, _w_dropped = _filter_wall_cache_rows(parent, _wl)
             _wt = len(_wl)
             _ps, _st, _en = _page_args(body, _wt)
