@@ -6720,7 +6720,8 @@ def _vod_line_card(brief: dict, line: str, index: int, parent: str,
         # 同一 eg/line 补齐 line-locked media_guid，使 item→stream→media/range
         # 全程锁定本线路（小雅/网盘/CMS 固定线均适用），不自动竞速。
         "media_guid": ep_media_guid(episode_guid(og, "", index), line),
-        "poster": row.get("posters") or inj._poster(inj._f(brief, "poster")),
+        "poster": row.get("posters") or inj._poster_titled(
+            inj._f(brief, "poster"), title, inj._f(brief, "year")),
         "path": "",
         "lan": "zh-CN",
         "runtime": 0,
@@ -6806,7 +6807,9 @@ def _t4_wall_card(brief: dict, info: dict, index: int, parent: str) -> dict | No
         "ancestor_name": page_title,
         "video_guid": ep_video_guid(eg, ""),
         "media_guid": ep_media_guid(eg, ""),
-        "poster": row.get("posters") or inj._poster(inj._f(tb, "poster")),
+        "poster": row.get("posters") or inj._poster_titled(
+            inj._f(tb, "poster"), str(tb.get("title") or page_title),
+            inj._f(tb, "year") or inj._f(brief, "year")),
         "path": "",
         "lan": "zh-CN",
         "runtime": 0,
@@ -7280,7 +7283,9 @@ def _vod_folder_detail_data(guid: str) -> dict | None:
     # “加载失败”、iOS 不渲染（见 inject.search_item 注释）。detail_item/chart_card
     # 不含这些列表字段，这里按 search_item 合规形状补齐。
     _poster_fallback = row.get("posters") or (
-        inj._poster(inj._f(brief, "poster")) if brief else "")
+        inj._poster_titled(inj._f(brief, "poster"),
+                           inj._f(brief, "title"), inj._f(brief, "year"))
+        if brief else "")
     row.setdefault("video_guid", video_guid(og))
     row.setdefault("poster", _poster_fallback)
     row.setdefault("path", "")
@@ -7396,7 +7401,8 @@ def _vod_line_episode_detail(guid: str, client) -> JSONResponse | None:
         return None
     base_eg = str(picked.get("guid") or "") or episode_guid(og, "", index)
     line_season = _line_season_guid(og, line, season_number)
-    _poster = picked.get("poster") or inj._poster(inj._f(brief, "poster"))
+    _poster = picked.get("poster") or inj._poster_titled(
+        inj._f(brief, "poster"), inj._f(brief, "title"), inj._f(brief, "year"))
     picked.update({
         "guid": guid,
         "type": "Episode",
@@ -8750,6 +8756,23 @@ async def search_list(request: Request):
     # 在线片库更齐全，默认把在线结果排到前面；可在管理页关闭
     if online:
         online = clientmod.normalize_cards(online, _client_of(request))
+    # 官方库转发失败时（例如客户端清理缓存后签名失效，上游回 code=5000
+    # "invalid sign"），data 里已经合并了可用的在线检索结果；若仍原样带着
+    # 错误 code/msg，客户端会把整包当成失败并丢弃 data，表现为“搜索不到
+    # 任何东西”。只要在线结果非空，就把外层信封归一化为成功；在线为空
+    # 时保留上游错误，避免掩盖真实故障。
+    if online:
+        _upstream_code = data.get("code", 0)
+        try:
+            _upstream_bad = int(_upstream_code or 0) != 0
+        except (TypeError, ValueError):
+            _upstream_bad = bool(_upstream_code)
+        if _upstream_bad:
+            _log.info("search upstream error masked by online results: q=%s "
+                      "code=%s msg=%s online=%s", q, _upstream_code,
+                      str(data.get("msg") or "")[:80], len(online))
+            data["code"] = 0
+            data["msg"] = ""
     if config.get().get("online_first", True):
         data["data"] = online + items
     else:

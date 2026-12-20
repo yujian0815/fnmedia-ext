@@ -44,6 +44,23 @@ class TitledTokenTests(unittest.TestCase):
         self.assertTrue(p.startswith(IMG), p)
         self.assertEqual(_tok_payload(p), "https://img.example/a.jpg")
 
+    def test_without_url_but_title_yields_title_only_token(self):
+        p = inject._poster_titled("", "无图片", "2026")
+        self.assertTrue(p.startswith(IMG), p)
+        self.assertEqual(_tok_payload(p),
+                         {"u": "", "t": "无图片", "y": "2026"})
+
+    def test_detail_item_posters_carry_title_and_year(self):
+        brief = {"guid": "g1", "title": "泥面人", "year": "2025",
+                 "poster": "https://img.example/a.jpg", "type_name": "剧情片",
+                 "overview": "", "lines": {}}
+        with patch("tmdb.enabled", return_value=False):
+            row = inject.detail_item(brief)
+        for key in ("posters", "backdrops"):
+            payload = _tok_payload(row[key])
+            self.assertEqual(payload["t"], "泥面人", key)
+            self.assertEqual(payload["y"], "2025", key)
+
     def test_badged_token_carries_title_without_losing_badge(self):
         p = inject._poster_badged("https://img.example/a.jpg", "网盘", None, None,
                                   "狂飙", "2023")

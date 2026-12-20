@@ -52,6 +52,62 @@ class SearchListConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(local_started.is_set())
         self.assertTrue(online_started.is_set())
 
+    async def test_upstream_error_is_masked_when_online_returns_items(self):
+        item = {"guid": "online-1", "title": "信封修复验证", "media_guid": "m1"}
+
+        async def fake_local(_request):
+            return appmod.Response(
+                content='{"code":5000,"msg":"invalid sign","data":[]}',
+                media_type="application/json")
+
+        async def fake_online(q, client, fast_only=False):
+            return {"items": [item], "complete": False, "partial": True,
+                    "final": False}
+
+        req = Request({"type": "http", "method": "GET",
+                       "path": "/v/api/v1/search/list",
+                       "query_string": "q=信封修复验证".encode(),
+                       "headers": [], "app": appmod.app})
+        with patch.object(appmod, "forward_upstream", new=fake_local), \
+                patch.object(appmod, "online_search", new=fake_online), \
+                patch.object(appmod, "_should_online", return_value=True), \
+                patch.object(appmod.vlibs, "account_online_allowed", return_value=True), \
+                patch.object(appmod, "src_client", return_value=object()), \
+                patch.object(appmod.clientmod, "normalize_cards",
+                             side_effect=lambda rows, _client: rows):
+            response = await asyncio.wait_for(appmod.search_list(req), timeout=1.5)
+
+        payload = json.loads(response.body)
+        self.assertEqual(payload["code"], 0)
+        self.assertEqual(payload["msg"], "")
+        self.assertEqual([row.get("title") for row in payload["data"]],
+                         ["信封修复验证"])
+
+    async def test_upstream_error_is_preserved_without_online_items(self):
+        async def fake_local(_request):
+            return appmod.Response(
+                content='{"code":5000,"msg":"invalid sign","data":[]}',
+                media_type="application/json")
+
+        async def fake_online(q, client, fast_only=False):
+            return []
+
+        req = Request({"type": "http", "method": "GET",
+                       "path": "/v/api/v1/search/list",
+                       "query_string": "q=信封修复验证".encode(),
+                       "headers": [], "app": appmod.app})
+        with patch.object(appmod, "forward_upstream", new=fake_local), \
+                patch.object(appmod, "online_search", new=fake_online), \
+                patch.object(appmod, "_should_online", return_value=True), \
+                patch.object(appmod.vlibs, "account_online_allowed", return_value=True), \
+                patch.object(appmod, "src_client", return_value=object()):
+            response = await asyncio.wait_for(appmod.search_list(req), timeout=1.5)
+
+        payload = json.loads(response.body)
+        self.assertEqual(payload["code"], 5000)
+        self.assertEqual(payload["msg"], "invalid sign")
+        self.assertEqual(payload["data"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

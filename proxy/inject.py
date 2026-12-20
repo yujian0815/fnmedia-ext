@@ -29,26 +29,34 @@ def _poster(url: str) -> str:
 
 def _poster_titled(url: str, title: str = "", year: str = "") -> str:
     """普通海报 token，但把片名/年份一起编进去：图床拉不到时可回退成
-    本地渲染的片名海报，而不是「在线影视」万用占位图（海报墙不再整片空卡）。"""
-    path = _poster(url)
-    if not path.startswith(_IMG_BASE) or not (title or "").strip():
-        return path
+    本地渲染的片名海报，而不是「在线影视」万用占位图（海报墙不再整片空卡）。
+
+    没有源图 URL 但有片名时也生成仅含片名的 token：海报代理拿到空 URL
+    会直接回本地渲染的片名 JPEG，详情页/线路卡/历史也不会退回紫色占位。"""
+    url = str(url or "")
+    title = str(title or "").strip()[:60]
+    if url and not url.startswith("http"):
+        return url
+    if not url and not title:
+        return ""
+    if not title:
+        return _poster(url)
     import json as _json
     tok = _b64.urlsafe_b64encode(
-        _json.dumps({"u": url, "t": str(title).strip()[:60], "y": str(year or "")[:4]},
+        _json.dumps({"u": url, "t": title, "y": str(year or "")[:4]},
                     ensure_ascii=False).encode()
     ).decode().rstrip("=")
     return f"{_IMG_BASE}{tok}.jpg"
 
 
-def _backdrop(url: str) -> str:
-    """播放历史/继续观看用的横幅图：复用普通海报 token，仅追加裁切查询参数。
+def _backdrop(url: str, title: str = "", year: str = "") -> str:
+    """播放历史/继续观看用的横幅图：复用海报 token（可带片名兜底），仅追加裁切查询参数。
 
     在线资源只有竖幅封面，飞牛历史按横幅 backdrop 排版，直接用竖图会显示成
     竖幅。这里保持与 _poster 完全相同的 base64 图片路径（客户端可正常加载），
     只在末尾加 ?crop=16x9，由海报代理中心裁成 16:9；竖幅 poster 仍走 _poster。
     """
-    path = _poster(url)
+    path = _poster_titled(url, title, year)
     if not path or not path.startswith(_IMG_BASE):
         return path
     return f"{path}?crop=16x9"
@@ -534,8 +542,8 @@ def detail_item(b: dict) -> dict:
         "title": title,
         "logos": "",
         "original_title": (_tm.get("original_title") if _tm else "") or "",
-        "backdrops": _poster(_cover(b, _backdrop_url)),
-        "posters": _poster(_cover(b, _poster_url)),
+        "backdrops": _poster_titled(_cover(b, _backdrop_url), title, year),
+        "posters": _poster_titled(_cover(b, _poster_url), title, year),
         "poster_width": 0,
         "poster_height": 0,
         "vote_average": _vote,
@@ -683,7 +691,8 @@ def episode_list(b: dict, season: int | None = None) -> list[dict]:
             tv_title=_f(b, "title"), season_number=sn,
             episode_number=e.get("episode_number", i + 1),
             number_of_seasons=season_count, can_play=1,
-            poster=_poster(_cover(b, _f(b, "poster"))),
+            poster=_poster_titled(_cover(b, _f(b, "poster")),
+                                  _f(b, "title"), _f(b, "year")),
             media_guid=ep_media_guid(eg), video_guid=ep_video_guid(eg),
             audio_guid="", subtitle_guid=""))
         if metadata is not None:
@@ -822,7 +831,6 @@ def history_item(brief: dict, rec: dict, ep: dict | None = None) -> dict:
     # 已看完（进度≥95%）则从0开始，不占继续观看
     if dur and ts >= dur * 0.95:
         ts = 0
-    cover = _poster(_cover(brief, _f(brief, "poster")))
     # 飞牛「继续观看/播放历史」按横幅排版，实际取图字段在不同端不一致，
     # 三个图片字段统一指向 16:9 横图，保证无论客户端读 poster/posters/backdrops
     # 都拿到横幅；竖幅封面仍保留在详情/海报墙。
@@ -833,9 +841,9 @@ def history_item(brief: dict, rec: dict, ep: dict | None = None) -> dict:
     except Exception:
         _tm = None
     if _tm and _tm.get("backdrop"):
-        landscape = _poster(_tm["backdrop"])
+        landscape = _poster_titled(_tm["backdrop"], title, year)
     else:
-        landscape = _backdrop(_f(brief, "poster"))
+        landscape = _backdrop(_f(brief, "poster"), title, year)
     return {
         "guid": item_guid,
         "lan": "zh-CN", "imdb_id": "",
