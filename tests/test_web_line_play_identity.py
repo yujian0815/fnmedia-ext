@@ -62,8 +62,11 @@ class WebLinePlayIdentityTests(unittest.TestCase):
     def test_web_play_info_outer_identities_are_line_scoped(self):
         guid, data = self._play_info(5)
         self.assertEqual(data["type"], "Episode")
-        self.assertEqual(data["guid"], guid)
+        self.assertEqual(
+            data["guid"],
+            appmod._line_item_guid("og", "lzi::lzm3u8", 5, episode=True))
         self.assertEqual(data["guid"], data["item"]["guid"])
+        self.assertEqual(data["guid"], data["item"]["play_item_guid"])
         self.assertEqual(data["parent_guid"], data["item"]["parent_guid"])
         self.assertEqual(data["item"]["episode_number"], 6)
         self.assertEqual(data["item"]["season_number"], 1)
@@ -173,4 +176,3 @@ class BaseSeasonResolutionTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

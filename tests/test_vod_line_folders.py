@@ -94,7 +94,9 @@ class VodResumeTests(unittest.IsolatedAsyncioTestCase):
             response = appmod._vod_play_info(
                 line_guid, clientmod.Client(kind="web"))
         data = json.loads(response.body)["data"]
-        self.assertEqual(data["guid"], line_guid)
+        self.assertEqual(
+            data["guid"],
+            appmod._line_item_guid("og", "lzi::lzm3u8", 3, episode=True))
         self.assertEqual(data["ts"], 600)
         # Web 端多集内容为 Episode 形状（显示选集入口）；续播定位不受影响
         self.assertEqual(data["type"], "Episode")
@@ -156,7 +158,8 @@ class VodResumeTests(unittest.IsolatedAsyncioTestCase):
         data = json.loads(response.body)["data"]
         # Web 的 outer guid 也必须是带线路身份的 line-item：/video/<outer guid>
         # 会再次 play/info，回基础集 guid 会丢线路（且 outer parent 落官方后端）。
-        self.assertEqual(data["guid"], appmod._line_item_guid("og", "lzi::lzm3u8", 5))
+        self.assertEqual(data["guid"],
+                         appmod._line_item_guid("og", "lzi::lzm3u8", 5, episode=True))
         self.assertEqual(data["item"]["episode_number"], 6)
         # outer 与 item 必须指向同一 line-season：前端拿 outer parent_guid 拉
         # season/list，回基础季 md5 会落官方后端（invalid sign）→ 回首页。
@@ -219,7 +222,8 @@ class VodResumeTests(unittest.IsolatedAsyncioTestCase):
         data = json.loads(response.body)["data"]
         # Web 的 outer guid 也必须是带线路身份的 line-item：/video/<outer guid>
         # 会再次 play/info，回基础集 guid 会丢线路（且 outer parent 落官方后端）。
-        self.assertEqual(data["guid"], appmod._line_item_guid("og", "lzi::lzm3u8", 5))
+        self.assertEqual(data["guid"],
+                         appmod._line_item_guid("og", "lzi::lzm3u8", 5, episode=True))
         self.assertEqual(data["item"]["episode_number"], 6)
         self.assertEqual(data["ts"], 0)
 
@@ -243,7 +247,8 @@ class VodResumeTests(unittest.IsolatedAsyncioTestCase):
         data = json.loads(response.body)["data"]
         # Web 的 outer guid 也必须是带线路身份的 line-item：/video/<outer guid>
         # 会再次 play/info，回基础集 guid 会丢线路（且 outer parent 落官方后端）。
-        self.assertEqual(data["guid"], appmod._line_item_guid("og", "lzi::lzm3u8", 5))
+        self.assertEqual(data["guid"],
+                         appmod._line_item_guid("og", "lzi::lzm3u8", 5, episode=True))
         self.assertEqual(data["item"]["episode_number"], 6)
         self.assertEqual(data["ts"], 0)
 
@@ -266,7 +271,14 @@ class VodResumeTests(unittest.IsolatedAsyncioTestCase):
                 line_guid, clientmod.Client(kind="android"))
         self.assertIsNotNone(response)
         data = json.loads(response.body)["data"]
-        self.assertEqual(data["guid"], all_eg[4])
+        self.assertEqual(
+            data["guid"],
+            appmod._line_item_guid("og", "lzi::lzm3u8", 4, episode=True))
+        self.assertEqual(data["guid"], (data.get("item") or {}).get("guid"))
+        self.assertEqual((data.get("item") or {}).get("play_item_guid"),
+                         data["guid"])
+        self.assertEqual(data["parent_guid"],
+                         appmod._line_season_guid("og", "lzi::lzm3u8", 1))
         self.assertEqual(data["ts"], 1243)
         self.assertEqual((data.get("item") or {}).get("episode_number"), 5)
 
@@ -317,6 +329,117 @@ class VodResumeTests(unittest.IsolatedAsyncioTestCase):
         for type_name in ("国产剧", "日韩动漫", "港台综艺", "欧美综艺", "日本动画番剧"):
             b = dict(self.brief, type_name=type_name)
             self.assertTrue(appmod.inj.is_tv(b), type_name)
+
+    def test_history_normalization_uses_play_brief_for_evicted_chart_title(self):
+        with patch.object(appmod.store, "get_title_by_guid", return_value=None), \
+                patch.object(appmod, "_play_brief",
+                             return_value={"guid": "chart-og", "title": "今天是太阳雨",
+                                           "year": "2026"}), \
+                patch.object(appmod.chart_cache, "get_guid",
+                             return_value={"cat": "tv", "title": "今天是太阳雨"}):
+            line_guid = appmod._line_item_guid(
+                "chart-og", "lzi::lzm3u8", 2, episode=True)
+            self.assertEqual(appmod._normalize_history_guid(line_guid),
+                             episode_guid("chart-og", "", 2))
+        with patch.object(appmod.store, "get_title_by_guid", return_value=None), \
+                patch.object(appmod, "_play_brief",
+                             return_value={"guid": "chart-movie", "title": "电影",
+                                           "year": "2026"}), \
+                patch.object(appmod.chart_cache, "get_guid",
+                             return_value={"cat": "movie", "title": "电影"}):
+            movie_guid = appmod._line_item_guid(
+                "chart-movie", "lzi::lzm3u8", 0)
+            self.assertEqual(appmod._normalize_history_guid(movie_guid),
+                             "chart-movie")
+
+    def test_history_snapshot_synthesizes_episode_when_store_evicted(self):
+        raw = appmod._line_item_guid(
+            "chart-og", "lzi::lzm3u8", 4, episode=True)
+        norm = episode_guid("chart-og", "", 4)
+        with patch.object(appmod.store, "get_episode", return_value=None), \
+                patch.object(appmod.store, "get_title_by_guid", return_value=None), \
+                patch.object(appmod, "_play_brief",
+                             return_value={"guid": "chart-og", "title": "今天是太阳雨",
+                                           "year": "2026"}), \
+                patch.object(appmod.chart_cache, "get_guid",
+                             return_value={"cat": "tv", "title": "今天是太阳雨"}):
+            snap = appmod._history_snapshot(raw, norm, line="lzi::lzm3u8")
+        self.assertIsNotNone(snap)
+        self.assertEqual(snap.get("guid"), "chart-og")
+        self.assertEqual(snap.get("_ep_index"), 4)
+        self.assertEqual(snap.get("_ep_guid"), norm)
+        self.assertEqual(snap.get("_line"), "lzi::lzm3u8")
+
+    async def test_fixed_line_play_record_accepts_episode_suffixed_guid(self):
+        # 固定线路 play/info 对外 guid 与 episode/list 行一致（5 段带 |ep）后，
+        # 客户端上报 play/record 也必须能归一化回基础集身份并保留集级快照。
+        b = multi_episode_brief(8)
+        eg = episode_guid("og", "", 3)
+        raw = appmod._line_item_guid("og", "lzi::lzm3u8", 3, episode=True)
+        payload = json.dumps({
+            "item_guid": raw,
+            "media_guid": ep_media_guid(eg, "lzi::lzm3u8"),
+            "ts": 900, "duration": 1000,
+        }).encode()
+        sent = False
+
+        async def receive():
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": payload,
+                        "more_body": False}
+            return {"type": "http.disconnect"}
+
+        req = Request({
+            "type": "http", "method": "POST",
+            "path": "/v/api/v1/play/record", "query_string": b"",
+            "headers": [
+                (b"user-agent",
+                 b"1.13.2 (com.trim.media; build:1132012; Android 16) Flutter/3.11.5"),
+                (b"content-type", b"application/json"),
+            ],
+        }, receive)
+        captured = {}
+
+        def fake_record(body, snapshot=None, line=""):
+            captured["body"] = body
+            captured["snapshot"] = snapshot
+
+        ep = {"ep_guid": eg, "online_guid": "og", "season_guid": "season-og",
+              "index": 3, "season": 1, "title": b["title"], "ep_title": "第04集"}
+        with patch.object(appmod.store, "get_title_by_guid",
+                          side_effect=lambda g: b if g == "og" else None), \
+                patch.object(appmod.store, "get_episode",
+                             side_effect=lambda g: ep if g == eg else None), \
+                patch.object(appmod.history, "record", side_effect=fake_record):
+            resp = await appmod.play_record(req)
+        self.assertEqual(json.loads(resp.body)["code"], 0)
+        self.assertEqual(captured["body"]["item_guid"], eg)
+        snap = captured["snapshot"]
+        self.assertIsNotNone(snap)
+        self.assertEqual(snap.get("guid"), "og")
+        self.assertEqual(snap.get("_ep_index"), 3)
+        self.assertEqual(snap.get("_ep_guid"), eg)
+        self.assertEqual(snap.get("_line"), "lzi::lzm3u8")
+
+    def test_fixed_line_movie_guid_has_no_episode_suffix(self):
+        b = brief(tv=False)
+        eg = episode_guid("og", "", 0)
+        ep = {"ep_guid": eg, "online_guid": "og", "season_guid": "season-og",
+              "index": 0, "season": 1, "title": b["title"], "ep_title": "正片"}
+        with patch.object(appmod.store, "get_title_by_guid", return_value=b), \
+                patch.object(appmod.store, "resolve_episode", return_value=target("lzi::lzm3u8")), \
+                patch.object(appmod.store, "get_episode", return_value=ep):
+            resp = appmod._vod_play_info(
+                appmod._line_item_guid("og", "lzi::lzm3u8", 0),
+                clientmod.Client(kind="android"))
+        data = json.loads(resp.body)["data"]
+        expected = appmod._line_item_guid("og", "lzi::lzm3u8", 0)
+        self.assertEqual(data["type"], "Movie")
+        self.assertEqual(data["guid"], expected)
+        self.assertFalse(appmod._line_item_is_episode(data["guid"]))
+        self.assertEqual(data["item"]["guid"], expected)
 
 
 class VodPansouCardTests(unittest.IsolatedAsyncioTestCase):
@@ -756,16 +879,20 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
             # play/info/stream，若给基础集 guid 会解析回 CMS 通用 mg 丢线路。
             # 历史/ts 仍按基础集 guid 读取（_vod_play_info 内部 history.get(base_guid)）。
             self.assertEqual(app_data["guid"],
-                             appmod._line_item_guid("og", "lzi::lzm3u8", 0))
+                             appmod._line_item_guid("og", "lzi::lzm3u8", 0,
+                                                    episode=True))
+            self.assertEqual(app_data["guid"], app_data["item"]["guid"])
             self.assertEqual(app_data["item"]["play_item_guid"],
-                             appmod._line_item_guid("og", "lzi::lzm3u8", 0))
+                             appmod._line_item_guid("og", "lzi::lzm3u8", 0,
+                                                    episode=True))
             self.assertEqual(app_data["media_guid"],
                              ep_media_guid(eg, "lzi::lzm3u8"))
-            # App 选集入口以集数>0 判定是否拉 episode/list（真机：CMS 基础路径
-            # 报真实集数有选集）；固定线路 likewise 报真实集数；parent 指向
-            # line-season 使选集锁本线路。
+            # App/TV 固定线路与官方 CMS 基础路径一致：number_of_episodes 保持 0，
+            # 由 episode/list 统计真实集数；parent 指向 line-season 使选集锁本线路。
             self.assertEqual(app_data["item"]["number_of_episodes"], 0)
             self.assertEqual(app_data["item"]["parent_guid"],
+                             appmod._line_season_guid("og", "lzi::lzm3u8", 1))
+            self.assertEqual(app_data["parent_guid"],
                              appmod._line_season_guid("og", "lzi::lzm3u8", 1))
             self.assertEqual(app_data["item"]["episode_number"], 1)
 
@@ -777,7 +904,7 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
         eg = episode_guid("og", "", 0)
         ep = {"ep_guid": eg, "online_guid": "og", "season_guid": "season-og",
               "index": 0, "season": 1, "title": b["title"], "ep_title": "第01集"}
-        line_guid = appmod._line_item_guid("og", "lzi::lzm3u8", 0)
+        line_guid = appmod._line_item_guid("og", "lzi::lzm3u8", 0, episode=True)
         with patch.object(appmod.store, "get_title_by_guid", return_value=b), \
                 patch.object(appmod.store, "resolve_episode", return_value=target()), \
                 patch.object(appmod.store, "get_episode", return_value=ep):

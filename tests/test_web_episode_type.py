@@ -154,6 +154,44 @@ class EpisodeListGuidTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["type"], "Episode")
         self.assertEqual(data["episode_number"], 3)
 
+    async def test_native_play_info_guid_matches_episode_rows(self):
+        # 首页线路墙进入固定线路：App/TV/Web 的 play/info 外层 guid 必须与
+        # episode/list 集卡行 guid 完全一致，原生端才能按 guid 匹配当前播放项并
+        # 在播完时自动切下一集；外层 parent_guid 同指向 line-season。
+        brief = tv_brief(6)
+        line_guid = appmod._line_item_guid("og", "lzi::lzm3u8", 0)
+        season_guid = appmod._line_season_guid("og", "lzi::lzm3u8", 1)
+        tgt = {"url": "https://lzi.test/v0.m3u8", "headers": {},
+               "line": "lzi::lzm3u8", "index": 0, "total": 6,
+               "ep_title": "第01集", "m3u8": True}
+        with patch.object(appmod.store, "get_season", return_value=None), \
+                patch.object(appmod.store, "get_title_by_guid",
+                             side_effect=lambda g: brief if g == "og" else None), \
+                patch.object(appmod, "_play_brief", return_value=brief):
+            listing = await appmod.episode_list_route(
+                season_guid, web_request(f"/v/api/v1/episode/list/{season_guid}"))
+        rows = json.loads(listing.body)["data"]
+        for kind in ("android", "tv", "web"):
+            with patch.object(appmod.store, "get_title_by_guid",
+                              side_effect=lambda g: brief if g == "og" else None), \
+                    patch.object(appmod.store, "resolve_episode",
+                                 return_value=tgt), \
+                    patch.object(appmod.store, "get_episode", return_value=None), \
+                    patch.object(appmod.store, "get_season", return_value=None), \
+                    patch.object(appmod.store, "list_episodes", return_value=[]):
+                resp = appmod._vod_play_info(
+                    line_guid, clientmod.Client(kind=kind))
+            data = json.loads(resp.body)["data"]
+            self.assertEqual(data["type"], "Episode", kind)
+            self.assertTrue(appmod._line_item_is_episode(data["guid"]), kind)
+            self.assertEqual(data["guid"], rows[0]["guid"], kind)
+            self.assertEqual(data["guid"], data["item"]["guid"], kind)
+            self.assertEqual(data["parent_guid"], season_guid, kind)
+            self.assertEqual(data["parent_guid"],
+                             data["item"]["parent_guid"], kind)
+            self.assertEqual(data["parent_guid"],
+                             rows[0]["parent_guid"], kind)
+
 
 if __name__ == "__main__":
     unittest.main()

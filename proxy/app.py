@@ -9652,14 +9652,40 @@ def _normalize_history_guid(guid: str) -> str:
     parsed = _parse_line_item_guid(guid)
     if parsed:
         og, _line, index = parsed
-        brief = store.get_title_by_guid(og)
-        if brief and inj.is_tv(brief):
+        # 海量库/榜单冷片的 brief 可能已被 titles 裁剪，但 folders.json/chart 缓存
+        # 仍保留片名与类型；只用 store 会把固定线记录归一化成影片级 guid，与基础
+        # 线路的集级 guid 分裂成两条历史。这里与 _vod_play_info 同源用 _play_brief。
+        brief = store.get_title_by_guid(og) or _play_brief(og)
+        if (_history_brief_is_tv(og, brief) or index > 0
+                or _line_item_is_episode(guid)):
             return episode_guid(og, "", index)
         return og
     season = _parse_line_season_guid(guid)
     if season:
         return season_guid(season[0], season[2])
     return guid
+
+
+def _history_brief_is_tv(og: str, brief: dict | None) -> bool:
+    """历史归一化用的剧集判定：store brief 完整时沿用 inj.is_tv；只剩 chart/
+    folders 片名快照（无 lines/type_name）时按榜单分类判定，避免把连载剧当电影
+    或反之。"""
+    if isinstance(brief, dict) and (brief.get("type_name") or brief.get("lines")):
+        try:
+            return bool(inj.is_tv(brief))
+        except Exception:  # noqa: BLE001
+            return False
+    try:
+        meta = chart_cache.get_guid(og) or {}
+        cat = str(meta.get("cat") or "").lower()
+        if cat:
+            return cat != "movie"
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        return bool(brief and inj.is_tv(brief))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _is_online_item_guid(guid: str) -> bool:
@@ -9948,27 +9974,29 @@ def _vod_play_info_from_snapshot(og: str, line: str, index: int,
         if snap_ep.get("index") is not None:
             info = inj.episode_play_info(snap_ep)
             info["type"] = "Episode"
-            info["guid"] = eg
             info["media_guid"] = ep_media_guid(eg, line)
             info["video_guid"] = ep_video_guid(eg, line)
             witem = info.get("item") or {}
-            witem["guid"] = _line_item_guid(
-                og, line, index, fixed_season if is_xiaoya else None)
-            witem["parent_guid"] = _line_season_guid(
-                og, line, int(snap_ep.get("season") or 1))
+            _li_guid = _line_item_guid(
+                og, line, index, fixed_season if is_xiaoya else None,
+                episode=True)
+            _sn = int(snap_ep.get("season") or 1)
+            _lseason = _line_season_guid(og, line, _sn)
+            witem["guid"] = _li_guid
+            witem["parent_guid"] = _lseason
+            witem["play_item_guid"] = _li_guid
             witem["media_guid"] = ep_media_guid(eg, line)
             witem["video_guid"] = ep_video_guid(eg, line)
-            # Web 与主分支同契约：outer guid/parent 也带固定线路身份，否则
-            # /video/<outer guid> 再进 play/info 会丢线路、outer parent 拉
-            # season/list 会落官方后端（invalid sign）→ 前端回首页。
-            if getattr(client, "kind", "") == clientmod.WEB:
-                _wsn = int(snap_ep.get("season") or 1)
-                info["guid"] = witem["guid"]
-                info["parent_guid"] = _line_season_guid(og, line, _wsn)
-                info["type"] = "Episode"
-                witem["season_number"] = _wsn
-                witem["episode_number"] = index + 1
-                witem["ancestor_guid"] = og
+            # 与主分支同契约：outer guid/parent 也带固定线路身份（集卡带 |ep），
+            # 否则 /video/<outer guid> 再进 play/info 会丢线路、outer parent 拉
+            # season/list 会落官方后端（invalid sign）；原生端还依赖 outer guid
+            # 与 episode/list 行 guid 一致才能定位当前项并自动下一集。
+            info["guid"] = _li_guid
+            info["parent_guid"] = _lseason
+            info["type"] = "Episode"
+            witem["season_number"] = _sn
+            witem["episode_number"] = index + 1
+            witem["ancestor_guid"] = og
             info["ts"] = int((same_ep_rec or {}).get("ts", 0) or 0)
         else:
             info = inj.play_info(brief)
@@ -10122,11 +10150,13 @@ def _vod_play_info(guid: str, client, request: Request = None) -> JSONResponse |
             # guid，使选集链全程锁定本线路（复用已验证的 episode_list_route 固定线路链）。
             _wseason = int(fixed_season or ep.get("season") or 1)
             _wli = _line_item_guid(
-                og, line, index, fixed_season if is_xiaoya else None)
+                og, line, index, fixed_season if is_xiaoya else None,
+                episode=True)
             _wlseason = _line_season_guid(og, line, _wseason)
             _witem = info.get("item") or {}
             _witem["guid"] = _wli
             _witem["parent_guid"] = _wlseason
+            _witem["play_item_guid"] = _wli
             _witem["media_guid"] = ep_media_guid(eg, line)
             _witem["video_guid"] = ep_video_guid(eg, line)
             # Web 播放页用 outer guid 做 /video/<guid> 路由与再次 play/info，
@@ -10155,9 +10185,11 @@ def _vod_play_info(guid: str, client, request: Request = None) -> JSONResponse |
     # CMS 通用 mg（真机 trace：item_guid=基础eg→stream mg=CMS），指定线路被丢弃。
     # 故对外 guid/play_item_guid 必须用带线路身份的 line-item guid（与 WEB 分支
     # 同构），使 item→play/info→stream→media/range 全程锁定本线路；历史/ts 仍按
-    # 基础集 guid 读取，TV 选集模型(parent_guid=og)不变。
+    # 基础集 guid 读取；TV 选集模型外层/内层 parent_guid 均指向带线路的
+    # line-season（与 episode/list 集卡一致），保证选集与自动下一集不串回基础线。
     _li_guid = _line_item_guid(og, line, index,
-                               fixed_season if is_xiaoya else None)
+                               fixed_season if is_xiaoya else None,
+                               episode=is_tv)
     info["guid"] = _li_guid
     # 真机对照：官方基础路径（有选集）play/info 返回 type=Episode；固定线路此前
     # 返回 TV 导致 App 不渲染选集菜单。故剧集统一用 Episode 形状（与官方/快照
@@ -10206,6 +10238,11 @@ def _vod_play_info(guid: str, client, request: Request = None) -> JSONResponse |
                     f"指定线路直接播放，不自动竞速。\n\n{brief.get('overview') or ''}",
     })
     info["item"] = item
+    if is_tv:
+        # 原生端用外层 parent_guid 拉 season/list 选集；与 item.parent_guid /
+        # episode/list 行保持一致，指向带线路的 line-season（否则外层会回基础季，
+        # 选集/自动下一集的线路与当前播放项分裂）。
+        info["parent_guid"] = _line_season_guid(og, line, _tv_season)
     rec = history.get(base_guid)
     if rec:
         info["ts"] = rec.get("ts", 0)
@@ -14515,15 +14552,25 @@ def _history_snapshot(raw_guid: str, norm_guid: str, line: str = "") -> dict | N
             brief = store.get_title_by_guid(ep.get("online_guid", ""))
         if brief is None:
             brief = store.get_title_by_guid(norm_guid)
+        parsed = _parse_line_item_parts(raw_guid)
         if brief is None:
             # 复合线路卡：解析出原影片 guid 再试
-            parsed = _parse_line_item_guid(raw_guid)
             if parsed:
-                brief = store.get_title_by_guid(parsed[0])
-                if brief is None and ep is None:
-                    ep = store.get_episode(norm_guid) or None
+                brief = store.get_title_by_guid(parsed[0]) or _play_brief(parsed[0])
         if brief is None:
             return None
+        if ep is None and parsed:
+            # store 已淘汰该剧/集时，仍按固定线 guid 里的集序号合成最小 ep 写入
+            # 快照（_ep_index/_ep_guid）；否则记录退化成影片级，play/list 无法
+            # 识别续播集，且会与基础线路的集级记录形成两条历史。
+            og_p, line_p, idx_p, season_p = parsed
+            if (_history_brief_is_tv(og_p, brief) or idx_p > 0
+                    or _line_item_is_episode(raw_guid)):
+                _sn = int(season_p or 1)
+                ep = {"ep_guid": norm_guid, "online_guid": og_p, "index": idx_p,
+                      "season": _sn, "episode_number": idx_p + 1,
+                      "ep_title": f"第{idx_p + 1}集",
+                      "season_guid": _line_season_guid(og_p, line_p, _sn)}
         return _hmod.build_snapshot(brief, norm_guid, ep,
                                     line=line or _guid_line(raw_guid))
     except Exception:  # noqa: BLE001  快照失败不得影响进度记录主流程
@@ -16130,6 +16177,69 @@ async def _probe_target(cand: dict, request: Request) -> bool:
 # URL 重新验活。避免正常播放每次取清单都探测上游。
 _SEG_OK_CACHE: dict[str, float] = {}
 _SEG_OK_TTL = 180.0
+# 首片验活单飞表：真实分片 URL -> 在途 Range 验活任务。预热阶段提前启动，
+# main 到达时直接 join 同一任务，避免清单就绪后再串行等一次完整 Range 往返。
+_SEG_VERIFY_TASKS: dict[str, asyncio.Task] = {}
+
+
+def _seg_verify_headers(picked: dict | None, real: str) -> dict:
+    headers = dict((picked or {}).get("headers") or
+                   {"User-Agent": "Mozilla/5.0"})
+    headers["Range"] = _PROBE_RANGE
+    return headers
+
+
+def _seg_verify_task(request: Request, picked: dict | None, real: str,
+                     now: float | None = None) -> asyncio.Task | None:
+    """按真实分片 URL 单飞首片验活任务；已有在途任务直接复用。
+
+    仅面向真实带 app.state.ext 的请求；测试中的简化 request 不启动后台网络。
+    """
+    if request is None or not real:
+        return None
+    try:
+        state = request.app.state
+        if getattr(state, "ext", None) is None:
+            return None
+    except Exception:
+        return None
+    task = _SEG_VERIFY_TASKS.get(real)
+    if task is not None and not task.done():
+        return task
+    _now = time.time() if now is None else now
+
+    async def _run() -> bool:
+        try:
+            cli = ext_client(request)
+            req = cli.build_request(
+                "GET", real, headers=_seg_verify_headers(picked, real))
+            if real in _STARTUP_SEGMENTS or segprefetch.inflight(real):
+                return await _check_while_prefetching(cli, req, real, _now)
+            return await _check_first_range(cli, req, real, _now)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return True
+
+    def _cleanup(done: asyncio.Task, _real: str = real) -> None:
+        if _SEG_VERIFY_TASKS.get(_real) is done:
+            _SEG_VERIFY_TASKS.pop(_real, None)
+
+    task = _bg_task(_run())
+    _SEG_VERIFY_TASKS[real] = task
+    task.add_done_callback(_cleanup)
+    return task
+
+
+async def _await_seg_verify(task: asyncio.Task | None) -> bool:
+    if task is None:
+        return True
+    try:
+        return bool(await asyncio.shield(task))
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        return True
 
 
 async def _verify_rewritten_first_seg(body: str, request: Request,
@@ -16164,15 +16274,9 @@ async def _verify_rewritten_first_seg(body: str, request: Request,
             return True
         if _SEG_OK_CACHE.get(real) and now - _SEG_OK_CACHE[real] < _SEG_OK_TTL:
             return True
-        headers = dict((picked or {}).get("headers") or
-                       {"User-Agent": "Mozilla/5.0"})
-        headers["Range"] = _PROBE_RANGE
-        cli = ext_client(request)
-        req = cli.build_request("GET", real, headers=headers)
-        if real not in _STARTUP_SEGMENTS:
-            return await _check_first_range(cli, req, real, now)
-        # 预取跨过 450ms 窗口时，原有 Range 仍按时发出。完整首片先到就结束等待。
-        return await _check_while_prefetching(cli, req, real, now)
+        # 预热/竞速已启动的首片 Range 验活直接复用；否则单飞启动一次并等待。
+        return await _await_seg_verify(
+            _seg_verify_task(request, picked, real, now))
     except Exception:
         return True  # 探测本身异常：保守放行，避免误伤好线
 
@@ -18095,12 +18199,16 @@ def _kick_first_seg_for_picked(request: Request, picked: dict, body) -> None:
         for _it in items:
             _seg_remember_dec(_it)
         first = items[0]["u"]
-        if segprefetch.ready(first) or segprefetch.inflight(first):
-            return  # 墙探活/上次预热已就绪或在飞，不重复拉
-        hdrs = dict((picked or {}).get("headers") or {})
-        for _k in ("Range", "range"):
-            hdrs.pop(_k, None)
-        _seg_kick_prefetch(request, first, hdrs, items[0].get("dec"))
+        if segprefetch.ready(first):
+            return  # 墙探活/上次预热已就绪，不重复拉
+        if not segprefetch.inflight(first):
+            hdrs = dict((picked or {}).get("headers") or {})
+            for _k in ("Range", "range"):
+                hdrs.pop(_k, None)
+            _seg_kick_prefetch(request, first, hdrs, items[0].get("dec"))
+        # 与首片整段预取并行做 2KB Range 验活；main 到达时复用同一任务结果，
+        # 不再在清单就绪后串行等一次首片验活（复播/墙预热路径尤其明显）。
+        _seg_verify_task(request, picked, first)
     except Exception:
         pass
 
@@ -19366,7 +19474,11 @@ async def _hls_main_impl(mg: str, request: Request):
             q = urllib.parse.urlencode({"line": _p["line"], "index": _p["index"]})
             return RedirectResponse(f"{ONLINE_PREFIX}/{mg}/direct?{q}", status_code=302)
         # 清单活、分片死（如某源 CDN 删流）：验首片失败则标坏线 + 后台按片名全网回源。
-        if _autofail_on() and not await _verify_rewritten_first_seg(body, request, _p):
+        _verify_ok = True
+        if _autofail_on():
+            _verify_ok = await _verify_rewritten_first_seg(body, request, _p)
+            _mark("verify")
+        if not _verify_ok:
             _mark_line_bad(_p)
             if _p.get("_fixed_line"):
                 _log.warning("固定线路首分片不可用，保持所选线不自动换线: %s",
