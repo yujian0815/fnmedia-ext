@@ -85,30 +85,15 @@ def _check_update_name(name: str, kind: str) -> str:
     return name
 
 
-def _current_euid() -> int | None:
-    """当前有效用户 id；Windows 无 geteuid，返回 None 以跳过属主校验。"""
-    getter = getattr(os, "geteuid", None)
-    return getter() if getter is not None else None
-
-
-def _chmod_private(path: Path) -> None:
-    """尽力收紧权限到 0700；Windows 上 chmod 语义有限，失败不阻断落盘。"""
-    try:
-        os.chmod(path, 0o700)
-    except OSError:
-        pass
-
-
 def _ensure_base_dir() -> Path:
     """安全创建/校验持久进度目录：本进程属主、0700、拒绝符号链接。"""
     if _BASE_DIR.is_symlink():
         raise RuntimeError(f"{_BASE_DIR} 是符号链接，拒绝使用")
     _BASE_DIR.mkdir(parents=True, exist_ok=True)
     st = _BASE_DIR.lstat()
-    uid = _current_euid()
-    if uid is not None and st.st_uid != uid:
+    if st.st_uid != os.geteuid():
         raise RuntimeError(f"{_BASE_DIR} 属主非本进程，拒绝使用")
-    _chmod_private(_BASE_DIR)
+    os.chmod(_BASE_DIR, 0o700)
     return _BASE_DIR
 
 
@@ -117,10 +102,9 @@ def _new_work_dir() -> Path:
     base = _ensure_base_dir()
     work = Path(tempfile.mkdtemp(prefix="run-", dir=str(base)))
     st = work.lstat()
-    uid = _current_euid()
-    if work.is_symlink() or (uid is not None and st.st_uid != uid):
+    if work.is_symlink() or st.st_uid != os.geteuid():
         raise RuntimeError("更新工作目录属主/类型异常，已中止")
-    _chmod_private(work)
+    os.chmod(work, 0o700)
     return work
 
 
@@ -633,8 +617,7 @@ async def start_update() -> dict:
         if not info.get("asset"):
             return {"code": 400, "msg": "该版本未提供对应安装包", "data": _snapshot()}
         # 自更新走 systemd-run 瞬态单元热替换，无需应用中心 CLI。
-        euid = _current_euid()
-        if euid is not None and euid != 0:
+        if os.geteuid() != 0:
             return {"code": 500, "msg": "自更新需要以 root 运行（应用特权未就绪）",
                     "data": _snapshot()}
         _STATE["status"] = "downloading"
