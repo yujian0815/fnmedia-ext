@@ -115,7 +115,7 @@ class AggregateTaskTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(started.wait(), 1.0)
                 key = appmod._aggregate_key("same query", "fast")
                 producer = state.inflight[key]
-                with self.assertRaises(TimeoutError):
+                with self.assertRaises((TimeoutError, asyncio.TimeoutError)):
                     await asyncio.wait_for(first, timeout=0.01)
                 self.assertFalse(producer.done())
                 self.assertFalse(producer.cancelled())

@@ -3288,7 +3288,7 @@ class Catalog:
                         return
 
                 try:
-                    async with asyncio.timeout(3.0):
+                    async with netutil.timeout(3.0):
                         await asyncio.gather(*(load(brief) for brief in missing))
                 except TimeoutError:
                     pass

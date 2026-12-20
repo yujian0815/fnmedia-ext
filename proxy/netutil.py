@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import threading
 import time
@@ -34,6 +35,69 @@ _BLOCKING_SOURCE_EXECUTOR = ThreadPoolExecutor(
 
 
 _PLAYBACK_EXECUTOR = ThreadPoolExecutor(max_workers=3, thread_name_prefix="fnm-play")
+
+
+# Python 3.10 兼容：asyncio.timeout / timeout_at 自 3.11 起才提供。3.10 下
+# 超时需同时可被 except TimeoutError 与 except asyncio.TimeoutError 捕获
+# （3.11 起两者已合并为同一个类）。
+if hasattr(asyncio, "timeout"):
+    timeout = asyncio.timeout
+    timeout_at = asyncio.timeout_at
+else:
+    class _CompatTimeoutError(TimeoutError, asyncio.TimeoutError):
+        pass
+
+    @contextlib.asynccontextmanager
+    async def timeout(delay):
+        if delay is None:
+            yield
+            return
+        loop = asyncio.get_running_loop()
+        task = asyncio.current_task()
+        if task is None:
+            raise RuntimeError("timeout() must be used inside a task")
+        expired = False
+
+        def _on_timeout():
+            nonlocal expired
+            expired = True
+            task.cancel()
+
+        handle = loop.call_later(max(0.0, float(delay)), _on_timeout)
+        try:
+            yield
+        except asyncio.CancelledError:
+            if not expired:
+                raise
+            raise _CompatTimeoutError from None
+        finally:
+            handle.cancel()
+
+    @contextlib.asynccontextmanager
+    async def timeout_at(when):
+        if when is None:
+            yield
+            return
+        loop = asyncio.get_running_loop()
+        task = asyncio.current_task()
+        if task is None:
+            raise RuntimeError("timeout_at() must be used inside a task")
+        expired = False
+
+        def _on_timeout():
+            nonlocal expired
+            expired = True
+            task.cancel()
+
+        handle = loop.call_at(float(when), _on_timeout)
+        try:
+            yield
+        except asyncio.CancelledError:
+            if not expired:
+                raise
+            raise _CompatTimeoutError from None
+        finally:
+            handle.cancel()
 
 
 async def run_playback_source(func, *args):

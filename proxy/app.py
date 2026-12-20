@@ -8771,7 +8771,7 @@ async def _search_online_fast(q: str, request: Request):
     try:
         return await asyncio.wait_for(
             online_search(q, src_client(request), fast_only=True), timeout=6.0)
-    except asyncio.TimeoutError:
+    except (asyncio.TimeoutError, TimeoutError):
         # 偶发慢源/直连抖动会撞上 6s 外窗，旧实现直接当“零结果”并造成
         # 后续播放绑定也失败。只在超时时快速重试一次；正常空结果不重试。
         _log.info("online search timeout, retry once: %s", q)
@@ -15749,7 +15749,7 @@ async def _first_seg_speed(
                 return None
             got = 0
             try:
-                async with asyncio.timeout(timeout):
+                async with netutil.timeout(timeout):
                     async for chunk in r.aiter_bytes():
                         if ttfb is None:
                             ttfb = time.time() - t

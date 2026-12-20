@@ -338,7 +338,7 @@ async def cms_feed(client: httpx.AsyncClient, url: str, params: dict,
     headers = {"User-Agent": "Mozilla/5.0"}
     query = httpx.URL(url).params
 
-    async with asyncio.timeout(timeout):
+    async with netutil.timeout(timeout):
         response = await client.get(url, params=query.merge(params) if query else params,
                                     headers=headers, timeout=timeout)
         if response.status_code == 405:
