@@ -539,14 +539,26 @@
               "size_mb": 28.77
             }
           }
+        },
+        "1.4.64": {
+          "updated_at": "2026-12-20T02:14:11Z",
+          "changelog": "",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.64/fnmedia-ext-1.4.64.fpk",
+              "sha256": "b3fc428f1b8a5d9ecb56c1c24db759fa1a0a8cf015249d399f5b5634852191af",
+              "size": 30177830,
+              "size_mb": 28.78
+            }
+          }
         }
       },
-      "version": "1.4.63",
-      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.63/fnmedia-ext-1.4.63.fpk",
-      "sha256": "0a10adc8fcf6d93704e4bcf47f9958fc4a9fb64fe25df1abf2967d7306e9b4dd",
-      "size": 28.77,
-      "updated_at": "2026-12-20T01:24:36Z",
-      "changelog": "## 修复首页/线路墙无法自动下一集（#172）\n\n- 修复从首页卡片或二级线路墙进入固定线路后，Web 卡在「即将播放下一集」、手机/TV 播完不自动跳下一集的问题。\n- 固定线路 `play/info` 的当前集 `guid`、`play_item_guid` 与 `episode/list` 集卡统一为带线路与 `|ep` 的 Episode 身份，外层/内层 `parent_guid` 统一指向带线路的 `line-season`；搜索入口身份一致，不受影响。\n- 历史记录继续归一到基础集身份；`titles.json` 已淘汰该剧时改用榜单/文件夹片名兜底并保留集级快照，避免记录退化成影片级。\n- 新增与更新回归测试，覆盖固定线路 App/TV/Web 身份一致性、集列表对齐、快照回退与 `play/record` 归一化。\n\n### 从 1.4.61 升级还包含\n\n- 首片验活单飞并与预热首片并行，减少 `main.m3u8` 就绪后的等待（1.4.62）。\n- 修复安装包签名、依赖 socket 等待与生命周期失败日志（1.4.61 已发布内容的延续）。\n\n请下载 fnmedia-ext-1.4.63.fpk。带 -full 的文件供旧客户端自动升级，内容相同。",
+      "version": "1.4.64",
+      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.64/fnmedia-ext-1.4.64.fpk",
+      "sha256": "b3fc428f1b8a5d9ecb56c1c24db759fa1a0a8cf015249d399f5b5634852191af",
+      "size": 28.78,
+      "updated_at": "2026-12-20T02:14:11Z",
+      "changelog": "",
       "readme_url": "README.md"
     }
   }
