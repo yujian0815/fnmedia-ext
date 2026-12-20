@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -189,7 +190,17 @@ class TrimTests(unittest.TestCase):
     def test_check_now_trims_when_over_target(self):
         calls = []
         memguard.register("a", lambda level: calls.append(level) or {})
-        with patch.object(memguard, "usage_mb", side_effect=[1500, 900]), \
+        main_thread = threading.get_ident()
+        seq = iter([1500, 900])
+
+        def fake_usage():
+            # 进程内可能还有后台 memguard 看门狗线程并发采样；只让本测试线程
+            # 消费预设序列，避免看门狗抢走 side_effect 造成偶发误报。
+            if threading.get_ident() != main_thread:
+                return 900
+            return next(seq, 900)
+
+        with patch.object(memguard, "usage_mb", side_effect=fake_usage), \
                 patch.object(memguard, "target_mb", return_value=1000), \
                 patch.object(memguard, "_release_os"):
             level = memguard.check_now()
