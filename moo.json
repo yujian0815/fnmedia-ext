@@ -575,13 +575,25 @@
               "size_mb": 28.79
             }
           }
+        },
+        "1.4.67": {
+          "updated_at": "2026-12-20T04:56:51Z",
+          "changelog": "",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.67/fnmedia-ext-1.4.67.fpk",
+              "sha256": "5051dbda5c315db171c5796df2fd04f5bdd0fc17b4b1a2534e326dd12ef61d3a",
+              "size": 30186688,
+              "size_mb": 28.79
+            }
+          }
         }
       },
-      "version": "1.4.66",
-      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.66/fnmedia-ext-1.4.66.fpk",
-      "sha256": "d00b474f07020d43b590824c0546aa8f69ca3a428406546bcfd1b6c8d8491b4b",
+      "version": "1.4.67",
+      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.67/fnmedia-ext-1.4.67.fpk",
+      "sha256": "5051dbda5c315db171c5796df2fd04f5bdd0fc17b4b1a2534e326dd12ef61d3a",
       "size": 28.79,
-      "updated_at": "2026-12-20T04:00:09Z",
+      "updated_at": "2026-12-20T04:56:51Z",
       "changelog": "",
       "readme_url": "README.md"
     }
