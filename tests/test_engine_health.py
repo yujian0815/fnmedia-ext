@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import sys
 import unittest
+import importlib.util
 from pathlib import Path
 from unittest.mock import patch
 
@@ -10,8 +11,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
 import app as appmod
 
+_HAS_DRPY = importlib.util.find_spec("drpy") is not None
+_HAS_GUARD = importlib.util.find_spec("guard_native_engine") is not None
+
 
 class EngineHealthProbeTests(unittest.IsolatedAsyncioTestCase):
+    @unittest.skipUnless(_HAS_DRPY, "DRPY 特性仅完整构建")
     async def test_drpy_probe_only_runs_the_requested_source(self):
         seen = {}
 
@@ -28,6 +33,7 @@ class EngineHealthProbeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["count"], 3)
         self.assertEqual(seen, {"keyword": "测试", "limit": 0, "keys": ["abc"]})
 
+    @unittest.skipUnless(_HAS_GUARD, "GUARD 特性仅完整构建")
     async def test_guard_native_probe_uses_home_before_keyword(self):
         calls = []
 
@@ -43,6 +49,7 @@ class EngineHealthProbeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["source"], "home")
         self.assertEqual(calls, ["home"])
 
+    @unittest.skipUnless(_HAS_GUARD, "GUARD 特性仅完整构建")
     async def test_live_guard_probe_skips_empty_class_ids(self):
         calls = []
 
@@ -60,6 +67,7 @@ class EngineHealthProbeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["source"], "category")
         self.assertEqual(calls, [("home", None), ("category", "1")])
 
+    @unittest.skipUnless(_HAS_GUARD, "GUARD 特性仅完整构建")
     async def test_guard_native_probe_reports_empty_keyword_as_failure(self):
         with patch("guard_native_engine.invoke", return_value={"list": []}):
             row = await appmod._probe_engine_source(

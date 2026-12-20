@@ -14,11 +14,18 @@ from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
-import dduo  # noqa: E402
+try:
+    import dduo  # noqa: E402
+except ModuleNotFoundError:  # 公开构建剥离 dduo
+    dduo = None
 import providers  # noqa: E402
 import store as storemod  # noqa: E402
 
+_HAS_DDUO = dduo is not None
+_HAS_DDUO_PROVIDER = hasattr(providers, "dduo_search_source")
 
+
+@unittest.skipUnless(_HAS_DDUO, "DDUO 特性仅完整构建")
 class DduoAvailableTests(unittest.TestCase):
     def test_missing_wasmtime_reports_unavailable(self):
         with patch.object(dduo, "_wt", None):
@@ -68,6 +75,7 @@ class StoreLineSkipTests(unittest.TestCase):
         self.assertIn("dduo::CO4K", self._lines())
 
 
+@unittest.skipUnless(_HAS_DDUO and _HAS_DDUO_PROVIDER, "DDUO 特性仅完整构建")
 class SearchSkipTests(unittest.IsolatedAsyncioTestCase):
     async def test_xsrc_sources_skipped_when_decoder_missing(self):
         src = {"id": "dduo", "enabled": True, "xsrc": True, "api": "https://x"}
@@ -80,6 +88,7 @@ class SearchSkipTests(unittest.IsolatedAsyncioTestCase):
         boom.assert_not_awaited()
 
 
+@unittest.skipUnless(_HAS_DDUO and _HAS_DDUO_PROVIDER, "DDUO 特性仅完整构建")
 class AppAvailabilityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

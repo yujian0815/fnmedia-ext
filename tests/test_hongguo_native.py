@@ -2,6 +2,7 @@ import os
 import sys
 import tempfile
 import unittest
+import importlib.util
 from pathlib import Path
 from unittest import mock
 
@@ -9,6 +10,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "proxy"))
 
 import hongguo_native as hn  # noqa: E402
+
+_HAS_HONGGUO_DEPLOY = importlib.util.find_spec("hongguo_deploy") is not None
 
 
 def _make_core(root: Path, *, with_compat: bool = True) -> Path:
@@ -157,6 +160,7 @@ class NativeRuntimeTests(unittest.TestCase):
         self.assertIsNone(hn.ensure_venv())
 
 
+@unittest.skipUnless(_HAS_HONGGUO_DEPLOY, "红果内核部署模块仅完整构建")
 class RuntimeModeTests(unittest.TestCase):
     def test_default_is_native(self):
         # 原生内核是目标形态；Docker 只在用户显式切换后作为回滚路径。
@@ -199,6 +203,7 @@ class RuntimeModeTests(unittest.TestCase):
             hg.set_runtime_mode("podman")
 
 
+@unittest.skipUnless(_HAS_HONGGUO_DEPLOY, "红果内核部署模块仅完整构建")
 class NativeDeployDispatchTests(unittest.TestCase):
     def test_native_mode_dispatches_status(self):
         import hongguo_deploy as hg

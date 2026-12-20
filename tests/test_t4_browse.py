@@ -60,6 +60,8 @@ class BrowseTests(unittest.IsolatedAsyncioTestCase):
         for name, value in (("guard_native_enabled", lambda *a, **k: False),
                             ("guard_libs_active", lambda *a, **k: []),
                             ("_xlib_active_cats", lambda *a, **k: [])):
+            if not hasattr(appmod, name):
+                continue
             p = patch.object(appmod, name, value)
             p.start()
             self.addCleanup(p.stop)

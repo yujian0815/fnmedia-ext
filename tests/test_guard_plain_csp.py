@@ -65,6 +65,8 @@ class _Cfg:
         return "guard-plain-1", False
 
 
+@unittest.skipUnless(hasattr(providers, "guard_native_import_sites"),
+                     "GUARD 特性仅完整构建")
 class PlainCspImportTests(unittest.IsolatedAsyncioTestCase):
     async def test_plain_csp_site_registers_with_resolved_ext(self):
         calls, saved = [], []

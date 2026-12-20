@@ -23,12 +23,16 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "proxy"))
 
 import app  # noqa: E402
-import hongguo_deploy as hg  # noqa: E402
 import store as storemod  # noqa: E402
 
 SOURCE_ID = "custom_0a98083b36"
-LEGACY_LINE = f"{hg.HONGGUO_SOURCE_NAME}"          # 历史内置线：显示名前缀
-CANONICAL_LINE = f"{SOURCE_ID}::{hg.HONGGUO_SOURCE_NAME}"
+try:  # 公开构建剥离完整版红果内核，仅保留降级路径
+    import hongguo_deploy as hg  # noqa: E402
+except ModuleNotFoundError:
+    hg = None
+_HONGGUO_SOURCE_NAME = getattr(hg, "HONGGUO_SOURCE_NAME", "红果短剧(Web容器)")
+LEGACY_LINE = f"{_HONGGUO_SOURCE_NAME}"          # 历史内置线：显示名前缀
+CANONICAL_LINE = f"{SOURCE_ID}::{_HONGGUO_SOURCE_NAME}"
 
 
 def episode(number: int = 1) -> dict:
@@ -135,7 +139,7 @@ class AliasViewTests(unittest.TestCase):
 
     def _seed(self) -> dict:
         """两次提交复刻真实历史：先落 legacy 显示名前缀线，再落新 id 前缀线。"""
-        owners = {hg.HONGGUO_SOURCE_NAME: SOURCE_ID}
+        owners = {_HONGGUO_SOURCE_NAME: SOURCE_ID}
         self.store.merge_source_results(
             "pg", "hash-a", "provisional", 1, brief(),
             {SOURCE_ID: {"status": "success_rows",
@@ -215,9 +219,10 @@ class AliasViewTests(unittest.TestCase):
         self.assertEqual(ledger.get(LEGACY_LINE), SOURCE_ID,
                          "store 必须为 legacy 线记 `alias_of`：%r" % (ledger,))
 
+    @unittest.skipUnless(hg is not None, "红果内核仅完整构建")
     def test_projection_groups_legacy_into_canonical(self):
         """只有 legacy 线时仍出一张卡且可播（老卡不断），投影不得因缺 canonical 丢行。"""
-        owners = {hg.HONGGUO_SOURCE_NAME: SOURCE_ID}
+        owners = {_HONGGUO_SOURCE_NAME: SOURCE_ID}
         self.store.merge_source_results(
             "pg", "hash-a", "complete", 1, brief(),
             {SOURCE_ID: {"status": "success_rows",

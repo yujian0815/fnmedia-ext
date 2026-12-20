@@ -27,8 +27,13 @@ sys.path.insert(0, str(ROOT / "proxy"))
 
 import app  # noqa: E402
 import client as clientmod  # noqa: E402
-import hongguo_deploy as hg  # noqa: E402
 import store as storemod  # noqa: E402
+
+try:  # 公开构建剥离完整版红果内核，仅保留降级路径
+    import hongguo_deploy as hg  # noqa: E402
+except ModuleNotFoundError:
+    hg = None
+_HONGGUO_SOURCE_NAME = getattr(hg, "HONGGUO_SOURCE_NAME", "红果短剧(Web容器)")
 
 
 def episode(number: int = 1, source: str = "x") -> dict:
@@ -101,13 +106,13 @@ class BuiltinDisplayNameOwnerTests(unittest.TestCase):
 
     def test_display_name_prefixed_line_survives_tombstone(self):
         source_id = "custom_0a98083b36"
-        line = f"{hg.HONGGUO_SOURCE_NAME}::m3u8"
+        line = f"{_HONGGUO_SOURCE_NAME}::m3u8"
         briefs = [folder_brief("pg", "一道划痕，满城风雨", {line: [episode()]})]
         with patch.object(app.config, "all_sources", lambda: []), \
                 patch.object(app.config, "enabled_sources",
                              lambda: [{"id": source_id}]), \
                 patch.object(app, "_folder_source_alias",
-                             lambda: {hg.HONGGUO_SOURCE_NAME: source_id}):
+                             lambda: {_HONGGUO_SOURCE_NAME: source_id}):
             committed = app._commit_folder_generation(
                 "pg", "一道划痕，满城风雨", "2026", briefs,
                 sources={source_id: {"kind": "catvod"}},
@@ -158,6 +163,7 @@ class BuiltinDisplayNameOwnerTests(unittest.TestCase):
             self.assertEqual(cleared["brief"]["lines"], {},
                              "complete + settled 的 disabled 必须清线")
 
+    @unittest.skipUnless(hg is not None, "红果内核仅完整构建")
     def test_app_py_has_no_hongguo_display_name_literal(self):
         text = (ROOT / "proxy" / "app.py").read_text(encoding="utf-8")
         self.assertEqual(text.count("红果短剧(Web容器)"), 0)
@@ -166,13 +172,13 @@ class BuiltinDisplayNameOwnerTests(unittest.TestCase):
 
     def test_store_accepts_alias_owner_for_display_prefix(self):
         source_id = "custom_0a98083b36"
-        line = f"{hg.HONGGUO_SOURCE_NAME}::m3u8"
+        line = f"{_HONGGUO_SOURCE_NAME}::m3u8"
         merged = self.store.merge_source_results(
             "pg", "hash-a", "provisional", 1,
             folder_brief("pg", "一道划痕，满城风雨", {line: [episode()]}),
             {source_id: {"status": "success_rows", "lines": {line: [episode()]}}},
             reason="test-2a",
-            line_owner_of={hg.HONGGUO_SOURCE_NAME: source_id})
+            line_owner_of={_HONGGUO_SOURCE_NAME: source_id})
         self.assertTrue(merged["accepted"])
         self.assertIn(line, merged["brief"]["lines"])
 

@@ -43,6 +43,8 @@ class IngressTests(unittest.IsolatedAsyncioTestCase):
             ("_xlib_active_cats", lambda *a, **k: []),
             ("chart_cache", SimpleNamespace(items=lambda cat: [{"cover": ""}])),
         ):
+            if not hasattr(appmod, name):
+                continue
             item = patch.object(appmod, name, value)
             item.start()
             self.addCleanup(item.stop)

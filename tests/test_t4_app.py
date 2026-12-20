@@ -16,13 +16,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
 import app as appmod
 import config as configmod
-guard_native_engine = importlib.import_module("guard_native_engine")
-guard_native_installer = importlib.import_module("guard_native_installer")
+try:  # 公开构建剥离 Guard 原生引擎，仅保留降级路径
+    guard_native_engine = importlib.import_module("guard_native_engine")
+    guard_native_installer = importlib.import_module("guard_native_installer")
+except ModuleNotFoundError:
+    guard_native_engine = None
+    guard_native_installer = None
 import history as histmod
 import providers
 import store as storemod
 import t4_media
 import t4_service
+
+_HAS_GUARD = guard_native_engine is not None and guard_native_installer is not None
 
 
 API = "http://t4.test/api/demo?token=fixture"
@@ -973,9 +979,12 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
 
 
     async def test_hide_and_restore_single_builtin_source(self):
-        target = dict(providers.DEFAULT_SOURCES[0])
+        # 公开构建不含私有内置源（DEFAULT_SOURCES 为空），改用内置引导源覆盖同一路径。
+        pool = list(providers.DEFAULT_SOURCES) or list(providers.BOOTSTRAP_SOURCES)
+        self.assertTrue(pool, "至少应有一个内置源或引导源")
+        target = dict(pool[0])
         target.update(builtin=True, enabled=True)
-        others = [s["id"] for s in providers.DEFAULT_SOURCES if s["id"] != target["id"]]
+        others = [s["id"] for s in pool if s["id"] != target["id"]]
         self.config.save({"sources": [target], "removed_ids": others})
         r = await self.client.post("/v/api/ext/source/hide", json={"id": target["id"]})
         self.assertEqual(r.status_code, 200, r.text)
@@ -998,6 +1007,7 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r.status_code, 404)
         self.assertIn("自定义源", r.json()["msg"])
 
+    @unittest.skipUnless(_HAS_GUARD, "GUARD 特性仅完整构建")
     async def test_guard_status_reports_origin_without_subscription_secret(self):
         row = {"id": "guard-native-sub-test", "api": "guard-native://sub-test",
                "name": "测试 Guard 源", "guard_native": True, "guard_api": "csp_Test",
@@ -1018,6 +1028,7 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("adapters", data)
         self.assertNotIn("hidden_adapters", data)
 
+    @unittest.skipUnless(_HAS_GUARD, "GUARD 特性仅完整构建")
     async def test_guard_status_derives_legacy_jar_origin(self):
         sha = "a" * 64
         row = {"id": "guard-native-sub-legacy", "name": "老订阅源",
@@ -1046,6 +1057,7 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cfg_row["subscription_hint"], "https://jar.example/spider.jar")
             self.assertEqual(cfg_row["subscription_hint_from"], "jar")
 
+    @unittest.skipUnless(_HAS_GUARD, "GUARD 特性仅完整构建")
     async def test_guard_admin_search_passes_subscription_jar_runtime(self):
         row = {"id": "guard-native-sub-hs", "name": "花生", "guard_native": True,
                "guard_api": "csp_Huashu", "guard_subscription": True,

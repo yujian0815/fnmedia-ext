@@ -35,6 +35,8 @@ for _p in (_ROOT / "proxy", _ROOT / "tests"):
 import app as appmod  # noqa: E402
 from test_ios_relay import _Proc, _request  # noqa: E402  （同目录既有替身）
 
+_HAS_PANSOU_MANUAL = hasattr(appmod, "_PANSOU_MAN_STATE")
+
 print("APP_FILE=%s" % getattr(appmod, "__file__", "?"))
 
 SENTINELS = ("pansou://manual", "xiaoya://manual")
@@ -106,6 +108,7 @@ class _RelayInputResolutionTests(unittest.IsolatedAsyncioTestCase):
         except OSError:
             return 0
 
+    @unittest.skipUnless(_HAS_PANSOU_MANUAL, "PanSou 手动线路仅完整构建")
     def test_need_login_retries_only_once_after_scan(self):
         """扫码成功后只允许触发一次重搜：连续两次 kick 不得产生两轮 503。
 
@@ -143,6 +146,7 @@ class _RelayInputResolutionTests(unittest.IsolatedAsyncioTestCase):
                       appmod._PANSOU_MAN_LOGIN):
                 d.pop(mg, None)
 
+    @unittest.skipUnless(_HAS_PANSOU_MANUAL, "PanSou 手动线路仅完整构建")
     def test_dead_cooldown_expires_and_kicks_again(self):
         """dead 的 60s 冷却必须真的会过期：过期后 kick 要重新发起搜索。
 
@@ -204,6 +208,7 @@ class _RelayInputResolutionTests(unittest.IsolatedAsyncioTestCase):
             appmod._RELAY_JOBS.pop(key, None)
             appmod._RELAY_JOB_IDENTITY.pop(identity, None)
 
+    @unittest.skipUnless(_HAS_PANSOU_MANUAL, "PanSou 手动线路仅完整构建")
     def test_arm_does_not_reset_dead_state(self):
         """菜单预取 main 会调 `_pansou_manual_arm`；它**不得**把 dead 冲成 armed。
 
@@ -226,6 +231,7 @@ class _RelayInputResolutionTests(unittest.IsolatedAsyncioTestCase):
                       appmod._PANSOU_MAN_ERR):
                 d.pop(mg, None)
 
+    @unittest.skipUnless(_HAS_PANSOU_MANUAL, "PanSou 手动线路仅完整构建")
     def test_arm_does_not_reset_need_login_state(self):
         mg = "mg-arm-needlogin"
         t0 = time.time() - 5

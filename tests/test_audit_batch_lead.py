@@ -140,6 +140,7 @@ class CompactUnwrapTests(unittest.TestCase):
         self.assertEqual(resp.body, payload)
 
 
+@unittest.skipUnless(getattr(app.features, "GUARD", False), "PanSou 特性仅完整构建")
 class PansouCardLockTests(unittest.TestCase):
     def test_card_carries_line_locked_media_guid(self):
         brief = {"guid": "og1", "title": "片", "type": "Movie",

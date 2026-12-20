@@ -72,6 +72,7 @@ class BgTaskStrongRefTests(unittest.IsolatedAsyncioTestCase):
         coro.close()
 
 
+@unittest.skipUnless(hasattr(pv, "dm84_search_source"), "CATVOD 特性仅完整构建")
 class Dm84AsyncioImportTests(unittest.IsolatedAsyncioTestCase):
     def _catvod(self):
         m = types.ModuleType("catvod")
@@ -98,6 +99,7 @@ class Dm84AsyncioImportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(t.title, "审计片")
 
 
+@unittest.skipUnless(hasattr(a, "_xiaoya_choose_original"), "CATVOD 特性仅完整构建")
 class ChooseOriginalCatvodTests(unittest.IsolatedAsyncioTestCase):
     async def test_score_fallback_native_path_no_nameerror(self):
         groups = [

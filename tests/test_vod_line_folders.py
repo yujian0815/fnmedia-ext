@@ -18,6 +18,8 @@ import app as appmod
 import client as clientmod
 from store import episode_guid, ep_media_guid
 
+_HAS_PANSOU = getattr(appmod.features, "GUARD", False)
+
 
 def brief(tv=False):
     lines = {
@@ -442,6 +444,7 @@ class VodResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["item"]["guid"], expected)
 
 
+@unittest.skipUnless(_HAS_PANSOU, "PanSou 特性仅完整构建")
 class VodPansouCardTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.b = brief(tv=True)
@@ -745,6 +748,8 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["item"]["genres"], [])
         self.assertEqual(json.loads(detail.body)["data"]["genres"], [])
 
+    @unittest.skipUnless(hasattr(appmod, "guard_native_tag_list"),
+                         "GUARD 特性仅完整构建")
     async def test_folder_tag_list_is_local_empty_filter_not_upstream(self):
         # 回归：line-folder 的 tag/list 必须本地返回空筛选条，透传官方会让 TV/盒子
         # 因未知 guid 的异常响应而整页“加载失败”。
@@ -770,7 +775,9 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_tv_folder_keeps_tv_model_and_episode_count(self):
         b = brief(tv=True)
-        with patch.object(appmod.store, "get_title_by_guid", return_value=b), \
+        with patch.object(appmod, "_provider_display",
+                          lambda p: "暴风资源" if p == "baofeng" else p), \
+                patch.object(appmod.store, "get_title_by_guid", return_value=b), \
                 patch.object(appmod, "_start_folder_bind", return_value=None), \
                 patch.object(appmod.store, "target_lines", return_value=[
                     target("baofeng::bfzym3u8"), target("lzi::lzm3u8")]), \

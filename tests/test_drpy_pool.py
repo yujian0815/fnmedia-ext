@@ -14,10 +14,15 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "proxy"))
 
-import drpy  # noqa: E402
+try:
+    import drpy  # noqa: E402
+except ModuleNotFoundError:  # 公开构建剥离 drpy
+    drpy = None
 import providers  # noqa: E402
 
 POOL = ROOT / "spider-runner" / "app" / "pool.py"
+
+_HAS_DRPY = drpy is not None
 
 
 def load_runner_pool():
@@ -27,6 +32,7 @@ def load_runner_pool():
     return module
 
 
+@unittest.skipUnless(_HAS_DRPY, "DRPY 特性仅完整构建")
 class PoolSizeTests(unittest.TestCase):
     def tearDown(self):
         with mock.patch.dict(os.environ, {}, clear=False):
@@ -83,6 +89,7 @@ class _FakeSidecar:
         pass
 
 
+@unittest.skipUnless(_HAS_DRPY, "DRPY 特性仅完整构建")
 class PoolDispatchTests(unittest.TestCase):
     def setUp(self):
         _FakeSidecar.active = 0
@@ -115,6 +122,7 @@ class PoolDispatchTests(unittest.TestCase):
         self.assertTrue(all(64 <= m.heap_mb <= 192 for m in pool._members))
 
 
+@unittest.skipUnless(_HAS_DRPY, "DRPY 特性仅完整构建")
 class PoolQueueTimeoutTests(unittest.TestCase):
     def test_full_pool_times_out_instead_of_queueing(self):
         entered = threading.Event()
@@ -146,6 +154,7 @@ class PoolQueueTimeoutTests(unittest.TestCase):
         drpy._sidecar = None
 
 
+@unittest.skipUnless(_HAS_DRPY, "DRPY 特性仅完整构建")
 class CallTimeoutTests(unittest.TestCase):
     def tearDown(self):
         drpy._sidecar = None
@@ -183,6 +192,7 @@ class CallTimeoutTests(unittest.TestCase):
         self.assertEqual(seen[-1], 12.0)
 
 
+@unittest.skipUnless(_HAS_DRPY, "DRPY 特性仅完整构建")
 class ProviderDrpyTimeoutTests(unittest.IsolatedAsyncioTestCase):
     async def test_provider_passes_search_deadline(self):
         seen = {}
@@ -202,7 +212,7 @@ class ProviderDrpyTimeoutTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen["timeout"], providers.DRPY_SEARCH_TIMEOUT)
 
 
-@unittest.skipUnless(POOL.is_file(),
+@unittest.skipUnless(_HAS_DRPY and POOL.is_file(),
                      "spider-runner 不随包发布，冻结副本里没有本地部署专属代码")
 class RunnerPoolTests(unittest.TestCase):
     def setUp(self):

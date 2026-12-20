@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 import os
 import re
@@ -25,6 +26,8 @@ sys.path.insert(0, str(ROOT / "proxy"))
 
 import app as appmod  # noqa: E402
 import store as storemod  # noqa: E402
+
+_HAS_HONGGUO_DEPLOY = importlib.util.find_spec("hongguo_deploy") is not None
 
 APP_SRC = Path(appmod.__file__).read_text(encoding="utf-8")
 IOS_UA = "1.12.2 (com.trim.media.ios; build:1122011; iOS 27.2) Flutter/3.11.5"
@@ -445,6 +448,7 @@ class FolderCommitContractTests(unittest.TestCase):
             f"显式调用点={callers}（要求≥2，{loc_call}）")
 
 
+    @unittest.skipUnless(_HAS_HONGGUO_DEPLOY, "红果内核仅完整构建")
     def test_d6_builtin_hongguo_display_line_not_tombstoned(self):
         """本格主体：内置红果展示行不被墓碑化。相位/状态拆两半支（同骨架，只差两处）：
         半支 A（原场景）= provisional + ``custom_dead: success_rows``（未 settled）
@@ -1033,7 +1037,11 @@ class ContractNoLeakTests(unittest.TestCase):
             asyncio.run(self._seed(st))
             out: dict[str, object] = {}
             with patch.object(appmod.config, "enabled_sources",
-                              lambda: [{"id": "custom_leak"}]):
+                              lambda: [{"id": "custom_leak"}]), \
+                    patch.object(appmod, "_warm_playlist",
+                                 lambda *_a, **_k: None), \
+                    patch.object(appmod, "_relay_spawn_background",
+                                 lambda *_a, **_k: None):
 
                 async def _bounded(coro, name):
                     try:

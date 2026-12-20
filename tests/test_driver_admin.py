@@ -26,6 +26,8 @@ sys.path.insert(0, str(ROOT / "proxy"))
 
 import driver_admin as da  # noqa: E402
 
+_HAS_JS_GENERATE = hasattr(da, "js_generate")
+
 ENGINE = "http://127.0.0.1:18831"
 BUNDLE_URL = ENGINE + "/admin/bundle.json"
 
@@ -855,6 +857,7 @@ class DriverSiteOpsTests(DriverAdminTests):
         self.assertEqual(names[0], "站点探测")
         self.assertIn("读取站点驱动", names)
 
+    @unittest.skipUnless(_HAS_JS_GENERATE, "DRPY 特性仅完整构建")
     def test_site_auto_routes_html_site_into_js_generate(self):
         token, store = self._enabled()
         hits = []
@@ -885,6 +888,7 @@ class DriverSiteOpsTests(DriverAdminTests):
         self.assertTrue(seen["found"]["ok"])
         self.assertEqual(seen["found"]["steps"][0]["name"], "网页结构解析")
 
+    @unittest.skipUnless(_HAS_JS_GENERATE, "DRPY 特性仅完整构建")
     def test_site_auto_routes_rendered_site_into_site_add(self):
         """需要浏览器渲染的网页站：JS 规则跑不动，登记成引擎源而不是生成规则。"""
         token, store = self._enabled()
@@ -913,6 +917,7 @@ class DriverSiteOpsTests(DriverAdminTests):
         self.assertIn("/admin/sites/add", paths)
         self.assertIn("浏览器渲染", [s["name"] for s in data["detect_steps"]])
 
+    @unittest.skipUnless(_HAS_JS_GENERATE, "DRPY 特性仅完整构建")
     def test_site_auto_routes_slug_detail_site_into_site_add(self):
         """栏目/单词式详情（/dianying/xxx）只能用引擎正则取 id，也登记成引擎源。"""
         token, store = self._enabled()
@@ -942,6 +947,7 @@ class DriverSiteOpsTests(DriverAdminTests):
         self.assertIn("dianying", data.get("engine_detail_re"))
         self.assertIn("/admin/sites/add", paths)
 
+    @unittest.skipUnless(_HAS_JS_GENERATE, "DRPY 特性仅完整构建")
     def test_site_auto_routes_bare_root_detail_into_site_add(self):
         """根级 /{id}（GV27186、/ssni-475）也不生成 JS 规则：前缀匹配会收进导航/外链。"""
         token, store = self._enabled()
@@ -970,6 +976,7 @@ class DriverSiteOpsTests(DriverAdminTests):
         self.assertIn("/admin/sites/add", paths)
         self.assertIn("根级", data["steps"][0]["detail"])
 
+    @unittest.skipUnless(_HAS_JS_GENERATE, "DRPY 特性仅完整构建")
     def test_site_auto_routes_js_player_site_into_site_add(self):
         """探测当场取不到清单（播放地址由站点播放器/接口下发）：先登记引擎源，规则播不了。"""
         token, store = self._enabled()
@@ -1000,6 +1007,7 @@ class DriverSiteOpsTests(DriverAdminTests):
         self.assertIn("/admin/sites/add", paths)
         self.assertIn("播放地址", data["steps"][0]["detail"])
 
+    @unittest.skipUnless(_HAS_JS_GENERATE, "DRPY 特性仅完整构建")
     def test_site_auto_falls_back_to_js_rule_when_engine_verify_fails(self):
         """引擎源也校验不过时退回生成 JS 规则：至少浏览/搜索可用。"""
         token, store = self._enabled()
@@ -1029,6 +1037,7 @@ class DriverSiteOpsTests(DriverAdminTests):
         self.assertIn("/admin/sites/add", paths)
         self.assertTrue(any(not s["ok"] for s in data["steps"][:2]))
 
+    @unittest.skipUnless(_HAS_JS_GENERATE, "DRPY 特性仅完整构建")
     def test_site_auto_routes_unplayable_js_rule_into_engine_site(self):
         """JS 规则能浏览但取不到播放地址（parse=1 端上嗅探）：改登记引擎源。"""
         token, store = self._enabled()
@@ -1067,6 +1076,7 @@ class DriverSiteOpsTests(DriverAdminTests):
         # 步骤名不能都叫「站点探测」，界面上要能看出是播放自测没过
         self.assertIn("播放自测", [s.get("name") for s in data["steps"]])
 
+    @unittest.skipUnless(_HAS_JS_GENERATE, "DRPY 特性仅完整构建")
     def test_site_auto_keeps_js_rule_when_engine_also_cannot_play(self):
         """引擎源也取不到播放地址时保留 JS 规则（浏览/搜索仍可用）。"""
         token, store = self._enabled()
@@ -1197,7 +1207,7 @@ class DriverSiteOpsTests(DriverAdminTests):
     def test_site_auto_without_js_generator_is_honest(self):
         """公开构建剥离了 JS 规则生成：普通网页应如实提示，而不是报错。"""
         token, store = self._enabled()
-        with mock.patch.object(da, "js_generate", None):
+        with mock.patch.object(da, "js_generate", None, create=True):
             data = da.site_auto(
                 token, "https://w.example/", store=store,
                 requester=lambda state, path, payload=None: {

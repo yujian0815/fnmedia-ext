@@ -44,6 +44,8 @@ class TvboxClassTests(unittest.TestCase):
         self.assertEqual(got[0]["type_id"], "1")
         self.assertEqual(got[0]["type_pid"], "0")
 
+    @unittest.skipUnless(hasattr(catalog.providers, "_guard_native_call_kwargs"),
+                         "GUARD 特性仅完整构建")
     def test_guard_classes_normalized(self):
         src = {"id": "g1", "api": "guard-native://guard-X",
                "guard_native": True, "guard_api": "csp_X"}
@@ -73,6 +75,8 @@ class TvboxPageTests(unittest.TestCase):
         self.assertEqual(vods[0]["vod_id"], "https://a.test/v/1.html")
         self.assertEqual(pc, 2)
 
+    @unittest.skipUnless(hasattr(catalog.providers, "_guard_native_call_kwargs"),
+                         "GUARD 特性仅完整构建")
     def test_guard_page_and_failure_are_soft(self):
         src = {"id": "g1", "api": "guard-native://guard-X",
                "guard_native": True, "guard_api": "csp_X"}
@@ -111,6 +115,8 @@ class TvboxBriefTests(unittest.TestCase):
         self.assertEqual(briefs[0]["lines"], {})
         self.assertEqual(briefs[0]["catalog_source"], "x1")
 
+    @unittest.skipUnless(hasattr(catalog.providers, "_guard_native_call_kwargs"),
+                         "GUARD 特性仅完整构建")
     def test_guard_cold_card_has_no_placeholder_line(self):
         src = {"id": "g1", "name": "csp站", "api": "guard-native://guard-X",
                "guard_native": True, "guard_api": "csp_X"}
@@ -142,6 +148,8 @@ class TvboxFillTests(unittest.TestCase):
         self.assertEqual(vods[0]["vod_play_url"], detail["vod_play_url"])
         self.assertEqual(vods[0]["vod_play_from"], "线路1")
 
+    @unittest.skipUnless(hasattr(catalog.providers, "_guard_native_call_kwargs"),
+                         "GUARD 特性仅完整构建")
     def test_fill_skips_failures(self):
         src = {"id": "g1", "api": "guard-native://guard-X",
                "guard_native": True, "guard_api": "csp_X"}

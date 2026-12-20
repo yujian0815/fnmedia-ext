@@ -6,6 +6,7 @@
 import sys
 import tempfile
 import unittest
+import importlib.util
 from pathlib import Path
 from unittest import mock
 
@@ -13,6 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "proxy"))
 
 import hongguo_native as hn  # noqa: E402
+
+_HAS_HONGGUO_DEPLOY = importlib.util.find_spec("hongguo_deploy") is not None
 
 
 def _release(tag: str, body: str = "notes") -> dict:
@@ -135,6 +138,7 @@ class KernelSurfaceTests(unittest.TestCase):
             with mock.patch.object(hn, "APP", Path(td) / "missing"):
                 self.assertEqual(hn.installed_version(), hn.RUNTIME_VERSION)
 
+    @unittest.skipUnless(_HAS_HONGGUO_DEPLOY, "红果内核路由仅完整构建")
     def test_route_registered(self):
         src = (ROOT / "proxy" / "app.py").read_text(encoding="utf-8")
         self.assertIn('/v/api/ext/hongguo/kernel"', src)
@@ -142,6 +146,7 @@ class KernelSurfaceTests(unittest.TestCase):
         self.assertIn("functools.partial(_hn.kernel_status, force=force)", src)
         self.assertIn("hg-kernel-check", src)
 
+    @unittest.skipUnless(_HAS_HONGGUO_DEPLOY, "红果内核按钮仅完整构建")
     def test_admin_ui_has_button_and_handler(self):
         src = (ROOT / "proxy" / "admin_ui.py").read_text(encoding="utf-8")
         for needle in ("检查内核更新", "checkHongguoKernel", "hgKernelLatest",

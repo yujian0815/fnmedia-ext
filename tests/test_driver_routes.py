@@ -236,6 +236,7 @@ class DriverRouteTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(body["data"]["health"]["codes"], 2)
             self.assertNotIn("url", body["data"])
 
+    @unittest.skipUnless(hasattr(appmod, "ext_driver_js_import"), "DRPY 特性仅完整构建")
     async def test_js_import_route_requires_token_and_returns_steps(self):
         import features as features_mod
 

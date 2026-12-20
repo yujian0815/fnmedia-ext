@@ -220,7 +220,8 @@ class BurnRouteTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_start_without_playing_is_rejected(self):
         appmod._DM_NOW.clear()
-        r = await self.client.post("/v/api/ext/danmaku/burn/start", json={})
+        with patch.object(appmod.danmaku, "enabled", return_value=True):
+            r = await self.client.post("/v/api/ext/danmaku/burn/start", json={})
         self.assertEqual(r.status_code, 400)
         self.assertIn("解析不到", r.json()["msg"])
 

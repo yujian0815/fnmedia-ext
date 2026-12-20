@@ -33,9 +33,13 @@ class BootstrapConfigTests(unittest.TestCase):
         self.tmp = Path(self._tmp.name)
         patches = [
             mock.patch.object(cfgmod, "_STATE", self.tmp / "config.json"),
-            mock.patch.object(providers, "sync_drpy_remote_sources", lambda: {}),
-            mock.patch.object(providers, "refresh_guard_native_sources", lambda: set()),
         ]
+        if hasattr(providers, "sync_drpy_remote_sources"):
+            patches.append(mock.patch.object(providers, "sync_drpy_remote_sources",
+                                             lambda: {}))
+        if hasattr(providers, "refresh_guard_native_sources"):
+            patches.append(mock.patch.object(providers, "refresh_guard_native_sources",
+                                             lambda: set()))
         for p in patches:
             p.start()
             self.addCleanup(p.stop)

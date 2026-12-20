@@ -274,6 +274,7 @@ class EthicsFineCategoryTests(unittest.TestCase):
             self.assertFalse(catalog._ethics_cat_allowed("萝莉伦理"))
             self.assertTrue(catalog._ethics_cat_allowed("韩国伦理"))
 
+    @unittest.skipUnless(getattr(catalog.features, "ADULT", False), "ADULT 特性仅完整构建")
     def test_fine_categories_hide_ethics_cards_after_switch_off(self):
         self.c._fine_meta = {"韩国伦理": {"title": "韩国伦理", "cat": "movie",
                                           "sources": 1}}
@@ -285,4 +286,3 @@ class EthicsFineCategoryTests(unittest.TestCase):
                 patch.object(self.c, "total", return_value=5):
             keys = [f["key"] for f in self.c.fine_categories()]
         self.assertEqual(keys, ["韩国伦理"])
-
