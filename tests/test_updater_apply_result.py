@@ -25,7 +25,8 @@ class ApplyResultTests(unittest.TestCase):
         self.state_file = root / "state.json"
         self.result_file = root / "apply-result"
         self.patches = [patch.object(updater, "_STATE_FILE", self.state_file),
-                        patch.object(updater, "_APPLY_RESULT_FILE", self.result_file)]
+                        patch.object(updater, "_APPLY_RESULT_FILE", self.result_file),
+                        patch.object(updater, "_BASE_DIR", root / "base")]
         for p in self.patches:
             p.start()
 
@@ -149,7 +150,8 @@ class WatchdogTests(unittest.TestCase):
         self.state_file = root / "state.json"
         self.result_file = root / "apply-result"
         self.patches = [patch.object(updater, "_STATE_FILE", self.state_file),
-                        patch.object(updater, "_APPLY_RESULT_FILE", self.result_file)]
+                        patch.object(updater, "_APPLY_RESULT_FILE", self.result_file),
+                        patch.object(updater, "_BASE_DIR", root / "base")]
         for p in self.patches:
             p.start()
 

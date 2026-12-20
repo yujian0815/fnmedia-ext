@@ -260,6 +260,8 @@ class WallPansouProjectionTests(unittest.IsolatedAsyncioTestCase):
                  + [r["guid"] for r in page2["list"]])
         self.assertEqual(len(set(guids)), 24)
 
+    @unittest.skipUnless(getattr(appmod.features, "GUARD", False),
+                         "PanSou 特性仅完整构建")
     def test_fixed_media_target_allows_pansou_without_brief(self):
         """store/catalog 暂时查不到 brief 时，网盘卡仍须解析为可播目标。"""
         og = "og-missing"
