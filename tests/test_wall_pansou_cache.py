@@ -96,7 +96,8 @@ class WallPansouProjectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen["brief"]["type_name"], "电视剧")
         self.assertEqual(len(seen["brief"]["lines"]["__wall__"]), 12)
 
-    async def _disk_cache_call(self, cache, *, available=True, start=None):
+    async def _disk_cache_call(self, cache, *, available=True, start=None,
+                               body=None):
         started = []
         card = _pansou_row()
 
@@ -134,7 +135,7 @@ class WallPansouProjectionTests(unittest.IsolatedAsyncioTestCase):
             p.start()
         try:
             resp = await appmod._vod_line_folder(
-                "og1", {}, clientmod.Client(kind="android"))
+                "og1", dict(body or {}), clientmod.Client(kind="android"))
         finally:
             for p in reversed(patches):
                 p.stop()
@@ -211,6 +212,66 @@ class WallPansouProjectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(appmod._wall_row_is_pansou(r) for r in data["list"]))
         self.assertIs(data["partial"], True)
         self.assertEqual(started, [("og1", True)])
+
+    def test_wall_page_rows_pins_pansou_to_first_page_when_paginated(self):
+        """墙超过默认一页（22）时，网盘卡钉到首页末尾，翻页不丢不重。"""
+        lines = [_row("og1", f"custom_{i}::m3u8", f"源{i}｜片")
+                 for i in range(23)]
+        card = _pansou_row()
+        rows = lines + [card]
+        first, total = appmod._wall_page_rows(rows, {})
+        self.assertEqual(total, 24)
+        self.assertEqual(len(first), 22)
+        self.assertEqual(first[-1]["guid"], card["guid"])
+        self.assertEqual(
+            sum(1 for r in first if appmod._wall_row_is_pansou(r)), 1)
+        second, total2 = appmod._wall_page_rows(rows, {"page": 2})
+        self.assertEqual(total2, 24)
+        self.assertEqual(len(second), 2)
+        self.assertFalse(any(appmod._wall_row_is_pansou(r) for r in second))
+        guids = [r["guid"] for r in first] + [r["guid"] for r in second]
+        self.assertEqual(len(set(guids)), 24)
+        self.assertEqual(set(guids), {r["guid"] for r in rows})
+
+    def test_wall_page_rows_keeps_tail_when_single_page(self):
+        lines = [_row("og1", f"custom_{i}::m3u8", f"源{i}｜片")
+                 for i in range(3)]
+        card = _pansou_row()
+        page, total = appmod._wall_page_rows(lines + [card], {})
+        self.assertEqual(total, 4)
+        self.assertEqual([r["guid"] for r in page],
+                         [r["guid"] for r in lines] + [card["guid"]])
+
+    async def test_disk_cache_first_page_includes_pansou_when_wall_paged(self):
+        keep = [_row("og1", f"custom_{i}::m3u8", f"源{i}｜片")
+                for i in range(23)]
+        cache = {"title": "片", "total": 23, "category": "Movie",
+                 "lines": 23, "list": keep}
+        data, _ = await self._disk_cache_call(cache)
+        self.assertEqual(data["total"], 24)
+        self.assertEqual(len(data["list"]), 22)
+        self.assertTrue(appmod._wall_row_is_pansou(data["list"][-1]))
+        page2, _ = await self._disk_cache_call(cache, body={"page": 2})
+        self.assertEqual(page2["total"], 24)
+        self.assertEqual(len(page2["list"]), 2)
+        self.assertFalse(any(appmod._wall_row_is_pansou(r)
+                             for r in page2["list"]))
+        guids = ([r["guid"] for r in data["list"]]
+                 + [r["guid"] for r in page2["list"]])
+        self.assertEqual(len(set(guids)), 24)
+
+    def test_fixed_media_target_allows_pansou_without_brief(self):
+        """store/catalog 暂时查不到 brief 时，网盘卡仍须解析为可播目标。"""
+        og = "og-missing"
+        guid = appmod._line_item_guid(og, appmod.PANSOU_LINE, 0)
+        with patch.object(appmod.store, "get_title_by_guid", return_value=None), \
+                patch.object(appmod.catalog, "find_brief_by_guid",
+                             return_value=None):
+            target = appmod._fixed_media_target(guid)
+        self.assertIsNotNone(target)
+        self.assertTrue(target.get("_pansou_manual"))
+        self.assertEqual(target.get("line"), appmod.PANSOU_LINE)
+        self.assertEqual(target.get("online_guid"), og)
 
 
 if __name__ == "__main__":

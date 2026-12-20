@@ -7133,6 +7133,25 @@ def _wall_rows_with_pansou(parent: str, rows: list[dict],
     return out
 
 
+def _wall_page_rows(rows: list[dict], body: dict) -> tuple[list[dict], int]:
+    """线路墙分页：网盘卡超过首页时钉到首页末尾，保证默认首屏能看到。
+
+    线路墙按规范把 PanSou 网盘卡追加在整墙末尾，但客户端（飞牛 App/TV）打开
+    二级目录只拉第一页（默认 page_size=22）且不会自动翻第二页。若墙超过一页，
+    网盘卡落在后续页就等于没进线路墙。这里只在网盘卡被分页切走时，把它移到
+    第一页末尾；后续页按同一顺序继续，卡不丢也不重复。墙能一页放下时保持
+    原顺序（网盘卡仍在整墙末尾）。"""
+    total = len(rows)
+    page_size, start, end = _page_args(body, total)
+    ordered = list(rows)
+    _pi = next((i for i, row in enumerate(ordered)
+                if _wall_row_is_pansou(row)), -1)
+    if _pi >= page_size > 0:
+        card = ordered.pop(_pi)
+        ordered.insert(page_size - 1, card)
+    return ordered[start:end], total
+
+
 def _line_media_ref(mg: str):
     return _LINE_MEDIA_MAP.get(str(mg or ""))
 
@@ -7255,9 +7274,9 @@ def _fixed_media_target(mg: str, request: Request | None = None,
                 pass
     brief = store.get_title_by_guid(og) or catalog.find_brief_by_guid(og)
     if not brief:
-        # 小雅 media map 是独立的持久化身份；store 短暂未回填时仍允许
-        # media/range/direct 取流，其它线路保持原有 store miss 行为。
-        if not _is_xiaoya_line_name(line):
+        # 小雅/PanSou 是独立持久化身份的虚拟手动线；store 短暂未回填时仍允许
+        # 恢复目标，否则缓存墙投影出的网盘卡会被判不可播而丢掉。
+        if not (_is_xiaoya_line_name(line) or _is_pansou_line_name(line)):
             return None
         brief = {"guid": og, "title": "", "type_name": "电影"}
     # 弹幕烧录版是独立的手动线：清单由本进程生成，不解析任何资源站，
@@ -7914,8 +7933,7 @@ async def _vod_line_folder(parent: str, body: dict, client, request=None) -> JSO
             _wlf, _wlf_dropped = _filter_wall_cache_rows(parent, _wlf)
             _wtf = len(_wlf)
             if _wtf >= 1:
-                _psf, _stf, _enf = _page_args(body, _wtf)
-                _wforce_rows = _wlf[_stf:_enf]
+                _wforce_rows, _wtf = _wall_page_rows(_wlf, body)
                 _wall_prewarm_rows(_wforce_rows, request, parent, 0,
                                    str(_wcf.get("title") or ""))
                 _wrf = clientmod.normalize_cards(_wforce_rows, client)
@@ -7954,9 +7972,8 @@ async def _vod_line_folder(parent: str, body: dict, client, request=None) -> JSO
                 str(_wc.get("category") or ""))
             _wl, _w_dropped = _filter_wall_cache_rows(parent, _wl)
             _wt = len(_wl)
-            _ps, _st, _en = _page_args(body, _wt)
             if _wt > 0 or not _w_dropped:
-                _wcache_rows = _wl[_st:_en]
+                _wcache_rows, _wt = _wall_page_rows(_wl, body)
                 _wall_prewarm_rows(_wcache_rows, request, parent, 0,
                                    str(_wc.get("title") or ""))
                 _wr = clientmod.normalize_cards(_wcache_rows, client)
@@ -8360,8 +8377,7 @@ async def _vod_line_folder(parent: str, body: dict, client, request=None) -> JSO
     # 全部线路排序、按源去重后才分页；total 始终是完整线路数，不是当前页条数。
     total = len(rows)
     _rows_full = list(rows)
-    _page_size, _start, _end = _page_args(body, total)
-    rows = rows[_start:_end]
+    rows, total = _wall_page_rows(rows, body)
     _wall_prewarm_rows(rows, request, _wall_og, index,
                        str((brief or {}).get("title") or ""))
     rows = clientmod.normalize_cards(rows, client)
