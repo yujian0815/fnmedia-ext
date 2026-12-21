@@ -37,6 +37,7 @@ _NODE_ROOTS = ("/var/apps", "/vol*/@appcenter", "/vol*/@appdata")
 _NODE_CACHE: dict[str, str] = {}
 _STATE_ROOT = Path(os.environ.get("FNM_STATE_DIR")
                    or Path(__file__).resolve().parent.parent / "state")
+RUNTIME_FILE = _STATE_ROOT / "hongguo-runtime.txt"
 HOME = Path(os.environ.get("HONGGUO_NATIVE_HOME", str(_STATE_ROOT / "hongguo-native")))
 APP = HOME / "app"
 DATA = HOME / "data"
@@ -412,7 +413,8 @@ def repair() -> dict:
     # 丢了 compat.js），「一键修复」必须真正按内置 CORE 重装，而不是只重启旧进程。
     if (not APP.is_dir() or not (APP / ENTRY).is_file()
             or not (APP / COMPAT).is_file()
-            or installed_version() != RUNTIME_VERSION):
+            or installed_version() != RUNTIME_VERSION
+            or not _core_matches()):
         return deploy()
     write_unit()
     r = _systemctl("restart", UNIT_NAME)
@@ -420,6 +422,57 @@ def repair() -> dict:
         raise RuntimeError("重启原生红果服务失败：" + (r.stderr or "")[-200:])
     _wait_health(45)
     return status()
+
+
+def _core_matches() -> bool:
+    """内置 CORE 与已安装 APP 的受管文件是否逐字节一致。
+
+    仅用于判断「一键修复」/插件升级是否需要重装内核：运行期附加文件
+    （apikeys.json、stream-cache 等）不在 CORE 里，不参与比较。
+    """
+    try:
+        for dirpath, dirnames, filenames in os.walk(CORE):
+            dirnames[:] = [d for d in dirnames if d not in _SKIP_NAMES]
+            for name in filenames:
+                if name in _SKIP_NAMES:
+                    continue
+                src = Path(dirpath) / name
+                dst = APP / src.relative_to(CORE)
+                if not dst.is_file() or src.read_bytes() != dst.read_bytes():
+                    return False
+    except OSError:
+        return False
+    return True
+
+
+def auto_update_if_installed() -> dict:
+    """插件安装/升级时把内置内核同步到已安装的原生服务并重启。
+
+    只处理 systemd 单元已经存在的机器：没装过红果的用户不自动引入服务。
+    保留 apikeys.json 与 data 目录，复用 repair() 的版本/内容差异判断；
+    Docker 模式或已停用/禁用的单元不自动启动，避免与 Docker 版抢端口。
+    """
+    if not UNIT_PATH.is_file():
+        return {"ok": True, "skipped": "native_not_installed",
+                "message": "未安装原生红果服务，跳过内核同步"}
+    mode = (os.environ.get("HONGGUO_RUNTIME", "") or "").strip().lower()
+    if not mode:
+        try:
+            mode = RUNTIME_FILE.read_text(encoding="utf-8").strip().lower()
+        except OSError:
+            mode = ""
+    if mode == "docker":
+        return {"ok": True, "skipped": "docker_mode",
+                "message": "当前使用 Docker 版红果，跳过原生内核同步"}
+    active = (_systemctl("is-active", UNIT_NAME, timeout=8).stdout or "").strip()
+    enabled = (_systemctl("is-enabled", UNIT_NAME, timeout=8).stdout or "").strip()
+    if active != "active" and enabled not in ("enabled", "static", "indirect", "generated"):
+        return {"ok": True, "skipped": "native_inactive",
+                "message": "原生红果服务未启用，跳过内核同步"}
+    rep = repair()
+    return {"ok": True, "skipped": "", "updated": True,
+            "message": f"红果原生内核已同步并重启（v{RUNTIME_VERSION}）",
+            "status": rep}
 
 
 def status() -> dict:

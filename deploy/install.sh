@@ -53,4 +53,19 @@ else
   # 安装失败时日志文件自身就能说明原因，不必再让用户去翻 journalctl。
   fail_with_service_notes "服务未正常启动（systemctl is-active 不是 active）；完整日志：journalctl -u fnmedia-ext -n 100"
 fi
+
+# 红果原生内核随插件升级同步：只处理已经装过 hongguo-web.service 的机器，
+# 保留 apikeys.json 与 data 目录；失败不阻断 fnmedia-ext 本身的安装/升级。
+if [ -f "$ROOT/proxy/hongguo_native.py" ]; then
+  if ! "$PY" - "$ROOT/proxy" <<'PYHG'
+import sys
+sys.path.insert(0, sys.argv[1])
+import hongguo_native
+res = hongguo_native.auto_update_if_installed()
+print("[install] hongguo: " + str(res.get("message") or res))
+PYHG
+  then
+    echo "[WARN] 红果原生内核同步失败（不影响 fnmedia-ext 启动）；可在管理页「红果短剧」点一键修复重试" >&2
+  fi
+fi
 say "DONE install ROOT=$ROOT"

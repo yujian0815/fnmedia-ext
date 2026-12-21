@@ -29,7 +29,10 @@
  *      绝不拿别的分集顶替；响应带 Retry-After 时判为限流，不补请求；
  *   2. 仍然空则退回旧的 player/v1 POST（a 域名 + gzip JSON、device_level=1、
  *      dr_scene="player"），模型在 data.1004[vid].video_model；
- *   3. 两条都空时抛最初的空响应错误。
+ *   3. 两条都空时换掉被拒的播放设备身份（同一身份 60 秒内最多换一次）并
+ *      抛最初的空响应错误；下一次取流会重新注册匿名设备。播放身份视为
+ *      一次性，继续复用被软拦截的旧身份只会把 /stream、预热和整剧下载
+ *      一起拖进空响应与熔断。
  *
  * 节奏与熔断：播放取流（含匿名注册）共享一条节奏链 —— 同一时刻只放行一个
  * 请求，两次之间至少间隔 PLAYBACK_INTERVAL_MS，避免整剧预热/下载突发；整体
@@ -188,30 +191,45 @@ async function fetch(vid, quality, opts) {
   const model = await paced(async () => {
     const identity = await getPlaybackDevice();
     let firstError = null;
+    let sawEmpty = false;
     try {
-      return modelOfSingle(await postVideoModel(vid, identity), vid);
+      try {
+        return modelOfSingle(await postVideoModel(vid, identity), vid);
+      } catch (error) {
+        firstError = error;
+        if (!isRecoverableEmpty(error)) throw error;
+        sawEmpty = true;
+      }
+      // 空响应恢复 1：同一个注册身份补一次签名 GET video_tab，只认「就是这一集」
+      try {
+        const recovered = await recoverFromVideoTab(vid, identity, firstError);
+        // 空响应已先计入熔断；恢复成功要把它清掉，否则连着几次空就白熔断了
+        Guard.reportOk();
+        return recovered;
+      } catch (error) {
+        // 只吞掉「恢复也空」的情况，其余错误（限流、业务拒绝）照常上抛
+        if (error !== firstError) throw error;
+      }
+      // 空响应恢复 2：退回旧的 player/v1 POST（同一条新签名链）
+      try {
+        const legacy = modelOfPlayer(await postPlaybackV5(legacyBody, vid, identity), vid);
+        Guard.reportOk();
+        return legacy;
+      } catch (error) {
+        if (!isRecoverableEmpty(error)) throw error;
+        if (error.code === 'PLAYBACK_EMPTY_RESPONSE') sawEmpty = true;
+        throw firstError;
+      }
     } catch (error) {
-      firstError = error;
-      if (!isRecoverableEmpty(error)) throw error;
-    }
-    // 空响应恢复 1：同一个注册身份补一次签名 GET video_tab，只认「就是这一集」
-    try {
-      const recovered = await recoverFromVideoTab(vid, identity, firstError);
-      // 空响应已先计入熔断；恢复成功要把它清掉，否则连着几次空就白熔断了
-      Guard.reportOk();
-      return recovered;
-    } catch (error) {
-      // 只吞掉「恢复也空」的情况，其余错误（限流、业务拒绝）照常上抛
-      if (error !== firstError) throw error;
-    }
-    // 空响应恢复 2：退回旧的 player/v1 POST（同一条新签名链）
-    try {
-      const legacy = modelOfPlayer(await postPlaybackV5(legacyBody, vid, identity), vid);
-      Guard.reportOk();
-      return legacy;
-    } catch (error) {
-      if (!isRecoverableEmpty(error)) throw error;
-      throw firstError;
+      // 播放身份视为一次性：空响应说明这个身份已被上游软拦截，继续复用
+      // 会让后续 /stream、预热与整剧下载一起卡在空响应/熔断里。无论是恢复
+      // 路径也空、还是恢复被熔断挡住，只要本轮见过空响应就换掉这个身份；
+      // 下一次取流会重新注册，同一身份 60 秒内最多换一次。
+      if (sawEmpty && Guard.shouldRotateDevice(identity.device_id)) {
+        await resetPlaybackDevice(identity.device_id);
+        Guard.warn('播放接口返回空响应，重新注册匿名播放设备后重试');
+      }
+      throw error;
     }
   });
 

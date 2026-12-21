@@ -418,6 +418,7 @@ class NativeRepairTests(unittest.TestCase):
             restart = mock.Mock(stdout="active", stderr="", returncode=0)
             with mock.patch.object(hn, "APP", app), \
                     mock.patch.object(hn, "preflight", return_value={"ok": True, "message": ""}), \
+                    mock.patch.object(hn, "_core_matches", return_value=True), \
                     mock.patch.object(hn, "deploy") as deploy, \
                     mock.patch.object(hn, "write_unit") as write_unit, \
                     mock.patch.object(hn, "_systemctl", return_value=restart) as systemctl, \
@@ -428,6 +429,85 @@ class NativeRepairTests(unittest.TestCase):
             deploy.assert_not_called()
             write_unit.assert_called_once_with()
             self.assertEqual(systemctl.call_args.args, ("restart", hn.UNIT_NAME))
+
+    def test_repair_reinstalls_when_bundled_core_changed(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            core = _make_core(root)
+            app = root / "home" / "app"
+            with mock.patch.object(hn, "CORE", core), \
+                    mock.patch.object(hn, "HOME", root / "home"), \
+                    mock.patch.object(hn, "APP", app), \
+                    mock.patch.object(hn, "DATA", root / "home" / "data"), \
+                    mock.patch.object(hn, "CACHE", root / "home" / "data" / "stream-cache"), \
+                    mock.patch.object(hn, "DOWNLOAD", root / "home" / "data" / "download"):
+                hn.install_runtime()
+                (app / "package.json").write_text(
+                    '{"version": "%s"}' % hn.RUNTIME_VERSION, encoding="utf-8")
+                self.assertTrue(hn._core_matches())
+                # 版本号没变，但内置内核文件已更新：修复必须重装而不是只重启。
+                (core / "server" / "src" / "main.js").write_text("//changed\n", encoding="utf-8")
+                with mock.patch.object(hn, "preflight", return_value={"ok": True, "message": ""}), \
+                        mock.patch.object(hn, "deploy") as deploy:
+                    hn.repair()
+                deploy.assert_called_once_with()
+
+    def test_auto_update_skips_when_native_not_installed(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(hn, "UNIT_PATH", Path(td) / "missing.service"), \
+                    mock.patch.object(hn, "repair") as repair:
+                res = hn.auto_update_if_installed()
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["skipped"], "native_not_installed")
+            repair.assert_not_called()
+
+    def test_auto_update_repairs_when_native_installed(self):
+        with tempfile.TemporaryDirectory() as td:
+            unit = Path(td) / "hongguo-web.service"
+            unit.write_text("[Unit]\n", encoding="utf-8")
+            active = mock.Mock(stdout="active\n", stderr="", returncode=0)
+            enabled = mock.Mock(stdout="enabled\n", stderr="", returncode=0)
+            with mock.patch.object(hn, "UNIT_PATH", unit), \
+                    mock.patch.object(hn, "RUNTIME_FILE", Path(td) / "runtime.txt"), \
+                    mock.patch.object(hn, "_systemctl", side_effect=[active, enabled]) as systemctl, \
+                    mock.patch.object(hn, "repair", return_value={"healthy": True}) as repair:
+                res = hn.auto_update_if_installed()
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["updated"])
+            repair.assert_called_once_with()
+            self.assertEqual([c.args[0] for c in systemctl.call_args_list],
+                             ["is-active", "is-enabled"])
+
+    def test_auto_update_skips_docker_mode(self):
+        with tempfile.TemporaryDirectory() as td:
+            unit = Path(td) / "hongguo-web.service"
+            unit.write_text("[Unit]\n", encoding="utf-8")
+            runtime = Path(td) / "runtime.txt"
+            runtime.write_text("docker\n", encoding="utf-8")
+            with mock.patch.object(hn, "UNIT_PATH", unit), \
+                    mock.patch.object(hn, "RUNTIME_FILE", runtime), \
+                    mock.patch.object(hn, "_systemctl") as systemctl, \
+                    mock.patch.object(hn, "repair") as repair:
+                res = hn.auto_update_if_installed()
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["skipped"], "docker_mode")
+            systemctl.assert_not_called()
+            repair.assert_not_called()
+
+    def test_auto_update_skips_inactive_disabled_unit(self):
+        with tempfile.TemporaryDirectory() as td:
+            unit = Path(td) / "hongguo-web.service"
+            unit.write_text("[Unit]\n", encoding="utf-8")
+            inactive = mock.Mock(stdout="inactive\n", stderr="", returncode=3)
+            disabled = mock.Mock(stdout="disabled\n", stderr="", returncode=1)
+            with mock.patch.object(hn, "UNIT_PATH", unit), \
+                    mock.patch.object(hn, "RUNTIME_FILE", Path(td) / "runtime.txt"), \
+                    mock.patch.object(hn, "_systemctl", side_effect=[inactive, disabled]), \
+                    mock.patch.object(hn, "repair") as repair:
+                res = hn.auto_update_if_installed()
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["skipped"], "native_inactive")
+            repair.assert_not_called()
 
 
 if __name__ == "__main__":
