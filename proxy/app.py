@@ -11253,6 +11253,11 @@ _RELAY_PROBE_WAIT = 10.0  # 探针（bytes=0-1）沿用旧的行为预算，语�
 _RELAY_RETRY_AFTER = "2"  # 503 建议重试间隔：不猜码率，固定 2s
 _RELAY_FULL_OPEN_WAIT = 12.0  # ffmpeg 需先取到输入清单才会建输出文件；冷清单 3~8s
 _RELAY_FIRST_RANGE_WAIT = _RELAY_FULL_OPEN_WAIT  # 首个正式 Range 与 full GET 共用冷启动窗口
+# 顺序拉到已产出的边缘（s ≈ produced）时多等一会儿：iOS fncache 以产出边缘为起点
+# 持续做开放 Range 拉取，1.2s 内没新字节就 503，客户端会弃流并整轮重开（#162/#123/#175）。
+# 只覆盖紧贴产出边缘的顺序读，远处拖动仍走 _RELAY_SEEK_WAIT，不与之冲突。
+_RELAY_EDGE_WAIT = 8.0
+_RELAY_EDGE_SLACK = 64 * 1024
 _RELAY_PAD_MAX = 4 * 1024 * 1024  # 估值超出实测这么多就不再补 Void，直接收敛
 _RELAY_JOBS: dict = {}
 # Guard 订阅站点后台探测（解除 fnOS 网关 30s 对 home/search/category 探测的限制）。
@@ -12090,8 +12095,35 @@ def _ebml_encode_element(element_id: int, payload: bytes,
             + _ebml_encode_size(len(payload), size_width) + payload)
 
 
+def _mkv_void_header(remaining: int) -> bytes | None:
+    """生成刚好铺满 remaining 字节的 Void 元素头；无法构造返回 None。"""
+    if remaining < 0:
+        return None
+    if remaining == 0:
+        return b""
+    for n in range(1, 9):
+        void_size = remaining - 1 - n
+        if void_size < 0:
+            continue
+        try:
+            size = _ebml_encode_size(void_size, n)
+        except ValueError:
+            continue
+        if len(size) == n:
+            return _ebml_encode_uint(0xEC) + size
+    return None
+
+
 def _mkv_index_header(buf: bytes, file_size: int) -> dict | None:
-    """定位预留Void、首个Cluster、视频轨及TimecodeScale。"""
+    """定位预留索引区、首个Cluster、视频轨及TimecodeScale。
+
+    ffmpeg -reserve_index_space 的不同版本有两种运行中布局：
+    1) 已有顶层 SeekHead，其 Cues 条目指向预留 Void（或空 Cues 元素）；
+    2) 尚无 SeekHead/Cues，只在首个 Cluster 前留下大 Void（8.x 实测）。
+    布局1必须把活动索引直接写回 SeekHead 指向的位置，不能在其后另写
+    SeekHead+Cues，否则首个 SeekHead 循址会落到第二个 SeekHead 而不是 Cues，
+    播放器索引解析失败、无法快进。
+    """
     ebml = _ebml_next(buf, 0, min(len(buf), file_size))
     if not ebml or ebml[0] != 0x1A45DFA3:
         return None
@@ -12101,6 +12133,9 @@ def _mkv_index_header(buf: bytes, file_size: int) -> dict | None:
     segment_data = seg[2]
     pos = segment_data
     reserve = None
+    header_void = None
+    cues_el = None
+    cues_target = None
     first_cluster = None
     video_track = 1
     scale = 1_000_000
@@ -12114,6 +12149,38 @@ def _mkv_index_header(buf: bytes, file_size: int) -> dict | None:
             break
         if eid == 0xEC and end - start >= 4096 and reserve is None:
             reserve = (start, end)
+        elif (eid == 0xEC and end - start >= 32 and header_void is None
+              and (reserve is None or end <= reserve[0])):
+            # ffmpeg 在 Segment 开头预留的 SeekHead 位置：运行中表现为 Void，
+            # 收尾时才写入最终 SeekHead。标准播放器需要 SeekHead 紧跟在
+            # Segment 之后，不能把 SeekHead 塞到后面的 Cues 预留区里。
+            header_void = (start, end)
+        elif eid == 0x114D9B74 and cues_target is None:  # SeekHead
+            child = data_start
+            while child < end:
+                seek = _ebml_next(buf, child, end)
+                if not seek:
+                    break
+                sid, _ss, sds, se = seek
+                if sid == 0x4DBB:  # Seek
+                    target_id = None
+                    target_pos = None
+                    field = sds
+                    while field < se:
+                        part = _ebml_next(buf, field, se)
+                        if not part:
+                            break
+                        fid, _fs, fds, fe = part
+                        if fid == 0x53AB:  # SeekID
+                            target_id = bytes(buf[fds:fe])
+                        elif fid == 0x53AC:  # SeekPosition
+                            target_pos = int.from_bytes(buf[fds:fe], "big")
+                        field = fe
+                    if target_id == b"\x1c\x53\xbb\x6b" and target_pos is not None:
+                        cues_target = segment_data + target_pos
+                child = se
+        elif eid == 0x1C53BB6B and cues_el is None:  # Cues
+            cues_el = (start, end, data_start)
         elif eid == 0x1549A966:  # Info
             child = data_start
             while child < end:
@@ -12150,13 +12217,77 @@ def _mkv_index_header(buf: bytes, file_size: int) -> dict | None:
         pos = end
     if reserve is None:
         return None
+    if cues_el is not None:
+        cues_start, cues_end, cues_data = cues_el
+        cap_end = reserve[1] if reserve[1] >= cues_end else cues_end
+        if cues_end > cues_data:
+            # 首个Cluster前已有带内容的Cues：这是ffmpeg收尾写好的最终索引，绝不覆盖。
+            return {"segment_data": segment_data, "index_start": cues_start,
+                    "index_end": cap_end, "first_cluster": first_cluster or cap_end,
+                    "track": video_track, "scale": scale, "index_mode": "final",
+                    "index_initial": bytes(buf[cues_start:min(cues_end, len(buf))])}
+        # 空 Cues 元素（占位）：SeekHead 已指向它，运行中必须原位写回实际 Cues。
+        initial = bytes(buf[cues_start:min(cap_end, cues_start + 16)])
+        if initial:
+            return {"segment_data": segment_data, "index_start": cues_start,
+                    "index_end": cap_end, "first_cluster": first_cluster or cap_end,
+                    "track": video_track, "scale": scale, "index_mode": "cues",
+                    "index_initial": initial}
+        return {"segment_data": segment_data, "index_start": cues_start,
+                "index_end": cap_end, "first_cluster": first_cluster or cap_end,
+                "track": video_track, "scale": scale, "index_mode": "final",
+                "index_initial": bytes(buf[cues_start:min(cues_end, len(buf))])}
+    # 运行中的ffmpeg：SeekHead 已把 Cues 指向预留 Void 的起点；活动索引必须
+    # 直接在该目标写 Cues 元素（不再写第二个 SeekHead）。
+    if (cues_target is not None and reserve[0] <= cues_target < reserve[1]
+            and cues_target < len(buf)):
+        initial = bytes(buf[cues_target:min(reserve[1], cues_target + 16)])
+        if initial:
+            return {"segment_data": segment_data, "index_start": cues_target,
+                    "index_end": reserve[1], "first_cluster": first_cluster or reserve[1],
+                    "track": video_track, "scale": scale,
+                    "index_mode": "cues", "index_initial": initial}
+    if header_void is not None and header_void[1] <= reserve[0]:
+        seek_initial = bytes(buf[header_void[0]:min(header_void[1], header_void[0] + 16)])
+        if seek_initial:
+            return {"segment_data": segment_data, "index_start": reserve[0],
+                    "index_end": reserve[1], "first_cluster": first_cluster or reserve[1],
+                    "track": video_track, "scale": scale, "index_mode": "split",
+                    "index_initial": bytes(buf[reserve[0]:min(reserve[1], reserve[0] + 16)]),
+                    "seek_start": header_void[0], "seek_end": header_void[1],
+                    "seek_initial": seek_initial}
     return {"segment_data": segment_data, "index_start": reserve[0],
             "index_end": reserve[1], "first_cluster": first_cluster or reserve[1],
-            "track": video_track, "scale": scale}
+            "track": video_track, "scale": scale, "index_mode": "seek",
+            "index_initial": bytes(buf[reserve[0]:min(reserve[1], reserve[0] + 16)])}
+
+
+def _mkv_seekhead_payload(segment_data: int, seek_start: int, seek_end: int,
+                          cues_abs: int) -> bytes:
+    """在开头预留 Void 写只指向 Cues 的 SeekHead；Cues 位置相对 Segment。"""
+    capacity = int(seek_end) - int(seek_start)
+    seek_pos = int(cues_abs) - int(segment_data)
+    if capacity <= 0 or seek_pos < 0:
+        raise ValueError("MKV seek head layout invalid")
+    seek = (_ebml_encode_element(0x53AB, b"\x1c\x53\xbb\x6b")
+            + _ebml_encode_element(0x53AC, _ebml_encode_uint(seek_pos)))
+    for width in (1, 2, 3, 4):
+        head = _ebml_encode_element(
+            0x114D9B74, _ebml_encode_element(0x4DBB, seek), width)
+        remaining = capacity - len(head)
+        if remaining < 0 or remaining == 1:
+            continue
+        void_header = _mkv_void_header(remaining)
+        if remaining and not void_header:
+            continue
+        if len(head) + len(void_header or b"") <= capacity:
+            return head + (void_header or b"")
+    raise ValueError("MKV seek head exceeds reserved space")
 
 
 def _mkv_index_payload(segment_data: int, index_start: int, capacity: int,
-                       cues: list[tuple[int, int]], track: int) -> bytes:
+                       cues: list[tuple[int, int]], track: int,
+                       with_seek_head: bool = True) -> bytes:
     """生成预留区前缀；剩余Void只写头，payload可保留旧字节。"""
     cue_points = []
     for cue_time, cluster_pos in cues:
@@ -12166,6 +12297,16 @@ def _mkv_index_payload(segment_data: int, index_start: int, capacity: int,
             0xBB, _ebml_encode_element(0xB3, _ebml_encode_uint(cue_time))
             + _ebml_encode_element(0xB7, tracks)))
     cues_payload = b"".join(cue_points)
+    cues_el = _ebml_encode_element(0x1C53BB6B, cues_payload)
+
+    if not with_seek_head:
+        # 已存在顶层 Cues（SeekHead 指向它）：原位更新 Cues 元素，
+        # 后续大 Void 仍覆盖剩余预留空间。
+        remaining = capacity - len(cues_el)
+        void_header = _mkv_void_header(remaining)
+        if remaining == 1 or void_header is None:
+            raise ValueError("MKV cue index exceeds reserved space")
+        return cues_el + void_header
 
     def build(seek_width: int) -> tuple[bytes, bytes]:
         # SeekPosition的值长度会影响SeekHead自身长度，迭代到稳定。
@@ -12180,7 +12321,7 @@ def _mkv_index_payload(segment_data: int, index_start: int, capacity: int,
             if actual == cues_pos:
                 break
             cues_pos = actual
-        return seek_head, _ebml_encode_element(0x1C53BB6B, cues_payload)
+        return seek_head, cues_el
 
     # SeekHead优先用2字节size，给“只剩1字节无法构成Void”的情况留1字节余量。
     for width in (2, 1):
@@ -12188,21 +12329,9 @@ def _mkv_index_payload(segment_data: int, index_start: int, capacity: int,
         remaining = capacity - len(seek_head) - len(cues_el)
         if remaining < 0 or remaining == 1:
             continue
-        void_header = b""
-        if remaining:
-            for n in range(1, 9):
-                void_size = remaining - 1 - n
-                if void_size < 0:
-                    continue
-                try:
-                    size = _ebml_encode_size(void_size, n)
-                except ValueError:
-                    continue
-                if len(size) == n:
-                    void_header = _ebml_encode_uint(0xEC) + size
-                    break
-            if not void_header:
-                continue
+        void_header = _mkv_void_header(remaining)
+        if remaining and not void_header:
+            continue
         return seek_head + cues_el + void_header
     raise ValueError("MKV cue index exceeds reserved space")
 
@@ -12225,7 +12354,8 @@ def _wait_process_stopped(pid: int, timeout: float = 0.1) -> bool:
     return False
 
 
-def _mkv_write_active_index(j: dict, payload: bytes) -> bool:
+def _mkv_write_active_index(j: dict, payload: bytes,
+                            seek_payload: bytes | None = None) -> bool:
     """等待producer真实停止后校验并写活动索引，闭合跨进程check-write竞态。"""
     proc = j["proc"]
     pid = getattr(proc, "pid", None)
@@ -12245,12 +12375,33 @@ def _mkv_write_active_index(j: dict, payload: bytes) -> bool:
                 # 只能在上次自己写入的前缀上更新；若ffmpeg已写最终Cues立即放弃。
                 if out.read(len(previous)) != previous:
                     return False
-            elif out.read(1) != b"\xec":
-                return False
+            else:
+                initial = j.get("index_initial")
+                if initial:
+                    if out.read(len(initial)) != initial:
+                        return False
+                elif out.read(1) != b"\xec":
+                    return False
+            if seek_payload:
+                out.seek(int(j["seek_start"]))
+                previous_seek = j.get("seek_written")
+                if previous_seek:
+                    if out.read(len(previous_seek)) != previous_seek:
+                        return False
+                else:
+                    seek_initial = j.get("seek_initial")
+                    if seek_initial and out.read(len(seek_initial)) != seek_initial:
+                        return False
             out.seek(int(j["index_start"]))
             if out.write(payload) != len(payload):
                 raise OSError("short MKV index write")
+            if seek_payload:
+                out.seek(int(j["seek_start"]))
+                if out.write(seek_payload) != len(seek_payload):
+                    raise OSError("short MKV seek head write")
         j["index_written"] = payload
+        if seek_payload:
+            j["seek_written"] = seek_payload
         return True
     finally:
         try:
@@ -12361,6 +12512,8 @@ def _mkv_update_active_index_locked(j: dict) -> bool:
                 if not layout:
                     return False
                 j.update(layout)
+                if layout.get("index_mode") not in ("cues", "seek", "split"):
+                    return False
                 j["index_scan"] = layout["first_cluster"]
             scan = int(j["index_scan"])
             cues = []
@@ -12403,11 +12556,18 @@ def _mkv_update_active_index_locked(j: dict) -> bool:
             j["index_scan"] = pos
             return False
         merged = list(j.get("cues") or []) + cues
+        index_mode = j.get("index_mode")
         payload = _mkv_index_payload(
             int(j["segment_data"]), int(j["index_start"]),
             int(j["index_end"]) - int(j["index_start"]),
-            merged, int(j.get("track") or 1))
-        if not _mkv_write_active_index(j, payload):
+            merged, int(j.get("track") or 1),
+            with_seek_head=(index_mode not in ("cues", "split")))
+        seek_payload = None
+        if index_mode == "split":
+            seek_payload = _mkv_seekhead_payload(
+                int(j["segment_data"]), int(j["seek_start"]),
+                int(j["seek_end"]), int(j["index_start"]))
+        if not _mkv_write_active_index(j, payload, seek_payload):
             # SIGSTOP超时、ffmpeg收尾等瞬时失败不得提交扫描游标；
             # 下次从旧位置重扫，避免已发现Cues永久丢失。
             return False
@@ -13422,8 +13582,12 @@ async def ios_relay(mg: str, request: Request):
             # 续播任务冷启动（j.start>0）也尚未交付任何字节，同样需要冷启动窗口；
             # 已有交付数据后的拖动/seek 仍走短窗口。
             initial_open = (s == 0 and not probe and not j.get("delivered"))
+            edge_wait = (not probe and not initial_open and s > 0
+                         and j["proc"].returncode is None
+                         and produced <= s <= produced + _RELAY_EDGE_SLACK)
             wait_sec = (_RELAY_PROBE_WAIT if probe else
-                        (_RELAY_FIRST_RANGE_WAIT if initial_open else _RELAY_SEEK_WAIT))
+                        (_RELAY_FIRST_RANGE_WAIT if initial_open else
+                         (_RELAY_EDGE_WAIT if edge_wait else _RELAY_SEEK_WAIT)))
             sz = await _relay_wait_size(
                 j, s + 1, wait_sec,
                 wait_index=(s == 0 and not probe))

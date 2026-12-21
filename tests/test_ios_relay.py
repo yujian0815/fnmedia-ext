@@ -62,6 +62,65 @@ def _write_index_test_mkv(path: str, clusters: list[bytes]) -> None:
     Path(path).write_bytes(data)
 
 
+def _write_ffmpeg_style_index_mkv(path: str, clusters: list[bytes],
+                                  placeholder_cues: bool = False) -> tuple[int, int]:
+    """复刻运行中的ffmpeg输出：SeekHead→Info/Tracks→[空Cues]→预留Void→Cluster。
+
+    默认 SeekHead 的 Cues 条目指向预留 Void 起点（8.x 实测无占位元素）；
+    placeholder_cues=True 时指向空 Cues 占位元素（部分 ffmpeg 版本）。
+    """
+    info = appmod._ebml_encode_element(0x1549A966, appmod._ebml_encode_element(
+        0x2AD7B1, appmod._ebml_encode_uint(1_000_000)))
+    track_entry = (appmod._ebml_encode_element(0xD7, b"\x01")
+                   + appmod._ebml_encode_element(0x83, b"\x01"))
+    tracks = appmod._ebml_encode_element(0x1654AE6B, appmod._ebml_encode_element(0xAE, track_entry))
+    reserved = appmod._ebml_encode_element(0xEC, b"\0" * 65536)
+    seek_id = appmod._ebml_encode_element(0x53AB, b"\x1c\x53\xbb\x6b")
+
+    def build_seek(cues_pos: int) -> bytes:
+        seek = seek_id + appmod._ebml_encode_element(
+            0x53AC, appmod._ebml_encode_uint(cues_pos))
+        return appmod._ebml_encode_element(
+            0x114D9B74, appmod._ebml_encode_element(0x4DBB, seek))
+
+    cues_pos, seek = 0, b""
+    for _ in range(10):
+        seek = build_seek(cues_pos)
+        new_pos = len(seek) + len(info) + len(tracks)
+        if new_pos == cues_pos:
+            break
+        cues_pos = new_pos
+    seek = build_seek(cues_pos)
+    placeholder = (appmod._ebml_encode_element(0x1C53BB6B, b"")
+                   if placeholder_cues else b"")
+    payload = seek + info + tracks + placeholder + reserved + b"".join(clusters)
+    unknown_segment = (appmod._ebml_encode_uint(0x18538067)
+                       + b"\x01\xff\xff\xff\xff\xff\xff\xff")
+    ebml = appmod._ebml_encode_element(0x1A45DFA3, b"")
+    segment_data = len(ebml) + len(appmod._ebml_encode_uint(0x18538067)) + 8
+    Path(path).write_bytes(ebml + unknown_segment + payload)
+    return segment_data, segment_data + cues_pos
+
+
+def _write_ffmpeg8_live_index_mkv(path: str, clusters: list[bytes]) -> tuple[int, int, int]:
+    """复刻 ffmpeg 8.x 运行中布局：开头小Void（预留给SeekHead）+Info/Tracks+
+    大Void（预留给Cues）+Cluster，运行中完全没有 SeekHead/Cues。"""
+    info = appmod._ebml_encode_element(0x1549A966, appmod._ebml_encode_element(
+        0x2AD7B1, appmod._ebml_encode_uint(1_000_000)))
+    track_entry = (appmod._ebml_encode_element(0xD7, b"\x01")
+                   + appmod._ebml_encode_element(0x83, b"\x01"))
+    tracks = appmod._ebml_encode_element(0x1654AE6B, appmod._ebml_encode_element(0xAE, track_entry))
+    header_void = appmod._ebml_encode_element(0xEC, b"\0" * 128)
+    reserved = appmod._ebml_encode_element(0xEC, b"\0" * 65536)
+    payload = header_void + info + tracks + reserved + b"".join(clusters)
+    unknown_segment = (appmod._ebml_encode_uint(0x18538067)
+                       + b"\x01\xff\xff\xff\xff\xff\xff\xff")
+    ebml = appmod._ebml_encode_element(0x1A45DFA3, b"")
+    segment_data = len(ebml) + len(appmod._ebml_encode_uint(0x18538067)) + 8
+    Path(path).write_bytes(ebml + unknown_segment + payload)
+    return segment_data, segment_data, segment_data + len(header_void) + len(info) + len(tracks)
+
+
 class IosRelayTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="fnmedia-ios-relay-test-")
@@ -974,6 +1033,24 @@ class IosRelayTests(unittest.IsolatedAsyncioTestCase):
             await self._serve(job, "bytes=0-65535")
         self.assertEqual(wait.await_args.args[2], appmod._RELAY_SEEK_WAIT)
 
+    async def test_range_at_produced_edge_uses_extended_wait(self):
+        """issue #175/#162：顺序读追到产出边缘时延长等待，避免 503 让客户端整轮重开。"""
+        job = self._job(b"\x00" * 4096, returncode=None, size_est=1_000_000)
+        wait = AsyncMock(return_value=4096)
+        with patch.object(appmod, "_relay_wait_size", new=wait):
+            await self._serve(job, "bytes=4096-")
+        self.assertEqual(wait.await_args.args[2], appmod._RELAY_EDGE_WAIT)
+        # 紧贴边缘的一小段预读同样按边缘等待处理。
+        wait.reset_mock()
+        with patch.object(appmod, "_relay_wait_size", new=wait):
+            await self._serve(job, "bytes=4097-8192")
+        self.assertEqual(wait.await_args.args[2], appmod._RELAY_EDGE_WAIT)
+        # 远离已产出位置的拖动仍是短窗口，避免长时间挂起。
+        wait.reset_mock()
+        with patch.object(appmod, "_relay_wait_size", new=wait):
+            await self._serve(job, "bytes=999999-1000000")
+        self.assertEqual(wait.await_args.args[2], appmod._RELAY_SEEK_WAIT)
+
     async def test_full_stream_returns_502_when_relay_process_dies_before_file(self):
         path = os.path.join(self.tmp.name, "dead-before-output.mkv")
         target = dict(_target(), online_guid="dead-before-output")
@@ -1236,6 +1313,232 @@ class IosRelayTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(appmod.os, "kill"):
             self.assertTrue(appmod._mkv_update_index(job))
         self.assertEqual([cue[0] for cue in job["cues"]], [40, 80, 120])
+
+    @unittest.skipUnless(os.name == "posix", "iOS 中继依赖 POSIX 文件描述符/信号语义")
+    def test_active_index_updates_seekhead_referenced_cues_in_place(self):
+        path = os.path.join(self.tmp.name, "ffmpeg-layout.mkv")
+        clusters = [_index_test_cluster(40), _index_test_cluster(80), _index_test_cluster(120)]
+        segment_data, cues_pos = _write_ffmpeg_style_index_mkv(path, clusters)
+        proc = _Proc()
+        proc.pid = 12345
+        job = {"proc": proc, "path": path, "cues": [], "index_scan": 0,
+               "media_end": 0.0, "index_full": False}
+        with patch.object(appmod, "_wait_process_stopped", return_value=True), \
+                patch.object(appmod.os, "kill"):
+            self.assertTrue(appmod._mkv_update_index(job))
+        self.assertEqual(job["index_mode"], "cues")
+        self.assertEqual(job["index_start"], cues_pos)
+        self.assertEqual([t for t, _p in job["cues"]], [40, 80, 120])
+
+        data = Path(path).read_bytes()
+        # 顶层唯一 SeekHead 的 Cues 条目仍指向原占位 Cues 位置，播放器可循址。
+        seek_heads = []
+        cues_at = []
+        pos = segment_data
+        while pos < len(data):
+            item = appmod._ebml_next(data, pos, len(data))
+            if not item:
+                break
+            eid, start, data_start, end = item
+            if eid == 0x114D9B74:
+                seek_heads.append(start)
+            elif eid == 0x1C53BB6B:
+                cues_at.append(start)
+            pos = end
+        self.assertEqual(seek_heads, [segment_data])
+        self.assertEqual(cues_at, [cues_pos])
+        seek_head = appmod._ebml_next(data, segment_data, len(data))
+        seek = appmod._ebml_next(data, seek_head[2], seek_head[3])
+        target_id = target_pos = None
+        field = seek[2]
+        while field < seek[3]:
+            part = appmod._ebml_next(data, field, seek[3])
+            if not part:
+                break
+            if part[0] == 0x53AB:
+                target_id = data[part[2]:part[3]]
+            elif part[0] == 0x53AC:
+                target_pos = int.from_bytes(data[part[2]:part[3]], "big")
+            field = part[3]
+        self.assertEqual(target_id, b"\x1c\x53\xbb\x6b")
+        self.assertEqual(segment_data + target_pos, cues_pos)
+        cues_item = appmod._ebml_next(data, cues_pos, len(data))
+        times = []
+        point = cues_item[2]
+        while point < cues_item[3]:
+            cp = appmod._ebml_next(data, point, cues_item[3])
+            if not cp:
+                break
+            inner = cp[2]
+            while inner < cp[3]:
+                f = appmod._ebml_next(data, inner, cp[3])
+                if not f:
+                    break
+                if f[0] == 0xB3:
+                    times.append(int.from_bytes(data[f[2]:f[3]], "big"))
+                inner = f[3]
+            point = cp[3]
+        self.assertEqual(times, [40, 80, 120])
+
+    @unittest.skipUnless(os.name == "posix", "iOS 中继依赖 POSIX 文件描述符/信号语义")
+    def test_late_final_cues_are_never_overwritten_in_cues_layout(self):
+        path = os.path.join(self.tmp.name, "late-final-cues.mkv")
+        _write_ffmpeg_style_index_mkv(path, [_index_test_cluster(40), _index_test_cluster(80)])
+        proc = _Proc()
+        proc.pid = 12345
+        job = {"proc": proc, "path": path, "cues": [], "index_scan": 0,
+               "media_end": 0.0, "index_full": False}
+        final = b"\x1c\x53\xbb\x6bFINAL-CUES"
+
+        def ffmpeg_finished_before_write(_pid, sig):
+            if sig == appmod.signal.SIGSTOP:
+                with open(path, "r+b", buffering=0) as out:
+                    out.seek(job["index_start"])
+                    out.write(final)
+
+        with patch.object(appmod, "_wait_process_stopped", return_value=True), \
+                patch.object(appmod.os, "kill", side_effect=ffmpeg_finished_before_write) as pause:
+            self.assertFalse(appmod._mkv_update_index(job))
+        with open(path, "rb") as src:
+            src.seek(job["index_start"])
+            self.assertEqual(src.read(len(final)), final)
+        self.assertNotIn("index_written", job)
+        self.assertEqual([call.args[1] for call in pause.call_args_list],
+                         [appmod.signal.SIGSTOP, appmod.signal.SIGCONT])
+
+    @unittest.skipUnless(os.name == "posix", "iOS 中继依赖 POSIX 文件描述符/信号语义")
+    def test_active_index_updates_empty_placeholder_cues_in_place(self):
+        path = os.path.join(self.tmp.name, "placeholder-cues.mkv")
+        clusters = [_index_test_cluster(40), _index_test_cluster(80)]
+        segment_data, cues_pos = _write_ffmpeg_style_index_mkv(
+            path, clusters, placeholder_cues=True)
+        proc = _Proc()
+        proc.pid = 12345
+        job = {"proc": proc, "path": path, "cues": [], "index_scan": 0,
+               "media_end": 0.0, "index_full": False}
+        with patch.object(appmod, "_wait_process_stopped", return_value=True), \
+                patch.object(appmod.os, "kill"):
+            self.assertTrue(appmod._mkv_update_index(job))
+        self.assertEqual(job["index_mode"], "cues")
+        self.assertEqual(job["index_start"], cues_pos)
+        self.assertEqual([t for t, _p in job["cues"]], [40, 80])
+        data = Path(path).read_bytes()
+        cues_item = appmod._ebml_next(data, cues_pos, len(data))
+        self.assertEqual(cues_item[0], 0x1C53BB6B)
+        times = []
+        point = cues_item[2]
+        while point < cues_item[3]:
+            cp = appmod._ebml_next(data, point, cues_item[3])
+            if not cp:
+                break
+            inner = cp[2]
+            while inner < cp[3]:
+                f = appmod._ebml_next(data, inner, cp[3])
+                if not f:
+                    break
+                if f[0] == 0xB3:
+                    times.append(int.from_bytes(data[f[2]:f[3]], "big"))
+                inner = f[3]
+            point = cp[3]
+        self.assertEqual(times, [40, 80])
+        self.assertGreaterEqual(segment_data, 0)
+
+    @unittest.skipUnless(os.name == "posix", "iOS 中继依赖 POSIX 文件描述符/信号语义")
+    def test_active_index_writes_standard_seekhead_for_ffmpeg8_layout(self):
+        path = os.path.join(self.tmp.name, "ffmpeg8-live.mkv")
+        clusters = [_index_test_cluster(40), _index_test_cluster(80), _index_test_cluster(120)]
+        segment_data, seek_start, cues_pos = _write_ffmpeg8_live_index_mkv(path, clusters)
+        proc = _Proc()
+        proc.pid = 12345
+        job = {"proc": proc, "path": path, "cues": [], "index_scan": 0,
+               "media_end": 0.0, "index_full": False}
+        with patch.object(appmod, "_wait_process_stopped", return_value=True), \
+                patch.object(appmod.os, "kill"):
+            self.assertTrue(appmod._mkv_update_index(job))
+        self.assertEqual(job["index_mode"], "split")
+        self.assertEqual(job["seek_start"], seek_start)
+        self.assertEqual(job["index_start"], cues_pos)
+        self.assertEqual([t for t, _p in job["cues"]], [40, 80, 120])
+        data = Path(path).read_bytes()
+        # 标准布局：SeekHead 紧跟在 Segment 数据起点之后，而不是埋在后面的 Cues 区。
+        top = []
+        pos = segment_data
+        while pos < len(data):
+            item = appmod._ebml_next(data, pos, len(data))
+            if not item:
+                break
+            top.append((item[0], item[1], item[3]))
+            pos = item[3]
+        seek_heads = [x for x in top if x[0] == 0x114D9B74]
+        cues_items = [x for x in top if x[0] == 0x1C53BB6B]
+        self.assertEqual(len(seek_heads), 1)
+        self.assertEqual(seek_heads[0][1], seek_start)
+        self.assertEqual(len(cues_items), 1)
+        self.assertEqual(cues_items[0][1], cues_pos)
+        seek_head = appmod._ebml_next(data, seek_start, len(data))
+        seek = appmod._ebml_next(data, seek_head[2], seek_head[3])
+        target_id = target_pos = None
+        field = seek[2]
+        while field < seek[3]:
+            part = appmod._ebml_next(data, field, seek[3])
+            if not part:
+                break
+            if part[0] == 0x53AB:
+                target_id = data[part[2]:part[3]]
+            elif part[0] == 0x53AC:
+                target_pos = int.from_bytes(data[part[2]:part[3]], "big")
+            field = part[3]
+        self.assertEqual(target_id, b"\x1c\x53\xbb\x6b")
+        self.assertEqual(segment_data + target_pos, cues_pos)
+        cues_item = appmod._ebml_next(data, cues_pos, len(data))
+        times = []
+        point = cues_item[2]
+        while point < cues_item[3]:
+            cp = appmod._ebml_next(data, point, cues_item[3])
+            if not cp:
+                break
+            inner = cp[2]
+            while inner < cp[3]:
+                f = appmod._ebml_next(data, inner, cp[3])
+                if not f:
+                    break
+                if f[0] == 0xB3:
+                    times.append(int.from_bytes(data[f[2]:f[3]], "big"))
+                inner = f[3]
+            point = cp[3]
+        self.assertEqual(times, [40, 80, 120])
+        # 追加Cluster后继续更新标准SeekHead+Cues，不重复写SeekHead。
+        with open(path, "ab") as out:
+            out.write(_index_test_cluster(160))
+        with patch.object(appmod, "_wait_process_stopped", return_value=True), \
+                patch.object(appmod.os, "kill"):
+            self.assertTrue(appmod._mkv_update_index(job))
+        self.assertEqual([t for t, _p in job["cues"]], [40, 80, 120, 160])
+
+    @unittest.skipUnless(os.name == "posix", "iOS 中继依赖 POSIX 文件描述符/信号语义")
+    def test_late_final_seekhead_is_never_overwritten_in_split_layout(self):
+        path = os.path.join(self.tmp.name, "late-final-seekhead.mkv")
+        _write_ffmpeg8_live_index_mkv(path, [_index_test_cluster(40), _index_test_cluster(80)])
+        proc = _Proc()
+        proc.pid = 12345
+        job = {"proc": proc, "path": path, "cues": [], "index_scan": 0,
+               "media_end": 0.0, "index_full": False}
+        final = b"\x11\x4d\x9b\x74FINAL-SEEK"
+
+        def ffmpeg_finished_before_write(_pid, sig):
+            if sig == appmod.signal.SIGSTOP:
+                with open(path, "r+b", buffering=0) as out:
+                    out.seek(job["seek_start"])
+                    out.write(final)
+
+        with patch.object(appmod, "_wait_process_stopped", return_value=True), \
+                patch.object(appmod.os, "kill", side_effect=ffmpeg_finished_before_write):
+            self.assertFalse(appmod._mkv_update_index(job))
+        with open(path, "rb") as src:
+            src.seek(job["seek_start"])
+            self.assertEqual(src.read(len(final)), final)
+        self.assertNotIn("index_written", job)
+        self.assertNotIn("seek_written", job)
 
     @unittest.skipUnless(os.name == "posix", "iOS 中继依赖 POSIX 文件描述符/信号语义")
     def test_late_ffmpeg_final_cues_are_never_overwritten(self):
