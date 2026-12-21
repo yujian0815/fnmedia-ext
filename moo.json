@@ -635,14 +635,26 @@
               "size_mb": 28.8
             }
           }
+        },
+        "1.4.72": {
+          "updated_at": "2026-12-21T09:49:34Z",
+          "changelog": "## 1.4.72 — 2026-12-21（修复低配 NAS 红果转码冷启动超时重来与线路墙冷启动漏小雅卡，#143）\n\n修复 issue #143 中低配 NAS（Celeron J3455 / 4GB RAM）播放红果短剧冷启动偶发 HTTP Error、CPU 长时间冲高、切换下一集必须重试几次才正常的问题，并修复小雅线路冷启动首次打开线路墙漏卡：\n\n- **红果慢硬件转码超时不再杀进程**：`proxy/assets/hongguo-web/core/server/src/compat-tc.js` 在等待分片超时后，如果转码 worker 仍存活就不再 `killWorker`，只让本次分片请求返回 503（Retry-After 2）；客户端重试继续复用同一 worker，不再每次超时都从 `/stream` 整集下载/解密重新开始。新增 `HONGGUO_TC_WAIT_MS`（默认 15000，范围 100–60000）可调整等待窗口。\n- **iOS 红果冷启动首包延长等待**：`proxy/app.py` 的 `ios_relay` 仅对红果线路冷启动的首个探针/首个正式 Range 使用 `_RELAY_HONGGUO_COLD_WAIT = 30.0` 秒等待窗口，给低配 NAS 的整集下载+解密+首片转码留出时间；其他线路仍保持探针 10s、首个 Range 12s，已交付后的拖动/续播窗口不变。\n- **线路墙冷启动不再漏小雅卡**：`proxy/app.py` 新增 `_wall_xiaoya_wait`，未绑定小雅索引的影片首次打开线路墙时，若标题预检仍在途且已超过首屏预算，额外等待最多 0.15s 让预检完成出卡；显式设置 `FNM_XIAOYA_WALL_WAIT` 时仍严格按配置执行。\n- 新增/更新回归：`tests/test_hongguo_core_compat.py` 用慢速假 ffmpeg 验证首片超时后 worker 不被杀且重试复用同一 worker；`tests/test_ios_relay_hongguo.py` 验证红果冷启动探针/首 Range 使用 30s 延长窗口；`tests/test_xiaoya_manual_line.py` 验证在途预检等待与首次响应含小雅卡。",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.72/fnmedia-ext-1.4.72.fpk",
+              "sha256": "0329ef9e684f18fd74e8d70b9f12a616dfce6d691c825d12c8f58dbeff93de55",
+              "size": 30204709,
+              "size_mb": 28.81
+            }
+          }
         }
       },
-      "version": "1.4.71",
-      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.71/fnmedia-ext-1.4.71.fpk",
-      "sha256": "82d20b6482457b00ae122a3520d313d8fb9a666dd4b67383101c00b2b980f257",
-      "size": 28.8,
-      "updated_at": "2026-12-21T07:32:03Z",
-      "changelog": "## 1.4.71 — 2026-12-21（修复红果长驻进程播放设备身份失效导致 /stream 持续空响应与 relay 503，#143）\n\n修复红果短剧（Web 容器）在升级 1.4.70 后仍于 iOS 反复 relay 503「暂无可播片源」的问题（issue #143）：\n\n- **红果内核空响应后自动轮换播放设备身份**：`proxy/assets/hongguo-web/core/server/src/service/app-source.js` 的 `fetch()` 在本轮取流见过 HTTP 200 空响应时，按 `Guard.shouldRotateDevice()` 的 60 秒限频调用 `resetPlaybackDevice()` 丢弃被上游软拦截的匿名设备身份并告警，下一次取流重新注册新身份；`/stream` 直取、预热与整剧下载路径不再永久复用旧身份卡在空响应/熔断中（以前只有预热重试会轮换）。\n- **插件升级/一键修复同步内核**：`proxy/hongguo_native.py` 的 `repair()` 增加内置内核与已安装文件逐字节比较，内容变化即重装（版本号不变也会生效）；新增 `auto_update_if_installed()`，仅对已安装 `hongguo-web.service` 的机器在插件安装/升级（`deploy/install.sh`、`tools/deploy-local.sh`）时保留 `apikeys.json` 与数据目录、替换内核并重启，失败不影响主服务。\n- 新增 `tests/test_hongguo_device_rotation.py` 覆盖空响应换身份、限频不重复换、业务拒绝/HTTP 错误不换；补充 `tests/test_hongguo_native.py` 覆盖版本相同但内核内容变化仍重装、未安装不自动引入、已安装自动修复。",
+      "version": "1.4.72",
+      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.72/fnmedia-ext-1.4.72.fpk",
+      "sha256": "0329ef9e684f18fd74e8d70b9f12a616dfce6d691c825d12c8f58dbeff93de55",
+      "size": 28.81,
+      "updated_at": "2026-12-21T09:49:34Z",
+      "changelog": "## 1.4.72 — 2026-12-21（修复低配 NAS 红果转码冷启动超时重来与线路墙冷启动漏小雅卡，#143）\n\n修复 issue #143 中低配 NAS（Celeron J3455 / 4GB RAM）播放红果短剧冷启动偶发 HTTP Error、CPU 长时间冲高、切换下一集必须重试几次才正常的问题，并修复小雅线路冷启动首次打开线路墙漏卡：\n\n- **红果慢硬件转码超时不再杀进程**：`proxy/assets/hongguo-web/core/server/src/compat-tc.js` 在等待分片超时后，如果转码 worker 仍存活就不再 `killWorker`，只让本次分片请求返回 503（Retry-After 2）；客户端重试继续复用同一 worker，不再每次超时都从 `/stream` 整集下载/解密重新开始。新增 `HONGGUO_TC_WAIT_MS`（默认 15000，范围 100–60000）可调整等待窗口。\n- **iOS 红果冷启动首包延长等待**：`proxy/app.py` 的 `ios_relay` 仅对红果线路冷启动的首个探针/首个正式 Range 使用 `_RELAY_HONGGUO_COLD_WAIT = 30.0` 秒等待窗口，给低配 NAS 的整集下载+解密+首片转码留出时间；其他线路仍保持探针 10s、首个 Range 12s，已交付后的拖动/续播窗口不变。\n- **线路墙冷启动不再漏小雅卡**：`proxy/app.py` 新增 `_wall_xiaoya_wait`，未绑定小雅索引的影片首次打开线路墙时，若标题预检仍在途且已超过首屏预算，额外等待最多 0.15s 让预检完成出卡；显式设置 `FNM_XIAOYA_WALL_WAIT` 时仍严格按配置执行。\n- 新增/更新回归：`tests/test_hongguo_core_compat.py` 用慢速假 ffmpeg 验证首片超时后 worker 不被杀且重试复用同一 worker；`tests/test_ios_relay_hongguo.py` 验证红果冷启动探针/首 Range 使用 30s 延长窗口；`tests/test_xiaoya_manual_line.py` 验证在途预检等待与首次响应含小雅卡。",
       "readme_url": "README.md"
     }
   }
