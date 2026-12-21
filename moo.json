@@ -599,14 +599,26 @@
               "size_mb": 28.79
             }
           }
+        },
+        "1.4.69": {
+          "updated_at": "2026-12-21T01:34:07Z",
+          "changelog": "## 1.4.69 — 2026-12-21（修复红果线 iOS App 走 relay 时未请求转码清单导致播放失败，#143）\n\n修复红果短剧（Web 容器）线路在 iOS App 中反复加载失败、而电脑 Web 可播放的问题（issue #143）：\n\n- **relay 输入统一补 `mode=hls`**：新增红果 iOS relay 修复，`_ensure_relay_job` 在构造 ffmpeg 输入前对红果 target 调用 `_apply_hongguo_wrapper`，使 relay 请求 resolver 的转码 HLS 清单（`mode=hls`），不再落到无 mode 的 `/stream` 整集下载解密路径；无请求上下文或包裹失败时兜底直接补 `mode=hls`。该修复覆盖 iOS 的 `ios_relay`、`play/info` 与 `stream` 预热创建的后台 relay 任务。\n- **stream 入口提前包裹**：`stream_post` 将 `_apply_hongguo_wrapper` 前移到小雅/网盘分支与 iOS relay 预热、metadata、`play_link` 计算之前，保证 `_guess_wrapper` 与实际启动的 relay 使用同一份红果 HLS target。\n- 新增 `tests/test_ios_relay_hongguo.py` 覆盖 relay 任务带 `mode=hls`（含 request 为空兜底）、`stream_post` 在 iOS relay 启动前完成包裹，以及非红果线路不受影响。",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.69/fnmedia-ext-1.4.69.fpk",
+              "sha256": "5c166ce45313e797846889b41786cf8933efa2458a02d8153aa8f8fd46cef010",
+              "size": 30192156,
+              "size_mb": 28.79
+            }
+          }
         }
       },
-      "version": "1.4.68",
-      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.68/fnmedia-ext-1.4.68.fpk",
-      "sha256": "46b345b2bbb62dae89e78cec8f55a8633abfb5f2fcad263f21bf2f42237c7165",
+      "version": "1.4.69",
+      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.69/fnmedia-ext-1.4.69.fpk",
+      "sha256": "5c166ce45313e797846889b41786cf8933efa2458a02d8153aa8f8fd46cef010",
       "size": 28.79,
-      "updated_at": "2026-12-20T09:27:10Z",
-      "changelog": "",
+      "updated_at": "2026-12-21T01:34:07Z",
+      "changelog": "## 1.4.69 — 2026-12-21（修复红果线 iOS App 走 relay 时未请求转码清单导致播放失败，#143）\n\n修复红果短剧（Web 容器）线路在 iOS App 中反复加载失败、而电脑 Web 可播放的问题（issue #143）：\n\n- **relay 输入统一补 `mode=hls`**：新增红果 iOS relay 修复，`_ensure_relay_job` 在构造 ffmpeg 输入前对红果 target 调用 `_apply_hongguo_wrapper`，使 relay 请求 resolver 的转码 HLS 清单（`mode=hls`），不再落到无 mode 的 `/stream` 整集下载解密路径；无请求上下文或包裹失败时兜底直接补 `mode=hls`。该修复覆盖 iOS 的 `ios_relay`、`play/info` 与 `stream` 预热创建的后台 relay 任务。\n- **stream 入口提前包裹**：`stream_post` 将 `_apply_hongguo_wrapper` 前移到小雅/网盘分支与 iOS relay 预热、metadata、`play_link` 计算之前，保证 `_guess_wrapper` 与实际启动的 relay 使用同一份红果 HLS target。\n- 新增 `tests/test_ios_relay_hongguo.py` 覆盖 relay 任务带 `mode=hls`（含 request 为空兜底）、`stream_post` 在 iOS relay 启动前完成包裹，以及非红果线路不受影响。",
       "readme_url": "README.md"
     }
   }
