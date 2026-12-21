@@ -1,0 +1,216 @@
+"""红果 iOS relay 路径必须带 mode=hls，避免 no-mode 整集下载超时（#143）。"""
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock, patch
+
+from starlette.requests import Request
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
+
+import app as appmod  # noqa: E402
+from store import ep_media_guid, episode_guid  # noqa: E402
+
+
+HG_LINE = "custom_0a98083b36::红果短剧(Web容器)"
+HG_URL = "http://127.0.0.1:18821/s/hongguo_web/play/7716027118269778969/1.m3u8"
+IOS_UA = b"1.13.0 (com.trim.media.ios; build:113)"
+
+
+class _Proc:
+    def __init__(self):
+        self.returncode = None
+        self.killed = False
+
+    def kill(self):
+        self.killed = True
+        self.returncode = -9
+
+
+def _ios_get_request() -> Request:
+    return Request({"type": "http", "method": "GET",
+                    "path": "/v/media/online/mg/relay", "query_string": b"",
+                    "headers": [(b"user-agent", IOS_UA)]})
+
+
+def _ios_stream_request(mg: str) -> Request:
+    payload = json.dumps({"media_guid": mg}).encode()
+
+    async def receive():
+        return {"type": "http.request", "body": payload, "more_body": False}
+
+    return Request({"type": "http", "method": "POST", "path": "/v/api/v1/stream",
+                    "query_string": b"",
+                    "headers": [(b"user-agent", IOS_UA)]}, receive)
+
+
+def _hg_target() -> dict:
+    return {"url": HG_URL, "headers": {}, "line": HG_LINE, "index": 0,
+            "online_guid": "og", "m3u8": True, "_fixed_line": True}
+
+
+def _brief() -> dict:
+    return {"guid": "og", "title": "红果测试剧", "type_name": "电视剧",
+            "lines": {HG_LINE: [{"title": "第1集", "url": HG_URL}]}}
+
+
+class HongguoIosRelayTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="fnmedia-hg-relay-test-")
+        self.addCleanup(self.tmp.cleanup)
+        self.dir_patch = patch.object(appmod, "_RELAY_DIR", self.tmp.name)
+        self.dir_patch.start()
+        self.addCleanup(self.dir_patch.stop)
+        self.probe_patch = patch.object(appmod, "_relay_probe_meta",
+                                        new=AsyncMock())
+        self.probe_patch.start()
+        self.addCleanup(self.probe_patch.stop)
+        appmod._RELAY_JOBS.clear()
+        self.addCleanup(appmod._RELAY_JOBS.clear)
+        appmod._RELAY_RESUME_FALLBACK.clear()
+        self.addCleanup(appmod._RELAY_RESUME_FALLBACK.clear)
+        appmod._RELAY_REUSE_ALIAS.clear()
+        self.addCleanup(appmod._RELAY_REUSE_ALIAS.clear)
+        appmod._RELAY_RESERVED_GENERATION.clear()
+        self.addCleanup(appmod._RELAY_RESERVED_GENERATION.clear)
+        appmod._RELAY_PUBLISHED_TOTAL.clear()
+        self.addCleanup(appmod._RELAY_PUBLISHED_TOTAL.clear)
+        appmod._RELAY_PLAY_CONTEXT.clear()
+        self.addCleanup(appmod._RELAY_PLAY_CONTEXT.clear)
+        if hasattr(appmod, "_RELAY_LOCK"):
+            appmod._RELAY_LOCK = asyncio.Lock()
+
+    async def asyncTearDown(self):
+        tasks = [j.get("index_task") for j in appmod._RELAY_JOBS.values()
+                 if j.get("index_task") is not None]
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def test_ensure_relay_job_requests_hongguo_hls_mode(self):
+        target = _hg_target()
+        calls = []
+
+        async def spawn(*args, **kwargs):
+            calls.append(args)
+            return _Proc()
+
+        with patch.object(appmod, "_hongguo_hls_mode", return_value=True), \
+                patch.object(appmod.asyncio, "create_subprocess_exec", new=spawn):
+            job = await appmod._ensure_relay_job(target, _ios_get_request())
+        self.assertTrue(target.get("_hongguo_mode_hls"))
+        self.assertFalse(target.get("_direct_mp4"))
+        self.assertIn("mode=hls", target["url"])
+        self.assertTrue(job.get("path"))
+        self.assertEqual(len(calls), 1)
+        args = calls[0]
+        input_url = args[args.index("-i") + 1]
+        self.assertIn("mode=hls", input_url)
+        self.assertNotIn(HG_URL + " ", " ".join(args))
+
+    async def test_ensure_relay_job_without_request_still_forces_hls(self):
+        target = _hg_target()
+        calls = []
+
+        async def spawn(*args, **kwargs):
+            calls.append(args)
+            return _Proc()
+
+        with patch.object(appmod.asyncio, "create_subprocess_exec", new=spawn):
+            await appmod._ensure_relay_job(target, None)
+        self.assertIn("mode=hls", target["url"])
+        self.assertFalse(target.get("_direct_mp4"))
+        args = calls[0]
+        self.assertIn("mode=hls", args[args.index("-i") + 1])
+
+    async def test_stream_post_wraps_before_ios_relay_spawn(self):
+        target = _hg_target()
+        target["direct"] = True
+        brief = _brief()
+        eg = episode_guid("og", "", 0)
+        mg = ep_media_guid(eg, HG_LINE)
+        sl = {"files": [{"guid": "f", "name": "第1集", "size": 1024}],
+              "video_streams": [{"guid": "v", "media_guid": "f",
+                                 "resolution_type": "原画", "bps": 0}],
+              "audio_streams": []}
+        spawned = []
+
+        def fake_spawn(tgt, req):
+            spawned.append((str(tgt.get("url") or ""),
+                            bool(tgt.get("_hongguo_mode_hls")),
+                            tgt.get("_direct_mp4")))
+
+        with patch.object(appmod, "_xlib_on", return_value=False, create=True), \
+                patch.object(appmod, "_fixed_media_target", return_value=None), \
+                patch.object(appmod.store, "resolve_media_guid", return_value=target), \
+                patch.object(appmod.store, "get_title_by_guid", return_value=brief), \
+                patch.object(appmod, "_play_brief", return_value=brief), \
+                patch.object(appmod, "_qualities", return_value=[]), \
+                patch.object(appmod, "_ios_stream_playlist_meta",
+                             new=AsyncMock(return_value={})), \
+                patch.object(appmod.inj, "stream_list", return_value=sl), \
+                patch.object(appmod, "_hongguo_hls_mode", return_value=True), \
+                patch.object(appmod, "_apply_ios_relay_metadata") as relay_meta, \
+                patch.object(appmod, "_relay_spawn_background", side_effect=fake_spawn) as spawn, \
+                patch.object(appmod, "_stream_play_link", return_value="/relay/test"), \
+                patch.object(appmod, "_schedule_next_episode_prewarm"):
+            response = await appmod.stream_post(_ios_stream_request(mg))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(spawned), 1, "iOS 红果默认走 relay，必须触发后台预热")
+        url, hls_mode, direct = spawned[0]
+        self.assertIn("mode=hls", url)
+        self.assertTrue(hls_mode)
+        self.assertFalse(direct)
+        relay_meta.assert_called_once()
+        spawn.assert_called_once()
+        data = json.loads(response.body)["data"]
+        self.assertEqual(data["play_link"], "/relay/test")
+
+    async def test_stream_post_leaves_non_hongguo_url_untouched(self):
+        target = {"url": "https://cdn.test/normal.m3u8", "headers": {},
+                  "line": "lzi::lzm3u8", "index": 0, "online_guid": "og",
+                  "m3u8": True, "_fixed_line": True}
+        brief = {"guid": "og", "title": "普通剧", "type_name": "电视剧",
+                 "lines": {"lzi::lzm3u8": [{"title": "第1集",
+                                             "url": "https://cdn.test/normal.m3u8"}]}}
+        eg = episode_guid("og", "", 0)
+        mg = ep_media_guid(eg, "lzi::lzm3u8")
+        sl = {"files": [{"guid": "f", "name": "第1集", "size": 1024}],
+              "video_streams": [{"guid": "v", "media_guid": "f",
+                                 "resolution_type": "原画", "bps": 0}],
+              "audio_streams": []}
+        spawned = []
+
+        def fake_spawn(tgt, req):
+            spawned.append(dict(tgt))
+
+        with patch.object(appmod, "_xlib_on", return_value=False, create=True), \
+                patch.object(appmod, "_fixed_media_target", return_value=None), \
+                patch.object(appmod.store, "resolve_media_guid", return_value=target), \
+                patch.object(appmod.store, "get_title_by_guid", return_value=brief), \
+                patch.object(appmod, "_play_brief", return_value=brief), \
+                patch.object(appmod, "_qualities", return_value=[]), \
+                patch.object(appmod, "_ios_stream_playlist_meta",
+                             new=AsyncMock(return_value={})), \
+                patch.object(appmod.inj, "stream_list", return_value=sl), \
+                patch.object(appmod, "_apply_ios_relay_metadata"), \
+                patch.object(appmod, "_relay_spawn_background", side_effect=fake_spawn), \
+                patch.object(appmod, "_stream_play_link", return_value="/relay/test"), \
+                patch.object(appmod, "_schedule_next_episode_prewarm"):
+            response = await appmod.stream_post(_ios_stream_request(mg))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(spawned), 1)
+        self.assertNotIn("mode=hls", spawned[0]["url"])
+        self.assertNotIn("_hongguo_mode_hls", spawned[0])
+        self.assertNotIn("_direct_mp4", spawned[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

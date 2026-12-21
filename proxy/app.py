@@ -11060,6 +11060,7 @@ async def stream_post(request: Request):
         v["guid"] = ep_video_guid(_eg, "")
     else:
         v["guid"] = video_guid(target["online_guid"])
+    await _apply_hongguo_wrapper(target, request)
     if _is_xiaoya_line_name(target.get("line", "")):
         # 真实绑定、媒体探测和固定线身份统一在prepare处理；不在路由重复搜索。
         target, _meta, _compat = await _xiaoya_prepare(target, request)
@@ -11119,7 +11120,6 @@ async def stream_post(request: Request):
                        quals[0])
         v["resolution_type"] = cur["resolution"]
         v["bps"] = cur["bitrate"]
-    await _apply_hongguo_wrapper(target, request)
     try:
         _schedule_next_episode_prewarm(target, request)
     except Exception:  # noqa: BLE001
@@ -12808,6 +12808,18 @@ async def _ensure_relay_job(target: dict, request: Request = None) -> dict:
             raise ValueError("小雅该客户端无需兼容转码，应走原画direct")
     elif _relay_sentinel_kind(target):
         raise _RelayManualPending(_relay_sentinel_kind(target), "pending")
+    if _is_hongguo_line(target):
+        _hg_ok = False
+        if request is not None:
+            try:
+                await _apply_hongguo_wrapper(target, request)
+                _hg_ok = True
+            except Exception:  # noqa: BLE001
+                _log.debug("relay hongguo mode prepare failed", exc_info=True)
+        if not _hg_ok and "_direct_mp4" not in target:
+            target["_hongguo_mode_hls"] = True
+            target["url"] = _hongguo_url_with_mode(target.get("url") or "")
+            target["_direct_mp4"] = False
     resume = int(target.get("_relay_start") or 0)
     if (not target.get("_relay_start") and request is not None
             and _client_of(request).kind == clientmod.IOS):
