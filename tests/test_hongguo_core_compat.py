@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -56,6 +57,79 @@ class TranscodeSourceGuards(unittest.TestCase):
         # 拖动重启会话后 PTS 要接回绝对时间轴，清单才能是一条连续时间线。
         self.assertIn("'-output_ts_offset'", self.text)
         self.assertNotIn("#EXT-X-DISCONTINUITY'", self.text)
+
+    def test_timeout_keeps_live_transcode_worker(self):
+        # 慢 NAS 上首片可能超过 15s；超时只能让本次请求 503，不能杀掉仍在
+        # 正常推进的转码进程，否则重试会反复从整集下载/解密重新开始。
+        self.assertIn("HONGGUO_TC_WAIT_MS", self.text)
+        self.assertIn("if (workerAlive(w))", self.text)
+        self.assertIn("保留转码继续等待", self.text)
+
+
+@unittest.skipUnless(NODE, "需要 node")
+class TranscodeTimeoutBehaviorTests(unittest.TestCase):
+    def test_slow_first_segment_does_not_restart_worker(self):
+        base = ROOT / ".work" / "tmp"
+        base.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="hg-tc-wait-", dir=str(base)) as tmp:
+            tmpdir = Path(tmp)
+            fake = tmpdir / "fake-ffmpeg.sh"
+            fake.write_text("""#!/bin/sh
+segpat=""
+out=""
+start=0
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-hls_segment_filename" ]; then segpat="$a"; fi
+  if [ "$prev" = "-start_number" ]; then start="$a"; fi
+  case "$a" in *_worker.m3u8) out="$a";; esac
+  prev="$a"
+done
+sleep 0.8
+idx=$(printf "%05d" "$start")
+seg=$(printf "%s" "$segpat" | sed "s/%05d/$idx/")
+printf "fake-ts" > "$seg"
+{ echo '#EXTM3U'; echo '#EXTINF:2.000,'; echo "seg_${idx}.ts"; } > "$out"
+sleep 0.4
+""", encoding="utf-8")
+            fake.chmod(0o755)
+            script = """
+const fs = require('node:fs');
+const tc = require(%r);
+(async () => {
+  let first = null;
+  try { await tc.startJob('vtest', 'auto', 0); }
+  catch (e) { first = {status: e.status, message: e.message}; }
+  const s1 = tc.stats();
+  await new Promise((r) => setTimeout(r, 950));
+  let second = null, secondErr = null;
+  try { second = await tc.startJob('vtest', 'auto', 0); }
+  catch (e) { secondErr = String((e && e.message) || e); }
+  const s2 = tc.stats();
+  console.log(JSON.stringify({first, s1, second, secondErr, s2,
+    segExists: !!(second && fs.existsSync(second))}));
+})();
+""" % str(TC_SRC)
+            env = os.environ.copy()
+            env.update({
+                "FFMPEG_PATH": str(fake),
+                "FFPROBE_PATH": "/bin/false",
+                "TRANSCODE_ENCODER": "x264",
+                "HONGGUO_TC_DIR": str(tmpdir / "tc"),
+                "HONGGUO_TC_WAIT_MS": "250",
+            })
+            proc = subprocess.run([NODE, "-e", script], capture_output=True,
+                                  text=True, timeout=30, cwd=str(tmpdir), env=env)
+            self.assertEqual(proc.returncode, 0, proc.stderr[-500:])
+            # Log.warn 会先写 stdout，取最后一行 JSON。
+            data = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(data["first"]["status"], 503)
+        self.assertEqual(data["s1"]["started"], 1)
+        self.assertEqual(data["s1"]["cancelled"], 0)
+        self.assertIsNone(data["secondErr"])
+        self.assertTrue(data["segExists"], "保留的 worker 应继续产出首片")
+        self.assertEqual(data["s2"]["started"], 1, "重试必须复用原 worker，不能重启")
+        self.assertEqual(data["s2"]["cancelled"], 0)
 
 
 @unittest.skipUnless(NODE, "需要 node")

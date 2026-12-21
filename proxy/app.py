@@ -6631,6 +6631,22 @@ def _wall_wait_remaining(started: float, limit: float, ready: bool) -> float:
     return min(limit, max(0.0, started + 0.08 - _clock.monotonic()))
 
 
+_WALL_XIAOYA_MIN_WAIT = 0.15
+
+
+def _wall_xiaoya_wait(started: float, limit: float, ready: bool, task) -> float:
+    """线路墙等待小雅预检的预算；冷启动首开给在途预检一个短兜底窗口。"""
+    if "FNM_XIAOYA_WALL_WAIT" in os.environ:
+        return limit
+    w = _wall_wait_remaining(started, limit, ready)
+    if w <= 0 and task is not None and not task.done():
+        # 进程刚升级/重启时标题预检缓存为空；墙组好时通常已过 80ms 共用
+        # 首屏预算，若直接跳过，首开响应会漏掉小雅卡，用户以为线路消失。
+        # 给在途预检最多 0.15s 兜底（AList 实测 40–105ms），超时仍转后台。
+        return min(limit, _WALL_XIAOYA_MIN_WAIT)
+    return w
+
+
 def _wall_xiaoya_done(task, parent: str) -> None:
     if not task.cancelled() and task.exception() is None and task.result():
         try:
@@ -8315,8 +8331,8 @@ async def _vod_line_folder(parent: str, body: dict, client, request=None) -> JSO
                     _xy_task = asyncio.create_task(
                         _xiaoya_title_available(brief))
                 _xy_wait = _xiaoya_wall_wait_sec()
-                if "FNM_XIAOYA_WALL_WAIT" not in os.environ:
-                    _xy_wait = _wall_wait_remaining(_wall_t0, _xy_wait, bool(ordered_targets))
+                _xy_wait = _wall_xiaoya_wait(_wall_t0, _xy_wait,
+                                             bool(ordered_targets), _xy_task)
                 _xy_done, _xy_left = await asyncio.wait({_xy_task}, timeout=_xy_wait)
                 if _xy_task in _xy_done:
                     if not _xy_task.cancelled():
@@ -11253,6 +11269,10 @@ _RELAY_PROBE_WAIT = 10.0  # 探针（bytes=0-1）沿用旧的行为预算，语�
 _RELAY_RETRY_AFTER = "2"  # 503 建议重试间隔：不猜码率，固定 2s
 _RELAY_FULL_OPEN_WAIT = 12.0  # ffmpeg 需先取到输入清单才会建输出文件；冷清单 3~8s
 _RELAY_FIRST_RANGE_WAIT = _RELAY_FULL_OPEN_WAIT  # 首个正式 Range 与 full GET 共用冷启动窗口
+# 红果短剧走本机转码：首片前要完成整集下载+解密+转码，低配 NAS（J3455/4GB）
+# 冷启动可能超过 12s。仅对红果冷启动首包延长等待，避免硬件慢时首播必报错；
+# 其他线路保持原窗口不变（#143）。
+_RELAY_HONGGUO_COLD_WAIT = 30.0
 # 顺序拉到已产出的边缘（s ≈ produced）时多等一会儿：iOS fncache 以产出边缘为起点
 # 持续做开放 Range 拉取，1.2s 内没新字节就 503，客户端会弃流并整轮重开（#162/#123/#175）。
 # 只覆盖紧贴产出边缘的顺序读，远处拖动仍走 _RELAY_SEEK_WAIT，不与之冲突。
@@ -13585,8 +13605,11 @@ async def ios_relay(mg: str, request: Request):
             edge_wait = (not probe and not initial_open and s > 0
                          and j["proc"].returncode is None
                          and produced <= s <= produced + _RELAY_EDGE_SLACK)
-            wait_sec = (_RELAY_PROBE_WAIT if probe else
-                        (_RELAY_FIRST_RANGE_WAIT if initial_open else
+            hg_cold = (s == 0 and _is_hongguo_line(target)
+                       and j["proc"].returncode is None
+                       and not j.get("delivered"))
+            wait_sec = ((_RELAY_HONGGUO_COLD_WAIT if hg_cold else _RELAY_PROBE_WAIT) if probe else
+                        ((_RELAY_HONGGUO_COLD_WAIT if hg_cold else _RELAY_FIRST_RANGE_WAIT) if initial_open else
                          (_RELAY_EDGE_WAIT if edge_wait else _RELAY_SEEK_WAIT)))
             sz = await _relay_wait_size(
                 j, s + 1, wait_sec,

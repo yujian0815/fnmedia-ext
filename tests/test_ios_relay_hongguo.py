@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
@@ -210,6 +212,31 @@ class HongguoIosRelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("mode=hls", spawned[0]["url"])
         self.assertNotIn("_hongguo_mode_hls", spawned[0])
         self.assertNotIn("_direct_mp4", spawned[0])
+
+    async def test_cold_probe_and_first_range_use_extended_hongguo_wait(self):
+        """#143：低配 NAS 红果冷启动首片慢，首包不能按普通线路 10/12s 提前 503。"""
+        target = _hg_target()
+        key = appmod._relay_key(dict(target, _relay_start=0))
+        fd, path = tempfile.mkstemp(prefix="hg-cold-", suffix=".mkv", dir=self.tmp.name)
+        os.close(fd)
+        pending = asyncio.create_task(asyncio.sleep(60))
+        self.addCleanup(pending.cancel)
+        for range_header in ("bytes=0-", "bytes=0-65535"):
+            job = {"proc": _Proc(), "path": path, "ts": time.time(), "duration": 0,
+                   "size_est": 0, "active": 0, "key": key, "start": 0,
+                   "has_media": None, "index_task": pending}
+            appmod._RELAY_JOBS[key] = job
+            wait = AsyncMock(return_value=0)
+            request = _ios_get_request()
+            request.scope["headers"].append((b"range", range_header.encode()))
+            with patch.object(appmod, "_pick_episode", return_value=target), \
+                    patch.object(appmod, "_ensure_relay_job",
+                                 new=AsyncMock(return_value=job)), \
+                    patch.object(appmod, "_relay_wait_size", new=wait), \
+                    patch.object(appmod, "_RELAY_HONGGUO_COLD_WAIT", 2.5):
+                response = await appmod.ios_relay("mg", request)
+            self.assertEqual(response.status_code, 503)
+            self.assertEqual(wait.await_args.args[2], 2.5)
 
 
 if __name__ == "__main__":

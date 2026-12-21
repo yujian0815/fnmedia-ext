@@ -37,7 +37,10 @@ const FFPROBE = process.env.FFPROBE_PATH || 'ffprobe';
 const TC_ROOT = process.env.HONGGUO_TC_DIR || path.join(os.tmpdir(), 'hg-tc');
 const SEG_SEC = 2;
 const MAX_JOBS = 2;
-const WAIT_SEG_MS = 15000;
+// 慢机器（如 Celeron J3455）整集下载+解密+首片转码可能超过 15s；
+// 可用 HONGGUO_TC_WAIT_MS 调整，默认仍为 15s。
+const WAIT_SEG_MS = Math.max(100, Math.min(60000,
+  Number(process.env.HONGGUO_TC_WAIT_MS) || 15000));
 const IDLE_KILL_MS = 90 * 1000;
 const TTL_MS = 30 * 60 * 1000;
 const DEFAULT_DURATION = 600;
@@ -438,7 +441,16 @@ async function buildSegment(vid, quality, idx) {
     w.lastReq = Date.now();
     const ok = await waitForSeg(w, idx, WAIT_SEG_MS);
     if (!ok) {
-      killWorker(w, '分片超时');
+      // 慢硬件上整集下载+解密+首片转码可能超过等待窗口。此时只让本次请求
+      // 返回 503 让客户端稍后重试，不能杀掉仍在正常推进的转码进程：
+      // 杀掉后下一次重试又要从 /stream 整集下载/解密重新开始，形成
+      // 「一直超时、多试几次才成功」且 CPU 反复冲高的循环。
+      if (workerAlive(w)) {
+        Log.warn && Log.warn('[tc] 分片暂未产出，保留转码继续等待 ' + key
+          + ' idx=' + idx + ' start=' + w.startIdx + ' cur=' + w.curIdx);
+      } else {
+        killWorker(w, '分片超时');
+      }
       const err = new Error('转码分片超时，请稍后重试');
       err.status = 503;
       throw err;
