@@ -611,14 +611,26 @@
               "size_mb": 28.79
             }
           }
+        },
+        "1.4.70": {
+          "updated_at": "2026-12-21T05:33:12Z",
+          "changelog": "## 1.4.70 — 2026-12-21（修复 iOS 渐进 MKV relay 活动索引位置与产出边缘 503，#175/#108）\n\n修复 iOS 手机端（飞牛 App / 飞牛影视）点进度条无法快进、直接从头播放或一直转圈的问题（issue #175、#108）：\n\n- **活动索引改写到标准位置**：渐进 MKV relay 运行中不再把 SeekHead+Cues 一起塞进 Cues 预留区，而是使用 ffmpeg 在 Segment 开头预留的小 Void 写 SeekHead，并在大 Void 预留区写 Cues，随转封装持续更新；对已有 SeekHead 指向预留 Cues/占位 Cues 的布局原位更新，ffmpeg 收尾写入最终 SeekHead/Cues 后不再覆盖。\n- **产出边缘顺序读延长等待**：iOS 客户端以已产出位置为起点持续做开放 Range 拉取（每次最多 4MB），之前在 1.2s 内没有新字节就返回 503，客户端会弃流并约 4s 后整轮重开。现对紧贴产出边缘（s>0 且位于 produced..produced+64KB）的顺序读使用 8s 有界等待，避免正常播放/近距拖动在边缘被 503 打断；远离已产出位置的拖动仍保留 1.2s 短窗口，冷启动首 Range/整包 GET 仍为 12s。\n- 新增 `tests/test_ios_relay.py` 回归测试，覆盖 ffmpeg 8.x 运行中 split SeekHead/Cues 布局的原位更新、收尾最终索引不被覆盖、产出边缘等待与远处拖动短窗口；同步保留旧 Void/占位 Cues 布局兼容。",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.70/fnmedia-ext-1.4.70.fpk",
+              "sha256": "ed980006c0e8a1b6a59f0acc3998b92c5852b871b8e0dc3e9b053cb8bffa0abf",
+              "size": 30197228,
+              "size_mb": 28.8
+            }
+          }
         }
       },
-      "version": "1.4.69",
-      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.69/fnmedia-ext-1.4.69.fpk",
-      "sha256": "5c166ce45313e797846889b41786cf8933efa2458a02d8153aa8f8fd46cef010",
-      "size": 28.79,
-      "updated_at": "2026-12-21T01:34:07Z",
-      "changelog": "## 1.4.69 — 2026-12-21（修复红果线 iOS App 走 relay 时未请求转码清单导致播放失败，#143）\n\n修复红果短剧（Web 容器）线路在 iOS App 中反复加载失败、而电脑 Web 可播放的问题（issue #143）：\n\n- **relay 输入统一补 `mode=hls`**：新增红果 iOS relay 修复，`_ensure_relay_job` 在构造 ffmpeg 输入前对红果 target 调用 `_apply_hongguo_wrapper`，使 relay 请求 resolver 的转码 HLS 清单（`mode=hls`），不再落到无 mode 的 `/stream` 整集下载解密路径；无请求上下文或包裹失败时兜底直接补 `mode=hls`。该修复覆盖 iOS 的 `ios_relay`、`play/info` 与 `stream` 预热创建的后台 relay 任务。\n- **stream 入口提前包裹**：`stream_post` 将 `_apply_hongguo_wrapper` 前移到小雅/网盘分支与 iOS relay 预热、metadata、`play_link` 计算之前，保证 `_guess_wrapper` 与实际启动的 relay 使用同一份红果 HLS target。\n- 新增 `tests/test_ios_relay_hongguo.py` 覆盖 relay 任务带 `mode=hls`（含 request 为空兜底）、`stream_post` 在 iOS relay 启动前完成包裹，以及非红果线路不受影响。",
+      "version": "1.4.70",
+      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.70/fnmedia-ext-1.4.70.fpk",
+      "sha256": "ed980006c0e8a1b6a59f0acc3998b92c5852b871b8e0dc3e9b053cb8bffa0abf",
+      "size": 28.8,
+      "updated_at": "2026-12-21T05:33:12Z",
+      "changelog": "## 1.4.70 — 2026-12-21（修复 iOS 渐进 MKV relay 活动索引位置与产出边缘 503，#175/#108）\n\n修复 iOS 手机端（飞牛 App / 飞牛影视）点进度条无法快进、直接从头播放或一直转圈的问题（issue #175、#108）：\n\n- **活动索引改写到标准位置**：渐进 MKV relay 运行中不再把 SeekHead+Cues 一起塞进 Cues 预留区，而是使用 ffmpeg 在 Segment 开头预留的小 Void 写 SeekHead，并在大 Void 预留区写 Cues，随转封装持续更新；对已有 SeekHead 指向预留 Cues/占位 Cues 的布局原位更新，ffmpeg 收尾写入最终 SeekHead/Cues 后不再覆盖。\n- **产出边缘顺序读延长等待**：iOS 客户端以已产出位置为起点持续做开放 Range 拉取（每次最多 4MB），之前在 1.2s 内没有新字节就返回 503，客户端会弃流并约 4s 后整轮重开。现对紧贴产出边缘（s>0 且位于 produced..produced+64KB）的顺序读使用 8s 有界等待，避免正常播放/近距拖动在边缘被 503 打断；远离已产出位置的拖动仍保留 1.2s 短窗口，冷启动首 Range/整包 GET 仍为 12s。\n- 新增 `tests/test_ios_relay.py` 回归测试，覆盖 ffmpeg 8.x 运行中 split SeekHead/Cues 布局的原位更新、收尾最终索引不被覆盖、产出边缘等待与远处拖动短窗口；同步保留旧 Void/占位 Cues 布局兼容。",
       "readme_url": "README.md"
     }
   }
