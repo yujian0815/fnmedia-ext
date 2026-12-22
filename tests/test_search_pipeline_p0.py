@@ -314,7 +314,7 @@ class AggregateTaskTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("Target Show" in str(item.get("title") or "")
                             for item in result["items"]))
 
-    async def test_online_search_only_caches_complete_payload(self):
+    async def test_online_search_caches_partial_and_complete_payload(self):
         partial = appmod.SearchResult({
             "items": [], "complete": False, "partial": True, "final": True,
             "cache_control": "no-store",
@@ -327,10 +327,15 @@ class AggregateTaskTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(appmod, "_aggregate_briefs", side_effect=[partial, complete]) as aggregate:
             first = await appmod.online_search("Partial", None)
             self.assertEqual(first["cache_control"], "no-store")
-            self.assertEqual(state.search_cache, {})
+            # 1.4.78 结果级缓存：partial 首屏也短 TTL 缓存，重复搜索
+            # 稳定加速；producer 收口后命中判定自动换新快照。
+            self.assertEqual(len(state.search_cache), 1)
+            again = await appmod.online_search("Partial", None)
+            self.assertEqual(again, first)
+            self.assertEqual(aggregate.await_count, 1)
             second = await appmod.online_search("Complete", None)
             self.assertEqual(second["cache_control"], "public, max-age=120")
-            self.assertEqual(len(state.search_cache), 1)
+            self.assertEqual(len(state.search_cache), 2)
             third = await appmod.online_search("Complete", None)
             self.assertEqual(third, second)
             self.assertEqual(aggregate.await_count, 2)

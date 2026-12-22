@@ -65,8 +65,8 @@ class PosterHostHealthTests(unittest.TestCase):
         self.assertEqual(fetch.await_count, before,
                          "连续连不上的图床不应再回源")
         self.assertIn(b"<svg", resp.body)
-        # 占位图仍按 1h 让浏览器重试，不引入 ETag/304
-        self.assertEqual(resp.headers.get("cache-control"), "max-age=3600")
+        # 占位图短 TTL 让浏览器重试（批4 后台补拉入缓存后换回真海报），不引入 ETag/304
+        self.assertEqual(resp.headers.get("cache-control"), "max-age=60")
         self.assertNotIn("etag", {k.lower() for k in resp.headers})
 
     def test_read_timeout_uses_slow_cache_not_dead_host(self):

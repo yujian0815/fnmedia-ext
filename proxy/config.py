@@ -23,6 +23,10 @@ _log = logging.getLogger("fnmedia.config")
 def _atomic_write_json(path: Path, obj) -> None:
     """tmp+fsync+os.replace 原子写；唯一 tmp 名防并发/校验-执行竞态。"""
     path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)  # state 含凭证，目录不给其他用户遍历
+    except OSError:
+        pass
     fd, tmp = tempfile.mkstemp(dir=str(path.parent),
                                prefix="." + path.name + ".", suffix=".tmp")
     try:
@@ -30,6 +34,7 @@ def _atomic_write_json(path: Path, obj) -> None:
             json.dump(obj, fh, ensure_ascii=False, indent=2)
             fh.flush()
             os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)  # config 含 token/代理凭据，落盘即 600
         os.replace(tmp, str(path))
     except BaseException:
         try:
@@ -44,14 +49,6 @@ JUNK_KEYWORDS = [
     "AI漫剧", "漫剧", "动态漫画", "彩蛋", "删减", "片场", "开机", "特辑",
 ]
 
-# 伦理/成人内容的标题、备注强特征词（仅在「过滤伦理分类」开关开启时生效）。
-# 刻意不含"成人""伦理"这类会误伤正常片名的短词（如《成人礼》），
-# 分类维度的判断交给 catalog._is_adult_category。
-ETHIC_TITLE_KEYWORDS = (
-    "伦理片", "伦理剧", "情色片", "三级片", "成人片", "成人影片", "成人视频",
-    "A片", "无码", "有码", "素人妻", "女优", "换妻", "迷奸",
-)
-
 DEFAULTS = {
     "sources": [dict(s) for s in DEFAULT_SOURCES],
     # 被删除的内置源 id（自定义源删除时直接从 sources 移除）
@@ -59,9 +56,6 @@ DEFAULTS = {
     "max_per_keyword": 12,
     "filter_junk": True,
     "junk_keywords": JUNK_KEYWORDS,
-    # 过滤伦理/成人分类：分类名命中伦理类词，或标题/备注命中伦理强特征词，
-    # 搜索与聚合结果一律不注入（永不放开的是 _REDLINE_KW 红线词）。
-    "filter_ethic": True,
     # 在线资源前排展示（在线片库更齐全，默认前排）
     "online_first": True,
     # 播放线路健康探测与自动换线：当前线路解析失败/文件不存在时，自动探测同集其他
@@ -79,6 +73,9 @@ DEFAULTS = {
     "line_fastest_timeout": 4.0,
     # 默认线（高质量源）领先优势（秒）：它在该优势内返回就算赢，避免无谓抖动
     "line_fastest_prefer": 0.25,
+    # 慢源 main 清单就绪预算（秒，0.8–2.8）：超时先回占位、后台继续跑完
+    # 写缓存。启动时读入，改后重启生效。
+    "main_ready_budget": 2.4,
     # —— 播放码率偏好（播放设置）——
     # auto=跟随最快线/默认顺序；low=优先低码率线路（省流量、小盒子/弱网）；
     # high=优先高码率线路（画质优先）。估算依据线路备注/名称里的清晰度标记
@@ -97,11 +94,65 @@ DEFAULTS = {
     "browse_fill_lines_enabled": False,
     # 每张海报最多探测的候选线数（只探最可能起播的前几条，避免压源站）
     "linepredict_max_lines": 3,
-    # 预热结果记忆时长（分钟）
-    "linepredict_ttl_min": 30,
+    # 预热/冠军线记忆时长（分钟）。2026-12-22 阈值调优 30→60 与竞速
+    # 记忆 _LINE_FAST_TTL 对齐，且此前该键从未真正注入 linepredict，
+    # 现已接线（旧存档的 30 会迁移到 60，见 load 迁移）。
+    "linepredict_ttl_min": 60,
+    # 冠军线记忆落盘持久化（重启恢复未过期记忆）。此前仅 prewarm_mode=
+    # persist 时开启；现默认开（文件格式不变、过期自动丢弃），
+    # prewarm_mode=persist 仍同时开启。
+    "linepredict_persist": True,
+    # 线路墙真实播放吞吐证据窗（分钟，只影响墙展示排序；竞速/切线
+    # 仍只认 180s 新鲜吞吐）。
+    "wall_rate_evidence_ttl_min": 30,
+    # —— 排序阈值（2026-12-22 调优，模拟选型见 threshold_sim）——
+    # preset=legacy 一键回滚全部旧值（dead5/cool180/min6/deg0.6/
+    # slow12、冠军 TTL 30min、持久化仅 prewarm persist、墙证据 180s）。
+    "ranking_thresholds_preset": "tuned",
+    "health_dead_fails": 3,          # 连续失败熔断次数（旧 5）
+    "health_dead_cooldown_sec": 120,  # 熔断冷却秒（旧 180）
+    "health_min_samples": 4,         # 判级最小样本（旧 6）
+    "health_degraded_fail_rate": 0.5,  # 失败率判差线（旧 0.6）
+    "health_slow_latency_sec": 4.0,  # 平均延迟判慢线（旧 12）
     # 启动预热方式：realtime=重启后后台逐部搜源绑定（方案A，默认）；
     # persist=热门片绑定结果落盘，重启直接恢复线路、少重新搜源（方案B）
     "prewarm_mode": "realtime",
+    # 线路墙非直放线有界预解析（2026-12-22 用户授权，第十一节）：墙前最多
+    # 2 张解析/跳转/心魔卡后台预解析并缓存真实地址，点开复用；网盘永不
+    # 预解析（不预转存）。默认开：公开解析线只是无登录态的页面抓取，有界
+    # 并发/超时/冷却且失败静默；私有线须注册无副作用解析器才参与。
+    # 环境变量 FNM_DISABLE_PRERESOLVE=1 可一票关闭。
+    "wall_preresolve_enabled": True,
+    # —— 冷墙预算（2026-12-22 调优，模拟选型见 fnmedia-bench/wall_budget_sim）——
+    # preset=legacy 一键回滚旧值（poll 0.2s、quick_age 0.9s，其余同 tuned）。
+    # 模拟结论：非 force 已是首线即出（growth_floor=1），hard/tier1/full
+    # 改动收益小且伤完整度，保持不变；只把轮询量化 0.2→0.1s（首线出墙
+    # 平均少等约 50ms）、已有 1 线的 quick_age 0.9→0.6s（少等 0.3s，
+    # 代价是首墙线数略少，后台补全不变）。真实分布需生产 wall_budget
+    # 日志校准，全部可热调。
+    "wall_budget_preset": "tuned",
+    "wall_bind_wait_sec": 1.6,       # 快源绑定前台预算
+    "wall_fast_soft_sec": 1.2,       # 快源聚合软超时
+    "wall_tier1_wait_sec": 2.0,      # 分档等待档 1
+    "wall_hard_wait_sec": 4.0,       # 分档等待硬顶
+    "wall_poll_sec": 0.1,            # 等待轮询切片（旧 0.2）
+    "wall_full_lines": 4,            # 凑满即出墙的线数
+    "wall_quick_age_sec": 0.6,       # 已有 1 线先出墙等待（旧 0.9）
+    "line_fill_concurrency": 8,      # 后台补线并发（NAS 弱 CPU 不再抬高）
+    # 搜索/目录取源跨请求连接池复用（2026-12-22）：按代理/超时/verify
+    # 指纹分池，冷搜索省每源 TLS 握手；关闭即回每次新建 client。
+    "search_client_pool_enabled": True,
+    # —— T4 首墙占位卡（2026-12-22 用户授权，第十四节）——
+    # T4 探测未出结论时首墙先出「探测中」占位卡（不可播、不进墙快照），
+    # 后台命中后丢旧快照、下次刷新出真卡；关掉即回旧行为（首墙无 T4 卡）。
+    "t4_wall_placeholder_enabled": True,
+    # —— 墙缓存落盘降压（2026-12-22，第十四节）——
+    # trailing 防抖：连续更新合并，静默 delay 秒后写；max_delay 封顶崩溃
+    # 丢快照窗口。旧值 delay=0.4 非 trailing。压缩：gzip level1 写同一
+    # line_folders.json（魔数嗅探兼容旧明文），关掉即回明文 JSON。
+    "wall_cache_write_delay_sec": 2.0,
+    "wall_cache_write_max_delay_sec": 10.0,
+    "wall_cache_compress_enabled": True,
     # 网盘转存缓存自动清理：开启后按“最后一次播放时间”清理插件转存目录中超时的
     # 视频，防止网盘容量被不断转存占满。默认保留 6 小时；后台每 6 小时定时清理，
     # 覆盖夸克/UC/阿里每个网盘（只清插件转存并登记过的文件，不碰用户其它文件）。
@@ -164,7 +215,9 @@ DEFAULTS = {
     # 自动优选（issue #4）：在源质量权重基础上，叠加实测健康度（死亡/高失败率/
     # 慢的源排后），让能连通、延迟低的源默认排到更前。默认开启；关掉则只看质量权重。
     "auto_best_source": True,
-    "admin_token": "",
+    # ext 管理接口统一鉴权（P0-1）：写接口要求管理员、读接口至少已登录、
+    # 本地 socket 直连放行。关掉恢复旧行为，仅供锁死时本机改文件自救。
+    "ext_auth_enabled": True,
     # 仅用于「拉取订阅资源」的可选 HTTP(S) 代理（订阅配置与 DRPY JavaScript 规则）。
     # 播放、聚合搜索、CMS 探测等一律不走此代理（产品客户端保持 trust_env=False 直连）。
     # 形如 http://user:pass@host:port ；留空表示直连。
@@ -200,12 +253,14 @@ DEFAULTS = {
     # 单源独立媒体库固定条数：库卡片显示的数量与库内实际可翻条数统一为该值，
     # 滑到底即自然结束；0 = 不限制（沿用各分类真实尾页估算）。
     "standalone_fixed_total": 240,
-    # 搜索结果交互：默认关闭，搜索结果保持「一张卡带集数聚合、点开直接播最优线」的
-    # 开发版主线形态；开启后与首页一致，点卡片先进该片线路墙再选线路播放。
-    # 首页/媒体库交互：True=点影片先进二级线路墙，由用户选线路播放（默认）；
-    # False=跳过线路墙，直接把当前最优线路作为可播卡下发。
-    "home_line_wall": True,
-    "search_line_wall": False,
+    # 搜索结果交互（1.4.78 起默认开启）：与首页一致，点搜索卡先进该片线路墙
+    # 再选线路播放；关闭后恢复「一张卡带集数聚合、点开直接播最优线」的原生
+    # 详情形态（管理台可回滚，迁移只执行一次、不会覆盖回滚选择）。
+    "search_line_wall": True,
+    # 一次性迁移标记：旧配置里显式保存的 search_line_wall=false 是旧默认值
+    # 落盘、不是用户选择，首次加载 1.4.78 时迁到 True 并置此标记；之后
+    # 用户在管理台关掉不会被再次迁回。
+    "search_line_wall_default_v2": False,
     # 聚合搜索是否覆盖独立库源（JS/Py 按分类建的库、CMS 资源库）。开启后这些库
     # 收录的片也能在全网搜索里搜到；同一 JS/Py 源只跑一次，不重复扇出。
     "search_indie_libs": True,
@@ -235,28 +290,6 @@ DEFAULTS = {
     # 只作用于该源播放的在线 HLS 清单，按累计 EXTINF 删掉开头 N 秒的分片；
     # 0/未配置 = 不裁剪。适用于广告直接烧进正片开头、无独立分片特征的源（如速播）。
     "hls_head_trim": {},
-    # 播放画面「文字遮挡」：对分片抽帧 OCR，命中自定义关键词就把该文字所在的
-    # 小块区域模糊掉（不删分片、不裁剪时长）。适用于推广文字直接烧进正片画面、
-    # 无法按分片结构识别的源。sources 为空 = 对所有源生效；否则按源 id/线路名/
-    # 源显示名包含匹配启用。需要本机安装 OCR 组件（rapidocr + onnxruntime），
-    # 缺失时该功能自动不可用、播放不受影响。
-    "text_blur": {
-        "enabled": False,
-        "keywords": ["新葡京", "澳门", "棋牌", "彩票", "真人娱乐", "赞助发布",
-                     "89320", "40086"],
-        "sources": [],
-        "detect_width": 720,
-        "padding": 120,
-        "blur_power": 12,
-        "min_score": 0.5,
-        "workers": 2,
-        "cache_mb": 1024,
-        "detect_every": 3,
-        "hit_watch_seconds": 180,
-        "detect_frames": 3,
-        # 来源判不出来（独立库直连/标题记录已淘汰）时是否仍按启用处理
-        "fallback_unknown": True,
-    },
     # —— 混合直连（播放端直连源站，视频分片不经过 NAS 中转）——
     # 总开关，默认关闭：关闭时完全保持 v0.2.42 全量中转行为。开启后仅对【探测确认
     # 可裸连】的普通 HLS 直放线，把 m3u8 内分片地址改写为源站绝对 URL 让播放器直连；
@@ -267,43 +300,6 @@ DEFAULTS = {
     "direct_play_probe": True,
     # 直连资格探测结果的内存记忆时长（秒）；失败域名在此时长内直接回退中转。
     "direct_play_probe_ttl": 30 * 60,
-    # —— 以下键合并自上游 1.4.116（管理台/播放展示层增强，不改变播放策略）——
-    # 过滤伦理/成人分类：分类名命中伦理类词，或标题/备注命中伦理强特征词，
-    # 搜索与聚合结果一律不注入（永不放开的是 _REDLINE_KW 红线词）。
-    "filter_ethic": True,
-    # 服务端转码总开关：仅对浏览器无法直放的编码（HEVC/AV1/10bit 等）按需转码；
-    # 可直放的 H.264 保持 -c:v copy 不重编码，绝不影响秒播。
-    "web_transcode": True,
-    # 播放码率偏好：auto=不限（默认）/ high=优先高码率线路（按备注清晰度标记估算）
-    "play_bitrate_mode": "auto",
-    # 码率上限（kbps，0=不限）：只剔除备注明确高于上限的线路，无标记的线不误伤。
-    "play_bitrate_cap_kbps": 0,
-    # 只作用于该源播放的在线 HLS 清单，按累计 EXTINF 删掉开头 N 秒的分片；
-    # 0/未配置 = 不裁剪。适用于广告直接烧进正片开头、无独立分片特征的源。
-    "hls_head_trim": {},
-    # 播放画面「文字遮挡」：对分片抽帧 OCR，命中自定义关键词就把该文字所在的
-    # 小块区域模糊掉（不删分片、不裁剪时长）。需要本机安装 OCR 组件
-    # （rapidocr + onnxruntime），缺失时该功能自动不可用、播放不受影响。
-    "text_blur": {
-        "enabled": False,
-        "keywords": ["新葡京", "澳门", "棋牌", "彩票", "真人娱乐", "赞助发布",
-                     "威尼斯", "太阳城", "立即注册", "官方网址"],
-        "sources": [],
-    },
-    # 播放器线路显示别名：provider/source id -> 显示名（只影响线路菜单，不改库名）
-    "line_names": {},
-    # 单源独立媒体库固定条数：库卡片显示的数量与库内实际可翻条数统一为该值，
-    # 滑到底即自然结束；0 = 不限制（沿用各分类真实尾页估算）。
-    "standalone_fixed_total": 240,
-    # 搜索结果交互：默认关闭，搜索结果保持「一张卡带集数聚合、点开直接播最优线」的
-    # 开发版主线形态；开启后与首页一致，点卡片先进该片线路墙再选线路播放。
-    "search_line_wall": False,
-    # 聚合搜索是否覆盖独立库源（JS/Py 按分类建的库、CMS 资源库）。开启后这些库
-    # 收录的片也能在全网搜索里搜到；同一 JS/Py 源只跑一次，不重复扇出。
-    "search_indie_libs": True,
-    # 聚合媒体库：把多张独立库合并成一张库（同片只出一张海报，二级目录里按来源
-    # 列出各成员库的线路）。成员各自独立库不受影响，删除聚合不影响成员。
-    "agg_libs": [],
 }
 
 # 已废弃、需从旧配置里清除的键（含曾引入后又移除的海报/冠军磁盘缓存）
@@ -315,6 +311,11 @@ _DEPRECATED = {
     "champion_cache_max_mb", "champion_cache_ttl",
     # 用户已明确撤回的试验功能：按需/短窗竞速、可见海报测速绑定
     "on_demand_race", "short_window_race", "poster_prewarm",
+    # 批3 死配置清理：整链无消费方（filter_ethic 由 catalog_ethics_enabled
+    # 接替、home_line_wall 首页恒进墙、web_transcode/text_blur 功能已移除、
+    # admin_token 生成后从未校验）。旧配置残留加载时清除，不报错。
+    "filter_ethic", "home_line_wall", "web_transcode", "text_blur",
+    "admin_token",
 }
 _BUILTIN_IDS = {s["id"] for s in DEFAULT_SOURCES}
 # v1.4.54 起不再预置苹果CMS采集站。旧版本写进 state/config.json 的内置记录
@@ -524,18 +525,30 @@ class Config:
                         cfg["line_fastest_timeout"] = DEFAULTS["line_fastest_timeout"]; migrated = True
                 except (TypeError, ValueError):
                     pass
+                # linepredict_ttl_min 旧默认 30 此前从未生效（死配置），
+                # 存档里的 30 不是用户意图，迁移到新默认 60；其它值保留。
+                try:
+                    if abs(float(cfg.get("linepredict_ttl_min", 0)) - 30) < 1e-9:
+                        cfg["linepredict_ttl_min"] = DEFAULTS["linepredict_ttl_min"]; migrated = True
+                except (TypeError, ValueError):
+                    pass
             except (TypeError, ValueError):
                 pass
+            # 1.4.78：搜索卡默认进线路墙。旧配置显式 false 多为旧默认值落盘，
+            # 一次性迁到 True；标记置位后用户回滚选择不再被覆盖。
+            if not cfg.get("search_line_wall_default_v2"):
+                cfg["search_line_wall"] = True
+                cfg["search_line_wall_default_v2"] = True
+                migrated = True
             if migrated:
                 j.update({k: cfg[k] for k in
-                          ("hot_limit", "hot_per_source", "hot_pages_per_source")})
+                          ("hot_limit", "hot_per_source", "hot_pages_per_source",
+                           "linepredict_ttl_min", "search_line_wall",
+                           "search_line_wall_default_v2") if k in cfg})
                 try:
                     _atomic_write_json(_STATE, j)
                 except Exception:
                     pass
-            if not cfg.get("admin_token"):
-                import secrets
-                cfg["admin_token"] = secrets.token_hex(8)
             self._cfg = cfg
             try:
                 self._mtime = _STATE.stat().st_mtime
@@ -584,13 +597,21 @@ class Config:
         with _LOCK:
             return [dict(s) for s in self._cfg["sources"]]
 
-    def save(self, patch: dict):
+    def save(self, patch: dict) -> dict:
+        """保存配置补丁。返回 {applied, ignored}：未知键明确回报，
+        不再静默丢弃后假成功（批3 幽灵键治理）。旧配置里的未知键
+        加载时保留不报错（前向兼容），只是不能经 save 新写入。"""
         with _LOCK:
             cfg = self.get()
+            applied, ignored = [], []
             for k, v in patch.items():
                 if k in cfg:
                     cfg[k] = v
+                    applied.append(k)
+                else:
+                    ignored.append(k)
             self._persist(cfg)
+            return {"applied": sorted(applied), "ignored": sorted(ignored)}
 
     def _persist(self, cfg: dict):
         _normalize_no_android(cfg)

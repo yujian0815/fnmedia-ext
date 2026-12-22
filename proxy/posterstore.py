@@ -92,6 +92,14 @@ class PosterStore:
         """仅查内存（供列表预热/诊断，不触发磁盘 IO）。"""
         return self._mem_get(key)
 
+    def stats(self) -> dict:
+        total = self._hits_mem + self._hits_disk + self._misses
+        return {"hits_mem": self._hits_mem, "hits_disk": self._hits_disk,
+                "misses": self._misses, "writes": self._writes,
+                "hit_rate": round((self._hits_mem + self._hits_disk) / total, 4)
+                if total else None,
+                "mem_items": len(self._mem), "mem_bytes": self._mem_bytes}
+
     def clear_memory(self) -> None:
         self._mem.clear()
         self._mem_bytes = 0

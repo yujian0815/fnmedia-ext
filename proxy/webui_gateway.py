@@ -90,9 +90,10 @@ def _rewrite_request(head: bytes) -> bytes:
     rebuilt = [lines[0]]
     for line in lines[1:]:
         name = line.split(b":", 1)[0].strip().lower()
-        if name == b"expect":
-            continue
+        if name in (b"expect", b"x-fnmedia-via"):
+            continue  # via 标记只由本网关注入，外部伪造一律剥掉
         rebuilt.append(line)
+    rebuilt.append(b"X-Fnmedia-Via: webui-gateway")
     return b"\r\n".join(rebuilt) + b"\r\n\r\n"
 
 

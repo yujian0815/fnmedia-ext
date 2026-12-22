@@ -29,7 +29,7 @@ def _poster(url: str) -> str:
     return url
 
 
-def _poster_titled(url: str, title: str = "", year: str = "") -> str:
+def _poster_titled(url: str, title: str = "", year: str = "", alt: str = "") -> str:
     """普通海报 token，但把片名/年份一起编进去：图床拉不到时可回退成
     本地渲染的片名海报，而不是「在线影视」万用占位图（海报墙不再整片空卡）。
 
@@ -44,11 +44,19 @@ def _poster_titled(url: str, title: str = "", year: str = "") -> str:
     if not title:
         return _poster(url)
     import json as _json
+    payload = {"u": url, "t": title, "y": str(year or "")[:4]}
+    if alt and alt != url and str(alt).startswith("http"):
+        payload["a"] = str(alt)  # 批4：高清图拉不到时回退源站封面
     tok = _b64.urlsafe_b64encode(
-        _json.dumps({"u": url, "t": title, "y": str(year or "")[:4]},
-                    ensure_ascii=False).encode()
+        _json.dumps(payload, ensure_ascii=False).encode()
     ).decode().rstrip("=")
     return f"{_IMG_BASE}{tok}.jpg"
+
+
+def _hd_poster(path: str) -> str:
+    if not path or not path.startswith(_IMG_BASE):
+        return path
+    return path + ("&hd=1" if "?" in path else "?hd=1")
 
 
 def _backdrop(url: str, title: str = "", year: str = "") -> str:
@@ -221,6 +229,48 @@ def brief_of(t: providers.OnlineTitle) -> dict:
 
 def _f(b: dict, k, d=""):
     return b.get(k, d) or d
+
+
+_TOTAL_EP_RE = _re.compile(r"(?:全|共)\s*(\d{1,4})\s*集")
+
+
+def total_ep_count(b: dict) -> int:
+    """remarks 明确总集数（全46集/共36集）；更新至 N 集不是总集数，返回 0。"""
+    m = _TOTAL_EP_RE.search(str((b or {}).get("remarks") or ""))
+    return int(m.group(1)) if m else 0
+
+
+def _line_unique_ep_count(eps) -> int:
+    """单线路去重集数：同集号/同集名重复条目只算一集（源站常把两季或
+    预告+正片混排，裸 len 会把全46集报成 82 集）。无集号也无集名时
+    退回条目数，不臆测。"""
+    keys = set()
+    for e in eps or []:
+        if not isinstance(e, dict):
+            continue
+        num = e.get("episode_number") or e.get("number")
+        title = str(e.get("ep_title") or e.get("title") or "").strip()
+        if num:
+            keys.add(("n", str(num)))
+        elif title:
+            keys.add(("t", title))
+        else:
+            return len(eps or [])
+    return len(keys)
+
+
+def display_ep_count(b: dict) -> int:
+    """卡片/详情展示集数：单线去重最大值与 remarks 取一，互不矛盾。
+
+    remarks 写明全 N 集时以 N 为准（线路里混入的重复/番外不再把集数
+    撑大）；只有更新至 N 集时取 max(去重线路集数, N) 的连载口径。"""
+    total = total_ep_count(b)
+    if total > 0:
+        return total
+    lines = (b or {}).get("lines", {}) or {}
+    line_max = max((_line_unique_ep_count(e) for e in lines.values()),
+                   default=0)
+    return max(line_max, remarks_ep_count(b), _ep_count(b) if not lines else 0)
 
 
 def _ep_count(b: dict) -> int:
@@ -472,7 +522,7 @@ def search_item(b: dict) -> dict:
     year = clean_year(_f(b, "year"))
     area = _f(b, "area")
     typ = fnos_type(b)
-    nep = max(_ep_count(b), remarks_ep_count(b))
+    nep = display_ep_count(b)
     return {
         "guid": guid,
         # TV/盒子端列表模型要求 video_guid/path/runtime，缺失会整库“加载失败”
@@ -526,7 +576,9 @@ def detail_item(b: dict) -> dict:
     # TMDB 富化：仅读缓存（命中才用），并后台异步补全，绝不阻塞详情返回。
     try:
         import tmdb
-        _tm = tmdb.enrich(b) if tmdb.enabled() else None
+        # 批4：详情页单片强制富化（force），搜索/来源站进详情也能拿到
+        # 豆瓣/TMDB 高清海报；仅读缓存+后台补齐，不阻塞详情返回。
+        _tm = tmdb.enrich(b, force=True) if tmdb.enabled() else None
     except Exception:
         _tm = None
     guid = b["guid"]
@@ -539,7 +591,7 @@ def detail_item(b: dict) -> dict:
                            if c.get("name"))
     director = (_tm.get("director") if _tm else "") or _f(b, "director")
     typ = fnos_type(b)
-    nep = max(_ep_count(b), remarks_ep_count(b))
+    nep = display_ep_count(b)
     # 飞牛详情模型的 genres 契约是整型类型 ID，豆瓣/TMDB 给的是名称字符串；
     # 直接下发会让 iOS/TV 整页 fromJson 失败（HTTP 200 也显示“无数据”）。
     # 在线虚拟库没有官方类型 ID，模型字段只保留合法整型；名称放简介中展示。
@@ -586,8 +638,13 @@ def detail_item(b: dict) -> dict:
         "title": title,
         "logos": "",
         "original_title": (_tm.get("original_title") if _tm else "") or "",
-        "backdrops": _poster_titled(_cover(b, _backdrop_url), title, year),
-        "posters": _poster_titled(_cover(b, _poster_url), title, year),
+        # 批4：详情大图带 hd=1，海报代理据此升级图床尺寸（豆瓣 l_ratio/
+        # TMDB w780），不再把 270px 列表小图拉伸到详情头图；升级失败
+        # 代理自动回退原图。列表卡不带 hd，保持小图秒开。
+        # 不走 _cover：它会把 TMDB 高清图换成片名占位；TMDB 拉不到时
+        # 由 token alt 回退源站封面（海报代理 hd 失败链）。
+        "backdrops": _hd_poster(_poster_titled(_backdrop_url, title, year, alt=_pref_cover)),
+        "posters": _hd_poster(_poster_titled(_poster_url, title, year, alt=_pref_cover)),
         "poster_width": 0,
         "poster_height": 0,
         "vote_average": _vote,

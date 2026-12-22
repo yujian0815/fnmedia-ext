@@ -205,16 +205,18 @@ class HlsSegPrefetchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hit[2], b"next-bytes")
         self.assertTrue(fetched.closed)
 
-    async def test_range_request_never_prefetches_or_hits_cache(self):
+    async def test_range_request_hits_cache_with_slice(self):
+        # 批4：Range 请求可命中预取缓存并切片回 206，不再回源整片。
         segprefetch.register_chain([SRC_A, SRC_B])
-        segprefetch.put(SRC_A, 200, {}, b"cached")
+        segprefetch.put(SRC_A, 200, {}, b"cached-body")
         captured = []
         ps = self._patches()
         with ps[0], ps[1], ps[2], ps[3], ps[4], \
                 patch.object(appmod, "_bg_task", side_effect=lambda c: captured.append(c)):
-            await appmod.hls_seg("mg", _req(SRC_A, headers=[(b"range", b"bytes=0-99")]))
-        self.assertEqual(captured, [])
-        self.assertIsNotNone(segprefetch.take(SRC_A))
+            resp = await appmod.hls_seg("mg", _req(SRC_A, headers=[(b"range", b"bytes=0-5")]))
+        self.assertEqual(resp.status_code, 206)
+        self.assertEqual(resp.body, b"cached")
+        self.assertEqual(resp.headers["content-range"], "bytes 0-5/11")
 
     def _dec_qs(self):
         return {"u": appmod.b64e(SRC_A), "dec": "1",

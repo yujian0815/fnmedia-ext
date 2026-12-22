@@ -776,6 +776,10 @@ class Store:
                                   ensure_ascii=False)
                 tmp = self._state.with_suffix(".tmp")
                 tmp.write_text(data, encoding="utf-8")
+                try:
+                    os.chmod(tmp, 0o600)  # titles 含网盘分享链接+提取码
+                except OSError:
+                    pass
                 os.replace(tmp, self._state)
                 return True
             except Exception:

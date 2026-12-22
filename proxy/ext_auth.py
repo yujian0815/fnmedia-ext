@@ -1,0 +1,275 @@
+# -*- coding: utf-8 -*-
+"""ext 管理接口统一鉴权（P0-1）与秘密文件权限（P0-2）。
+
+背景：本服务只监听 Unix socket，网络请求经 fnOS 网关（nginx / 桌面
+webui_gateway）转发进来，与本机进程直连 socket 在传输层不可区分。
+因此判定分三层：
+
+1. 本地直连放行：无转发头（X-Forwarded-*/X-Real-IP）、无 Origin/Referer、
+   Host 为本地占位名（x/localhost/127.0.0.1/fnmedia.self 等），且未经
+   webui_gateway 注入标记。健康检查、自更新、自调用（fnmedia.self）与
+   本机运维 curl 走这条路；浏览器/网关转发必然带真实 Host 或
+   Origin/Referer/转发头，不会被误判为本地。
+2. 已登录用户（known）：飞牛影视登录 token 能在官方账号库映射到用户
+   （fnusers.resolve）。读接口至少 known；用户侧写接口（跳过标记删除、
+   弹幕匹配/取词、反馈提交）known 即可。
+3. 管理员（is_admin）：其余写接口与敏感读接口（状态/配置/订阅/网盘
+   凭证/引擎等）统一要求管理员。媒体类 GET（海报、网盘播放、DASH
+   分片、打赏码、whoami）保持开放，避免播放器 <img>/<video> 无
+   Authorization 头时断流；它们不回显秘密。
+
+CSRF：写接口若带 Origin/Referer，其 host 必须与 Host/X-Forwarded-Host
+一致；Sec-Fetch-Site: cross-site 直接拒绝。无 Origin/Referer 的原生
+客户端（显式 token 头）不受 CSRF 影响，放行到鉴权层。
+
+回滚开关：config ``ext_auth_enabled``（默认 True）。关掉后恢复旧行为
+（不鉴权），仅供锁死时本机改 state/config.json 自救。
+"""
+from __future__ import annotations
+
+import os
+import re
+import urllib.parse
+from pathlib import Path
+
+# ---------------------------------------------------------------- 分类表
+
+_EXT_PREFIXES = ("/v/api/ext/", "/v/ext/")
+
+# 开放 GET：whoami（登录桥轮询）、图片/媒体流（播放器无 token 头）。
+_OPEN_GET_EXACT = {
+    "/v/api/ext/whoami",
+    "/v/api/ext/poster/title",
+    "/v/ext/alipay-qr",
+    "/v/ext/wechat-qr",
+    "/v/ext/xlib/play",
+    "/v/ext/catvod/redirect",
+}
+_OPEN_GET_SUFFIX = ("/play",)          # /v/api/ext/pan/*/play 网盘播放流
+_OPEN_GET_PREFIX = ("/v/api/ext/guard-native/dash/",)
+
+# 用户侧写接口：known + CSRF 即可（非管理操作）。
+_USER_WRITE = {
+    ("DELETE", "/v/api/ext/skip-marks"),
+    ("POST", "/v/api/ext/danmaku/comments"),
+    ("POST", "/v/api/ext/danmaku/search"),
+    ("POST", "/v/api/ext/feedback/submit"),
+}
+
+# 敏感读接口：GET 也要求管理员（回显配置/订阅/凭证状态/运行态）。
+_ADMIN_GET_PREFIX = (
+    "/v/api/ext/status", "/v/api/ext/stats", "/v/api/ext/logs",
+    "/v/api/ext/live", "/v/api/ext/titles-cache",
+    "/v/api/ext/cache", "/v/api/ext/update/", "/v/api/ext/tmdb/test",
+    "/v/api/ext/douban/test", "/v/api/ext/libs", "/v/api/ext/local-libs",
+    "/v/api/ext/accounts", "/v/api/ext/online", "/v/api/ext/driver/",
+    "/v/api/ext/hongguo/", "/v/api/ext/source/export",
+    "/v/api/ext/subscriptions", "/v/api/ext/adfilter/",
+    "/v/api/ext/catvod/credentials", "/v/api/ext/drpy/status",
+    "/v/api/ext/drpy/remote", "/v/api/ext/source-health",
+    "/v/api/ext/linepredict", "/v/api/ext/guard/status",
+    "/v/api/ext/guard/jar", "/v/api/ext/guard/gnstate",
+    "/v/api/ext/guard/browse", "/v/api/ext/spider/",
+    "/v/api/ext/pansou/", "/v/api/ext/pan/status", "/v/api/ext/pan/page",
+    "/v/api/ext/pan/list", "/v/api/ext/pan/uc/list",
+    "/v/api/ext/pan/ali/list", "/v/api/ext/pan/baidu/list",
+    "/v/api/ext/pan/xunlei/list", "/v/api/ext/pan/p115/list",
+    "/v/api/ext/pan/guangya/list", "/v/api/ext/pan/cache",
+    "/v/api/ext/pan/p115/clients", "/v/api/ext/sidecar/",
+    "/v/api/ext/bind-ready", "/v/api/ext/danmaku/status",
+    "/v/api/ext/danmaku/burn/cache", "/v/api/ext/feedback/list",
+    "/v/api/ext/xlib/probe", "/v/api/ext/indielib/",
+    "/v/api/ext/agglib/", "/v/api/ext/pysource/",
+    "/v/api/ext/guard-native/status", "/v/api/ext/guard-native/jars",
+    "/v/api/ext/guard-native/login-presets",
+    "/v/api/ext/guard-native/import-status",
+    "/v/api/ext/source/probe/status",
+    "/v/api/ext/subscriptions/probe-status",
+    "/v/api/ext/subscriptions/refresh-status",
+    "/v/api/ext/driver/site/auto/status",
+)
+
+
+def classify(method: str, path: str) -> str | None:
+    """返回 None（非 ext 接口）/ open / known / admin。"""
+    p = (path or "").rstrip("/") or "/"
+    if not p.startswith(_EXT_PREFIXES) and p not in ("/v/api/ext", "/v/ext"):
+        return None
+    m = (method or "GET").upper()
+    if m in ("GET", "HEAD"):
+        if p in _OPEN_GET_EXACT or p.startswith(_OPEN_GET_PREFIX):
+            return "open"
+        if p.startswith("/v/api/ext/pan/") and p.endswith(_OPEN_GET_SUFFIX):
+            return "open"
+        if p.startswith(_ADMIN_GET_PREFIX):
+            return "admin"
+        return "known"
+    if (m, p) in _USER_WRITE:
+        return "known"
+    return "admin"
+
+
+# ---------------------------------------------------------------- 本地判定
+
+_LOCAL_HOSTS = {"", "x", "localhost", "127.0.0.1", "::1", "[::1]",
+                "fnmedia.self", "testserver"}
+_FORWARD_HEADERS = ("x-forwarded-for", "x-real-ip", "x-forwarded-host",
+                    "x-fnmedia-via")
+
+
+def _host_only(value: str) -> str:
+    v = (value or "").strip().lower()
+    if v.startswith("["):
+        return v.split("]", 1)[0] + "]"
+    return v.split(":", 1)[0]
+
+
+_LOCAL_CLIENTS = {"127.0.0.1", "::1", "testclient"}
+
+
+def is_local_direct(headers, client: str | None = None) -> bool:
+    """本机进程直连的特征判定（见模块 docstring 第 1 层）。
+
+    生产形态只监听 UDS，uvicorn 给出的 scope client 为 None，靠头特征
+    判定；ASGI client 为回环/testclient 只出现在本机 TCP 调试与测试
+    传输层，同样是本地进程。网关转发请求带转发头/via 标记，永不本地。
+    """
+    try:
+        get = headers.get
+    except AttributeError:
+        return False
+    if any((get(h) or "").strip() for h in _FORWARD_HEADERS):
+        return False
+    if client and str(client).strip().lower() in _LOCAL_CLIENTS:
+        return True
+    if (get("origin") or "").strip() or (get("referer") or "").strip():
+        return False
+    return _host_only(get("host") or "") in _LOCAL_HOSTS
+
+
+def csrf_ok(headers) -> bool:
+    """写接口 CSRF 校验：Origin/Referer 存在时 host 必须同源。"""
+    try:
+        get = headers.get
+    except AttributeError:
+        return False
+    if (get("sec-fetch-site") or "").strip().lower() == "cross-site":
+        return False
+    host = _host_only(get("x-forwarded-host") or get("host") or "")
+    for name in ("origin", "referer"):
+        value = (get(name) or "").strip()
+        if not value:
+            continue
+        try:
+            origin_host = _host_only(urllib.parse.urlsplit(value).netloc)
+        except Exception:
+            return False
+        if not origin_host or (host and origin_host != host):
+            return False
+    return True
+
+
+def authorize(method: str, path: str, headers, user: dict | None,
+              enabled: bool = True,
+              client: str | None = None) -> tuple[bool, int, str]:
+    """统一判定。返回 (放行, HTTP 状态码, 拒绝原因)。
+
+    拒绝文案含「管理员」/「登录」：管理台 jget/jpost 据此触发登录桥。
+    """
+    level = classify(method, path)
+    if level is None or level == "open" or not enabled:
+        return True, 200, ""
+    if (method or "GET").upper() not in ("GET", "HEAD") \
+            and not csrf_ok(headers):
+        return False, 403, "跨站请求被拒绝（CSRF 防护），请在管理页内操作"
+    if is_local_direct(headers, client):
+        return True, 200, ""
+    u = user or {}
+    if level == "admin":
+        if u.get("known") and u.get("is_admin"):
+            return True, 200, ""
+        if u.get("known"):
+            return False, 403, "当前账号非管理员，无法执行管理操作"
+        return False, 403, "需要管理员登录：请先在同域飞牛影视 Web 登录管理员账号"
+    # known
+    if u.get("known"):
+        return True, 200, ""
+    return False, 403, "需要登录：请先登录飞牛影视账号"
+
+
+# ---------------------------------------------------------------- 秘密权限
+
+# state 下含秘密/凭证/分享链接的文件（600）；目录本身 700。
+SECRET_STATE_FILES = (
+    "config.json", "titles.json", "subscriptions.json", "folders.json",
+    "source_health.json", "history.json", "marks.json", "skip_marks.json",
+    "pansou_media.json", "pan_guangya.json", "github_feedback_token",
+    "engine-auth.json", "catvod.local.json",
+)
+_SECRET_NAME_RE = re.compile(
+    r"(cookie|token|secret|credential|passwd|password|\.key$|\.pem$)",
+    re.IGNORECASE)
+
+
+def tighten_state_permissions(state_dir) -> dict:
+    """启动/部署时收紧 state 权限，防升级还原后回退到宽权限。
+
+    只动 state 目录本身（700）与已知秘密文件（600，含 *cookie*/*token*
+    类命名）；其余缓存文件不动，避免误伤侧车进程。失败逐项忽略并计数。
+    """
+    root = Path(state_dir)
+    done = {"dir": 0, "files": 0, "failed": 0}
+    try:
+        if root.is_dir():
+            os.chmod(root, 0o700)
+            done["dir"] = 1
+    except OSError:
+        done["failed"] += 1
+    names = set(SECRET_STATE_FILES)
+    try:
+        for entry in root.iterdir():
+            if entry.is_file() and _SECRET_NAME_RE.search(entry.name):
+                names.add(entry.name)
+    except OSError:
+        pass
+    for name in sorted(names):
+        p = root / name
+        try:
+            if p.is_file():
+                os.chmod(p, 0o600)
+                done["files"] += 1
+        except OSError:
+            done["failed"] += 1
+    return done
+
+
+# ---------------------------------------------------------------- titles 剥离
+
+_SHARE_SECRET_KEYS = {"pwd", "password", "passcode", "share_pwd",
+                      "share_password", "extract_code", "extraction_code"}
+_SHARE_SECRET_PARAMS = {"pwd", "passcode", "password"}
+
+
+def strip_share_secrets(obj):
+    """对外返回 titles/brief 前剥离网盘分享提取码类字段与 URL 参数。
+
+    内部落盘保留原值（转存解析需要 pwd，靠文件 600+目录 700 保护）；
+    任何对外接口下发前走这里。返回新对象，不改原数据。
+    """
+    if isinstance(obj, dict):
+        return {k: strip_share_secrets(v) for k, v in obj.items()
+                if str(k).lower() not in _SHARE_SECRET_KEYS}
+    if isinstance(obj, (list, tuple)):
+        return [strip_share_secrets(v) for v in obj]
+    if isinstance(obj, str) and ("pwd=" in obj or "passcode=" in obj):
+        try:
+            parts = urllib.parse.urlsplit(obj)
+            if parts.scheme in ("http", "https") and parts.netloc:
+                qs = [(k, v) for k, v in
+                      urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+                      if k.lower() not in _SHARE_SECRET_PARAMS]
+                return urllib.parse.urlunsplit(
+                    parts._replace(query=urllib.parse.urlencode(qs)))
+        except Exception:
+            return obj
+    return obj

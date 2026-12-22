@@ -105,13 +105,16 @@ class StampTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(data["subtitle_link"].startswith(
             "https://media.example.com/v/api/v1/subtitle/dl/danmaku."))
 
-    async def test_web_client_not_stamped(self):
+    async def test_web_client_menu_only_not_autoselected(self):
+        # 批3：Web 只挂字幕菜单轨、不设 subtitle_guid 自动选中
+        # （默认走 canvas 弹幕层，避免双份弹幕）。
         obj = {"code": 0, "data": {"item": {"title": "x"}}}
         with patch.object(appmod.config, "get", lambda: self._cfg()), \
              patch.object(appmod, "_client_of",
                           lambda r: type("C", (), {"kind": clientmod.WEB})()):
-            self.assertFalse(appmod._dm_stamp_payload(obj, _req()))
+            self.assertTrue(appmod._dm_stamp_payload(obj, _req()))
         self.assertNotIn("subtitle_guid", obj["data"])
+        self.assertEqual(len(obj["data"]["subtitle_streams"]), 1)
 
     async def test_switch_off(self):
         obj = {"code": 0, "data": {"item": {"title": "x"}}}

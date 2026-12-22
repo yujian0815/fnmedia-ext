@@ -37,6 +37,11 @@ _LINE_PREFIX = "builtin-t4::"
 
 _MATCH: "OrderedDict[tuple[str, str], list]" = OrderedDict()
 _INFLIGHT: set = set()
+# 每源探测命中率计数（进程内）：probes/hits/misses/consecutive_misses。
+# 连续未命中达到阈值的源不再出占位卡占格（真卡命中仍照常出现，
+# 后台探测也不停），避免 5/5 占位 0 真卡的噪音墙。
+_STATS: dict[str, dict] = {}
+_PLACEHOLDER_SUPPRESS_MISSES = 5
 _SLOTS: asyncio.Semaphore | None = None
 _PUNCT = re.compile(r"[^0-9A-Za-z\u4e00-\u9fff]+")
 
@@ -105,18 +110,59 @@ def matches(og: str) -> list[dict]:
     return out
 
 
+def pending_sources(config, og: str) -> list[dict]:
+    """尚无新鲜结论的启用 T4 源（探测在途或还没探）。
+
+    首墙占位卡用：这些源可能有这部片也可能没有，结论出来前先让用户
+    看到「该源正在探测」，而不是误以为线路不全。已有结论（命中出真卡、
+    未命中不出卡）的源不在此列。"""
+    out: list[dict] = []
+    for source in sources(config):
+        sid = str(source.get("id") or "")
+        if sid and not cached(og, sid)[0] \
+                and not placeholder_suppressed(sid):
+            out.append(source)
+    return out
+
+
 def _remember(og: str, sid: str, info: dict | None) -> None:
     key = (str(og), str(sid))
     _MATCH[key] = [time.monotonic(), info]
     _MATCH.move_to_end(key)
     while len(_MATCH) > _MAX_ENTRIES:
         _MATCH.popitem(last=False)
+    st = _STATS.setdefault(str(sid), {"probes": 0, "hits": 0, "misses": 0,
+                                      "consecutive_misses": 0})
+    st["probes"] += 1
+    if info:
+        st["hits"] += 1
+        st["consecutive_misses"] = 0
+    else:
+        st["misses"] += 1
+        st["consecutive_misses"] += 1
+
+
+def stats() -> dict:
+    """每源 T4 墙探测命中率快照（可观测性：占位抑制依据）。"""
+    out = {}
+    for sid, st in _STATS.items():
+        probes = int(st.get("probes") or 0)
+        out[sid] = {**st, "hit_rate": (round(st["hits"] / probes, 3)
+                                       if probes else None)}
+    return out
+
+
+def placeholder_suppressed(sid: str) -> bool:
+    """该源连续未命中过多：占位卡不再占格（探测/真卡不受影响）。"""
+    st = _STATS.get(str(sid)) or {}
+    return int(st.get("consecutive_misses") or 0) >= _PLACEHOLDER_SUPPRESS_MISSES
 
 
 def reset() -> None:
     """清空进程内结论（测试/源配置变更后调用）。"""
     _MATCH.clear()
     _INFLIGHT.clear()
+    _STATS.clear()
 
 
 def kick(client, config, store, brief: dict, ensure_detail=None,

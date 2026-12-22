@@ -1,0 +1,155 @@
+# -*- coding: utf-8 -*-
+"""批1 P0 回归：ext 鉴权/CSRF/本地放行/开关/status 无凭据/titles 无 pwd/文件权限。"""
+from __future__ import annotations
+
+import os
+import stat
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
+
+import ext_auth
+
+GW = {"host": "nas.local:6688", "x-forwarded-for": "192.168.1.9",
+      "origin": "http://nas.local:6688"}
+ADMIN = {"known": True, "is_admin": True, "guid": "g1", "name": "jan"}
+KNOWN = {"known": True, "is_admin": False, "guid": "g2", "name": "u"}
+ANON = {"known": False, "is_admin": False}
+
+
+class ClassifyTests(unittest.TestCase):
+    def test_levels(self):
+        self.assertEqual(ext_auth.classify("POST", "/v/api/ext/config"), "admin")
+        self.assertEqual(ext_auth.classify("POST", "/v/api/ext/pan/cookie"), "admin")
+        self.assertEqual(ext_auth.classify("GET", "/v/api/ext/status"), "admin")
+        self.assertEqual(ext_auth.classify("GET", "/v/api/ext/catvod/credentials"), "admin")
+        self.assertEqual(ext_auth.classify("GET", "/v/api/ext/skip-marks"), "known")
+        self.assertEqual(ext_auth.classify("DELETE", "/v/api/ext/skip-marks"), "known")
+        self.assertEqual(ext_auth.classify("POST", "/v/api/ext/danmaku/comments"), "known")
+        self.assertEqual(ext_auth.classify("GET", "/v/api/ext/whoami"), "open")
+        self.assertEqual(ext_auth.classify("GET", "/v/api/ext/pan/play"), "open")
+        self.assertEqual(ext_auth.classify("GET", "/v/api/ext/poster/title"), "open")
+        self.assertIsNone(ext_auth.classify("POST", "/v/api/v1/play/info"))
+
+
+class AuthorizeTests(unittest.TestCase):
+    def test_unauthorized_write_rejected(self):
+        ok, code, msg = ext_auth.authorize("POST", "/v/api/ext/config", GW, ANON)
+        self.assertFalse(ok); self.assertEqual(code, 403); self.assertIn("管理员", msg)
+
+    def test_known_non_admin_write_rejected_read_ok(self):
+        self.assertFalse(ext_auth.authorize("POST", "/v/api/ext/config", GW, KNOWN)[0])
+        self.assertTrue(ext_auth.authorize("GET", "/v/api/ext/skip-marks", GW, KNOWN)[0])
+        self.assertTrue(ext_auth.authorize("DELETE", "/v/api/ext/skip-marks", GW, KNOWN)[0])
+        self.assertFalse(ext_auth.authorize("GET", "/v/api/ext/skip-marks", GW, ANON)[0])
+
+    def test_admin_write_ok(self):
+        self.assertTrue(ext_auth.authorize("POST", "/v/api/ext/config", GW, ADMIN)[0])
+
+    def test_local_direct_allowed(self):
+        for h in ({"host": "x"}, {"host": "localhost"},
+                  {"host": "fnmedia.self"}, {}):
+            self.assertTrue(ext_auth.authorize(
+                "POST", "/v/api/ext/cache/clear", h, ANON)[0], h)
+
+    def test_gateway_not_local(self):
+        self.assertFalse(ext_auth.is_local_direct(GW))
+        self.assertFalse(ext_auth.is_local_direct(
+            {"host": "localhost", "x-fnmedia-via": "webui-gateway"}))
+        self.assertFalse(ext_auth.is_local_direct(
+            {"host": "localhost", "origin": "http://localhost:6688"}))
+
+    def test_csrf_blocked(self):
+        evil = dict(GW, origin="http://evil.example")
+        ok, code, _ = ext_auth.authorize("POST", "/v/api/ext/config", evil, ADMIN)
+        self.assertFalse(ok); self.assertEqual(code, 403)
+        self.assertFalse(ext_auth.csrf_ok(dict(GW, **{"sec-fetch-site": "cross-site"})))
+        self.assertTrue(ext_auth.csrf_ok(GW))
+
+    def test_switch_off_restores_old_behavior(self):
+        self.assertTrue(ext_auth.authorize(
+            "POST", "/v/api/ext/config", GW, ANON, enabled=False)[0])
+
+
+class SecretTests(unittest.TestCase):
+    def test_status_no_tmdb_proxy_credential(self):
+        import app as appmod
+        dto = appmod._status_config_dto({
+            "tmdb_proxy": "http://user:pass@proxy.local:7890",
+            "tmdb_enabled": True})
+        self.assertNotIn("tmdb_proxy", dto)
+        self.assertTrue(dto["has_tmdb_proxy"])
+        self.assertNotIn("pass", str(dto))
+
+    def test_titles_strip_pwd(self):
+        brief = {"title": "x", "lines": {"pan": [
+            {"title": "ep1", "pwd": "abcd",
+             "url": "https://pan.quark.cn/s/xyz?pwd=abcd&foo=1"}]}}
+        out = ext_auth.strip_share_secrets(brief)
+        self.assertNotIn("pwd", str(out))
+        self.assertNotIn("abcd", str(out))
+        self.assertIn("foo=1", str(out))
+        self.assertIn("pwd=abcd", brief["lines"]["pan"][0]["url"])  # 原数据不动
+
+    def test_tighten_permissions(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for name in ("config.json", "titles.json", "my_cookie.json",
+                         "charts.json"):
+                (root / name).write_text("{}")
+                os.chmod(root / name, 0o666)
+            os.chmod(root, 0o777)
+            ext_auth.tighten_state_permissions(root)
+            self.assertEqual(stat.S_IMODE(root.stat().st_mode), 0o700)
+            for name in ("config.json", "titles.json", "my_cookie.json"):
+                self.assertEqual(
+                    stat.S_IMODE((root / name).stat().st_mode), 0o600, name)
+
+
+class MiddlewareTests(unittest.TestCase):
+    """经真实 FastAPI 中间件验证（不跑 lifespan）。"""
+
+    @classmethod
+    def setUpClass(cls):
+        import app as appmod
+        from fastapi.testclient import TestClient
+        cls.appmod = appmod
+        cls.client = TestClient(appmod.app, raise_server_exceptions=False)
+
+    def _post(self, headers, user):
+        with patch.object(self.appmod.fnusers, "resolve", return_value=user), \
+                patch.object(self.appmod.config, "maybe_reload", return_value=None), \
+                patch.object(self.appmod.config, "peek",
+                             return_value={"ext_auth_enabled": True}):
+            return self.client.post("/v/api/ext/live/clear", headers=headers)
+
+    def test_gateway_anon_write_403(self):
+        r = self._post(GW, ANON)
+        self.assertEqual(r.status_code, 403)
+        self.assertIn("管理员", r.json()["msg"])
+
+    def test_gateway_admin_write_ok(self):
+        self.assertEqual(self._post(GW, ADMIN).status_code, 200)
+
+    def test_local_write_ok(self):
+        self.assertEqual(self._post({"host": "x"}, ANON).status_code, 200)
+
+    def test_csrf_write_403_even_admin(self):
+        r = self._post(dict(GW, origin="http://evil.example"), ADMIN)
+        self.assertEqual(r.status_code, 403)
+
+    def test_switch_off(self):
+        with patch.object(self.appmod.fnusers, "resolve", return_value=ANON), \
+                patch.object(self.appmod.config, "maybe_reload", return_value=None), \
+                patch.object(self.appmod.config, "peek",
+                             return_value={"ext_auth_enabled": False}):
+            r = self.client.post("/v/api/ext/live/clear", headers=GW)
+        self.assertEqual(r.status_code, 200)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -314,7 +314,10 @@ class IosMediaRangeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.body, body)
         self.assertEqual(response.headers["Content-Length"], str(len(body)))
-        self.assertEqual(response.headers["Cache-Control"], "no-cache")
+        # 批4：完整 VOD 清单非 iOS 带 ETag + 短 private 缓存（304 省重传）
+        self.assertEqual(response.headers["Cache-Control"],
+                         "private, max-age=5, stale-while-revalidate=30")
+        self.assertTrue(response.headers["ETag"])
         self.assertNotIn("Connection", response.headers)
         self.assertNotIn("Content-Range", response.headers)
 

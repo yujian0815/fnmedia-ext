@@ -82,6 +82,7 @@ from config import config
 import vlibs
 import pyspiders as _pyspider
 import fnusers
+import ext_auth
 import hot as hotmod
 from hot import hot_cache
 import charts as chartmod
@@ -181,6 +182,9 @@ _search_cache: dict[tuple[str, int, bool], tuple[float, SearchResult]] = {}
 # Kept for extension compatibility; producer ownership lives in _AGG_INFLIGHT.
 _search_inflight: dict[str, asyncio.Future] = {}
 CACHE_TTL = 120
+# 搜索 partial 首屏的结果级缓存 TTL（秒）：重复搜索稳定加速；
+# producer 收口后命中判定会主动换新，不钉旧结果。
+_SEARCH_PARTIAL_CACHE_TTL = 30.0
 # One independent producer per (normalized query incl. trailing year, source
 # epoch).  fast_only only bounds how long a caller waits; it never filters
 # sources, so heavy/guard/T4 lines stay in the same fan-out and late joiners
@@ -3262,6 +3266,16 @@ async def _pan_cache_cleanup_once() -> dict:
 
 
 async def lifespan(app: FastAPI):
+    # 秘密文件权限收紧（P0-2）：state 目录 700、config/titles 等 600，
+    # 每次启动执行，防升级还原/备份恢复后权限回退到宽松值。
+    try:
+        _state_dir = Path(os.environ.get("FNM_STATE_DIR")
+                          or os.environ.get("FNM_DATA_DIR")
+                          or (Path(__file__).resolve().parent.parent / "state"))
+        _log.info("state permissions tightened: %s",
+                  ext_auth.tighten_state_permissions(_state_dir))
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("state permission tightening failed: %r", exc)
     # 启动清扫写盘中断留下的 state/*.tmp 孤儿（发布/重启打断 dense 快照落盘），
     # 只删 10 分钟前的临时文件，正在写的新 tmp 不受影响。
     try:
@@ -3622,6 +3636,74 @@ def _bg_task(coro):
     t.add_done_callback(_bg_done)
     return t
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+
+# 应用日志落盘轮转（批3 可观测性）：此前只打 stdout 进 journal，jan
+# 无 journal 权限、fnmedia-app.log 为 root 700，故障无服务端证据链。
+# 现在 state/logs/app.log 轮转 5MB×3、目录 750/文件 640 收紧但不
+# 全员可读；jan 经管理员接口 /v/api/ext/logs 读尾巴（脱敏），不放宽
+# state 目录本身（秘密文件仍 600）。FNM_DISABLE_LOG_FILE=1 可关。
+_APP_LOG_PATH = None
+
+
+def _setup_app_log_file():
+    global _APP_LOG_PATH
+    if os.environ.get("FNM_DISABLE_LOG_FILE"):
+        return None
+    try:
+        import logging.handlers
+        import state_paths
+        log_dir = Path(state_paths.data_dir("logs"))
+        try:
+            os.chmod(log_dir, 0o750)
+        except OSError:
+            pass
+        path = log_dir / "app.log"
+        handler = logging.handlers.RotatingFileHandler(
+            path, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")
+        handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+        handler.setLevel(logging.INFO)
+        root_logger = logging.getLogger()
+        if not any(getattr(h, "_fnmedia_app_log", False)
+                   for h in root_logger.handlers):
+            handler._fnmedia_app_log = True
+            root_logger.addHandler(handler)
+        try:
+            os.chmod(path, 0o640)
+        except OSError:
+            pass
+        _APP_LOG_PATH = path
+        return path
+    except Exception:
+        return None
+
+
+_setup_app_log_file()
+
+
+def _app_log_status() -> dict:
+    try:
+        if _APP_LOG_PATH and Path(_APP_LOG_PATH).exists():
+            st = Path(_APP_LOG_PATH).stat()
+            return {"path": "state/logs/app.log", "bytes": st.st_size,
+                    "mode": oct(st.st_mode & 0o777), "rotate": "5MBx3"}
+    except OSError:
+        pass
+    return {"path": "state/logs/app.log", "bytes": 0, "mode": "",
+            "rotate": "5MBx3"}
+
+
+_LOG_REDACT = (
+    (re.compile(r"(?i)(token|password|passwd|secret|cookie|authorization|"
+                r"api[_-]?key|pwd)(\s*[:=]\s*)[^\s,;\"']+"), r"\1\2<redacted>"),
+    (re.compile(r"(?i)(https?://)[^/@\s:]+:[^/@\s]+@"), r"\1<redacted>@"),
+)
+
+
+def _redact_log_line(line: str) -> str:
+    out = line
+    for pat, repl in _LOG_REDACT:
+        out = pat.sub(repl, out)
+    return out
 # 关闭 httpx/httpcore 每条请求一行的 INFO 噪音（建库/资源站轮询会刷爆日志）；
 # 保留我们自己在 uvicorn/fnmedia logger 中打印的访问日志。
 for _noisy in ("httpx", "httpcore", "httpcore.http11", "httpcore.connection",
@@ -4051,8 +4133,23 @@ def _dm_sub_decode(guid: str) -> tuple[str, int, int] | None:
 
 
 def _dm_origin(request: Request) -> str:
-    host = request.headers.get("host") or request.url.netloc
-    return f"{request.url.scheme}://{host}"
+    """字幕直链的 origin。经 fnOS 网关/反代进来时 UDS 侧 scheme 恒为
+    http、Host 可能是内网名，必须优先用转发头还原客户端实际入口，
+    否则 https 入口的 App 拉 http 字幕会被系统拦截（批3 字幕链修复）。"""
+    proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    scheme = proto if proto in ("http", "https") else request.url.scheme
+    host = ((request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+            or request.headers.get("host") or request.url.netloc)
+    return f"{scheme}://{host}"
+
+
+# 字幕注入计数（批3 可观测性）：空字幕时能从 /v/api/ext/stats 看清是
+# 没开弹幕、已有官方字幕、查不到片名，还是 Web 菜单轨形态。
+_DM_STATS = {"stamped": 0, "stamped_web_menu": 0, "skipped_disabled": 0,
+             "skipped_existing": 0, "skipped_no_title": 0,
+             "skipped_no_data": 0, "skipped_danmaku_off": 0}
+# play/info 的 item 偶尔只给泛称标题，拿它生成字幕 guid 会挂错片。
+_DM_GENERIC_TITLES = {"播放", "视频", "影片", "未知", "在线播放", "play"}
 
 
 def _dm_rec_is_movie(rec: dict) -> bool:
@@ -4098,23 +4195,30 @@ def _dm_stamp_payload(obj: dict, request: Request, guid_hint: str = "") -> bool:
         return False
     try:
         if not config.get().get("danmaku_native_sub", True):
+            _DM_STATS["skipped_disabled"] += 1
             return False
     except Exception:
         pass
-    # 网页端走 canvas 注入层，不需要（也不该）在官方播放器 UI 里多出一条字幕
+    # 网页端有 canvas 弹幕层：只挂字幕菜单轨（subtitle_streams+link）、
+    # 不设 subtitle_guid 自动选中，避免与 canvas 双份弹幕；App/TV 全量
+    # 注入（guid+link+菜单轨）。此前 Web 直接 return，审计/接口验证
+    # 看到 subtitle 全空且无从判断是设计还是断链（批3）。
     try:
-        if _client_of(request).kind == clientmod.WEB:
-            return False
+        is_web = _client_of(request).kind == clientmod.WEB
     except Exception:
-        pass
+        is_web = False
     data = obj.get("data")
     if not isinstance(data, dict):
+        _DM_STATS["skipped_no_data"] += 1
         return False
     # 官方已有字幕时不抢：保留用户原本的字幕选择
     if str(data.get("subtitle_guid") or "").strip():
+        _DM_STATS["skipped_existing"] += 1
         return False
     item = data.get("item") if isinstance(data.get("item"), dict) else {}
     title = str(item.get("tv_title") or item.get("title") or "").strip()
+    if title.lower() in _DM_GENERIC_TITLES:
+        title = ""          # 泛称标题走下面的反查链，不生成错片字幕
     try:
         season = int(item.get("season_number") or 0)
         episode = int(item.get("episode_number") or 0)
@@ -4163,6 +4267,7 @@ def _dm_stamp_payload(obj: dict, request: Request, guid_hint: str = "") -> bool:
                     season, episode = 0, 0
     if not title:
         # 宁可不下发，也不要给客户端一条空字幕轨
+        _DM_STATS["skipped_no_title"] += 1
         return False
     # 单集影片统一 0/0：同一部电影在不同接口里会给出 (0,0)/(0,1)/(1,1)，
     # 三个 guid 各生成一份 ASS，App 选中空的那份就等于没有弹幕。
@@ -4180,17 +4285,24 @@ def _dm_stamp_payload(obj: dict, request: Request, guid_hint: str = "") -> bool:
         pass
     guid = _dm_sub_guid(title, season, episode)
     link = f"{_dm_origin(request)}/v/api/v1/subtitle/dl/{guid}"
-    data["subtitle_guid"] = guid
-    data["is_subtitle_external"] = 1
-    data["subtitle_link"] = link
+    if is_web:
+        # Web：菜单里可选「弹幕」轨，默认仍走 canvas 层（不自动选中）。
+        data["subtitle_link"] = link
+        _DM_STATS["stamped_web_menu"] += 1
+    else:
+        data["subtitle_guid"] = guid
+        data["is_subtitle_external"] = 1
+        data["subtitle_link"] = link
+        _DM_STATS["stamped"] += 1
     # 官方 App 的字幕菜单读 subtitle_streams（流的数组），只给顶层字段它不显示。
     streams = data.get("subtitle_streams")
     if not isinstance(streams, list):
         streams = []
         data["subtitle_streams"] = streams
-    streams.append({"guid": guid, "link": link, "is_external": 1,
-                    "language": "zh", "index": 0, "codec_name": "ass",
-                    "title": "弹幕"})
+    if not any(isinstance(x, dict) and x.get("guid") == guid for x in streams):
+        streams.append({"guid": guid, "link": link, "is_external": 1,
+                        "language": "zh", "index": 0, "codec_name": "ass",
+                        "title": "弹幕"})
     try:
         _log.info("danmaku sub track title=%s s=%s e=%s guid=%s", title, season,
                   episode, guid[:40])
@@ -4205,7 +4317,10 @@ def _dm_stamp_payload(obj: dict, request: Request, guid_hint: str = "") -> bool:
 @app.middleware("http")
 async def _dm_subtitle_mw(request: Request, call_next):
     """只在 play/info、stream 这类小 JSON 上改写，媒体流不经过这里。"""
-    if not _dm_sub_on() or not request.url.path.startswith(_DM_SUB_PATHS):
+    if not request.url.path.startswith(_DM_SUB_PATHS):
+        return await call_next(request)
+    if not _dm_sub_on():
+        _DM_STATS["skipped_danmaku_off"] += 1
         return await call_next(request)
     guid_hint = ""
     _p = request.url.path.rstrip("/")
@@ -4371,7 +4486,9 @@ class SearchResult(dict):
 
 
 _AGG_PARTIAL: dict[tuple[str, int, str], tuple[float, dict]] = {}
-_AGG_PARTIAL_TTL = 0.25
+# producer 收口后的 partial 快照复用窗：重复搜索直接用终态快照，
+# 不再每 0.25s 后重新全源扇出（不存在词重复搜索等满的主因之一）。
+_AGG_PARTIAL_TTL = 60.0
 _SEARCH_FINAL_WAIT = 10.0
 # 全量代（线路墙/目录补全）给 TVBox 原生订阅源留出冷启窗口：它们并发受
 # heavy_sem 限制，随便一个都要 2–15s，10s 统一预算会把慢源整批取消，墙里
@@ -4761,12 +4878,32 @@ def _exact_query_hit(keyword: str, items: list[dict]) -> bool:
     match = re.search(r"(?:19|20)\d{2}", keyword or "")
     year = match.group(0) if match else ""
     for item in items:
-        if _norm_title(str(item.get("title") or "")) != want:
+        title = str(item.get("title") or "")
+        if _norm_title(title) != want:
             continue
-        item_year = _title_known_year(str(item.get("title") or ""),
-                                     str(item.get("year") or ""))
+        # 「繁花1990」这类年份尾缀异片不是正片命中：不能据此提前收口，
+        # 否则干净正片还没到就返回、异片压顶。
+        suffix = re.search(r"((?:19|20)\d{2})\s*$", title)
+        if suffix and suffix.group(1) != year:
+            continue
+        item_year = _title_known_year(title, str(item.get("year") or ""))
         if year and item_year != year:
             continue
+        # 只有短剧源/小雅/网盘线的同名卡不算优质命中：据此提前收口
+        # 会让搜索卡只带薄线路、点开墙里没有普通直放线。等首屏预算
+        # 让普通 CMS 线到达后再收口（无普通线时预算到点照常返回）。
+        providers = {str(ln).split("::", 1)[0]
+                     for ln in (item.get("lines") or {})}
+        if providers:
+            short_ids = _short_source_ids()
+            def _thin(prov):
+                return (prov in short_ids
+                        or prov.startswith(("xiaoya", "builtin-xiaoya",
+                                            "builtin-pansou"))
+                        or any(mark in prov.lower()
+                               for mark in _SHORT_SOURCE_MARKS))
+            if all(_thin(prov) for prov in providers):
+                continue
         return True
     return False
 
@@ -4848,9 +4985,22 @@ async def _aggregate_briefs(keyword: str, maxn: int | None = None,
     grace_used = False
     # 只在首个轮询间隔接收一次到站通知，避免逐源重建大列表。
     first_rows = (fast_only or progress_out is not None) and not progress.get("results")
+    _snap_cache = None
+    _snap_mark = None
     while True:
-        snapshot = _aggregate_snapshot(keyword, key, progress, maxn=maxn,
-                                       fast_only=fast_only, include_t4=include_t4)
+        # 快照重算要把全部已到标题重新分组排序，328 源时每 0.1s 重算
+        # 会占满事件循环、把首屏预算拖过外窗。已收口源集合没变就不重算。
+        _mark = (len(progress.get("completed_sources") or []),
+                 len(progress.get("failed_sources") or {}),
+                 bool(progress.get("final")))
+        if _snap_cache is None or _mark != _snap_mark \
+                or _clock.monotonic() >= deadline:
+            snapshot = _aggregate_snapshot(
+                keyword, key, progress, maxn=maxn,
+                fast_only=fast_only, include_t4=include_t4)
+            _snap_cache, _snap_mark = snapshot, _mark
+        else:
+            snapshot = _snap_cache
         if snapshot["final"]:
             return _commit_first_screen(snapshot, progress)
         # Exact title+year is useful immediately, even before the 2s boundary.
@@ -4869,8 +5019,15 @@ async def _aggregate_briefs(keyword: str, maxn: int | None = None,
             # 搜索首屏后最痛的是“目标片名还没到、先返回一堆无关片”。只在
             # 目标片名尚未出现在任何结果里且仍有源在跑时多等一小段；命中/已收口
             # 立即返回。「爱情」这类宽词只要片名包含查询词就算已覆盖，不再多等。
+            _settled = (len(snapshot.get("completed_sources") or [])
+                        + len(snapshot.get("failed_sources") or {}))
+            _total_src = _settled + int(snapshot.get("pending_count") or 0)
+            # 不存在词快速返回：多数源已收口仍无任何片名命中时，再等
+            # 慢源大概率也只是宽松填充，不再叠加 late grace 等满预算。
+            _mostly_settled = _total_src >= 20 and _settled >= _total_src * 0.4
             if (not wait_full and not grace_used and late_grace > 0
                     and snapshot.get("pending_count")
+                    and not _mostly_settled
                     and not _query_title_hit(keyword, snapshot["items"])):
                 grace_used = True
                 deadline = _clock.monotonic() + max(0.05, float(late_grace))
@@ -5041,7 +5198,8 @@ def _briefs_from_titles(titles: list, keyword: str, maxn: int | None,
             return 1
         return 0
 
-    ranked: list[tuple[int, tuple, dict]] = []
+    _short_ids = _short_source_ids(sources)
+    ranked: list[tuple[int, tuple, tuple, dict]] = []
     for g in groups.values():
         brief = inj.brief_of(g["rep"])
         brief["lines"] = g["lines"]
@@ -5055,6 +5213,7 @@ def _briefs_from_titles(titles: list, keyword: str, maxn: int | None,
         ranked.append((_relevance(brief.get("title", ""),
                                   _title_known_year(brief.get("title", ""),
                                                     brief.get("year", ""))),
+                       _search_penalty(brief, keyword, _short_ids),
                        _group_key(g), brief))
     for brief in remote:
         locator = brief.get("locator") or {}
@@ -5064,9 +5223,21 @@ def _briefs_from_titles(titles: list, keyword: str, maxn: int | None,
         ranked.append((_relevance(brief.get("title", ""),
                                   _title_known_year(brief.get("title", ""),
                                                     brief.get("year", ""))),
+                       _search_penalty(brief, keyword, _short_ids),
                        quality, brief))
-    merged = [entry[2] for entry in sorted(
-        ranked, key=lambda entry: (entry[0], entry[1]), reverse=True)[:maxn]]
+    # 相关度 → 错配降权 → 源质量/线路数；同名同年重复卡在截断前去重，
+    # 不让重复卡吃掉 maxn 名额把正片挤出首屏。
+    merged = []
+    _seen_cards: set = set()
+    for entry in sorted(ranked, key=lambda e: (
+            -e[0], e[1], tuple(-float(v) for v in e[2]))):
+        _dk = _search_dedupe_key(entry[3])
+        if _dk in _seen_cards:
+            continue
+        _seen_cards.add(_dk)
+        merged.append(entry[3])
+        if len(merged) >= maxn:
+            break
     # Partial snapshots are deliberately read-only.  The independent producer
     # commits once, only after every source has a successful final status.
     return (store.remember_merged(merged, preserve_lines=True)
@@ -5083,11 +5254,26 @@ async def online_search(keyword: str, client: httpx.AsyncClient,
     """
     del client  # provider fan-out owns its bounded clients; no request client is captured.
     aggregate_key = _aggregate_key(keyword, "fast" if fast_only else "full")
-    cache_key = (aggregate_key[0], aggregate_key[1], aggregate_key[2], fast_only)
+    # 结果级缓存键含 search_line_wall 形态：管理台切换开关立即生效，
+    # 不必等 TTL 或手动清缓存。
+    try:
+        _wall_form = bool(config.peek().get("search_line_wall", True))
+    except Exception:  # noqa: BLE001
+        _wall_form = True
+    cache_key = (aggregate_key[0], aggregate_key[1], aggregate_key[2],
+                 fast_only, _wall_form)
     now = time.time()
     cached = _search_cache.get(cache_key)
-    if cached and now - cached[0] < CACHE_TTL:
-        return cached[1]
+    if cached:
+        _age = now - cached[0]
+        _ttl = CACHE_TTL if cached[1].get("complete") else _SEARCH_PARTIAL_CACHE_TTL
+        if _age < _ttl:
+            # partial 缓存期间 producer 若已收口，改走新快照而不是把
+            # 旧首屏钉满 TTL；producer 仍在跑则直接回缓存（重复搜索
+            # 稳定且快，不再重复扇出/等慢源）。
+            _prog = _AGG_PROGRESS.get(aggregate_key)
+            if cached[1].get("complete") or not (_prog and _prog.get("final")):
+                return cached[1]
     raw_result = await _aggregate_briefs(
         keyword, fast_only=fast_only, soft_timeout=_SEARCH_FIRST_SCREEN_WAIT,
         late_grace=_SEARCH_LATE_GRACE)
@@ -5105,18 +5291,29 @@ async def online_search(keyword: str, client: httpx.AsyncClient,
             "cache_control": "public, max-age=120", "refetch": False,
         })
     briefs = _search_stable_briefs(aggregate_key, keyword, result["items"])
+    # stable union 会把历次快照的同名卡重新并回来，展示前再过一遍
+    # 排序/去重/错配治理，保证与单次快照同一口径。
+    briefs = _search_order(briefs, keyword)
+    try:
+        _maxn = max(1, int(config.peek().get("max_per_keyword", 12)))
+    except Exception:  # noqa: BLE001
+        _maxn = 12
+    briefs = briefs[:_maxn]
     items = [_get_t4_browser().media_card(b)
              if b.get("locator", {}).get("kind") == "t4" else _search_result_card(b)
              for b in briefs]
     # No poster/playback prewarm here: search only returns this query's cards.
     payload = SearchResult(dict(result))
     payload["items"] = items
-    if result["complete"]:
-        _search_cache[cache_key] = (time.time(), payload)
-        _scap = _cache_cap("search_items", _AGG_CACHE_MAX)
-        if len(_search_cache) > _scap:
-            for old in list(_search_cache)[:_scap // 2]:
-                _search_cache.pop(old, None)
+    # 结果级缓存：complete 缓存 120s；partial 首屏也缓存短 TTL（重复
+    # 搜索直接回同一首屏，不再因慢源到达顺序不同而条数跳动/等满预算），
+    # producer 收口后下一次搜索自动换新快照（见上方命中判定）。
+    # 空结果同样短缓存：不存在词重复搜索快速返回，不再等满一轮扇出。
+    _search_cache[cache_key] = (time.time(), payload)
+    _scap = _cache_cap("search_items", _AGG_CACHE_MAX)
+    if len(_search_cache) > _scap:
+        for old in list(_search_cache)[:_scap // 2]:
+            _search_cache.pop(old, None)
     return payload
 
 
@@ -5168,6 +5365,70 @@ _SEARCH_STABLE_MAX = 200
 _SEARCH_STABLE: dict[tuple, tuple[float, list[dict]]] = {}
 
 
+# 搜索错配降权（1.4.78）：同名节目类（访谈/影评/读书…）、只有短剧源的
+# 同名卡、片名带年份尾缀的异片（如「繁花1990」压正片「繁花」）在同等
+# 相关度内一律排到干净正片之后；只降权不删除，用户搜的就是这类内容
+# （关键词含节目词）或只有这类结果时仍能看到。
+_SEARCH_PROGRAM_WORDS = ("访谈", "专访", "影评", "读书", "幕后", "花絮",
+                         "特辑", "解说", "节目", "综艺访谈", "首映礼",
+                         "发布会", "见面会", "探班", "片场", "报道", "新闻", "剧说",
+                         "宣传视频", "舆论场")
+_SHORT_SOURCE_MARKS = ("红果", "黄果", "短剧", "hongguo", "huangguo")
+
+
+def _is_short_drama_source(source: dict) -> bool:
+    hay = f"{source.get('id') or ''} {source.get('name') or ''}".lower()
+    return any(mark in hay for mark in _SHORT_SOURCE_MARKS)
+
+
+def _short_source_ids(sources: list[dict] | None = None) -> set:
+    if sources is None:
+        try:
+            sources = config.peek().get("sources") or []
+        except Exception:  # noqa: BLE001
+            sources = []
+    return {str(src.get("id") or "") for src in sources or []
+            if isinstance(src, dict) and _is_short_drama_source(src)}
+
+
+def _search_penalty(brief: dict, keyword: str,
+                    short_ids: set | None = None) -> tuple[int, int, int]:
+    """(节目类, 纯短剧源, 年份尾缀异片) 降权元组，越小越靠前。"""
+    title = str(brief.get("title") or "")
+    hay = f"{title} {brief.get('remarks') or ''} {brief.get('type_name') or ''}"
+    program = 1 if any(w in hay and w not in (keyword or "")
+                       for w in _SEARCH_PROGRAM_WORDS) else 0
+    if short_ids is None:
+        short_ids = _short_source_ids()
+    providers = {str(line).split("::", 1)[0]
+                 for line in (brief.get("lines") or {})}
+    if providers:
+        short_only = 1 if all(
+            prov in short_ids
+            or any(mark in prov.lower() for mark in _SHORT_SOURCE_MARKS)
+            for prov in providers) else 0
+    else:
+        loc = brief.get("locator") or {}
+        short_only = 1 if (
+            "短剧" in str(brief.get("type_name") or "")
+            or any(mark in str(loc.get("source_name") or "")
+                   for mark in _SHORT_SOURCE_MARKS)) else 0
+    query_year_match = re.search(r"(?:19|20)\d{2}", keyword or "")
+    query_year = query_year_match.group(0) if query_year_match else ""
+    suffix = re.search(r"((?:19|20)\d{2})\s*$", title)
+    year_suffix = 1 if (suffix and suffix.group(1) != query_year
+                        and _norm_title(title) == _norm_title(keyword)) else 0
+    return (program, short_only, year_suffix)
+
+
+def _search_dedupe_key(brief: dict) -> tuple[str, str]:
+    """同名重复卡去重键：规范化片名 + 已知年份（缺年份与有年份不互删，
+    避免把同名不同版本误并；同键只保留线路最全的一张）。"""
+    return (_norm_title(str(brief.get("title") or "")),
+            _title_known_year(str(brief.get("title") or ""),
+                              str(brief.get("year") or "")))
+
+
 def _search_rel(title: str, year: str, keyword: str) -> int:
     """0=与关键词无关；1=包含；2=同名；3=同名同年。"""
     query_title = _norm_title(keyword)
@@ -5202,18 +5463,58 @@ def _search_union(old: list[dict], new: list[dict]) -> list[dict]:
 
 
 def _search_order(briefs: list[dict], keyword: str) -> list[dict]:
-    """确定性排序；有相关命中时丢掉完全无关的条目（只影响搜索首屏）。"""
-    ranked = []
+    """确定性排序；有相关命中时丢掉完全无关的条目（只影响搜索首屏）。
+
+    同名同年重复卡先去重（保留线路最全的一张）；同等相关度内节目类/
+    纯短剧源/年份尾缀异片降权，干净正片永远排在它们前面。"""
+    short_ids = _short_source_ids()
+    deduped: dict[tuple, dict] = {}
     for brief in briefs or []:
+        key = _search_dedupe_key(brief)
+        prev = deduped.get(key)
+        if prev is None:
+            deduped[key] = brief
+            continue
+        # 同名同年只留一张：先比错配降权（纯短剧/节目卡线路再多也不
+        # 压干净正片），再比线路丰富度，最后 guid 定序保证确定性。
+        def _keep_key(b):
+            return (_search_penalty(b, keyword, short_ids),
+                    -sum(len(v) for v in (b.get("lines") or {}).values()),
+                    str(b.get("guid") or ""))
+        if _keep_key(brief) < _keep_key(prev):
+            deduped[key] = brief
+    ranked = []
+    for brief in deduped.values():
         rel = _search_rel(brief.get("title") or "", brief.get("year") or "",
                           keyword)
         lines_n = sum(len(v) for v in (brief.get("lines") or {}).values())
-        ranked.append((rel, lines_n, _norm_title(brief.get("title") or ""),
+        ranked.append((rel, _search_penalty(brief, keyword, short_ids),
+                       lines_n, _norm_title(brief.get("title") or ""),
                        str(brief.get("guid") or ""), brief))
-    ranked.sort(key=lambda row: (-row[0], -row[1], row[2], row[3]))
+    ranked.sort(key=lambda row: (-row[0], row[1], -row[2], row[3], row[4]))
+    if any(row[0] >= 2 for row in ranked):
+        # 已有正片精确命中时，节目/访谈类非精确卡直接丢弃，不占搜索格。
+        ranked = [row for row in ranked
+                  if row[0] >= 2 or row[1][0] == 0]
     if any(row[0] > 0 for row in ranked):
         ranked = [row for row in ranked if row[0] > 0]
-    return [row[4] for row in ranked]
+    elif len(_norm_title(keyword)) >= 4 and _CJK_RE.search(keyword or ""):
+        # 长中文词全源无片名命中：宽松填充的无关结果直接丢弃，
+        # 不存在词快速返回空而不是 12 张无关卡。
+        return []
+    # 同名精确命中只有一个已知年份时，缺年份的同名卡是同一部片的
+    # 部分线路重复卡（庆余年 已完结/全46集/29集），只留有年份的一张；
+    # 多个年份（翻拍/同名异片）时缺年份卡身份不明，保留不误删。
+    exact_years = {_title_known_year(str(row[5].get("title") or ""),
+                                     str(row[5].get("year") or ""))
+                   for row in ranked if row[0] >= 2}
+    exact_years.discard("")
+    if len(exact_years) == 1:
+        ranked = [row for row in ranked if not (
+            row[0] >= 2 and not _title_known_year(
+                str(row[5].get("title") or ""),
+                str(row[5].get("year") or "")))]
+    return [row[5] for row in ranked]
 
 
 def _search_stable_briefs(aggregate_key: tuple, keyword: str,
@@ -6316,14 +6617,15 @@ def _vod_directory_card(row: dict) -> dict:
 def _search_result_card(brief: dict) -> dict:
     """搜索结果一级卡：与媒体库一致的「文件夹 → 二级线路墙」形态。
 
-    默认关闭：搜索结果保持开发版主线形态——一张卡带集数/季数聚合，点开直接播
-    最优线路。开启 search_line_wall 后才把可播卡转成 Directory：点击进入该片的
-    二级目录，按来源列出线路卡由用户选线路（与首页线路墙一致）；只有一条线路也
-    转目录。缺省值必须是 False，否则会顶掉主线的集数聚合。
+    1.4.78 起默认开启：可播卡转成 Directory，点击进入该片的二级目录，
+    按来源列出线路卡由用户选线路（与首页线路墙一致）；只有一条线路也
+    转目录。用户在管理台关闭 search_line_wall 后恢复原生详情形态
+    （一张卡带集数/季数聚合、点开直接播最优线），配置可回滚。
+    无线路的卡（榜单/T4 占位等）保持原形态，不锁死原生详情。
     """
     row = inj.search_item(brief)
     try:
-        if not config.get().get("search_line_wall", False):
+        if not config.peek().get("search_line_wall", True):
             return row
         if not brief.get("guid") or not brief.get("lines"):
             return row
@@ -6410,6 +6712,53 @@ def _line_speed_badge(og: str, line: str, index: int = 0) -> str:
         pass
     return state
 
+
+
+def _line_content_penalty(line: str, url: str = "",
+                          brief: dict | None = None) -> int:
+    """线路内容错配降权：0=普通线，1=短剧源线，2=网盘直链线。
+
+    非短剧片的线路墙/preset 里，红果/黄果等短剧源线内容大概率不对版
+    （如《狂飙》墙前两张是短剧线），网盘线起播慢且需转存——两者都不应
+    排在普通直放线前面或成为 preset 首变体；用户显式点选时不降权
+    （调用方负责）。片本身是短剧时短剧线不降权。"""
+    try:
+        provider = str(line or "").split("::", 1)[0]
+        name = _provider_display(provider) if provider else ""
+        hay = f"{provider} {name} {line or ''}".lower()
+        short = any(mark in hay for mark in _SHORT_SOURCE_MARKS)
+        if short and brief is not None:
+            # 片本身是短剧（全部线路都来自短剧源）时不降权；brief 的
+            # type_name 可能被短剧源代表条目污染，不能只看它——只要还有
+            # 普通线，短剧线就按错配降权。
+            providers = {str(ln).split("::", 1)[0]
+                         for ln in (brief.get("lines") or {})}
+            if providers and all(
+                    any(mark in f"{prov} {_provider_display(prov)}".lower()
+                        for mark in _SHORT_SOURCE_MARKS)
+                    for prov in providers):
+                short = False
+        if url and _pan_match(str(url)):
+            return 2
+        return 1 if short else 0
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _wall_rows_penalty_sort(rows: list[dict]) -> list[dict]:
+    """墙缓存行降权排序：短剧源卡/网盘卡不排普通直放卡前面（稳定排序，
+    组内保持快照原有速度序；PanSou 手动卡永远最后）。"""
+    def _key(row):
+        title = _wall_speed_title(str((row or {}).get("title") or ""))
+        source = title.split("｜", 1)[0]
+        if "PanSou" in title:
+            return 3
+        if any(mark in source for mark in ("红果", "黄果", "短剧")):
+            return 1
+        if "网盘" in source:
+            return 2
+        return 0
+    return sorted(rows or [], key=_key)
 
 
 def _wall_line_speed_key(og: str, line: str, index: int = 0) -> tuple[int, float]:
@@ -7164,10 +7513,24 @@ def _t4_wall_tail_rows(brief: dict, index: int, parent: str) -> list[dict]:
     except Exception:  # noqa: BLE001
         placeholder_on = True
     if placeholder_on:
-        for source in t4_wall.pending_sources(config, og):
-            if str(source.get("id") or "") in matched_ids:
-                continue
-            rows.append(_t4_wall_placeholder_card(brief, source, parent))
+        pending = [source for source in t4_wall.pending_sources(config, og)
+                   if str(source.get("id") or "") not in matched_ids]
+        if len(pending) == 1:
+            rows.append(_t4_wall_placeholder_card(brief, pending[0], parent))
+        elif pending:
+            # 多源探测中只折叠成一张汇总占位卡，不再 5 张占位占满墙格；
+            # 真卡命中后按源逐张出现，汇总卡随结论消失。
+            names = "、".join(str(src.get("name") or src.get("id") or "T4")
+                              for src in pending[:5])
+            card = _t4_wall_placeholder_card(
+                brief, {"id": "t4-pending-summary",
+                        "name": f"T4 {len(pending)} 个源"}, parent)
+            card["title"] = (f"T4 {len(pending)} 个源探测中…｜"
+                             f"{brief.get('title') or ''}")
+            card["overview"] = (f"来源：{names}（T4 源）\n"
+                                "正在后台确认这些源是否有这部片，"
+                                "命中的源会以可播卡片出现。")
+            rows.append(card)
     return rows
 
 
@@ -8139,12 +8502,16 @@ def _wall_cooldown_left(parent: str) -> int:
 # 日志校准预算（grep 该行即可，不必逐行解析）。内存有界，不落盘。
 _WALL_BUDGET_SAMPLES: list = []
 _WALL_BUDGET_SUMMARY_EVERY = 50
+_WALL_BUDGET_TOTAL = 0
+_WALL_BUDGET_LAST: dict | None = None
 
 
 def _wall_budget_observe(total_ms: float, bind_ms: float, lines: int,
                          xiaoya_ms: float = 0, speed_ms: float = 0,
                          build_ms: float = 0) -> dict | None:
     """记录一个 route 墙样本；满批时返回汇总 dict 并打日志，否则 None。"""
+    global _WALL_BUDGET_TOTAL, _WALL_BUDGET_LAST
+    _WALL_BUDGET_TOTAL += 1
     try:
         _WALL_BUDGET_SAMPLES.append(
             (float(total_ms), float(bind_ms), int(lines),
@@ -8156,6 +8523,7 @@ def _wall_budget_observe(total_ms: float, bind_ms: float, lines: int,
     batch = _WALL_BUDGET_SAMPLES[:_WALL_BUDGET_SUMMARY_EVERY]
     del _WALL_BUDGET_SAMPLES[:_WALL_BUDGET_SUMMARY_EVERY]
     summary = _wall_budget_summarize(batch)
+    _WALL_BUDGET_LAST = summary
     _log.info(
         "wall_budget_summary n=%s total_p50=%s total_p90=%s bind_p50=%s "
         "bind_p90=%s xiaoya_p90=%s speed_p90=%s build_p90=%s "
@@ -8185,6 +8553,16 @@ def _wall_budget_summarize(batch) -> dict:
         "empty_rate": round(
             sum(1 for b in batch if b[2] <= 0) / n, 3) if n else 0,
     }
+
+
+def _wall_budget_stats() -> dict:
+    """wall_budget 汇总可查（批3）：累计样本数、待汇总批的即时
+    p50/p90、最近满批汇总。接口 /v/api/ext/stats 与 status 共用。"""
+    pending = list(_WALL_BUDGET_SAMPLES)
+    return {"samples_total": _WALL_BUDGET_TOTAL,
+            "pending": len(pending),
+            "current": _wall_budget_summarize(pending) if pending else None,
+            "last_summary": _WALL_BUDGET_LAST}
 
 
 async def _wall_tiered_wait(refresh, t0: float, read_count, entered: int | None = None,
@@ -8361,6 +8739,7 @@ async def _vod_line_folder(parent: str, body: dict, client, request=None) -> JSO
             _wlf, _wlf_dropped = _filter_wall_cache_rows(parent, _wlf)
             _wlf, _t4_pending = _wall_rows_with_t4(
                 parent, _wlf, str(_wcf.get("title") or ""))
+            _wlf = _wall_rows_penalty_sort(_wlf)
             _wtf = len(_wlf)
             if _wtf >= 1:
                 _wforce_rows, _wtf = _wall_page_rows(_wlf, body)
@@ -8403,6 +8782,7 @@ async def _vod_line_folder(parent: str, body: dict, client, request=None) -> JSO
             _wl, _w_dropped = _filter_wall_cache_rows(parent, _wl)
             _wl, _t4_pending = _wall_rows_with_t4(
                 parent, _wl, str(_wc.get("title") or ""))
+            _wl = _wall_rows_penalty_sort(_wl)
             _wt = len(_wl)
             if _wt > 0 or not _w_dropped:
                 _wcache_rows, _wt = _wall_page_rows(_wl, body)
@@ -8705,7 +9085,9 @@ async def _vod_line_folder(parent: str, body: dict, client, request=None) -> JSO
     _wall_priority = config.get().get("source_priority") or {}
     ordered_targets = sorted(
         source_rows.values(),
-        key=lambda t: (_wall_line_speed_key(_wall_og, str(t.get("line") or ""), index),
+        key=lambda t: (_line_content_penalty(str(t.get("line") or ""),
+                                             str(t.get("url") or ""), brief),
+                       _wall_line_speed_key(_wall_og, str(t.get("line") or ""), index),
                        -providers.source_priority(
                            {"id": _wall_provider(str(t.get("line") or ""))},
                            _wall_priority),
@@ -8784,8 +9166,10 @@ async def _vod_line_folder(parent: str, body: dict, client, request=None) -> JSO
     # 未测完的线后台补齐；稳定排序保留源优先级兜底。
     ordered_targets = sorted(
         [t for t in ordered_targets if t.get("line")],
-        key=lambda t: _wall_line_speed_key(
-            _wall_og, str(t.get("line") or ""), index))
+        key=lambda t: (_line_content_penalty(str(t.get("line") or ""),
+                                             str(t.get("url") or ""), brief),
+                       _wall_line_speed_key(
+                           _wall_og, str(t.get("line") or ""), index)))
     global _WALL_BASE_ROW
     _wall_base_row = None
     try:
@@ -9149,7 +9533,15 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
                 except Exception:  # noqa: BLE001
                     pass
         try:
-            _poster_warm_kick(rows, 24)
+            # 批4 滚动预加载：本页前 30 张 + 下一页（内存 peek，不触发
+            # 上游翻页）前 30 张海报后台预热，浏览到哪刷出哪；每批仍
+            # 有界 30 张、并发 3，不扩大单批边界。
+            _poster_warm_kick(rows, 30)
+            _next_off = (_batch_start + len(briefs)) if _mob_fine else (offset + page_size)
+            _next_briefs = catalog.peek_window(ccat, _next_off, page_size)
+            if _next_briefs:
+                _poster_warm_kick(
+                    [_catalog_card(b, ccat) for b in _next_briefs], 30)
         except Exception:  # noqa: BLE001
             pass
         return JSONResponse({"code": 0, "msg": "", "data": {
@@ -9207,24 +9599,30 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
         "jump_list": None,
     }}
     try:
-        _poster_warm_kick(out_rows, 24)
+        _poster_warm_kick(out_rows, 30)
+        _next_rows = all_rows[end:end + 30]
+        if _next_rows:
+            _poster_warm_kick(_next_rows, 30)
     except Exception:  # noqa: BLE001
         pass
     return JSONResponse(_payload)
 
 
 async def _search_online_fast(q: str, request: Request):
-    """在线搜索（6s 窗口 + 超时 4s 重试）；任何失败都降级为空结果。"""
+    """在线搜索（总窗 6s 封顶：首试 5s + 超时重试 1s）。
+
+    producer 是独立后台任务、超时后仍在跑，重试只是重新 join 同一
+    producer 拿已补全的首屏；旧实现 6s+4s 把不存在词叠满 10s，
+    现总等待封顶 6s，正常首屏（约 2–4s）不受影响。"""
     try:
         return await asyncio.wait_for(
-            online_search(q, src_client(request), fast_only=True), timeout=6.0)
+            online_search(q, src_client(request), fast_only=True), timeout=5.0)
     except (asyncio.TimeoutError, TimeoutError):
-        # 偶发慢源/直连抖动会撞上 6s 外窗，旧实现直接当“零结果”并造成
-        # 后续播放绑定也失败。只在超时时快速重试一次；正常空结果不重试。
-        _log.info("online search timeout, retry once: %s", q)
+        _log.info("online search timeout, retry within budget: %s", q)
         try:
             return await asyncio.wait_for(
-                online_search(q, src_client(request), fast_only=True), timeout=4.0)
+                online_search(q, src_client(request), fast_only=True),
+                timeout=1.0)
         except Exception:
             return []
     except Exception:
@@ -9306,6 +9704,11 @@ async def search_list(request: Request):
         data["data"] = online + items
     else:
         data["data"] = items + online
+    try:
+        # 批4：搜索结果海报有界预热（仅海报，不预热播放/搜源）。
+        _poster_warm_kick(online, 24)
+    except Exception:
+        pass
     if search_meta:
         data["fnmedia_search"] = search_meta
     headers = {"Content-Type": "application/json; charset=utf-8"}
@@ -17240,10 +17643,18 @@ async def _verify_rewritten_first_seg(body: str, request: Request,
         real = b64d(u)
         now = time.time()
         if segprefetch.ready(real):
+            # 批4：预取就绪即验活证据，补记正缓存。否则分片被播放器
+            # take 消费后，下次热拉 main 又串行 Range 探活（实测热清单
+            # 仍 346-381ms 的主因）。
+            _SEG_OK_CACHE[real] = now
             return True
         if real in _STARTUP_SEGMENTS and await segprefetch.wait_result(real, .45):
+            _SEG_OK_CACHE[real] = now
             return True
         if _SEG_OK_CACHE.get(real) and now - _SEG_OK_CACHE[real] < _SEG_OK_TTL:
+            return True
+        if segprefetch.inflight(real) and await segprefetch.wait_result(real, .45):
+            _SEG_OK_CACHE[real] = now
             return True
         # 预热/竞速已启动的首片 Range 验活直接复用；否则单飞启动一次并等待。
         return await _await_seg_verify(
@@ -19388,14 +19799,36 @@ def _kick_first_seg(request: Request, item: dict) -> None:
         pass
 
 
+_M3U8_CHAIN_SEEN: dict[str, float] = {}
+
+
 def _m3u8_resp(body, request: Request, headers: dict = None) -> Response:
-    """返回完整 HLS 文本清单；Range 探测不能切成不可解析的字节片段。"""
+    """返回完整 HLS 文本清单；Range 探测不能切成不可解析的字节片段。
+
+    批4：完整 VOD 清单（ENDLIST、非占位、非 iOS）带 ETag + 短
+    private 缓存，播放器重拉命中 If-None-Match 回 304，省掉整份
+    清单（实测可达 866KB）重传；清单内容变化 ETag 随之变化，不会
+    钉住旧线。iOS/fncache 维持 no-store 原语义，占位/直播式清单
+    不缓存。分片链登记按 body 摘要去重，热拉不再逐片重解析登记。
+    """
     if isinstance(body, str):
         body = body.encode("utf-8")
     # 登记清单里的分片先后顺序，供 hls_seg 只预取紧跟当前播放位置的下一片（#159）。
     # 解析失败不影响清单本身，绝不让增量逻辑影响播放主路径。
     try:
-        _items = _seg_items(body)
+        import hashlib as _hl
+        _digest = _hl.blake2b(body, digest_size=12).hexdigest()
+        _seen = _M3U8_CHAIN_SEEN.get(_digest)
+        if _seen and time.time() - _seen[0] < 120:
+            # 热拉/复播：只保留首片供预取，不再逐片登记整条链。
+            _items = [_seen[1]] if _seen[1] else []
+        else:
+            _items = _seg_items(body)
+            if _items:
+                _M3U8_CHAIN_SEEN[_digest] = (time.time(), _items[0])
+            if len(_M3U8_CHAIN_SEEN) > 256:
+                for _k in list(_M3U8_CHAIN_SEEN)[:128]:
+                    _M3U8_CHAIN_SEEN.pop(_k, None)
         segprefetch.register_chain([it["u"] for it in _items])
         if _items:
             # 清单里每一片自带 dec/k/iv：全部登记，接力预取才能按下一片自己的
@@ -19428,6 +19861,15 @@ def _m3u8_resp(body, request: Request, headers: dict = None) -> Response:
     h = {"Access-Control-Allow-Origin": "*"}
     if headers:
         h.update(headers)
+    _is_vod = (b"#EXT-X-ENDLIST" in body and b"_placeholder/" not in body[:400])
+    if _is_vod and not is_ios:
+        import hashlib as _hl2
+        _tag = '"' + _hl2.blake2b(body, digest_size=12).hexdigest() + '"'
+        h["ETag"] = _tag
+        h["Cache-Control"] = "private, max-age=5, stale-while-revalidate=30"
+        _inm = request.headers.get("if-none-match") or ""
+        if _tag in [p.strip().removeprefix("W/") for p in _inm.split(",")]:
+            return Response(status_code=304, headers=h)
     if is_ios:
         # 社区新版 iOS 适配：no-cache 仍允许 fncache 存储并反复取回清单；
         # 禁止存储并关闭该清单连接，避免复用播放前的缓存状态。
@@ -19863,20 +20305,42 @@ async def hls_preset(mg: str, request: Request):
     def _is_manual_pansou(t: dict) -> bool:
         return bool(t.get("_pansou_manual")) or t.get("line") == PANSOU_LINE
 
-    # 只按【本片预测/竞速出的最快线】置顶；没有本片数据时保持来源顺序，绝不拿全局
-    # 源排名做猜测性重排（源级速度代表不了本片分片 CDN）。
-    if auto_mode:
-        fast = remembered_fast_line(picked)
-
-        def _auto_key(t):
-            return 0 if (fast and t["line"] == fast) else 1
-        hls_targets.sort(key=_auto_key)
+    # 首变体必须是用户所点线（1.4.78）：显式 line / 固定线路卡 / 最近
+    # 手切记录命中的线永远置首，客户端默认选首变体时播的就是所点线；
+    # 旧逻辑手动模式把网盘直链排首、自动模式只认冠军线，所点线被覆盖
+    # 甚至落到夸克网盘/红果短剧线。无用户点选时：自动模式冠军线置首
+    # （冠军是网盘/短剧线则不置首），其余按内容错配降权——普通直放线
+    # 在前，短剧线、网盘线依次靠后，绝不作默认首变体。
+    _picked_line = str(picked.get("line") or "")
+    _user_line = ""
+    if explicit_line and explicit_line != PANSOU_LINE:
+        _user_line = str(explicit_line)
+    elif picked.get("_fixed_line") and _picked_line:
+        _user_line = _picked_line
     else:
-        # 手动/菜单模式：网盘直链原画排在在线线之前
-        hls_targets.sort(key=lambda t: (
-            0 if _pan_match(str(t.get("url") or "")) else 1))
-    # 无论如何：手动 PanSou 高清线永远排最后，且不作为自动首选（默认不触发搜索）
-    hls_targets.sort(key=lambda t: 1 if _is_manual_pansou(t) else 0)
+        _user_line = _line_pick_of(mg)
+    _brief_for_penalty = None
+    try:
+        _brief_for_penalty = store.get_title_by_guid(
+            str(picked.get("online_guid") or "")) or None
+    except Exception:  # noqa: BLE001
+        _brief_for_penalty = None
+
+    def _preset_key(t):
+        line = str(t.get("line") or "")
+        if _is_manual_pansou(t):
+            return (3, 0)
+        if _user_line and line == _user_line:
+            return (0, 0)
+        penalty = _line_content_penalty(line, str(t.get("url") or ""),
+                                        _brief_for_penalty)
+        if auto_mode and not _user_line:
+            fast = remembered_fast_line(picked)
+            if fast and line == fast and penalty == 0:
+                return (0, 0)
+        return (1, penalty)
+
+    hls_targets.sort(key=_preset_key)
 
     def variant_uri(t: dict, is_auto_first: bool = False) -> str:
         q = {"index": idx, "line": t["line"]}
@@ -20217,6 +20681,26 @@ async def _hls_main_impl(mg: str, request: Request):
     if picked:
         setattr(request.state, "_play_line", str(picked.get("line") or ""))
         _mark("picked")
+        _inm = request.headers.get("if-none-match") or ""
+        if _inm and _client_of(request).kind != clientmod.IOS:
+            try:
+                _k = _playlist_cache_key(picked)
+                _ent = _PLAYLIST_CACHE.get(_k)
+                if (_ent and _ent[1] and _ent[1] is not _NOT_HLS
+                        and time.time() - _ent[0] < _PLAYLIST_TTL
+                        and "#EXT-X-ENDLIST" in _ent[1]):
+                    import hashlib as _hl3
+                    _body = _apply_cached_ad_drops(_k, _ent[1])
+                    _tag = '"' + _hl3.blake2b(
+                        _body.encode("utf-8"), digest_size=12).hexdigest() + '"'
+                    if _tag in [x.strip().removeprefix("W/")
+                                for x in _inm.split(",")]:
+                        return Response(status_code=304, headers={
+                            "ETag": _tag,
+                            "Cache-Control": "private, max-age=5, stale-while-revalidate=30",
+                            "Access-Control-Allow-Origin": "*"})
+            except Exception:
+                pass
     if not picked:
         # v0.2.42：普通 main 不再用无限占位掩盖“未找到片源”；
         # 只有显式 phwait 的准备通道保留占位。
@@ -20730,6 +21214,27 @@ def _seg_dec_of(uri: str) -> dict | None:
         return None
 
 
+def _parse_single_range(value: str, total: int):
+    """解析单段 Range（bytes=a-b / a- / -n），返回 (start,end) 闭区间或 None。"""
+    try:
+        v = (value or "").strip()
+        if not v.startswith("bytes=") or "," in v or total <= 0:
+            return None
+        a, _, b = v[6:].partition("-")
+        if a == "":
+            n = int(b)
+            if n <= 0:
+                return None
+            return (max(0, total - n), total - 1)
+        start = int(a)
+        end = int(b) if b else total - 1
+        if start < 0 or start >= total or end < start:
+            return None
+        return (start, min(end, total - 1))
+    except Exception:
+        return None
+
+
 def _seg_prefetch_response(request: Request, hit) -> Response:
     """用预取字节直接应答：不再回源，头按各端既有契约收敛。"""
     status, src_headers, body = hit
@@ -20939,13 +21444,23 @@ async def hls_seg(mg: str, request: Request):
     _want_prefetch = bool(
         segprefetch.ENABLED and not _is_pan_seg
         and request.method == "GET"
-        and "range" not in request.headers
     )
     if _want_prefetch:
         _hit = segprefetch.take(src_url)
         if _hit is not None:
             # 命中也要接力预取下一片，否则「命中/回源」交替，每隔一片仍要等源站。
             _seg_relay_next(mg, request, src_url)
+            _rng = _parse_single_range(request.headers.get("range", ""),
+                                       len(_hit[2] or b""))
+            if _rng is not None:
+                _st, _en = _rng
+                _body = (_hit[2] or b"")[_st:_en + 1]
+                return Response(content=_body, status_code=206, headers={
+                    "Content-Type": "video/mp2t",
+                    "Content-Length": str(len(_body)),
+                    "Content-Range": f"bytes {_st}-{_en}/{len(_hit[2] or b'')}",
+                    "Accept-Ranges": "bytes",
+                    "Access-Control-Allow-Origin": "*"})
             return _seg_prefetch_response(request, _hit)
         # 播放器要的这一片正在后台预取：等它一小会儿，而不是再拉一模一样的第二份
         # （同一源站上重复拉流会把带宽减半）。等不到就照原路径回源，绝不卡播放。
@@ -21179,7 +21694,31 @@ async def hls_seg(mg: str, request: Request):
 
         hs = _segment_response_headers(request, r.headers, {"content-security-policy"})
         hs["Access-Control-Allow-Origin"] = "*"
-        if _client_of(request).kind == clientmod.IOS:
+        # 批4 流式 Range 切片：上游忽略 Range 回 200 且给了总长时，
+        # 边收边跳/截到请求区间回 206，不缓冲整片、不改首字节语义。
+        _stream_rng = None
+        _stream_status = r.status_code
+        if request.headers.get("range") and r.status_code == 200:
+            try:
+                _total = int(r.headers.get("content-length") or 0)
+            except (TypeError, ValueError):
+                _total = 0
+            _stream_rng = _parse_single_range(request.headers["range"], _total)
+            if _stream_rng is None and _total <= 0:
+                # 上游无 Content-Length 且忽略 Range：有界区间仍可边收
+                # 边切（总长未知用 *），不再把整片塞给只想要一小段的客户端。
+                _m = re.fullmatch(r"bytes=(\d+)-(\d+)",
+                                  request.headers["range"].strip())
+                if _m and int(_m.group(2)) >= int(_m.group(1)):
+                    _stream_rng = (int(_m.group(1)), int(_m.group(2)))
+            if _stream_rng is not None:
+                _stream_status = 206
+                hs["Content-Range"] = (
+                    f"bytes {_stream_rng[0]}-{_stream_rng[1]}/"
+                    f"{_total if _total > 0 else '*'}")
+                hs["Accept-Ranges"] = "bytes"
+                hs["Content-Length"] = str(_stream_rng[1] - _stream_rng[0] + 1)
+        if _client_of(request).kind == clientmod.IOS and _stream_rng is None:
             # 已完成首块嗅探且不会变换字节，可安全保留上游实体长度。
             if r.headers.get("content-length"):
                 hs["Content-Length"] = r.headers["content-length"]
@@ -21197,8 +21736,27 @@ async def hls_seg(mg: str, request: Request):
         if _is_pan_seg:
             # 分片由本机带 Cookie 中转（浏览器带不了），Reason 只打在清单上。
             hs["X-Fnmedia-Relay"] = "fallback"
+        if _stream_rng is not None:
+            async def _stream_seg_ranged():
+                _skip, _left = _stream_rng[0], _stream_rng[1] - _stream_rng[0] + 1
+                async for _chunk in _stream_seg():
+                    if _skip >= len(_chunk):
+                        _skip -= len(_chunk)
+                        continue
+                    if _skip:
+                        _chunk = _chunk[_skip:]
+                        _skip = 0
+                    if len(_chunk) > _left:
+                        _chunk = _chunk[:_left]
+                    _left -= len(_chunk)
+                    if _chunk:
+                        yield _chunk
+                    if _left <= 0:
+                        break
+            return StreamingResponse(_stream_seg_ranged(),
+                                     status_code=_stream_status, headers=hs)
         return StreamingResponse(_stream_seg(),
-                                 status_code=r.status_code, headers=hs)
+                                 status_code=_stream_status, headers=hs)
 
     body = _presniff_body if _presniff_body is not None else r.content
     # 服务端解密 AES-128 HLS 分片：m3u8 已移除 EXT-X-KEY，这里把密文 TS 解成纯 TS，
@@ -21247,6 +21805,18 @@ async def hls_seg(mg: str, request: Request):
             decrypt_resp_status = 200
     h = _segment_response_headers(request, r.headers, drop)
     h["Access-Control-Allow-Origin"] = "*"
+    # 批4：上游忽略 Range 回 200 全分片时，代理层切片回 206，播放器
+    # seek/探活不再被迫吞整片（实测个别线 Range 被忽略返 279KB 全片）。
+    _status = decrypt_resp_status
+    if (request.headers.get("range") and r.status_code == 200
+            and request.query_params.get("dec") != "1" and not unwrapped):
+        _rng = _parse_single_range(request.headers["range"], len(body))
+        if _rng is not None:
+            _st, _en = _rng
+            h["Content-Range"] = f"bytes {_st}-{_en}/{len(body)}"
+            h["Accept-Ranges"] = "bytes"
+            body = body[_st:_en + 1]
+            _status = 206
     h["Content-Length"] = str(len(body))
     if unwrapped or "content-type" not in {k.lower() for k in h}:
         h["Content-Type"] = ctype or "video/mp2t"
@@ -21255,7 +21825,7 @@ async def hls_seg(mg: str, request: Request):
                      urllib.parse.urlsplit(src_url).netloc)
     if _is_pan_seg:
         h["X-Fnmedia-Relay"] = "fallback"
-    return Response(content=body, status_code=decrypt_resp_status, headers=h)
+    return Response(content=body, status_code=_status, headers=h)
 
 
 @app.get(f"{ONLINE_PREFIX}/{{mg}}/hls")
@@ -21390,7 +21960,7 @@ _FQNOVEL_PIC_RE = re.compile(
     r"^https?://[^/]*fqnovelpic\.com/novel-pic/([0-9A-Za-z]+)")
 
 
-def _normalize_poster_url(url: str) -> str:
+def _normalize_poster_url(url: str, hd: bool = False) -> str:
     """海报回源前的图床 URL 规范化：改签名 HEIC、豆瓣中图降为小图。
 
     1. 签名 HEIC 的 novel-pic 封面改写为无签名 byteimg JPEG；
@@ -21407,11 +21977,25 @@ def _normalize_poster_url(url: str) -> str:
         m = _FQNOVEL_PIC_RE.match(url)
         if m:
             return (f"https://p3-novel.byteimg.com/novel-pic/{m.group(1)}"
-                    "~tplv-shrink:640:0.image")
-    if "/m_ratio_poster/" in url:
-        host = urllib.parse.urlsplit(url).netloc.lower()
+                    "~tplv-shrink:%d:0.image" % (1080 if hd else 640))
+    host = urllib.parse.urlsplit(url).netloc.lower()
+    if hd:
+        # 批4 详情大图：豆瓣 s/m(270/540px) 升 l_ratio，TMDB 小尺寸升
+        # w780；升级图不存在时 _poster_build 回退原 URL，不会变空卡。
         if host.endswith("doubanio.com"):
-            return url.replace("/m_ratio_poster/", "/s_ratio_poster/", 1)
+            for small in ("/s_ratio_poster/", "/m_ratio_poster/"):
+                if small in url:
+                    return url.replace(small, "/l_ratio_poster/", 1)
+        if host == "image.tmdb.org":
+            return re.sub(r"/t/p/w(?:92|154|185|342|500)/", "/t/p/w780/", url, count=1)
+        if host.endswith("iqiyipic.com"):
+            # 爱奇艺图床文件名尾部 _宽_高 即尺寸档，实测 _720_1080 可用；
+            # 不存在时 hd 失败链回退原图。
+            return re.sub(r"_(?:\d{2,4})_(?:\d{2,4})(\.(?:jpg|jpeg|png|webp))$",
+                          r"_720_1080\1", url, count=1, flags=re.I)
+        return url
+    if "/m_ratio_poster/" in url and host.endswith("doubanio.com"):
+        return url.replace("/m_ratio_poster/", "/s_ratio_poster/", 1)
     return url
 
 
@@ -21453,6 +22037,18 @@ def _poster_url_unusable(url: str, depth: int = 0) -> bool:
     return False
 
 
+def _poster_tok_alt(tok: str) -> str:
+    try:
+        raw = _decode_tok(tok)
+        if raw[:1] == "{":
+            j = json.loads(raw)
+            if isinstance(j, dict):
+                return str(j.get("a") or "")
+    except Exception:
+        pass
+    return ""
+
+
 def _poster_tok_meta(tok: str) -> tuple[str, str]:
     """从 JSON 海报 token 里取片名/年份（旧 token 没有则空）。"""
     try:
@@ -21476,7 +22072,7 @@ def _poster_fallback(title: str = "", year: str = "") -> Response:
             # 与 SVG 占位一致的短 TTL：图床恢复后浏览器很快能换回真海报，
             # 不会把「片名兜底」在客户端钉住一周。
             return Response(content=body, media_type="image/jpeg",
-                            headers={"Cache-Control": "max-age=3600"})
+                            headers={"Cache-Control": "max-age=60"})
         except Exception:  # noqa: BLE001
             pass
     svg = """<svg xmlns="http://www.w3.org/2000/svg" width="300" height="450" viewBox="0 0 300 450">
@@ -21492,7 +22088,7 @@ def _poster_fallback(title: str = "", year: str = "") -> Response:
     font-family="sans-serif" font-size="15">fnmedia-ext</text>
 </svg>"""
     return Response(svg, media_type="image/svg+xml; charset=utf-8",
-                    headers={"Cache-Control": "max-age=3600"})
+                    headers={"Cache-Control": "max-age=60"})
 
 
 
@@ -21668,6 +22264,10 @@ _POSTER_CACHE = None
 _POSTER_CACHE_LOCK = threading.Lock()
 _POSTER_INFLIGHT: dict[str, asyncio.Task] = {}
 _POSTER_WARM_SEM = asyncio.Semaphore(3)
+# 批4：后台预热/补拉的海报回源预算（秒）。前台仍 3.5s 不拖墙，后台给
+# 慢源足够时间拉完入缓存；并发仍由 _POSTER_WARM_SEM=3 有界。
+_POSTER_BG_TIMEOUT = float(os.environ.get("FNM_POSTER_BG_TIMEOUT", "12") or 12)
+_POSTER_STATS = {"fallback": 0, "bg_fill": 0, "bg_fill_ok": 0}
 _POSTER_WARM_TASKS: set = set()
 _POSTER_WARM_PENDING: set = set()
 
@@ -21734,8 +22334,8 @@ def _poster_slot(host: str) -> _PosterSlot:
 
 
 def _poster_cache_key(u: str, want_landscape: bool, pan_label: str,
-                      health_grade, want_badge: bool) -> str:
-    crop = "l" if want_landscape else "p"
+                      health_grade, want_badge: bool, hd: bool = False) -> str:
+    crop = ("l" if want_landscape else "p") + ("h" if hd else "")
     if want_badge:
         badge = str(pan_label or "") + "\x1f" + (
             "" if health_grade is None else str(health_grade))
@@ -21794,14 +22394,26 @@ def _poster_cached_response(request, ctype: str, data: bytes, tag: str) -> Respo
 
 async def _poster_build(request, u: str, headers: dict, host: str,
                         pan_label: str, health_grade, want_badge: bool,
-                        want_landscape: bool):
-    """回源抓取 + 装饰，返回 (ctype, bytes, etag)；失败返回 None。"""
+                        want_landscape: bool, timeout: float | None = None,
+                        fallback_url: str = ""):
+    """回源抓取 + 装饰，返回 (ctype, bytes, etag)；失败返回 None。
+
+    timeout 供后台预热/补拉放宽（批4）：慢源海报在前台 3.5s 预算内拉不完
+    以前永远不入缓存、每次重拉都超时回占位；后台用更长预算拉完入缓存，
+    下一次请求即命中。fallback_url 为 hd 升级失败时回退的原图地址。
+    """
     import posterstore
     try:
         async with _poster_slot(host):
             r = await asyncio.wait_for(
                 _poster_fetch(request, u, headers, host),
-                timeout=_POSTER_TOTAL_TIMEOUT)
+                timeout=timeout or _POSTER_TOTAL_TIMEOUT)
+        if (r.status_code != 200 or not r.content) and fallback_url \
+                and fallback_url != u:
+            async with _poster_slot(host):
+                r = await asyncio.wait_for(
+                    _poster_fetch(request, fallback_url, headers, host),
+                    timeout=timeout or _POSTER_TOTAL_TIMEOUT)
         ctype = (r.headers.get("content-type") or "").lower()
         if r.status_code != 200 or not r.content:
             return None
@@ -21820,6 +22432,10 @@ async def _poster_build(request, u: str, headers: dict, host: str,
         elif isinstance(exc, (httpx.ReadTimeout, asyncio.TimeoutError,
                               TimeoutError)):
             _poster_slow_failed(host)
+        if fallback_url and fallback_url != u:
+            return await _poster_build(request, fallback_url, headers, host,
+                                       pan_label, health_grade, want_badge,
+                                       want_landscape, timeout=timeout)
         return None
     out_bytes, out_type = r.content, (ctype or "image/jpeg")
     if (want_badge or want_landscape) and "gif" not in out_type:
@@ -21882,7 +22498,8 @@ def _poster_warm_urls(payload, limit: int = 30) -> list:
 
 async def _poster_warm_run(key: str, u: str, headers: dict, host: str,
                            pan_label: str, health_grade, want_badge: bool,
-                           want_landscape: bool, cache) -> None:
+                           want_landscape: bool, cache,
+                           fallback_url: str = "") -> None:
     try:
         async with _POSTER_WARM_SEM:
             if cache.memory_get(key) is not None:
@@ -21891,7 +22508,9 @@ async def _poster_warm_run(key: str, u: str, headers: dict, host: str,
             rec = await _poster_singleflight(
                 key, loop,
                 lambda: _poster_build(None, u, headers, host, pan_label,
-                                      health_grade, want_badge, want_landscape))
+                                      health_grade, want_badge, want_landscape,
+                                      timeout=_POSTER_BG_TIMEOUT,
+                                      fallback_url=fallback_url))
             if rec is not None:
                 cache.schedule_put(key, rec[0], rec[1])
     except Exception:
@@ -21907,12 +22526,15 @@ def _poster_warm_one(raw: str) -> None:
     key = None
     try:
         crop = ""
+        hd = False
         path = raw
         if "?" in raw:
             path, qs = raw.split("?", 1)
             for kv in qs.split("&"):
                 if kv.startswith("crop="):
                     crop = urllib.parse.unquote(kv[5:])
+                elif kv == "hd=1":
+                    hd = True
         marker = "online/"
         if marker not in path:
             return
@@ -21920,7 +22542,8 @@ def _poster_warm_one(raw: str) -> None:
         u, pan_label, health_grade, _speed_grade = _decode_poster_tok(tok_path)
         if not u or not u.startswith("http"):
             return
-        u = _normalize_poster_url(u)
+        fallback_url = _normalize_poster_url(u)
+        u = _normalize_poster_url(u, hd=hd)
         if _poster_url_unusable(u):
             return
         want_landscape = crop in ("16x9", "1", "landscape")
@@ -21929,7 +22552,7 @@ def _poster_warm_one(raw: str) -> None:
         if _poster_host_dead(host) or _poster_slow_dead(host):
             return
         key = _poster_cache_key(u, want_landscape, pan_label, health_grade,
-                                want_badge)
+                                want_badge, hd=hd)
         if cache.memory_get(key) is not None or key in _POSTER_WARM_PENDING:
             return
         headers = {"User-Agent": "Mozilla/5.0"}
@@ -21940,7 +22563,7 @@ def _poster_warm_one(raw: str) -> None:
         _POSTER_WARM_PENDING.add(key)
         task = loop.create_task(_poster_warm_run(
             key, u, headers, host, pan_label, health_grade, want_badge,
-            want_landscape, cache))
+            want_landscape, cache, fallback_url=fallback_url))
         _POSTER_WARM_TASKS.add(task)
 
         def _done(t):
@@ -21962,6 +22585,45 @@ def _poster_warm_kick(payload, limit: int = 30) -> None:
         pass
 
 
+def _poster_bg_fill(key: str, u: str, headers: dict, host: str,
+                    pan_label: str, health_grade, want_badge: bool,
+                    want_landscape: bool, cache,
+                    fallback_url: str = "") -> None:
+    """前台超时回占位后，后台以长预算把真海报拉完入缓存（批4）。
+
+    单飞去重（_POSTER_WARM_PENDING），并发有界；失败静默，下次请求
+    仍走原回源/占位语义。慢源（如繁花 3.6s）由此从「每次超时」变为
+    「首次占位、随后命中缓存」。
+    """
+    if cache is None or key in _POSTER_WARM_PENDING:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    _POSTER_WARM_PENDING.add(key)
+    _POSTER_STATS["bg_fill"] += 1
+
+    async def _run():
+        try:
+            async with _POSTER_WARM_SEM:
+                rec = await _poster_build(
+                    None, u, headers, host, pan_label, health_grade,
+                    want_badge, want_landscape, timeout=_POSTER_BG_TIMEOUT,
+                    fallback_url=fallback_url)
+                if rec is not None:
+                    cache.schedule_put(key, rec[0], rec[1])
+                    _POSTER_STATS["bg_fill_ok"] += 1
+        except Exception:
+            pass
+        finally:
+            _POSTER_WARM_PENDING.discard(key)
+
+    task = loop.create_task(_run())
+    _POSTER_WARM_TASKS.add(task)
+    task.add_done_callback(_POSTER_WARM_TASKS.discard)
+
+
 async def _serve_online_poster(tok_path: str, request: Request) -> Response:
     # 兼容 /online/<token>.jpg 与官方图片前缀 /v/api/v1/sys/img/online/<token>.jpg
     # 机制对齐 v0.2.42：纯透传 + 浏览器 max-age 强缓存，服务端不做任何内存/磁盘缓存，
@@ -21980,7 +22642,10 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
     if not u.startswith("http"):
         return _poster_fallback(meta_title, meta_year)
     # 签名 HEIC 封面（红果 human/comic/ai）→ 无签名 byteimg JPEG，Web 可渲染且不过期。
-    u = _normalize_poster_url(u)
+    hd = request.query_params.get("hd", "") == "1"
+    _alt = _poster_tok_alt(tok_path)
+    fallback_url = _normalize_poster_url(_alt) if _alt else _normalize_poster_url(u)
+    u = _normalize_poster_url(u, hd=hd)
     # 已过期的签名地址 / 只剩域名根的占位封面：立即占位，不等回源超时。
     if _poster_url_unusable(u):
         return _poster_fallback(meta_title, meta_year)
@@ -21995,7 +22660,7 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
     if _poster_host_dead(host) or _poster_slow_dead(host):
         return _poster_fallback(meta_title, meta_year)
     key = _poster_cache_key(u, want_landscape, pan_label, health_grade,
-                            want_badge)
+                            want_badge, hd=hd)
     cache = _poster_cache()
     if cache is not None:
         try:
@@ -22008,8 +22673,13 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
         rec = await _poster_singleflight(
             key, loop,
             lambda: _poster_build(request, u, headers, host, pan_label,
-                                  health_grade, want_badge, want_landscape))
+                                  health_grade, want_badge, want_landscape,
+                                  fallback_url=fallback_url))
         if rec is None:
+            _POSTER_STATS["fallback"] += 1
+            _poster_bg_fill(key, u, headers, host, pan_label, health_grade,
+                            want_badge, want_landscape, cache,
+                            fallback_url=fallback_url)
             return _poster_fallback(meta_title, meta_year)
         cache.schedule_put(key, rec[0], rec[1])
         return _poster_cached_response(request, rec[0], rec[1], rec[2])
@@ -22018,6 +22688,11 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
             r = await asyncio.wait_for(
                 _poster_fetch(request, u, headers, host),
                 timeout=_POSTER_TOTAL_TIMEOUT)
+        if (r.status_code != 200 or not r.content) and fallback_url != u:
+            async with _poster_sem_for(host):
+                r = await asyncio.wait_for(
+                    _poster_fetch(request, fallback_url, headers, host),
+                    timeout=_POSTER_TOTAL_TIMEOUT)
         ctype = (r.headers.get("content-type") or "").lower()
         if r.status_code != 200 or not r.content:
             return _poster_fallback(meta_title, meta_year)
@@ -22305,7 +22980,7 @@ async def ext_takeover_disable(request: Request):
 
 _STATUS_SECRET_KEYS = {
     "admin_token", "subscription_proxy", "source_proxy", "update_proxy",
-    "tmdb_api_key", "pansou_url", "lib_acl",
+    "tmdb_api_key", "tmdb_proxy", "pansou_url", "lib_acl",
 }
 _STATUS_SOURCE_KEYS = {
     "id", "name", "kind", "enabled", "searchable", "standalone",
@@ -22411,9 +23086,42 @@ def _status_config_dto(cfg: dict, jar_hints: dict | None = None) -> dict:
     return out
 
 
-# 管理台扩展接口不再要求同域登录管理员：该页面本身只在 fnOS 应用内提供，
-# 继续叠加账号库鉴权会让未登录影视 Web 的管理页无法保存任何设置。播放器接口
-# 仍走各自的用户身份/权限逻辑，不受影响。
+# ext 接口统一鉴权（P0-1，分类/CSRF/本地判定见 ext_auth.py）：写接口要求
+# 管理员、读接口至少已登录、敏感读要求管理员、媒体类 GET 开放、本地 socket
+# 直连（健康检查/自更新/自调用）放行。管理台未同域登录影视 Web 时收到含
+# 「管理员」的 403，前端登录桥引导同域登录后自动重试。回滚开关
+# ext_auth_enabled=false（本机改 state/config.json）恢复旧行为。
+@app.middleware("http")
+async def _ext_auth_guard(request: Request, call_next):
+    level = ext_auth.classify(request.method, request.url.path)
+    if level is None or level == "open":
+        return await call_next(request)
+    try:
+        config.maybe_reload()
+        enabled = bool(config.peek().get("ext_auth_enabled", True))
+    except Exception:  # noqa: BLE001 - 配置异常时默认开启鉴权（fail-closed）
+        enabled = True
+    _client = request.client.host if request.client else None
+    if not enabled:
+        return await call_next(request)
+    if ext_auth.is_local_direct(request.headers, _client) and (
+            request.method.upper() in ("GET", "HEAD")
+            or ext_auth.csrf_ok(request.headers)):
+        return await call_next(request)
+    try:
+        user = fnusers.resolve(request)
+    except Exception:  # noqa: BLE001
+        user = {}
+    ok, status, msg = ext_auth.authorize(
+        request.method, request.url.path, request.headers, user,
+        client=_client)
+    if not ok:
+        _log.warning("ext auth denied %s %s known=%s admin=%s",
+                     request.method, request.url.path,
+                     bool(user.get("known")), bool(user.get("is_admin")))
+        return JSONResponse({"code": 403, "msg": msg, "data": None},
+                            status_code=status)
+    return await call_next(request)
 
 
 @app.middleware("http")
@@ -22810,8 +23518,65 @@ async def ext_status(request: Request):
                "hot": hot_cache.status(),
                "charts": chart_cache.status(),
                "catalog": catalog.status(),
-               "catalog_diag": _catalog_diag()}
+               "catalog_diag": _catalog_diag(),
+               "observability": _observability()}
     return payload
+
+
+def _observability() -> dict:
+    """批3 可观测性汇总：预解析/wall_budget/字幕注入/日志文件。
+    只读计数，不含任何秘密；status 与 /v/api/ext/stats 共用。"""
+    try:
+        pre = dict(preresolve.stats())
+        pre["enabled"] = preresolve.enabled(
+            bool(config.peek().get("wall_preresolve_enabled", True)))
+        pre["registered_kinds"] = sorted(preresolve._resolvers)
+    except Exception:
+        pre = {}
+    try:
+        _pc = _poster_cache()
+        poster = dict(_pc.stats()) if _pc is not None else {}
+        _tot = (poster.get("hits_mem", 0) + poster.get("hits_disk", 0)
+                + poster.get("misses", 0))
+        if _tot:
+            poster["hit_rate"] = round(
+                (poster.get("hits_mem", 0) + poster.get("hits_disk", 0)) / _tot, 4)
+        poster.update(_POSTER_STATS)
+    except Exception:
+        poster = dict(_POSTER_STATS)
+    return {"preresolve": pre,
+            "wall_budget": _wall_budget_stats(),
+            "subtitle": dict(_DM_STATS),
+            "poster": poster,
+            "log": _app_log_status()}
+
+
+@app.get("/v/api/ext/stats")
+async def ext_stats(request: Request):
+    """运行统计（管理员）：预解析命中/失败、wall_budget p50/p90、
+    字幕注入计数、日志文件状态。"""
+    return {"code": 0, "msg": "", "data": {
+        "version": updater.current_version(), **_observability()}}
+
+
+@app.get("/v/api/ext/logs")
+async def ext_logs(request: Request):
+    """应用日志尾巴（管理员，脱敏）：jan 无 journal 权限时的证据链。
+    ?tail=200（1–1000 行）。只读 state/logs/app.log，不读秘密文件。"""
+    try:
+        tail = max(1, min(1000, int(request.query_params.get("tail") or 200)))
+    except (TypeError, ValueError):
+        tail = 200
+    lines = []
+    try:
+        if _APP_LOG_PATH and Path(_APP_LOG_PATH).exists():
+            raw = Path(_APP_LOG_PATH).read_bytes()[-512 * 1024:]
+            lines = raw.decode("utf-8", "replace").splitlines()[-tail:]
+    except OSError:
+        lines = []
+    return {"code": 0, "msg": "", "data": {
+        "file": _app_log_status(),
+        "lines": [_redact_log_line(ln) for ln in lines]}}
 
 
 # --------------------------------------------------------------- 版本更新
@@ -23120,7 +23885,8 @@ async def ext_online(q: str = "", limit: int = 200):
     items.sort(key=lambda x: x.get("year") or "", reverse=True)
     if q:
         items = [x for x in items if q.lower() in (x["title"] or "").lower()]
-    return {"code": 0, "data": items[:limit]}
+    # 对外下发前剥离分享提取码类字段（内部 titles 落盘保留，靠 600 保护）
+    return {"code": 0, "data": ext_auth.strip_share_secrets(items[:limit])}
 
 
 @app.post("/v/api/ext/config")
@@ -23138,7 +23904,10 @@ async def ext_set_config(request: Request):
         "prefer_quality_source",
         "auto_best_source",
         "line_fastest", "line_fastest_max", "line_fastest_timeout",
-        "line_fastest_prefer", "line_fastest_budget", "main_ready_budget",
+        "line_fastest_prefer", "main_ready_budget",
+        "wall_preresolve_enabled", "linepredict_enabled",
+        "linepredict_max_lines", "ad_filter_enabled",
+        "ad_filter_dynamic", "ad_filter_sps",
         "line_autofail",
         "browse_fill_lines_enabled",
         "prewarm_mode",
@@ -23270,7 +24039,7 @@ async def ext_set_config(request: Request):
             patch.pop(k, None)
     # 秘密字段write-only：空/缺省保持，显式clear才删除，响应永不回显原值。
     clear_secrets = {str(v) for v in (body.get("clear_secrets") or [])}
-    for secret_key in ("update_proxy", "tmdb_api_key"):
+    for secret_key in ("update_proxy", "tmdb_api_key", "tmdb_proxy"):
         if body.get(f"clear_{secret_key}") is True or secret_key in clear_secrets:
             patch[secret_key] = ""
         elif not str(patch.get(secret_key) or "").strip():
@@ -23330,9 +24099,23 @@ async def ext_set_config(request: Request):
             patch.pop("pan_cache_cleanup_interval_hours", None)
     for _bk in ("direct_play_enabled", "direct_play_probe",
                 "browse_fill_lines_enabled",
-                "search_line_wall", "search_indie_libs"):
+                "search_line_wall", "search_indie_libs",
+                "wall_preresolve_enabled", "linepredict_enabled",
+                "ad_filter_enabled", "ad_filter_dynamic", "ad_filter_sps"):
         if _bk in patch:
             patch[_bk] = bool(patch[_bk])
+    if "linepredict_max_lines" in patch:
+        try:
+            patch["linepredict_max_lines"] = max(
+                1, min(3, int(float(patch["linepredict_max_lines"]))))
+        except (TypeError, ValueError):
+            patch.pop("linepredict_max_lines", None)
+    if "main_ready_budget" in patch:
+        try:
+            patch["main_ready_budget"] = max(
+                0.8, min(2.8, float(patch["main_ready_budget"])))
+        except (TypeError, ValueError):
+            patch.pop("main_ready_budget", None)
     if "play_bitrate_mode" in patch:
         _pm = str(patch["play_bitrate_mode"] or "auto").strip().lower()
         patch["play_bitrate_mode"] = _pm if _pm in ("auto", "high", "low") else "auto"
@@ -23379,7 +24162,14 @@ async def ext_set_config(request: Request):
                     cur[sid]["adult"] = bool(cur[sid].get("adult")) and \
                         bool(cur[sid].get("standalone"))
         patch["sources"] = list(cur.values())
-    config.save(patch)
+    saved = config.save(patch) or {}
+    # 幽灵键/未知键明确回报，不再假成功：allowed 外的键与 save 丢弃的
+    # 键合并进 ignored；一个都没存上且有 ignored 时回 400。
+    ignored = sorted(set(saved.get("ignored") or []) | {
+        k for k in body
+        if k not in allowed and k not in ("sources", "clear_secrets")
+        and not k.startswith("clear_")})
+    applied = sorted(set(saved.get("applied") or []))
     _search_cache.clear(); _AGG_CACHE.clear()
     # 排序阈值/预热方式切换：即时注入 sourcehealth/linepredict
     if any(k in patch for k in (
@@ -23405,7 +24195,14 @@ async def ext_set_config(request: Request):
     if sources_changed or "catalog_ethics_enabled" in patch:
         # 伦理片开关切换需重建细分类路由（开=纳入伦理片，关=移除）。
         _schedule_routes_refresh()
-    return {"code": 0, "msg": "saved"}
+    if ignored and not applied and not sources_changed:
+        return JSONResponse(
+            {"code": 400,
+             "msg": "未保存：未知或已废弃的配置键 " + ",".join(ignored),
+             "data": {"applied": applied, "ignored": ignored}},
+            status_code=400)
+    return {"code": 0, "msg": "saved",
+            "data": {"applied": applied, "ignored": ignored}}
 
 
 @app.post("/v/api/ext/subscription-proxy")
@@ -25629,8 +26426,8 @@ async def linepredict_status():
                    for r in linepredict.snapshot(40)],
         "config": {
             "enabled": bool(config.get().get("linepredict_enabled", True)),
-            "max_lines": int(config.get().get("linepredict_max_lines", 2) or 2),
-            "ttl_min": int(config.get().get("linepredict_ttl_min", 30) or 30),
+            "max_lines": int(config.get().get("linepredict_max_lines", 3) or 3),
+            "ttl_min": int(config.get().get("linepredict_ttl_min", 60) or 60),
             "prewarm_mode": str(config.get().get("prewarm_mode", "realtime")),
             "chart_bindings": chartbind.bind_store.status()}}})
 

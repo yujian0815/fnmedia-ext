@@ -349,7 +349,7 @@ def _fetch_meta(title: str, year: str, is_tv: bool) -> dict | None:
         "runtime": det.get("runtime") or 0,
         "release_date": det.get("release_date")
                         or det.get("first_air_date") or "",
-        "poster": img(poster, "w500"),
+        "poster": img(poster, "w780"),
         "backdrop": img(backdrop, "w1280"),
         "cast": cast,
         "director": director,
@@ -489,13 +489,16 @@ def prefetch_brief(brief: dict) -> None:
         pass
 
 
-def enrich(brief: dict) -> dict | None:
-    """豆瓣主用、TMDB 补图与兜底；仍只识别热门四库+海量四库。
+def enrich(brief: dict, force: bool = False) -> dict | None:
+    """豆瓣主用、TMDB 补图与兜底；默认只识别热门四库+海量四库。
 
     两个源都仅同步读缓存并各自后台补齐，不在请求线程发网络请求。范围外直接
     返回 None，不发请求也不读缓存，详情/历史回退资源站原始数据。
+    force=True 仅供单片详情页（批4）：用户已点开该片，单张高清海报值得
+    一次有界后台富化（豆瓣信号量 2 + 正/负缓存去重），列表墙仍走白名单，
+    不会把整墙流量打到豆瓣/TMDB。
     """
-    if not brief or not lib_allowed(brief):
+    if not brief or (not force and not lib_allowed(brief)):
         return None
     db = None
     try:

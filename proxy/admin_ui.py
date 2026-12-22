@@ -2035,6 +2035,10 @@ html.ui-smooth{scroll-behavior:auto}
           <input type="number" id="fastestTimeout" min="1" max="10" step="0.5" style="width:100%"/></label>
         <label class="switch-row"><input type="checkbox" id="lineAutofail"/>
           <span>坏线自动切换<span class="sub">当前线路失效/文件不存在时自动换到可用线路，并短时跳过坏线（关闭则纯手动切线）</span></span></label>
+        <label class="switch-row"><input type="checkbox" id="wallPreresolve"/>
+          <span>线路墙预解析<span class="sub">出墙后对墙前最多 2 张非直放卡后台预解析，点开即播；网盘线永不预解析/不预转存</span></span></label>
+        <label class="switch-row"><input type="checkbox" id="linepredict"/>
+          <span>本片线路预测<span class="sub">浏览海报时轻量探活预测本片最快线，点播放零竞速；关闭只影响预热，不改选线</span></span></label>
         <label class="switch-row"><input type="checkbox" id="directPlay"/>
           <span>混合直连（视频分片不经 NAS 中转）<span class="sub">仅对验证可裸连的普通 HLS 直放线生效，播放端直连源站分片以省 NAS 带宽/负载；加密、去广告、解析线、网盘等自动回退中转。默认关闭。</span></span></label>
         <div class="btn-row"><button class="primary small" onclick="saveLines()">保存播放设置</button></div>
@@ -2063,7 +2067,7 @@ html.ui-smooth{scroll-behavior:auto}
         <label class="field" style="max-width:240px"><span>每个关键词最多注入条数</span>
           <input type="number" id="maxn" min="1" max="50" style="width:100%"/></label>
         <label class="switch-row"><input type="checkbox" id="searchWall"/>
-          <span>搜索结果点开先看线路墙<span class="sub">默认关闭：搜索卡保留集数聚合、点开直接播最优线路；开启则与首页一致，先按来源选线路</span></span></label>
+          <span>搜索结果点开先看线路墙<span class="sub">默认开启：与首页一致，点搜索卡先按来源选线路再播放；关闭则恢复集数聚合、点开直接播最优线路</span></span></label>
         <label class="switch-row"><input type="checkbox" id="junk"/>
           <span>按关键词过滤噪音<span class="sub">标题或备注命中噪音词则不注入</span></span></label>
         <label class="field"><span>噪音关键词 <span id="kwN" class="muted"></span>
@@ -2685,7 +2689,7 @@ document.addEventListener("DOMContentLoaded",()=>{
     const db=document.getElementById("doubanEnabled");
     if(db)db.checked=c.douban_enabled!==false;
     const px=document.getElementById("tmdbProxy");
-    if(px)px.value=c.tmdb_proxy||"";
+    if(px){px.value="";px.placeholder=c.has_tmdb_proxy?"TMDB 代理已设置（不回显）；输入新地址替换，留空保持不变":"TMDB 专用代理（可选）：http://127.0.0.1:7890；留空=直连，失败回退资源站代理";}
     renderTmdbKeyState(c);
   }catch(e){}})();
   const tmdbSave=document.getElementById("tmdbSave");
@@ -2694,7 +2698,7 @@ document.addEventListener("DOMContentLoaded",()=>{
     const db=document.getElementById("doubanEnabled").checked;
     const k=(document.getElementById("tmdbKey").value||"").trim();
     if(k && !/^[0-9a-fA-F]{32}$/.test(k)){await uiAlert({title:"提示",body:"TMDB API Key 应为 32 位十六进制字符"});return;}
-    const body={tmdb_enabled:en,douban_enabled:db,tmdb_proxy:(document.getElementById("tmdbProxy").value||"").trim()};if(k)body.tmdb_api_key=k;
+    const body={tmdb_enabled:en,douban_enabled:db};const _px=(document.getElementById("tmdbProxy").value||"").trim();if(_px)body.tmdb_proxy=_px;if(k)body.tmdb_api_key=k;
     try{
       const r=await jpost("/v/api/ext/config",body);
       if(r&&r.code===0){if(CFG&&k)CFG.has_tmdb_api_key=true;renderTmdbKeyState(CFG||{});toast("TMDB 设置已保存");const st=document.getElementById("tmdbStatus");if(st)st.textContent=(k?"新 Key 已保存；":"设置已保存，原 Key 保持不变；")+"富化后台异步生效。";}
@@ -4563,6 +4567,8 @@ async function saveLines(){
     line_fastest_max:Math.max(2,Math.min(12,parseInt($("fastestMax").value)||6)),
     line_fastest_timeout:Math.max(1,Math.min(10,parseFloat($("fastestTimeout").value)||4)),
     line_autofail:$("lineAutofail").checked,
+    wall_preresolve_enabled:$("wallPreresolve").checked,
+    linepredict_enabled:$("linepredict").checked,
     direct_play_enabled:$("directPlay").checked};
   const r=await jpost("/v/api/ext/config",body);
   if(r.code===0){toast("已保存");Object.assign(CFG,body);}else toast("保存失败 "+r.msg,"fail");
@@ -4763,11 +4769,11 @@ async function loadPansou(){
     card.style.display="";
     $("psEnabled").checked=!!d.enabled;
     PS_HAS_URL=!!d.has_url;renderPansouUrlState();
-    const types=(d.cloud_types||"quark,uc,aliyun").split(",").map(x=>x.trim()).filter(Boolean);
+    const types=(d.cloud_types||"quark,uc,aliyun,115,guangya").split(",").map(x=>x.trim()).filter(Boolean);
     $$(".ps-cloud").forEach(cb=>{cb.checked=types.includes(cb.value);});
     // 网盘登录态提示：三家全未登录时高亮，引导去下方扫码登录
     const login=d.pan_logged_in||{};
-    const nameMap={quark:"夸克",uc:"UC",ali:"阿里云盘"};
+    const nameMap={quark:"夸克",uc:"UC",ali:"阿里云盘",p115:"115",guangya:"光鸭"};
     const stateTxt=Object.keys(nameMap).map(k=>`${nameMap[k]}:${login[k]?"已登录":"未登录"}`).join("　");
     const stateEl=$("psLoginState");if(stateEl)stateEl.textContent=stateTxt;
     const anyLogin=Object.values(login).some(Boolean);
@@ -5077,6 +5083,8 @@ async function init(){
     $("lineFastest").checked=CFG.line_fastest!==false;
     $("lineAutofail").checked=CFG.line_autofail!==false;
     if($("directPlay"))$("directPlay").checked=CFG.direct_play_enabled===true;
+    if($("wallPreresolve"))$("wallPreresolve").checked=CFG.wall_preresolve_enabled!==false;
+    if($("linepredict"))$("linepredict").checked=CFG.linepredict_enabled!==false;
     $("fastestMax").value=CFG.line_fastest_max||6;
     $("fastestTimeout").value=CFG.line_fastest_timeout||4;
     renderKw();
