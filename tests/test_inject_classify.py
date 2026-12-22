@@ -91,3 +91,57 @@ class EpCountTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RemarksFallbackAndMetadataTests(unittest.TestCase):
+    def _dirty(self, remarks):
+        return {"guid": "g2", "title": "庆余年", "type_name": "",
+                "year": "会员", "score": "", "remarks": remarks,
+                "poster": "", "lines": {}, "locator": {}}
+
+    def test_remarks_multi_episode_is_tv_without_lines(self):
+        for remarks in ("全46集", "更新至第12集", "更新至12集", "共36集"):
+            with self.subTest(remarks=remarks):
+                b = self._dirty(remarks)
+                self.assertTrue(inject.is_tv(b))
+                self.assertEqual(inject.fnos_type(b), "TV")
+
+    def test_remarks_single_episode_stays_movie(self):
+        for remarks in ("全1集", "第1集", "HD", ""):
+            with self.subTest(remarks=remarks):
+                self.assertFalse(inject.is_tv(self._dirty(remarks)))
+
+    def test_explicit_movie_type_not_overridden_by_remarks(self):
+        b = self._dirty("全46集")
+        b["type_name"] = "剧情片"
+        self.assertFalse(inject.is_tv(b))
+
+    def test_clean_year(self):
+        self.assertEqual(inject.clean_year("会员"), "")
+        self.assertEqual(inject.clean_year(""), "")
+        self.assertEqual(inject.clean_year(None), "")
+        self.assertEqual(inject.clean_year("2019"), "2019")
+        self.assertEqual(inject.clean_year("2019-01-01"), "2019")
+        self.assertEqual(inject.clean_year("9999"), "")
+
+    def test_vote_average_numeric(self):
+        self.assertEqual(inject.vote_average(""), 0.0)
+        self.assertEqual(inject.vote_average(None), 0.0)
+        self.assertEqual(inject.vote_average("0"), 0.0)
+        self.assertEqual(inject.vote_average("abc"), 0.0)
+        self.assertEqual(inject.vote_average("8.54"), 8.5)
+        self.assertIsInstance(inject.vote_average("8.5"), float)
+
+    def test_list_and_detail_item_dirty_metadata(self):
+        b = self._dirty("全46集")
+        card = inject.search_item(b)
+        self.assertEqual(card["type"], "TV")
+        self.assertEqual(card["vote_average"], 0.0)
+        self.assertEqual(card["release_date"], "")
+        self.assertEqual(card["air_date"], "")
+        self.assertEqual(card["number_of_episodes"], 46)
+        detail = inject.detail_item(b)
+        self.assertEqual(detail["type"], "TV")
+        self.assertEqual(detail["vote_average"], 0.0)
+        self.assertEqual(detail["release_date"], "")
+        self.assertEqual(detail["number_of_episodes"], 46)

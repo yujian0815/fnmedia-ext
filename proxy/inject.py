@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64 as _b64
+import re as _re
 import urllib.parse
 
 import providers
@@ -108,6 +109,40 @@ _MOVIE_TYPE_WORDS = ("电影", "影片", "剧情片", "动作片", "喜剧片", 
                      "恐怖片") + _DOC_TYPE_WORDS
 
 
+
+_REMARKS_EP_RE = _re.compile(
+    r"(?:全|共|更新至|更新到|更至|连载至)?\s*第?\s*(\d{1,4})\s*集")
+_YEAR_RE = _re.compile(r"^\s*((?:19|20)\d{2})(?:[-/年].*)?$")
+
+
+def remarks_ep_count(b: dict) -> int:
+    """从 remarks 提取集数（全46集/更新至第12集）。无匹配返回 0。
+
+    源站字段错位时 type_name/year/score 可能全空、lines 未拉取，
+    remarks 往往是唯一能证明“这是多集剧”的证据。
+    """
+    remarks = str((b or {}).get("remarks") or "")
+    counts = [int(m) for m in _REMARKS_EP_RE.findall(remarks)]
+    return max(counts, default=0)
+
+
+def clean_year(value) -> str:
+    """年份清洗：只接受 19xx/20xx 开头，其余（会员/空/错位）置空。"""
+    m = _YEAR_RE.match(str(value or ""))
+    return m.group(1) if m else ""
+
+
+def vote_average(value) -> float:
+    """评分统一输出数值型；空/非法/非正数给 0.0，避免前端显示 NaN。"""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if v != v or v in (float("inf"), float("-inf")) or v <= 0:
+        return 0.0
+    return round(v, 1)
+
+
 def media_type_name(primary: str, fallback: str = "") -> str:
     for value in (primary, fallback):
         if any(word in (value or "") for word in _MOVIE_TYPE_WORDS + _TV_TYPE_WORDS):
@@ -121,6 +156,10 @@ def is_tv(b: dict) -> bool:
     # 苹果 CMS 一部电影在每条线路里也是 1 个“正片”条目，不能因此误判成 TV。
     if any(w in typ for w in _MOVIE_TYPE_WORDS):
         return False
+    # remarks 明确多集（全46集/更新至12集）即判 TV：type_name 为空、
+    # lines 未拉取时 ep_count=0 的兜底。全1集不触发，不误伤电影。
+    if remarks_ep_count(b) > 1:
+        return True
     # 动漫/综艺：多集才算连载剧集；单集番外/剧场版/动画电影按电影处理，
     # 否则单集动画电影会被当成 TV 的 Episode，播放历史里只能按竖幅展示。
     if "综艺" in typ and _ep_count(b) <= 1:
@@ -430,10 +469,10 @@ def search_item(b: dict) -> dict:
     guid = b["guid"]
     title = _f(b, "title")
     remarks = _f(b, "remarks")
-    year = _f(b, "year")
+    year = clean_year(_f(b, "year"))
     area = _f(b, "area")
     typ = fnos_type(b)
-    nep = _ep_count(b)
+    nep = max(_ep_count(b), remarks_ep_count(b))
     return {
         "guid": guid,
         # TV/盒子端列表模型要求 video_guid/path/runtime，缺失会整库“加载失败”
@@ -456,7 +495,7 @@ def search_item(b: dict) -> dict:
         "is_favorite": 0,
         "watched": 0,
         "watched_ts": 0,
-        "vote_average": _f(b, "score", "0") or "0",
+        "vote_average": vote_average(_f(b, "score")),
         "media_stream": {"resolutions": None, "audio_type": None, "color_range_type": None},
         "release_date": year,
         # 普通 CMS 的季号以片名为准（如「现在就出发 第四季」/「名侦探学院 第十季」）；
@@ -492,7 +531,7 @@ def detail_item(b: dict) -> dict:
         _tm = None
     guid = b["guid"]
     title = _f(b, "title")
-    year = _f(b, "year")
+    year = clean_year(_f(b, "year"))
     overview = (_tm.get("overview") if _tm else "") or _f(b, "overview")
     actor = _f(b, "actor")
     if _tm and _tm.get("cast"):
@@ -500,7 +539,7 @@ def detail_item(b: dict) -> dict:
                            if c.get("name"))
     director = (_tm.get("director") if _tm else "") or _f(b, "director")
     typ = fnos_type(b)
-    nep = _ep_count(b)
+    nep = max(_ep_count(b), remarks_ep_count(b))
     # 飞牛详情模型的 genres 契约是整型类型 ID，豆瓣/TMDB 给的是名称字符串；
     # 直接下发会让 iOS/TV 整页 fromJson 失败（HTTP 200 也显示“无数据”）。
     # 在线虚拟库没有官方类型 ID，模型字段只保留合法整型；名称放简介中展示。
@@ -525,8 +564,8 @@ def detail_item(b: dict) -> dict:
     _poster_url = _detail_cover(b, _meta_poster or _pref_cover)
     _backdrop_url = _detail_cover(
         b, _meta_backdrop or _meta_poster or _pref_cover)
-    _vote = (str(_tm.get("vote_average")) if _tm and _tm.get("vote_average")
-             else (_f(b, "score", "0") or "0"))
+    _vote = vote_average(_tm.get("vote_average") if _tm else None) \
+        or vote_average(_f(b, "score"))
     # duration 是客户端进度条的总时长（秒）。此前恒为 0，客户端只能回退到
     # 默认 60 秒，表现为“进度条只有 1 分钟”；有 TMDB 片长时按分钟折算填充。
     try:
@@ -554,7 +593,8 @@ def detail_item(b: dict) -> dict:
         "vote_average": _vote,
         "genres": _genre_ids,
         "content_ratings": "",
-        "release_date": (_tm.get("release_date") if _tm and _tm.get("release_date")
+        "release_date": ((_tm.get("release_date") if _tm else "")
+                         if _tm and clean_year(_tm.get("release_date"))
                          else year),
         "runtime": _runtime,
         "production_countries": [_f(b, "area")] if _f(b, "area") else [],
@@ -591,7 +631,7 @@ def _base_item(**kw):
         "guid": "", "lan": "zh-CN", "imdb_id": "", "trim_id": "", "tv_title": "",
         "parent_guid": "", "parent_title": "", "title": "", "type": "Episode",
         "poster": "", "poster_width": 0, "poster_height": 0, "is_favorite": 0,
-        "watched": 0, "watched_ts": 0, "vote_average": "0",
+        "watched": 0, "watched_ts": 0, "vote_average": 0.0,
         "media_stream": {"resolutions": None, "audio_type": None, "color_range_type": None},
         "release_date": "", "season_number": 1, "episode_number": 0, "air_date": "",
         "number_of_seasons": 0, "number_of_episodes": 0,
@@ -836,7 +876,7 @@ def history_item(brief: dict, rec: dict, ep: dict | None = None) -> dict:
     """
     is_ep = bool(ep)
     title = _f(brief, "title")
-    year = _f(brief, "year")
+    year = clean_year(_f(brief, "year"))
     if is_ep:
         item_guid = ep["ep_guid"]
         typ = "Episode"
@@ -883,7 +923,7 @@ def history_item(brief: dict, rec: dict, ep: dict | None = None) -> dict:
         "poster_width": 0, "poster_height": 0,
         "runtime": int(dur / 60) if dur else 0,
         "is_favorite": 0, "watched": 0, "watched_ts": 0,
-        "vote_average": _f(brief, "score", "0") or "0",
+        "vote_average": vote_average(_f(brief, "score")),
         "media_stream": {"resolutions": None, "audio_type": None,
                          "color_range_type": None},
         "season_number": season_number,
