@@ -105,6 +105,20 @@ def matches(og: str) -> list[dict]:
     return out
 
 
+def pending_sources(config, og: str) -> list[dict]:
+    """尚无新鲜结论的启用 T4 源（探测在途或还没探）。
+
+    首墙占位卡用：这些源可能有这部片也可能没有，结论出来前先让用户
+    看到「该源正在探测」，而不是误以为线路不全。已有结论（命中出真卡、
+    未命中不出卡）的源不在此列。"""
+    out: list[dict] = []
+    for source in sources(config):
+        sid = str(source.get("id") or "")
+        if sid and not cached(og, sid)[0]:
+            out.append(source)
+    return out
+
+
 def _remember(og: str, sid: str, info: dict | None) -> None:
     key = (str(og), str(sid))
     _MATCH[key] = [time.monotonic(), info]

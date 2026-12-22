@@ -20,6 +20,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import os
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -206,13 +208,18 @@ def _proxy_kwargs(px: str) -> dict:
         return {"proxies": px}
 
 
-def _client_kwargs(timeout: float, follow_redirects: bool, verify: bool) -> dict:
-    return {"follow_redirects": follow_redirects, "trust_env": False,
-            "verify": verify, "timeout": timeout}
+def _client_kwargs(timeout: float, follow_redirects: bool, verify: bool,
+                   limits=None) -> dict:
+    kw = {"follow_redirects": follow_redirects, "trust_env": False,
+          "verify": verify, "timeout": timeout}
+    if limits is not None:
+        kw["limits"] = limits
+    return kw
 
 
 def async_client(*, timeout: float = 12.0, follow_redirects: bool = True,
-                 verify: bool = True, px: str | None = None) -> httpx.AsyncClient:
+                 verify: bool = True, px: str | None = None,
+                 limits=None) -> httpx.AsyncClient:
     """构造访问资源站用的异步客户端。
 
     - px 显式给出（""或URL）时：按该值构造（兼容旧调用，不做自适应）；
@@ -221,22 +228,211 @@ def async_client(*, timeout: float = 12.0, follow_redirects: bool = True,
     """
     if px is not None:
         url = px.strip()
-        return httpx.AsyncClient(**_client_kwargs(timeout, follow_redirects, verify),
-                                 **_proxy_kwargs(url))
+        return httpx.AsyncClient(
+            **_client_kwargs(timeout, follow_redirects, verify, limits),
+            **_proxy_kwargs(url))
 
     mode = proxy_mode()
     purl = source_proxy()
     if mode == "on" and purl:
-        return httpx.AsyncClient(**_client_kwargs(timeout, follow_redirects, verify),
-                                 **_proxy_kwargs(purl))
+        return httpx.AsyncClient(
+            **_client_kwargs(timeout, follow_redirects, verify, limits),
+            **_proxy_kwargs(purl))
     if mode != "auto" or not purl:
         # off，或 auto 但没配置代理：纯直连
-        return httpx.AsyncClient(**_client_kwargs(timeout, follow_redirects, verify))
+        return httpx.AsyncClient(
+            **_client_kwargs(timeout, follow_redirects, verify, limits))
     # auto 且已配置代理：自适应
-    direct = httpx.AsyncClient(**_client_kwargs(timeout, follow_redirects, verify))
-    proxied = httpx.AsyncClient(**_client_kwargs(timeout, follow_redirects, verify),
-                                **_proxy_kwargs(purl))
+    direct = httpx.AsyncClient(
+        **_client_kwargs(timeout, follow_redirects, verify, limits))
+    proxied = httpx.AsyncClient(
+        **_client_kwargs(timeout, follow_redirects, verify, limits),
+        **_proxy_kwargs(purl))
     return _AdaptiveAsyncClient(direct, proxied)
+
+
+# ---------- 搜索/目录取源跨请求连接池（2026-12-22） ----------
+# 此前每次搜索/分类拉取都新建 AsyncClient，冷搜索每源多一次 TCP+TLS
+# 握手。pooled_async_client 按配置指纹（timeout/follow_redirects/
+# verify/显式代理/代理模式+代理URL）分池复用底层 client（含 auto
+# 自适应双 client）；配置变更 → 指纹变化 → 新池，旧池引用归零后关闭。
+# 事件循环绑定：池键含 loop id，跨 loop 不复用（httpx 连接绑定 loop）。
+# 失败降级：池化构造任何异常都回退普通 async_client，不改变搜索语义。
+_POOL_LIMITS = None  # 惰性构造 httpx.Limits，避免导入期副作用
+_POOLS: dict = {}
+_POOLS_LOCK = threading.RLock()
+_POOL_MAX = 16
+_POOL_STATS = {"hits": 0, "misses": 0, "evicted": 0, "fallbacks": 0}
+
+
+def _pool_enabled() -> bool:
+    """总开关：环境变量一票关闭 > 配置开关 > unittest 默认关闭
+    （避免用例间共享连接池互相污染；FNM_CLIENT_POOL_IN_TESTS=1 强制开）。"""
+    if os.environ.get("FNM_DISABLE_CLIENT_POOL"):
+        return False
+    if "unittest" in sys.modules and \
+            os.environ.get("FNM_CLIENT_POOL_IN_TESTS") != "1":
+        return False
+    try:
+        from config import config as _cfg
+        return bool(_cfg.get().get("search_client_pool_enabled", True))
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _pool_limits():
+    global _POOL_LIMITS
+    if _POOL_LIMITS is None:
+        _POOL_LIMITS = httpx.Limits(
+            max_connections=128, max_keepalive_connections=32,
+            keepalive_expiry=30.0)
+    return _POOL_LIMITS
+
+
+class _PoolEntry:
+    __slots__ = ("client", "refs", "stale", "loop", "last_used")
+
+    def __init__(self, client, loop):
+        self.client = client
+        self.refs = 0
+        self.stale = False
+        # 强引用 loop 本体：防 id 复用导致跨 loop 误命中已关闭 loop 的池。
+        self.loop = loop
+        self.last_used = time.monotonic()
+
+
+class _PooledClient:
+    """池化 client 的借用句柄：退出 with 只归还引用，不关闭底层连接。"""
+
+    def __init__(self, entry: _PoolEntry):
+        self._entry = entry
+        self._released = False
+
+    def __getattr__(self, name):
+        return getattr(self._entry.client, name)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        await self._release()
+
+    async def aclose(self) -> None:
+        # 调用方按普通 client 语义 aclose 时只归还，不关池。
+        await self._release()
+
+    async def _release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        entry = self._entry
+        close = False
+        with _POOLS_LOCK:
+            entry.refs = max(0, entry.refs - 1)
+            entry.last_used = time.monotonic()
+            if entry.stale and entry.refs == 0:
+                close = True
+                for k, v in list(_POOLS.items()):
+                    if v is entry:
+                        _POOLS.pop(k, None)
+        if close:
+            await _close_client(entry.client)
+
+
+async def _close_client(client) -> None:
+    try:
+        await client.aclose()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _pool_fingerprint(timeout, follow_redirects, verify, px):
+    if px is not None:
+        proxy_part = ("px", px.strip())
+    else:
+        proxy_part = (proxy_mode(), source_proxy())
+    return (float(timeout), bool(follow_redirects), bool(verify), proxy_part)
+
+
+def pooled_async_client(*, timeout: float = 12.0,
+                        follow_redirects: bool = True,
+                        verify: bool = True, px: str | None = None):
+    """跨请求复用的取源 client（搜索/分类/详情批量拉取用）。
+
+    用法与 async_client 相同（async with ... as client），但退出时只
+    归还引用。配置 search_client_pool_enabled=False 或构造失败时
+    降级为普通 async_client。"""
+    if not _pool_enabled():
+        return async_client(timeout=timeout,
+                            follow_redirects=follow_redirects,
+                            verify=verify, px=px)
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return async_client(timeout=timeout,
+                            follow_redirects=follow_redirects,
+                            verify=verify, px=px)
+    try:
+        key = (id(loop), _pool_fingerprint(
+            timeout, follow_redirects, verify, px))
+        evict = []
+        with _POOLS_LOCK:
+            entry = _POOLS.get(key)
+            if entry is not None and not entry.stale \
+                    and entry.loop is loop and not loop.is_closed():
+                entry.refs += 1
+                entry.last_used = time.monotonic()
+                _POOL_STATS["hits"] += 1
+                return _PooledClient(entry)
+            _POOL_STATS["misses"] += 1
+            client = async_client(timeout=timeout,
+                                  follow_redirects=follow_redirects,
+                                  verify=verify, px=px,
+                                  limits=_pool_limits())
+            entry = _PoolEntry(client, loop)
+            entry.refs = 1
+            _POOLS[key] = entry
+            # 有界：超限淘汰最久未用且无借用的池（有借用只标 stale）。
+            while len(_POOLS) > _POOL_MAX:
+                cand = min(
+                    ((k, v) for k, v in _POOLS.items() if v is not entry),
+                    key=lambda kv: kv[1].last_used, default=None)
+                if cand is None:
+                    break
+                _POOLS.pop(cand[0], None)
+                _POOL_STATS["evicted"] += 1
+                if cand[1].refs == 0:
+                    evict.append(cand[1].client)
+                else:
+                    cand[1].stale = True
+        for c in evict:
+            loop.create_task(_close_client(c))
+        return _PooledClient(entry)
+    except Exception:  # noqa: BLE001
+        with _POOLS_LOCK:
+            _POOL_STATS["fallbacks"] += 1
+        return async_client(timeout=timeout,
+                            follow_redirects=follow_redirects,
+                            verify=verify, px=px)
+
+
+def pool_stats() -> dict:
+    with _POOLS_LOCK:
+        return {**_POOL_STATS, "pools": len(_POOLS),
+                "refs": sum(e.refs for e in _POOLS.values())}
+
+
+async def aclose_pools() -> None:
+    """关闭全部池化 client（进程退出/测试清理）。有借用的标 stale，
+    归还时关闭；无借用的立即关闭。"""
+    with _POOLS_LOCK:
+        entries = list(_POOLS.values())
+        _POOLS.clear()
+    for e in entries:
+        if e.refs == 0:
+            await _close_client(e.client)
+        else:
+            e.stale = True
 
 
 def sync_client(*, timeout: float = 12.0, follow_redirects: bool = True,

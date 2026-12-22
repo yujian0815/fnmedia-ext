@@ -62,6 +62,7 @@ import providers
 import sourcehealth
 import hls_short
 import linepredict
+import preresolve
 import segprefetch
 import t4
 from t4_service import T4Service
@@ -539,6 +540,93 @@ def prewarm_persist_mode() -> bool:
     True  = 方案B 持久化（绑定结果落盘，重启直接恢复，少重新搜源）；
     False = 方案A 实时（重启后启动任务现场 resolve，默认）。"""
     return str(config.get().get("prewarm_mode", "realtime")) == "persist"
+
+
+def _apply_ranking_thresholds() -> dict:
+    """把 config 的排序阈值注入 sourcehealth/linepredict（启动与改配置后调用）。
+
+    2026-12-22 用户授权阈值调优：只调判级/熔断/记忆门槛与墙证据窗，
+    不改选线/竞速/清单语义。preset="legacy" 一键回滚全部旧值。"""
+    cfg = config.get()
+    if str(cfg.get("ranking_thresholds_preset", "tuned")) == "legacy":
+        sourcehealth.configure(**sourcehealth.LEGACY)
+        linepredict.configure(ttl_sec=30 * 60, wall_rate_ttl_sec=180)
+        linepredict.set_persist(prewarm_persist_mode())
+        return {"preset": "legacy"}
+    sourcehealth.configure(
+        dead_fails=cfg.get("health_dead_fails"),
+        dead_cooldown=cfg.get("health_dead_cooldown_sec"),
+        min_samples=cfg.get("health_min_samples"),
+        degraded_fail_rate=cfg.get("health_degraded_fail_rate"),
+        slow_latency=cfg.get("health_slow_latency_sec"))
+    try:
+        ttl_sec = float(cfg.get("linepredict_ttl_min", 60) or 60) * 60
+    except (TypeError, ValueError):
+        ttl_sec = 3600
+    try:
+        wall_ttl = float(cfg.get("wall_rate_evidence_ttl_min", 30) or 30) * 60
+    except (TypeError, ValueError):
+        wall_ttl = 1800
+    linepredict.configure(ttl_sec=ttl_sec, wall_rate_ttl_sec=wall_ttl)
+    linepredict.set_persist(
+        bool(cfg.get("linepredict_persist", True)) or prewarm_persist_mode())
+    return {"preset": "tuned"}
+
+
+# 冷墙预算预设（2026-12-22 用户授权调优，第十三节）：legacy 为调优前
+# 旧值，tuned 只动 poll/quick_age（模拟证据见 wall_budget_sim）。
+_WALL_BUDGET_LEGACY = {
+    "bind_wait": 1.6, "fast_soft": 1.2, "tier1": 2.0, "hard": 4.0,
+    "poll": 0.2, "full_lines": 4, "quick_age": 0.9, "fill_concurrency": 8,
+}
+_WALL_BUDGET_TUNED = {**_WALL_BUDGET_LEGACY, "poll": 0.1, "quick_age": 0.6}
+
+
+def _apply_wall_budget() -> dict:
+    """把 config 的冷墙预算注入模块常量（启动与改配置后调用）。
+
+    只调等待预算/轮询/补线并发，不改选线/竞速/清单语义。
+    preset="legacy" 一键回滚全部旧值。"""
+    cfg = config.get()
+    if str(cfg.get("wall_budget_preset", "tuned")) == "legacy":
+        vals = dict(_WALL_BUDGET_LEGACY)
+    else:
+        vals = dict(_WALL_BUDGET_TUNED)
+        for key, cfg_key, lo, hi, cast in (
+                ("bind_wait", "wall_bind_wait_sec", 0.2, 10.0, float),
+                ("fast_soft", "wall_fast_soft_sec", 0.2, 10.0, float),
+                ("tier1", "wall_tier1_wait_sec", 0.2, 15.0, float),
+                ("hard", "wall_hard_wait_sec", 0.5, 30.0, float),
+                ("poll", "wall_poll_sec", 0.02, 1.0, float),
+                ("full_lines", "wall_full_lines", 1, 20, int),
+                ("quick_age", "wall_quick_age_sec", 0.0, 5.0, float),
+                ("fill_concurrency", "line_fill_concurrency", 1, 32, int)):
+            if cfg_key in cfg:
+                try:
+                    vals[key] = max(lo, min(hi, cast(float(cfg[cfg_key]))))
+                except (TypeError, ValueError):
+                    pass
+    # 不变量：档1 不超过硬顶、快源软超时不超过绑定预算、轮询不超过档1。
+    vals["tier1"] = min(vals["tier1"], vals["hard"])
+    vals["fast_soft"] = min(vals["fast_soft"], vals["bind_wait"])
+    vals["poll"] = min(vals["poll"], vals["tier1"])
+    g = globals()
+    g["_FOLDER_BIND_WAIT"] = float(vals["bind_wait"])
+    g["_FOLDER_FULL_WAIT"] = float(vals["bind_wait"])
+    g["_FOLDER_FAST_SOFT"] = float(vals["fast_soft"])
+    g["_FOLDER_FAST_HARD"] = float(vals["bind_wait"])
+    g["_FOLDER_DETAIL_BIND_WAIT"] = float(vals["bind_wait"])
+    g["_FOLDER_WALL_TIER1_WAIT"] = float(vals["tier1"])
+    g["_FOLDER_WALL_HARD_WAIT"] = float(vals["hard"])
+    g["_FOLDER_WALL_POLL"] = float(vals["poll"])
+    g["_FOLDER_WALL_FULL_LINES"] = int(vals["full_lines"])
+    g["_FOLDER_WALL_QUICK_AGE"] = float(vals["quick_age"])
+    conc = int(vals["fill_concurrency"])
+    if conc != int(g.get("_LINE_FILL_CONCURRENCY", conc)):
+        g["_LINE_FILL_CONCURRENCY"] = conc
+        # 换新信号量：在途任务继续用旧闸门收尾，新任务按新并发排队。
+        g["_LINE_FILL_SEM"] = asyncio.Semaphore(conc)
+    return {"preset": str(cfg.get("wall_budget_preset", "tuned")), **vals}
 
 
 def _persist_chart_binding(guid: str, bound: dict) -> None:
@@ -1204,7 +1292,43 @@ _WALL_CACHE_MEM = None
 _WALL_CACHE_WLOCK = threading.Lock()
 _WALL_CACHE_DIRTY = False
 _WALL_CACHE_TIMER = None
-_WALL_CACHE_WRITE_DELAY = 0.4
+_WALL_CACHE_WRITE_DELAY = 0.4  # 旧防抖值；现行参数走 config（见下）
+_WALL_CACHE_FIRST_DIRTY = None  # 本轮脏数据起点（max_delay 封顶用）
+_WALL_CACHE_LAST_HASH = None    # 上次落盘内容哈希（未变跳过写盘）
+
+
+def _wall_cache_write_params() -> tuple[float, float, bool]:
+    """(trailing 防抖秒, 最大延迟秒, 是否 gzip)。2026-12-22 落盘降压：
+    旧实现 0.4s 非 trailing，测速重排/连续新墙时约每 0.4s 全量写一遍
+    （500 墙 JSON 数 MB、dumps 数十 ms 持 GIL 在 Timer 线程）。现 trailing
+    合并 + max_delay 封顶崩溃丢快照窗口；回滚：delay=0.4、compress=False。"""
+    try:
+        cfg = config.get()
+        delay = max(0.1, min(30.0, float(cfg.get(
+            "wall_cache_write_delay_sec", 2.0))))
+        # max_delay 独立封顶：即使 delay 配得更大，首脏后 max_delay 必写
+        max_delay = max(0.1, min(120.0, float(cfg.get(
+            "wall_cache_write_max_delay_sec", 10.0))))
+        compress = bool(cfg.get("wall_cache_compress_enabled", True)) \
+            and not os.environ.get("FNM_DISABLE_WALL_CACHE_GZIP")
+    except Exception:  # noqa: BLE001
+        delay, max_delay, compress = 2.0, 10.0, True
+    return delay, max_delay, compress
+
+
+def _wall_cache_serialize(data: dict) -> bytes:
+    raw = json.dumps(data, ensure_ascii=False,
+                     separators=(",", ":")).encode("utf-8")
+    if _wall_cache_write_params()[2] and len(raw) > 65536:
+        return gzip.compress(raw, compresslevel=1)
+    return raw
+
+
+def _wall_cache_deserialize(raw: bytes):
+    """魔数嗅探：gzip 与旧明文 JSON 同路径兼容，旧缓存/回滚都可读。"""
+    if raw[:2] == b"\x1f\x8b":
+        raw = gzip.decompress(raw)
+    return json.loads(raw.decode("utf-8"))
 
 
 def _wall_cache_sig(path) -> tuple:
@@ -1235,7 +1359,7 @@ def _wall_cache_load() -> dict:
             isinstance(mem.get("data"), dict):
         return mem["data"]
     try:
-        raw = json.loads(path.read_text("utf-8"))
+        raw = _wall_cache_deserialize(path.read_bytes())
     except Exception:
         raw = {}
     out = {}
@@ -1258,10 +1382,16 @@ def _wall_cache_load() -> dict:
 
 
 def _wall_cache_write_sync(path, data: dict) -> None:
+    global _WALL_CACHE_LAST_HASH
+    blob = _wall_cache_serialize(data)
+    digest = hashlib.sha256(blob).hexdigest()
+    if digest == _WALL_CACHE_LAST_HASH and path.exists():
+        return  # 内容未变（如重排后又排回原样）：省一次全量写盘
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
+    tmp.write_bytes(blob)
     os.replace(tmp, path)
+    _WALL_CACHE_LAST_HASH = digest
 
 
 def _wall_cache_store_mem(cur: dict):
@@ -1274,8 +1404,10 @@ def _wall_cache_store_mem(cur: dict):
 
 def _wall_cache_flush() -> None:
     global _WALL_CACHE_DIRTY, _WALL_CACHE_TIMER, _WALL_CACHE_MEM
+    global _WALL_CACHE_FIRST_DIRTY
     with _WALL_CACHE_WLOCK:
         _WALL_CACHE_TIMER = None
+        _WALL_CACHE_FIRST_DIRTY = None
         if not _WALL_CACHE_DIRTY:
             return
         mem = _WALL_CACHE_MEM
@@ -1293,16 +1425,21 @@ def _wall_cache_flush() -> None:
 
 
 def _wall_cache_schedule_write() -> None:
-    global _WALL_CACHE_DIRTY, _WALL_CACHE_TIMER
+    """trailing 防抖：每次更新重置计时，静默 delay 秒后合并写一次；
+    自首脏起 max_delay 封顶，崩溃最多丢 max_delay 内的快照更新
+    （墙快照本可重建，代价是重启后冷墙重投影）。"""
+    global _WALL_CACHE_DIRTY, _WALL_CACHE_TIMER, _WALL_CACHE_FIRST_DIRTY
+    delay, max_delay, _compress = _wall_cache_write_params()
+    now = time.monotonic()
     with _WALL_CACHE_WLOCK:
         _WALL_CACHE_DIRTY = True
+        if _WALL_CACHE_FIRST_DIRTY is None:
+            _WALL_CACHE_FIRST_DIRTY = now
+        wait = max(0.05, min(delay,
+                             _WALL_CACHE_FIRST_DIRTY + max_delay - now))
         if _WALL_CACHE_TIMER is not None:
-            try:
-                if _WALL_CACHE_TIMER.is_alive():
-                    return
-            except Exception:
-                pass
-        t = threading.Timer(_WALL_CACHE_WRITE_DELAY, _wall_cache_flush)
+            _WALL_CACHE_TIMER.cancel()
+        t = threading.Timer(wait, _wall_cache_flush)
         t.daemon = True
         _WALL_CACHE_TIMER = t
         t.start()
@@ -1449,6 +1586,11 @@ def _wall_cache_put(parent: str, title: str, total: int,
     if not _wall_cache_enabled():
         return
     try:
+        # T4 占位卡是瞬态展示，绝不落盘（否则结论出来后仍占墙到 TTL）。
+        _stripped = [r for r in (rows or []) if _is_t4_placeholder(r)]
+        if _stripped:
+            rows = [r for r in rows if not _is_t4_placeholder(r)]
+            total = max(0, int(total) - len(_stripped))
         cur = dict(_wall_cache_load())
         rec = {"title": title, "total": int(total),
                "list": rows, "category": category,
@@ -3196,10 +3338,14 @@ async def lifespan(app: FastAPI):
         except Exception as exc:  # noqa: BLE001
             _log.info("catvod sidecar warm skipped: %r", exc)
     app.state.catvod_warm_task = asyncio.create_task(_catvod_warm_once())
-    # 方案B：同时恢复冠军线记忆（重启即秒播，不用现建播放清单）
+    # 排序阈值注入 + 冠军线记忆恢复（默认落盘，重启即秒播）
     try:
-        if prewarm_persist_mode():
-            linepredict.set_persist(True)
+        _apply_ranking_thresholds()
+    except Exception:  # noqa: BLE001
+        pass
+    # 冷墙预算注入（config wall_*，preset=legacy 回滚旧值）
+    try:
+        _apply_wall_budget()
     except Exception:  # noqa: BLE001
         pass
     # 网盘转存缓存定时清理（默认保留 6h，每小时检查；配置关闭则不跑）。
@@ -3371,6 +3517,11 @@ async def lifespan(app: FastAPI):
         try:
             import guard_native_engine as _guard_engine
             await _guard_engine.stop_reaper()
+        except Exception:
+            pass
+        # 搜索连接池关闭（跨请求复用的 httpx client，退出时统一 aclose）
+        try:
+            await netutil.aclose_pools()
         except Exception:
             pass
         # 退出前落盘：限频/debounce 写盘多为 daemon Timer，进程退出即杀，
@@ -6310,6 +6461,66 @@ _WALL_PROBE_SKIP_FLAGS = ("xsrc", "guard", "drpy", "catvod", "spider_src",
                           "pyspider", "xinmo", "resolve", "redirect", "pan")
 
 
+def _wall_preresolve_rows(rows, request, og, index, title) -> None:
+    """线路墙返回后，对墙前最多 2 张非直放卡后台有界预解析（第十一节）。
+
+    只预解析并缓存真实地址，点开时 ``_resolve_if_needed`` 复用；不阻塞
+    出墙、不改选线/竞速/清单语义、不预取首片。网盘分享链接（含 URL 里
+    识别出的）与 PanSou/小雅/T4 永不预解析，绝不预转存；私有线
+    （Guard/DRPY/CatVod/Spider）仅当私有模块注册了无副作用解析器才参与。
+    """
+    try:
+        if not rows or request is None:
+            return
+        if not preresolve.enabled(
+                bool(config.get().get("wall_preresolve_enabled", True))):
+            return
+        candidates = []
+        for row in rows:
+            parts = _parse_line_item_parts(
+                str(row.get("play_item_guid") or row.get("guid") or ""))
+            if not parts:
+                continue
+            og2, line, idx, _season = parts
+            if og2 != og or not line:
+                continue
+            try:
+                t = store.resolve_episode(og2, line, idx)
+            except Exception:
+                t = None
+            if not t or str(t.get("line") or "") != line or not t.get("url"):
+                continue
+            cand = dict(t, online_guid=og2, index=idx,
+                        title=title or t.get("title") or "")
+            if preresolve.classify(cand) is None:
+                continue
+            # 网盘红线双保险：地址里识别出网盘分享链接的，一律不预解析。
+            try:
+                if _pan_match(str(cand.get("url") or "")):
+                    continue
+                if _line_is_bad(cand):
+                    continue
+            except Exception:  # noqa: BLE001
+                pass
+            candidates.append((_playlist_cache_key(cand), cand))
+            if len(candidates) >= preresolve.MAX_CARDS:
+                break
+        if not candidates:
+            return
+
+        async def _resolver(kind, cand):
+            fn = preresolve.registered_resolver(kind)
+            if fn is not None:
+                return await fn(cand, request)
+            # 公开解析线：复用既有解析实现（xinmo/redirect/resolve），
+            # 在副本上原地解析，成功后由 preresolve 提取白名单字段缓存。
+            return await _resolve_if_needed(cand, request)
+
+        preresolve.schedule(candidates, _resolver)
+    except Exception:  # noqa: BLE001 预解析绝不影响出墙
+        pass
+
+
 def _wall_prewarm_rows(rows, request, og, index, title) -> None:
     """线路墙返回当前页后，对前四张直放卡后台预热清单与首片。
 
@@ -6321,6 +6532,8 @@ def _wall_prewarm_rows(rows, request, og, index, title) -> None:
     try:
         if not rows or request is None:
             return
+        # 非直放卡有界预解析与直放预热并行触发（各自有界、互不阻塞）。
+        _wall_preresolve_rows(rows, request, og, index, title)
         now = time.time()
         n = 0  # 前四张直放卡（无论是否在冷却）计入名额，避免冷却后滑到后面的卡
         for row in rows:
@@ -6869,6 +7082,124 @@ def _t4_wall_card(brief: dict, info: dict, index: int, parent: str) -> dict | No
     row["overview"] = (f"来源：{name}（T4 源）\n点击按该源直接播放，不自动竞速。"
                        "\n\n" + str(brief.get("overview") or ""))
     return _apply_marks(row)
+
+
+_T4_PENDING_PREFIX = "fnmedia-t4-pending:"
+
+
+def _is_t4_placeholder(row) -> bool:
+    return isinstance(row, dict) and str(
+        row.get("guid") or "").startswith(_T4_PENDING_PREFIX)
+
+
+def _t4_wall_placeholder_card(brief: dict, source: dict,
+                              parent: str) -> dict:
+    """T4 探测未出结论时的占位卡（2026-12-22 首墙，第十四节）。
+
+    不可播（can_play=0、无 media/video 身份、不登记固定线），只告知用户
+    该 T4 源正在后台探测、稍后刷新可能出现真卡；绝不进墙快照落盘
+    （_wall_cache_put 剥离），结论出来后占位自然消失。"""
+    cms = str(brief.get("guid") or parent)
+    name = str(source.get("name") or source.get("id") or "T4")
+    page_title = str(brief.get("title") or "")
+    row = inj.detail_item(brief)
+    folder_guid = _line_folder_guid(cms)
+    is_tv = inj.is_tv(brief)
+    row.update({
+        "guid": f"{_T4_PENDING_PREFIX}{cms}:{source.get('id') or name}",
+        "title": f"{name}｜{page_title}（T4 探测中…）",
+        "can_play": 0,
+        "play_item_guid": "",
+        "parent_guid": folder_guid,
+        "parent_title": page_title,
+        "ancestor_guid": folder_guid,
+        "ancestor_name": page_title,
+        "video_guid": "",
+        "media_guid": "",
+        "poster": row.get("posters") or inj._poster_titled(
+            inj._f(brief, "poster"), page_title, inj._f(brief, "year")),
+        "path": "",
+        "lan": "zh-CN",
+        "runtime": 0,
+        "single_child_guid": "",
+        "file_name": "",
+        "ts": 0,
+        "watched": 0,
+        "local_number_of_episodes": 0,
+        "local_number_of_seasons": 0,
+        "overview": (f"来源：{name}（T4 源）\n正在后台确认该源是否有这部片，"
+                     "稍后下拉刷新可能出现可播卡片。"),
+    })
+    if is_tv:
+        row.update({"type": "TV", "number_of_seasons": 1,
+                    "number_of_episodes": 0, "episode_number": 0})
+    else:
+        row.update({"type": "Movie", "number_of_seasons": 0,
+                    "number_of_episodes": 0, "episode_number": 0})
+    row["ancestor_category"] = row.get("type")
+    return _apply_marks(row)
+
+
+def _t4_wall_tail_rows(brief: dict, index: int, parent: str) -> list[dict]:
+    """T4 墙尾行：排后台探测 + 已命中真卡 + 未出结论源的占位卡。
+
+    出墙与缓存命中路径共用：此前缓存命中直接返回、从不 kick 探测，
+    进程重启后墙快照命中会让 T4 卡缺席到 6h TTL；现在命中路径也排
+    探测并出占位/真卡。占位开关关时只出真卡（旧行为）。"""
+    og = str(brief.get("guid") or parent)
+    t4_wall.kick(_t4_wall_probe_client(), config, store, brief,
+                 _t4_wall_ensure_detail,
+                 on_match=lambda: _wall_cache_forget(parent))
+    rows: list[dict] = []
+    matched_ids = set()
+    for info in t4_wall.matches(og):
+        matched_ids.add(str(info.get("source_id") or ""))
+        row = _t4_wall_card(brief, info, index, parent)
+        if row is not None:
+            rows.append(row)
+    try:
+        placeholder_on = bool(config.get().get(
+            "t4_wall_placeholder_enabled", True)) and not os.environ.get(
+            "FNM_DISABLE_T4_PLACEHOLDER")
+    except Exception:  # noqa: BLE001
+        placeholder_on = True
+    if placeholder_on:
+        for source in t4_wall.pending_sources(config, og):
+            if str(source.get("id") or "") in matched_ids:
+                continue
+            rows.append(_t4_wall_placeholder_card(brief, source, parent))
+    return rows
+
+
+def _wall_rows_with_t4(parent: str, rows: list[dict],
+                       title: str = "") -> tuple[list[dict], bool]:
+    """缓存墙行 + T4 尾行投影（与 PanSou 投影同理）。
+
+    返回 (合并行, 是否含占位卡)。缓存命中也排探测：重启后结论缓存为空，
+    不排探测 T4 卡会缺席到墙快照 6h TTL。旧快照里的占位卡（理论上已被
+    put 剥离）一律丢弃后按当前结论重投影。"""
+    out = [r for r in (rows or []) if not _is_t4_placeholder(r)]
+    brief = store.get_title_by_guid(str(parent)) or {
+        "guid": str(parent), "title": title}
+    if not str(brief.get("title") or "").strip():
+        return out, False
+    try:
+        index = _vod_resume_index(brief)
+    except Exception:  # noqa: BLE001
+        index = 0
+    try:
+        tail = _t4_wall_tail_rows(brief, index, parent)
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("t4 wall rows failed: %s", exc)
+        return out, False
+    seen = {str(r.get("guid") or "") for r in out if isinstance(r, dict)}
+    has_placeholder = False
+    for row in tail:
+        if str(row.get("guid") or "") in seen:
+            continue
+        out.append(row)
+        has_placeholder = has_placeholder or _is_t4_placeholder(row)
+    return out, has_placeholder
 
 
 # PanSou 虚拟手动线不在 store：其 media/video guid 是 ep_media_guid 哈希，既不带
@@ -7649,12 +7980,15 @@ _FOLDER_SOFT_COUNT: dict[tuple[str, str], int] = {}
 # 幂等键表：(guid, source_hash, bind_gen) 已计过 ⇒ 本代只 +1 一次。
 # `_wall_tiered_wait` 有路由与 `_job` 两个调用者，等的是同一代同一件事；
 # 没有这道闸，同代双调用会把"3 次上限"变成 1.5 次（DP 11:44 定稿）。
-# 无增长提前退出：只在进入时 real<4 启用；每 200ms 读一次真实线数，
-# 到 2.0s 相对进入时零增长即返回（有增长就继续等到硬顶）。
-_FOLDER_WALL_POLL = 0.2
+# 无增长提前退出：只在进入时 real<4 启用；每 _FOLDER_WALL_POLL 读一次
+# 真实线数，到 2.0s 相对进入时零增长即返回（有增长就继续等到硬顶）。
+# 2026-12-22 冷墙预算调优（第十三节）：轮询 0.2→0.1s，首线到达的
+# 量化等待平均少约 50ms；config wall_poll_sec 可热调、preset=legacy 回滚。
+_FOLDER_WALL_POLL = 0.1
 # 已有真线且在途刷新已跑过此时长：直接秒回 LKG + partial，避免同一代每次重开
 # 都重新等满分档预算（2026-12-06 生产 9400bc 实测：3s 前已有 2 条仍等满 4s）。
-_FOLDER_WALL_QUICK_AGE = 0.9
+# 2026-12-22 调优 0.9→0.6s（模拟：少等 0.3s，首墙线数略少、后台补全不变）。
+_FOLDER_WALL_QUICK_AGE = 0.6
 # 重聚合冷却：`_FOLDER_FORCE_TS[parent] = (source_hash, mono, ttl)`。
 # 成功 6s、零行 20s；source_hash 一变立即放行（换源不用等 TTL）。
 _FOLDER_WALL_FORCE_TTL_OK = 6.0
@@ -7797,6 +8131,60 @@ def _wall_cooldown_left(parent: str) -> int:
     except (TypeError, ValueError):
         return 0
     return max(0, int((float(_ttl) - (_clock.monotonic() - float(_mono))) * 1000))
+
+
+# wall_budget 分位数汇总（2026-12-22 冷墙预算调优配套可观测性）：
+# 只在 route 行单点采样（bind/full 行是同一请求的内部阶段，双计会污染
+# 分布）；每满 50 个样本打一行 wall_budget_summary，方便上线后用真实
+# 日志校准预算（grep 该行即可，不必逐行解析）。内存有界，不落盘。
+_WALL_BUDGET_SAMPLES: list = []
+_WALL_BUDGET_SUMMARY_EVERY = 50
+
+
+def _wall_budget_observe(total_ms: float, bind_ms: float, lines: int,
+                         xiaoya_ms: float = 0, speed_ms: float = 0,
+                         build_ms: float = 0) -> dict | None:
+    """记录一个 route 墙样本；满批时返回汇总 dict 并打日志，否则 None。"""
+    try:
+        _WALL_BUDGET_SAMPLES.append(
+            (float(total_ms), float(bind_ms), int(lines),
+             float(xiaoya_ms), float(speed_ms), float(build_ms)))
+    except (TypeError, ValueError):
+        return None
+    if len(_WALL_BUDGET_SAMPLES) < _WALL_BUDGET_SUMMARY_EVERY:
+        return None
+    batch = _WALL_BUDGET_SAMPLES[:_WALL_BUDGET_SUMMARY_EVERY]
+    del _WALL_BUDGET_SAMPLES[:_WALL_BUDGET_SUMMARY_EVERY]
+    summary = _wall_budget_summarize(batch)
+    _log.info(
+        "wall_budget_summary n=%s total_p50=%s total_p90=%s bind_p50=%s "
+        "bind_p90=%s xiaoya_p90=%s speed_p90=%s build_p90=%s "
+        "lines_mean=%s empty_rate=%s",
+        summary["n"], summary["total_p50"], summary["total_p90"],
+        summary["bind_p50"], summary["bind_p90"], summary["xiaoya_p90"],
+        summary["speed_p90"], summary["build_p90"], summary["lines_mean"],
+        summary["empty_rate"])
+    return summary
+
+
+def _wall_budget_summarize(batch) -> dict:
+    def _q(vals, p):
+        s = sorted(vals)
+        return int(s[min(len(s) - 1, int(p * len(s)))]) if s else 0
+    n = len(batch)
+    return {
+        "n": n,
+        "total_p50": _q([b[0] for b in batch], 0.5),
+        "total_p90": _q([b[0] for b in batch], 0.9),
+        "bind_p50": _q([b[1] for b in batch], 0.5),
+        "bind_p90": _q([b[1] for b in batch], 0.9),
+        "xiaoya_p90": _q([b[3] for b in batch], 0.9),
+        "speed_p90": _q([b[4] for b in batch], 0.9),
+        "build_p90": _q([b[5] for b in batch], 0.9),
+        "lines_mean": round(sum(b[2] for b in batch) / n, 2) if n else 0,
+        "empty_rate": round(
+            sum(1 for b in batch if b[2] <= 0) / n, 3) if n else 0,
+    }
 
 
 async def _wall_tiered_wait(refresh, t0: float, read_count, entered: int | None = None,
@@ -7971,6 +8359,8 @@ async def _vod_line_folder(parent: str, body: dict, client, request=None) -> JSO
                 parent, _wlf, str(_wcf.get("title") or ""),
                 str(_wcf.get("category") or ""))
             _wlf, _wlf_dropped = _filter_wall_cache_rows(parent, _wlf)
+            _wlf, _t4_pending = _wall_rows_with_t4(
+                parent, _wlf, str(_wcf.get("title") or ""))
             _wtf = len(_wlf)
             if _wtf >= 1:
                 _wforce_rows, _wtf = _wall_page_rows(_wlf, body)
@@ -8011,6 +8401,8 @@ async def _vod_line_folder(parent: str, body: dict, client, request=None) -> JSO
                 parent, _wl, str(_wc.get("title") or ""),
                 str(_wc.get("category") or ""))
             _wl, _w_dropped = _filter_wall_cache_rows(parent, _wl)
+            _wl, _t4_pending = _wall_rows_with_t4(
+                parent, _wl, str(_wc.get("title") or ""))
             _wt = len(_wl)
             if _wt > 0 or not _w_dropped:
                 _wcache_rows, _wt = _wall_page_rows(_wl, body)
@@ -8034,7 +8426,7 @@ async def _vod_line_folder(parent: str, body: dict, client, request=None) -> JSO
                     "mdb_category": _wc.get("category") or "Movie",
                     "top_dir": "", "dir": parent, "total": _wt,
                     "list": _wr, "jump_list": None,
-                    "partial": bool(_w_dropped)}},
+                    "partial": bool(_w_dropped or _t4_pending)}},
                     headers=_folder_response_headers(parent, _wt))
             # 所有缓存行当前都无法解析：不复用空旧墙，落入下面的重建路径。
     brief = store.get_title_by_guid(parent)
@@ -8377,14 +8769,7 @@ async def _vod_line_folder(parent: str, body: dict, client, request=None) -> JSO
     # T4 源手动卡：出墙绝不等外网搜索（可能几秒到几十秒），这一轮只排后台
     # 探测，命中结论下一轮请求才出卡；命中时顺手丢掉旧墙快照，免得等 6h TTL。
     try:
-        _t4_wall_parent = parent
-        t4_wall.kick(_t4_wall_probe_client(), config, store, brief,
-                     _t4_wall_ensure_detail,
-                     on_match=lambda: _wall_cache_forget(_t4_wall_parent))
-        for _t4_info in t4_wall.matches(brief.get("guid") or parent):
-            _t4_row = _t4_wall_card(brief, _t4_info, index, parent)
-            if _t4_row is not None:
-                _tail_rows.append(_t4_row)
+        _tail_rows.extend(_t4_wall_tail_rows(brief, index, parent))
     except Exception as _t4e:  # noqa: BLE001
         _log.warning("t4 wall rows failed: %s", _t4e)
     # 不同 owner 可能共用同一个显示名（如 s360 与 custom_ba10… 都叫「360资源」）：
@@ -8449,6 +8834,8 @@ async def _vod_line_folder(parent: str, body: dict, client, request=None) -> JSO
     # `path=full` 的那一条 `_job` 行上（架构 2026-11-27：头与 journal 必须
     # 同一次 bind 唯一对齐，多一条同名字段会把"唯一性"判据破坏掉）。
     _log.info(_wb_fmt, *_wb_args)
+    _wall_budget_observe(_wall_total_ms, _wall_bind_ms, _wall_real,
+                         _wall_xiaoya_ms, _wall_speed_ms, _wall_rows_ms)
     _resp_headers = _folder_response_headers(parent, total)
     if _early_ms is not None:
         _resp_headers = dict(_resp_headers)
@@ -8465,13 +8852,17 @@ async def _vod_line_folder(parent: str, body: dict, client, request=None) -> JSO
     #   ③真终态收口且 real<4 ⇒ false（完整但小）
     # "还会不会自动补"不进响应体，只进日志（计满那行由 `budget_exhausted`
     # 独家回答，其它行不带同类字段）。
+    _t4_pending_wall = any(_is_t4_placeholder(r) for r in _rows_full)
     _short = len(lines) < int(_FOLDER_WALL_FULL_LINES)
-    _wall_partial = bool(_short and (_wall_waited or _wall_stopped
+    _wall_partial_core = bool(_short and (_wall_waited or _wall_stopped
                                      or (_wall_quick
                                          and (_wall_phase != "complete"
                                               or _wall_inflight)))) \
         or ((str(parent), str(_FOLDER_SOURCE_HASH)) in _FOLDER_NO_MATCH)
-    if not _wall_partial:
+    _wall_partial = _wall_partial_core or _t4_pending_wall
+    # 占位卡不阻止落快照（put 会剥离占位行）：否则探测窗口内每次进墙
+    # 都全量重投影；partial 只作客户端补拉信号，落盘看 core。
+    if not _wall_partial_core:
         _raw_lines = len([ln for ln in ((brief or {}).get("lines") or {})
                           if ln])
         _wall_cache_put(parent, str(brief.get("title") or title or ""),
@@ -17102,7 +17493,7 @@ def remembered_fast_line(picked: dict) -> str | None:
                 _LINE_FAST.pop(key, None)
             else:
                 return line
-    # 海报预热已预测出本片最快线：直接采用（其自身有 30 分钟 TTL）
+    # 海报预热已预测出本片最快线：直接采用（其自身有冠军记忆 TTL，默认 60 分钟）
     pf = linepredict.fastest(key)
     if pf and not _line_is_bad({**picked, "line": pf}):
         _LINE_FAST[key] = (time.time(), pf)
@@ -17843,6 +18234,12 @@ async def _ensure_playable(picked: dict, request: Request,
 async def _resolve_if_needed_inner(picked: dict, request: Request) -> dict:
     """把播放页(/share/<id>)或 302 跳转地址解析成真实媒体地址（原地更新）。"""
     if not picked:
+        return picked
+    # 墙前预解析缓存复用（第十一节）：同集同线同原始地址且未过期时直接
+    # 套用解析结果，省掉点开后的串行解析；未命中走下方原流程，语义不变。
+    # 网盘线从不进缓存（preresolve.classify 恒拒绝），不会被此路径触碰。
+    if picked.get("online_guid") and preresolve.apply_cached(
+            picked, _playlist_cache_key(picked)):
         return picked
     elif picked and picked.get("xinmo"):
         await _resolve_xinmo(picked)
@@ -22745,6 +23142,18 @@ async def ext_set_config(request: Request):
         "line_autofail",
         "browse_fill_lines_enabled",
         "prewarm_mode",
+        "ranking_thresholds_preset", "health_dead_fails",
+        "health_dead_cooldown_sec", "health_min_samples",
+        "health_degraded_fail_rate", "health_slow_latency_sec",
+        "linepredict_ttl_min", "linepredict_persist",
+        "wall_rate_evidence_ttl_min",
+        "wall_budget_preset", "wall_bind_wait_sec", "wall_fast_soft_sec",
+        "wall_tier1_wait_sec", "wall_hard_wait_sec", "wall_poll_sec",
+        "wall_full_lines", "wall_quick_age_sec", "line_fill_concurrency",
+        "search_client_pool_enabled",
+        "t4_wall_placeholder_enabled",
+        "wall_cache_write_delay_sec", "wall_cache_write_max_delay_sec",
+        "wall_cache_compress_enabled",
         "direct_play_enabled", "direct_play_probe",
         "pan_cache_cleanup_enabled", "pan_cache_ttl_hours",
         "pan_cache_cleanup_interval_hours",
@@ -22781,6 +23190,58 @@ async def ext_set_config(request: Request):
     if "prewarm_mode" in patch:
         # 只允许两种预热方式，非法值回退默认 realtime（方案A）
         patch["prewarm_mode"] = "persist" if str(patch["prewarm_mode"]) == "persist" else "realtime"
+    if "ranking_thresholds_preset" in patch:
+        patch["ranking_thresholds_preset"] = (
+            "legacy" if str(patch["ranking_thresholds_preset"]) == "legacy"
+            else "tuned")
+    if "linepredict_persist" in patch:
+        patch["linepredict_persist"] = bool(patch["linepredict_persist"])
+    if "wall_budget_preset" in patch:
+        patch["wall_budget_preset"] = (
+            "legacy" if str(patch["wall_budget_preset"]) == "legacy"
+            else "tuned")
+    if "search_client_pool_enabled" in patch:
+        patch["search_client_pool_enabled"] = bool(
+            patch["search_client_pool_enabled"])
+    for _bk in ("t4_wall_placeholder_enabled", "wall_cache_compress_enabled"):
+        if _bk in patch:
+            patch[_bk] = bool(patch[_bk])
+    for _wk, _lo, _hi in (("wall_cache_write_delay_sec", 0.1, 30.0),
+                           ("wall_cache_write_max_delay_sec", 0.1, 120.0)):
+        if _wk in patch:
+            try:
+                patch[_wk] = max(_lo, min(_hi, float(patch[_wk])))
+            except (TypeError, ValueError):
+                patch.pop(_wk, None)
+    # 冷墙预算钳制（与 _apply_wall_budget 同界，非法忽略）
+    for _wk, _lo, _hi, _cast in (
+            ("wall_bind_wait_sec", 0.2, 10.0, float),
+            ("wall_fast_soft_sec", 0.2, 10.0, float),
+            ("wall_tier1_wait_sec", 0.2, 15.0, float),
+            ("wall_hard_wait_sec", 0.5, 30.0, float),
+            ("wall_poll_sec", 0.02, 1.0, float),
+            ("wall_full_lines", 1, 20, int),
+            ("wall_quick_age_sec", 0.0, 5.0, float),
+            ("line_fill_concurrency", 1, 32, int)):
+        if _wk in patch:
+            try:
+                patch[_wk] = max(_lo, min(_hi, _cast(float(patch[_wk]))))
+            except (TypeError, ValueError):
+                patch.pop(_wk, None)
+    # 排序阈值钳制（与 sourcehealth/linepredict.configure 同界，非法忽略）
+    for _hk, _lo, _hi, _cast in (
+            ("health_dead_fails", 2, 10, int),
+            ("health_dead_cooldown_sec", 30, 1800, float),
+            ("health_min_samples", 2, 50, int),
+            ("health_degraded_fail_rate", 0.1, 0.95, float),
+            ("health_slow_latency_sec", 0.5, 60, float),
+            ("linepredict_ttl_min", 5, 360, float),
+            ("wall_rate_evidence_ttl_min", 1, 120, float)):
+        if _hk in patch:
+            try:
+                patch[_hk] = max(_lo, min(_hi, _cast(float(patch[_hk]))))
+            except (TypeError, ValueError):
+                patch.pop(_hk, None)
     if "hot_library_title" in patch:
         patch["hot_library_title"] = str(patch["hot_library_title"]).strip()[:20] or HOT_DEFAULT_TITLE
     if "hot_limit" in patch:
@@ -22920,10 +23381,25 @@ async def ext_set_config(request: Request):
         patch["sources"] = list(cur.values())
     config.save(patch)
     _search_cache.clear(); _AGG_CACHE.clear()
-    # 方案B 开关切换：即时启用/停用冠军线记忆持久化
-    if "prewarm_mode" in patch:
+    # 排序阈值/预热方式切换：即时注入 sourcehealth/linepredict
+    if any(k in patch for k in (
+            "prewarm_mode", "ranking_thresholds_preset", "health_dead_fails",
+            "health_dead_cooldown_sec", "health_min_samples",
+            "health_degraded_fail_rate", "health_slow_latency_sec",
+            "linepredict_ttl_min", "linepredict_persist",
+            "wall_rate_evidence_ttl_min")):
         try:
-            linepredict.set_persist(patch["prewarm_mode"] == "persist")
+            _apply_ranking_thresholds()
+        except Exception:
+            pass
+    # 冷墙预算切换：即时注入模块常量（补线并发换新信号量）
+    if any(k in patch for k in (
+            "wall_budget_preset", "wall_bind_wait_sec", "wall_fast_soft_sec",
+            "wall_tier1_wait_sec", "wall_hard_wait_sec", "wall_poll_sec",
+            "wall_full_lines", "wall_quick_age_sec",
+            "line_fill_concurrency")):
+        try:
+            _apply_wall_budget()
         except Exception:
             pass
     if sources_changed or "catalog_ethics_enabled" in patch:

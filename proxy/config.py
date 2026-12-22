@@ -97,11 +97,65 @@ DEFAULTS = {
     "browse_fill_lines_enabled": False,
     # 每张海报最多探测的候选线数（只探最可能起播的前几条，避免压源站）
     "linepredict_max_lines": 3,
-    # 预热结果记忆时长（分钟）
-    "linepredict_ttl_min": 30,
+    # 预热/冠军线记忆时长（分钟）。2026-12-22 阈值调优 30→60 与竞速
+    # 记忆 _LINE_FAST_TTL 对齐，且此前该键从未真正注入 linepredict，
+    # 现已接线（旧存档的 30 会迁移到 60，见 load 迁移）。
+    "linepredict_ttl_min": 60,
+    # 冠军线记忆落盘持久化（重启恢复未过期记忆）。此前仅 prewarm_mode=
+    # persist 时开启；现默认开（文件格式不变、过期自动丢弃），
+    # prewarm_mode=persist 仍同时开启。
+    "linepredict_persist": True,
+    # 线路墙真实播放吞吐证据窗（分钟，只影响墙展示排序；竞速/切线
+    # 仍只认 180s 新鲜吞吐）。
+    "wall_rate_evidence_ttl_min": 30,
+    # —— 排序阈值（2026-12-22 调优，模拟选型见 threshold_sim）——
+    # preset=legacy 一键回滚全部旧值（dead5/cool180/min6/deg0.6/
+    # slow12、冠军 TTL 30min、持久化仅 prewarm persist、墙证据 180s）。
+    "ranking_thresholds_preset": "tuned",
+    "health_dead_fails": 3,          # 连续失败熔断次数（旧 5）
+    "health_dead_cooldown_sec": 120,  # 熔断冷却秒（旧 180）
+    "health_min_samples": 4,         # 判级最小样本（旧 6）
+    "health_degraded_fail_rate": 0.5,  # 失败率判差线（旧 0.6）
+    "health_slow_latency_sec": 4.0,  # 平均延迟判慢线（旧 12）
     # 启动预热方式：realtime=重启后后台逐部搜源绑定（方案A，默认）；
     # persist=热门片绑定结果落盘，重启直接恢复线路、少重新搜源（方案B）
     "prewarm_mode": "realtime",
+    # 线路墙非直放线有界预解析（2026-12-22 用户授权，第十一节）：墙前最多
+    # 2 张解析/跳转/心魔卡后台预解析并缓存真实地址，点开复用；网盘永不
+    # 预解析（不预转存）。默认开：公开解析线只是无登录态的页面抓取，有界
+    # 并发/超时/冷却且失败静默；私有线须注册无副作用解析器才参与。
+    # 环境变量 FNM_DISABLE_PRERESOLVE=1 可一票关闭。
+    "wall_preresolve_enabled": True,
+    # —— 冷墙预算（2026-12-22 调优，模拟选型见 fnmedia-bench/wall_budget_sim）——
+    # preset=legacy 一键回滚旧值（poll 0.2s、quick_age 0.9s，其余同 tuned）。
+    # 模拟结论：非 force 已是首线即出（growth_floor=1），hard/tier1/full
+    # 改动收益小且伤完整度，保持不变；只把轮询量化 0.2→0.1s（首线出墙
+    # 平均少等约 50ms）、已有 1 线的 quick_age 0.9→0.6s（少等 0.3s，
+    # 代价是首墙线数略少，后台补全不变）。真实分布需生产 wall_budget
+    # 日志校准，全部可热调。
+    "wall_budget_preset": "tuned",
+    "wall_bind_wait_sec": 1.6,       # 快源绑定前台预算
+    "wall_fast_soft_sec": 1.2,       # 快源聚合软超时
+    "wall_tier1_wait_sec": 2.0,      # 分档等待档 1
+    "wall_hard_wait_sec": 4.0,       # 分档等待硬顶
+    "wall_poll_sec": 0.1,            # 等待轮询切片（旧 0.2）
+    "wall_full_lines": 4,            # 凑满即出墙的线数
+    "wall_quick_age_sec": 0.6,       # 已有 1 线先出墙等待（旧 0.9）
+    "line_fill_concurrency": 8,      # 后台补线并发（NAS 弱 CPU 不再抬高）
+    # 搜索/目录取源跨请求连接池复用（2026-12-22）：按代理/超时/verify
+    # 指纹分池，冷搜索省每源 TLS 握手；关闭即回每次新建 client。
+    "search_client_pool_enabled": True,
+    # —— T4 首墙占位卡（2026-12-22 用户授权，第十四节）——
+    # T4 探测未出结论时首墙先出「探测中」占位卡（不可播、不进墙快照），
+    # 后台命中后丢旧快照、下次刷新出真卡；关掉即回旧行为（首墙无 T4 卡）。
+    "t4_wall_placeholder_enabled": True,
+    # —— 墙缓存落盘降压（2026-12-22，第十四节）——
+    # trailing 防抖：连续更新合并，静默 delay 秒后写；max_delay 封顶崩溃
+    # 丢快照窗口。旧值 delay=0.4 非 trailing。压缩：gzip level1 写同一
+    # line_folders.json（魔数嗅探兼容旧明文），关掉即回明文 JSON。
+    "wall_cache_write_delay_sec": 2.0,
+    "wall_cache_write_max_delay_sec": 10.0,
+    "wall_cache_compress_enabled": True,
     # 网盘转存缓存自动清理：开启后按“最后一次播放时间”清理插件转存目录中超时的
     # 视频，防止网盘容量被不断转存占满。默认保留 6 小时；后台每 6 小时定时清理，
     # 覆盖夸克/UC/阿里每个网盘（只清插件转存并登记过的文件，不碰用户其它文件）。
@@ -524,11 +578,19 @@ class Config:
                         cfg["line_fastest_timeout"] = DEFAULTS["line_fastest_timeout"]; migrated = True
                 except (TypeError, ValueError):
                     pass
+                # linepredict_ttl_min 旧默认 30 此前从未生效（死配置），
+                # 存档里的 30 不是用户意图，迁移到新默认 60；其它值保留。
+                try:
+                    if abs(float(cfg.get("linepredict_ttl_min", 0)) - 30) < 1e-9:
+                        cfg["linepredict_ttl_min"] = DEFAULTS["linepredict_ttl_min"]; migrated = True
+                except (TypeError, ValueError):
+                    pass
             except (TypeError, ValueError):
                 pass
             if migrated:
                 j.update({k: cfg[k] for k in
-                          ("hot_limit", "hot_per_source", "hot_pages_per_source")})
+                          ("hot_limit", "hot_per_source", "hot_pages_per_source",
+                           "linepredict_ttl_min")})
                 try:
                     _atomic_write_json(_STATE, j)
                 except Exception:
