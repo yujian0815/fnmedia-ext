@@ -69,15 +69,21 @@ def parse_user_agent(ua: str | None) -> Client:
             or "tvos" in low or low.startswith("fntv/")):
         return Client(TV, s, is_tv=True, strict_card=True)
 
-    # 2) iOS：bundle 标识最可靠；再退到系统/网络栈线索。
+    # 2) 浏览器 Web 必须先于移动系统线索判定：iPhone/iPad/Android 浏览器 UA
+    #    同样含 iphone/ipad/android，但它们是 Web 播放器（走 preset/main HLS），
+    #    不是原生 App。若误判 iOS，播放会被改道 MKV relay 转封装，Web 端
+    #    直接「播放失败/未知错误」（2026-12-23 真机复测实证）。原生 App 的
+    #    UA 不带 Mozilla/浏览器引擎标识（bundle/Alamofire/Dalvik/Dart），
+    #    故以 Mozilla + 浏览器引擎为 Web 的可靠判据。
+    if "trimemedia-web" in low or ("mozilla" in low and (
+            "applewebkit" in low or "safari" in low or "chrome" in low
+            or "firefox" in low or "edg/" in low)):
+        return Client(WEB, s, is_web=True)
+
+    # 3) iOS 原生：bundle 标识最可靠；再退到系统/网络栈线索（无浏览器标识时）。
     if "com.trim.media.ios" in low or "iphone" in low or "ipad" in low \
             or "alamofire" in low:
         return Client(IOS, s, is_mobile=True)
-
-    # 3) Web：飞牛 web 资产会带自定义标识；普通浏览器（含 Mozilla + 不是上面各端）
-    #    在媒体播放链路上极少直接打到插件（web 走浏览器），单列以便观测。
-    if "trimemedia-web" in low:
-        return Client(WEB, s, is_web=True)
 
     # 4) Android 手机/平板：Dalvik/ART 运行时 UA；裸 okhttp 多为安卓原生网络栈。
     #    注意：TV 的 UA 也含 okHttp，但已在第 1 步优先拦截，不会落到这里。

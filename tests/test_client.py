@@ -88,6 +88,42 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(profile.kind, client.IOS)
         self.assertFalse(profile.strict_card)
 
+    def test_mobile_browser_is_web_not_native_app(self):
+        # 移动浏览器 UA 含 iPhone/Android，但走 Web HLS 播放链；误判原生
+        # iOS 会改道 MKV relay 转封装导致 Web 播放失败（2026-12-23 实证）。
+        for ua in (
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) "
+            "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 "
+            "Mobile/15E148 Safari/604.1",
+            "Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) "
+            "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 "
+            "Mobile/15E148 Safari/604.1",
+            "Mozilla/5.0 (Linux; Android 15; V2203A) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+        ):
+            with self.subTest(ua=ua):
+                profile = client.parse_user_agent(ua)
+                self.assertEqual(profile.kind, client.WEB)
+                self.assertTrue(profile.is_web)
+                self.assertFalse(profile.is_mobile)
+
+    def test_native_app_uas_unchanged(self):
+        cases = [
+            ("1.12.2 (com.trim.media.ios; build:1122011; iOS 27.2) "
+             "Flutter/3.11.5", client.IOS),
+            ("Runner/1.12.2 (com.trim.media.ios; build:1122011; iOS 27.2) "
+             "Alamofire/5.11.2", client.IOS),
+            ("Dalvik/2.1.0 (Linux; U; Android 15; V2203A)", client.ANDROID),
+            ("okhttp/4.12.0", client.ANDROID),
+            ("1.4.2 (com.trim.tv; build:14209; Android 35) okHttp/4.9.0",
+             client.TV),
+        ]
+        for ua, kind in cases:
+            with self.subTest(ua=ua):
+                self.assertEqual(client.parse_user_agent(ua).kind, kind)
+
     def test_nonstrict_responses_are_not_rewritten(self):
         row = {"release_date": "2024", "status": "在线", "can_play": 1}
         for ua in ("trimemedia-web", "Dalvik/2.1.0 Android",
