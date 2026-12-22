@@ -1367,22 +1367,11 @@ class Store:
             return self._detail_cache.get(online_id)
 
     def online_guid_by_media(self, mg: str) -> Optional[str]:
-        # 标题级 media/video guid 已在 _media_index 里（t: 元数据），O(1) 反查；
-        # 旧实现每次全表扫描 titles 并逐个算两遍 md5（4000 条实测约 6.9ms，
-        # 且持锁、起播路径多次调用，官方/榜单 guid 的 miss 路径同样被拖）。
-        # 集级 guid（e:）保持旧语义返回 None；索引由增量更新维护
-        # （media_guid_known 同样只信索引），未命中即不在库。
-        if not mg:
-            return None
-        self._ensure_index()
-        ref = self._media_index.get(mg)
-        if not ref or ref[:1] != "t":
-            return None
-        try:
-            og = json.loads(ref[2:]).get("og")
-        except Exception:
-            return None
-        return og if og and og in self._titles else None
+        with self._lock:
+            for g in self._titles:
+                if media_guid(g) == mg or video_guid(g) == mg:
+                    return g
+        return None
 
     # ---- 季 / 集（原生 TV 选集）----
     @staticmethod

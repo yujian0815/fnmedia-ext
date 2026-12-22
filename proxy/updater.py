@@ -812,6 +812,16 @@ bash "$ROOT/deploy/install.sh" || fail "install.sh 启动失败"
 sleep 3
 if systemctl is-active --quiet fnmedia-ext.service; then
   echo "[upd] OK service active; VERSION=$(cat "$ROOT/VERSION")"
+  # 自更新绕过了应用中心：install.sh 只做 systemctl，应用中心记录仍停在未启用，
+  # 页面会显示「启用」按钮（issue #176）。服务 active 后通知应用中心 start
+  # 刷新其状态；命令缺失或失败不阻断本次升级（旧版 fnOS/离线环境）。
+  AC="$(command -v appcenter-cli 2>/dev/null || true)"
+  [ -n "$AC" ] || AC=/usr/trim/bin/appcenter-cli
+  if [ -x "$AC" ]; then
+    "$AC" start fnmedia-ext >/dev/null 2>&1 || echo "[upd] WARN appcenter start 失败（不影响服务）"
+  else
+    echo "[upd] WARN 未找到 appcenter-cli，跳过应用中心启用"
+  fi
   echo "OK $NEWVER" > "$MARK"
 else
   fail "服务未正常启动"

@@ -207,6 +207,22 @@ class WatchdogTests(unittest.TestCase):
         self.assertIn("trap cleanup EXIT", body)
         self.assertIn('[ ! -s "$MARK" ]', body)
 
+    def test_upgrade_script_marks_app_started_in_appcenter(self):
+        """issue #176：自更新只走 systemctl，应用中心会停在未启用；脚本必须补 start。"""
+        work = Path(self.td.name) / "work"
+        work.mkdir()
+        script = updater._write_upgrade_script(
+            Path(self.td.name) / "pkg.fpk", "1.4.25", work)
+        body = script.read_text(encoding="utf-8")
+        self.assertIn('start fnmedia-ext', body)
+        self.assertIn('command -v appcenter-cli', body)
+        self.assertIn('/usr/trim/bin/appcenter-cli', body)
+        start_idx = body.index('"$AC" start fnmedia-ext')
+        self.assertGreater(start_idx, body.index('bash "$ROOT/deploy/install.sh"'))
+        self.assertGreater(start_idx, body.index('systemctl is-active --quiet fnmedia-ext.service'))
+        self.assertLess(start_idx, body.index('echo "OK $NEWVER" > "$MARK"'))
+        self.assertIn('appcenter start 失败（不影响服务）', body)
+
     def test_watchdog_uses_state_mtime_when_install_started_missing(self):
         # issue #160：旧版本 race 落盘的 installing 没有 install_started。
         updater._STATE.update(

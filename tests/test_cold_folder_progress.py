@@ -1,5 +1,6 @@
 """Exercise the real search-to-wall progress handoff with a delayed source."""
 import asyncio
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -84,3 +85,87 @@ class ColdFolderProgressTests(unittest.IsolatedAsyncioTestCase):
                 start.set()
                 finish.set()
                 await producer
+
+    async def test_folder_full_job_skips_first_screen_recommit(self):
+        sources = [_source("quick"), _source("slow")]
+        finish = asyncio.Event()
+
+        async def search(keyword, selected, *, progress, **kwargs):
+            providers._search_progress_init(progress, selected)
+            providers._search_progress_done(progress, selected[0], [_title(selected[0], "hit")])
+            await finish.wait()
+            providers._search_progress_done(progress, selected[1], [])
+
+        calls = []
+
+        def persist(*args, **kwargs):
+            calls.append(kwargs.get("complete"))
+
+        out = {}
+        with (_aggregate_state(sources, final_wait=1),
+              patch.object(providers, "search_all", side_effect=search),
+              patch.object(appmod, "_persist_search_briefs", side_effect=persist)):
+            result = await appmod._aggregate_briefs(
+                "Movie", 20, include_t4=False, wait_complete=True,
+                soft_timeout=0.05, progress_out=out,
+                persist_first_screen=False)
+            self.assertTrue(result["items"])
+            self.assertEqual(calls, [])
+            finish.set()
+            producer, = asyncio.all_tasks() - {asyncio.current_task()}
+            await producer
+            self.assertEqual(len(calls), 1)
+
+    async def test_first_screen_persist_runs_off_event_loop(self):
+        sources = [_source("quick"), _source("slow")]
+        finish = asyncio.Event()
+
+        async def search(keyword, selected, *, progress, **kwargs):
+            providers._search_progress_init(progress, selected)
+            providers._search_progress_done(progress, selected[0],
+                                            [_title(selected[0], "hit")])
+            await finish.wait()
+            providers._search_progress_done(progress, selected[1], [])
+
+        started = threading.Event()
+        release = threading.Event()
+
+        def persist(*args, **kwargs):
+            started.set()
+            release.wait(2)
+
+        ticks = 0
+        stop = False
+
+        async def heartbeat():
+            nonlocal ticks
+            while not stop:
+                ticks += 1
+                await asyncio.sleep(0.01)
+
+        with (_aggregate_state(sources, final_wait=1),
+              patch.object(providers, "search_all", side_effect=search),
+              patch.object(appmod, "_persist_search_serialized",
+                           side_effect=persist)):
+            task = asyncio.create_task(appmod._aggregate_briefs(
+                "Movie", 20, include_t4=False, wait_complete=True,
+                soft_timeout=0.05))
+            ticker = asyncio.create_task(heartbeat())
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait, 1))
+                await asyncio.sleep(0.06)
+                self.assertGreaterEqual(ticks, 2,
+                                        "persist blocked the event loop")
+                release.set()
+                result = await asyncio.wait_for(task, 1)
+                self.assertTrue(result["items"])
+            finally:
+                stop = True
+                release.set()
+                ticker.cancel()
+                await asyncio.gather(ticker, return_exceptions=True)
+                finish.set()
+                for producer in list(asyncio.all_tasks()):
+                    if (producer is not asyncio.current_task()
+                            and producer.get_name().startswith("fnmedia-search-")):
+                        await producer

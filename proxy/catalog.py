@@ -1216,7 +1216,7 @@ class Catalog:
         if not src:
             return False
         try:
-            async with netutil.pooled_async_client(verify=False,
+            async with netutil.async_client(verify=False,
                                             timeout=HTTP_TIMEOUT) as client:
                 await self._load_source_classes(client, src)
         except Exception:
@@ -1279,7 +1279,7 @@ class Catalog:
         self._refreshing = True
         self._prog_reset(len(sources))
         try:
-            async with netutil.pooled_async_client(verify=False, timeout=HTTP_TIMEOUT) as client:
+            async with netutil.async_client(verify=False, timeout=HTTP_TIMEOUT) as client:
                 async def _class_one(s):
                     try:
                         await self._load_source_classes(client, s)
@@ -1319,7 +1319,7 @@ class Catalog:
                     order.append(key)
             probed: dict[tuple[str, str], dict] = {}
 
-            async with netutil.pooled_async_client(verify=False, timeout=HTTP_TIMEOUT) as client:
+            async with netutil.async_client(verify=False, timeout=HTTP_TIMEOUT) as client:
                 async def probe_one(sid, cat, cl):
                     source = self._source_by_id(sid)
                     if not source:
@@ -2950,7 +2950,7 @@ class Catalog:
                     if not source.get("api"):
                         return
                     import providers as _prov
-                    async with netutil.pooled_async_client(
+                    async with netutil.async_client(
                             verify=False, timeout=8.0) as client:
                         dets = await asyncio.gather(*[
                             _prov.cms_detail(client, source, _vid(b, sid), 8.0)
@@ -3063,7 +3063,7 @@ class Catalog:
             sem = asyncio.Semaphore(10)
 
             async def once(timeout):
-                async with netutil.pooled_async_client(verify=False, timeout=HTTP_TIMEOUT) as client:
+                async with netutil.async_client(verify=False, timeout=HTTP_TIMEOUT) as client:
                     async def bound(r):
                         async with sem:
                             return await fetch_one(client, r, timeout, fill=False)
@@ -3152,7 +3152,7 @@ class Catalog:
         _page_fill = scope == AGG_SCOPE or any(
             bool((self._source_by_id(r.get("source_id")) or {}).get("drpy"))
             for r in routes)
-        async with netutil.pooled_async_client(verify=False,
+        async with netutil.async_client(verify=False,
                                         timeout=HTTP_TIMEOUT) as client:
             for wave in (waves or [routes]):
                 tasks = [asyncio.ensure_future(fetch_one(client, r, HTTP_TIMEOUT))
@@ -3273,7 +3273,7 @@ class Catalog:
 
         if missing:
             limit = asyncio.Semaphore(6)
-            async with netutil.pooled_async_client(timeout=3.0) as client:
+            async with netutil.async_client(timeout=3.0) as client:
                 async def load(brief):
                     try:
                         vod_id = brief["online_id"].split(":", 1)[1]
@@ -3370,7 +3370,7 @@ class Catalog:
                 b["remarks"] = t.remarks
 
         try:
-            async with netutil.pooled_async_client(verify=False,
+            async with netutil.async_client(verify=False,
                                             timeout=HTTP_TIMEOUT) as client:
                 tasks = [asyncio.create_task(one(client, b, vid))
                          for b, vid in todo]
@@ -4289,7 +4289,7 @@ async def _dduo_fill_details(source: dict, vods: list, limit: int) -> None:
             v["vod_remarks"] = keep_rm
 
     try:
-        async with netutil.pooled_async_client(verify=False, timeout=HTTP_TIMEOUT) as client:
+        async with netutil.async_client(verify=False, timeout=HTTP_TIMEOUT) as client:
             await asyncio.gather(*[one(client, v) for v in todo],
                                  return_exceptions=True)
     except Exception:

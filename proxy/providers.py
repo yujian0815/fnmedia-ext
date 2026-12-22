@@ -988,7 +988,7 @@ async def _search_cms(keyword: str, sources,
     early_min_results = early_min_results if early_min_results is not None else 25
     # 至少等待这么久，避免快源结果太少时过早收手漏掉更多源
     early_min_wait = early_min_wait if early_min_wait is not None else 0.8
-    async with netutil.pooled_async_client() as client:
+    async with netutil.async_client() as client:
         play_sem = None
         try:
             from live import is_playing as _live_playing
@@ -1115,7 +1115,7 @@ async def search_all(keyword: str, sources=None,
     _search_progress_init(progress, enabled)
     if budget is None:
         budget = soft_timeout
-    async with netutil.pooled_async_client() as client:
+    async with netutil.async_client() as client:
         # 按 T4 交错顺序（远程 T4 不排在所有内置慢 CMS 之后）构造每源搜索协程，
         # 私有专有源走各自搜索分支；PanSou 不进全局搜索（仅播放菜单手动线）。
         def _coro_for(s):
