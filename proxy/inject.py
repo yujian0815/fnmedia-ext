@@ -9,7 +9,8 @@ import providers
 import skip_marks as _skip_marks
 import t4
 from store import (make_guid, media_guid, video_guid,
-                   season_guid, episode_guid, ep_media_guid, ep_video_guid)
+                   season_guid, episode_guid, ep_media_guid, ep_video_guid,
+                   title_season_number)
 
 
 # 海报统一走 /v 前缀：飞牛前置网关只把 /v/* 转给本插件，裸 /online/* 会被
@@ -458,7 +459,11 @@ def search_item(b: dict) -> dict:
         "vote_average": _f(b, "score", "0") or "0",
         "media_stream": {"resolutions": None, "audio_type": None, "color_range_type": None},
         "release_date": year,
-        "season_number": 0,
+        # 普通 CMS 的季号以片名为准（如「现在就出发 第四季」/「名侦探学院 第十季」）；
+        # 源站 episode 上的 season 常是 0/1，会把第 N 季显示成第 1 季或特别内容。
+        "season_number": (title_season_number(title)
+                          if typ == "TV"
+                          and b.get("locator", {}).get("kind") != "t4" else 0),
         "episode_number": 0,
         "air_date": year,
         "number_of_seasons": _season_count(b) if typ == "TV" else 0,
@@ -558,7 +563,9 @@ def detail_item(b: dict) -> dict:
         "is_watched": 0,
         "watched_ts": 0,
         "air_date": year,
-        "season_number": 0,
+        "season_number": (title_season_number(title)
+                          if typ == "TV"
+                          and b.get("locator", {}).get("kind") != "t4" else 0),
         "number_of_seasons": _season_count(b) if typ == "TV" else 0,
         "number_of_episodes": nep,
         "local_number_of_episodes": 0,
@@ -661,35 +668,53 @@ def season_title(number: int) -> str:
     return f"第 {number} 季" if number else "特别内容"
 
 
-def episode_list(b: dict, season: int | None = None) -> list[dict]:
+def episode_list(b: dict, season: int | None = None,
+                 line: str | None = None) -> list[dict]:
     """伪造 GET /episode/list/:seasonGuid -> 每一集。"""
     import store as _st
     guid = b["guid"]
-    line = _st.store.best_line(guid)
+    is_t4 = b.get("locator", {}).get("kind") == "t4"
+    # 固定线路选集必须取该线路自己的集列表（标题/顺序/集数与固定线路一致）；
+    # 未指定或该线不在 brief 中时沿用默认最优线。
+    if line and not is_t4 and line in (b.get("lines") or {}):
+        use_line = line
+    else:
+        use_line = _st.store.best_line(guid)
     # 必须与 store._direct_eps 的过滤完全一致（direct 或可按需解析的 resolve 页），
     # 否则 episode/list 的第 i 张卡与 store 用同一 episode_guid(guid,"",i) 建立的
     # 集索引错位：点第 k 集播另一集，甚至 404。
-    if b.get("locator", {}).get("kind") == "t4":
+    if is_t4:
         eps = [_st.store.get_episode(eg) for eg in _st.store.tv_episode_guids(guid)]
         eps = [e for e in eps if season is None or e["season"] == season]
     else:
-        eps = [e for e in (b.get("lines") or {}).get(line, [])
+        eps = [e for e in (b.get("lines") or {}).get(use_line, [])
                if e.get("direct") or e.get("resolve")]
     out = []
-    is_t4 = b.get("locator", {}).get("kind") == "t4"
     season_count = _season_count(b)
+    cms_season = None if is_t4 else title_season_number(_f(b, "title"))
     # 普通 CMS 剧集卡保持精简负载（不附 posters/backdrops/系列简介），与原 CMS 形状一致；
     # 仅 T4 真实剧集附加系列 metadata（季元数据需要）。
     metadata = _series_metadata(b) if is_t4 else None
     for i, e in enumerate(eps):
         eg = e.get("ep_guid") or _st.store.episode_guid_at(guid, i)
-        sn = e.get("season", 1)
+        if is_t4:
+            sn = e.get("season", 1)
+            ep_no = e.get("episode_number", i + 1)
+        else:
+            sn = cms_season
+            ep_no = (e.get("episode_number") or e.get("number") or (i + 1))
+            try:
+                ep_no = int(ep_no)
+            except (TypeError, ValueError):
+                ep_no = i + 1
+            if ep_no <= 0:
+                ep_no = i + 1
         out.append(_base_item(
             guid=eg, type="Episode",
             title=e.get("ep_title") or e.get("title") or f"第{i+1}集",
             parent_guid=season_guid(guid, sn), parent_title=season_title(sn),
             tv_title=_f(b, "title"), season_number=sn,
-            episode_number=e.get("episode_number", i + 1),
+            episode_number=ep_no,
             number_of_seasons=season_count, can_play=1,
             poster=_poster_titled(_cover(b, _f(b, "poster")),
                                   _f(b, "title"), _f(b, "year")),

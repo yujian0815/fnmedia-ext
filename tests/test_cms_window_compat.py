@@ -77,7 +77,7 @@ class CmsCompatibilityTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(library, "total", return_value=6), \
                 patch.object(store.store, "get_title_by_guid", side_effect=indexed.get), \
                 patch.object(store.store, "remember_merged",
-                             side_effect=lambda briefs: indexed.update({item["guid"]: item for item in briefs})), \
+                             side_effect=lambda briefs, **kw: indexed.update({item["guid"]: item for item in briefs})), \
                 patch.object(providers, "cms_detail", new=AsyncMock(side_effect=detail)) as fetch:
             await library.standalone_window(scope, 3, 2, with_details=False)
             fetch.assert_not_called()

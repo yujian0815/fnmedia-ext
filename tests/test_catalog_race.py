@@ -53,7 +53,7 @@ class CatalogAggRaceTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(catalogmod, "_fetch_category_page",
                              new=AsyncMock(side_effect=self.fake_fetch)), \
                 patch("store.store.remember_merged",
-                      side_effect=lambda rows: rows):
+                      side_effect=lambda rows, **kw: rows):
             t0 = loop.time()
             out = await c._load_page(catalogmod.AGG_SCOPE, "movie", 1)
             elapsed = loop.time() - t0

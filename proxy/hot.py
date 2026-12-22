@@ -402,7 +402,7 @@ class HotCache:
                 raise RuntimeError("热门刷新结果为空，保留旧缓存")
             if store_obj is not None and data.get("items"):
                 # 只保存热门缓存中仍存在的条目，避免热门刷新一次就重写全部标题库。
-                store_obj.remember_merged(data["items"])
+                store_obj.remember_merged(data["items"], preserve_lines=True)
             with self._lock:
                 self._persist(data)
                 self._apply(data)

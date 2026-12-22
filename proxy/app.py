@@ -573,7 +573,7 @@ def _restore_chart_bindings() -> int:
                 b = dict(brief)
                 b["guid"] = guid  # 确保挂到榜单卡片 guid
                 try:
-                    store.remember_merged([b])
+                    store.remember_merged([b], preserve_lines=True)
                     restored += 1
                 except Exception:
                     pass
@@ -1017,6 +1017,15 @@ def start_resolve_chart(guid: str, *, prefetch: bool = False,
                 bound["chart"] = {"title": item["title"], "cat": item["cat"],
                                   "cover": item.get("cover", ""),
                                   "rating": item.get("rating", 0)}
+                old_brief = store.get_title_by_guid(guid)
+                if old_brief and old_brief.get("lines"):
+                    old_lines = dict(old_brief.get("lines") or {})
+                    for ln, eps in (bound.get("lines") or {}).items():
+                        cur = old_lines.get(ln)
+                        if not isinstance(cur, list) or (
+                                isinstance(eps, list) and len(eps) >= len(cur)):
+                            old_lines[ln] = eps
+                    bound["lines"] = old_lines
                 _chart_resolved[guid] = bound
                 store.remember_merged([bound])
                 _persist_chart_binding(guid, bound)
@@ -2965,7 +2974,7 @@ async def _fill_lines_work(og: str, cur: dict) -> None:
         merged["lines"] = lines
         # 保持当前记录身份（og 不变，播放链/历史不断），只扩充线路
         merged["guid"] = og
-        store.remember_merged([merged])
+        store.remember_merged([merged], preserve_lines=True)
         _log.info("补线: 《%s》 +%d 条 (共 %d 条线路)",
                   title, added, len(lines))
         # 补进了更多源后重选本片最快线：
@@ -4909,7 +4918,8 @@ def _briefs_from_titles(titles: list, keyword: str, maxn: int | None,
         ranked, key=lambda entry: (entry[0], entry[1]), reverse=True)[:maxn]]
     # Partial snapshots are deliberately read-only.  The independent producer
     # commits once, only after every source has a successful final status.
-    return store.remember_merged(merged) if persist else merged
+    return (store.remember_merged(merged, preserve_lines=True)
+            if persist else merged)
 
 
 async def online_search(keyword: str, client: httpx.AsyncClient,
@@ -5422,7 +5432,7 @@ def _remember_catalog_brief(guid: str) -> dict | None:
     if not cb:
         return None
     try:
-        store.remember_merged([cb])
+        store.remember_merged([cb], preserve_lines=True)
     except Exception:  # noqa: BLE001
         pass
     return cb
@@ -6202,6 +6212,18 @@ def _line_episode_count(og: str, line: str) -> int:
         return len(store.tv_episode_guids(og, regular_only=True))
     except Exception:
         return 0
+
+
+def _fixed_is_xiaoya_line(line: str) -> bool:
+    return str(line or "").startswith(("xiaoya::", "builtin-xiaoya::"))
+
+
+def _title_season_of_brief(brief: dict | None, fallback: int = 1) -> int:
+    try:
+        sn = storemod.title_season_number(str((brief or {}).get("title") or ""))
+        return int(sn or fallback or 1)
+    except Exception:
+        return int(fallback or 1)
 
 
 _SPEED_HEAD_RE = re.compile(r"^[⚡🕒](?:均)?\d+(?:\.\d+)?(?:KB/s|MB/s|s) · ")
@@ -7498,11 +7520,11 @@ def _vod_line_episode_detail(guid: str, client) -> JSONResponse | None:
     if not parts or not _line_item_is_episode(guid):
         return None
     og, line, index, season_no = parts
-    season_number = int(season_no or 1)
     brief = store.get_title_by_guid(og) or _play_brief(og)
     if not brief or not inj.is_tv(brief):
         return None
-    rows = inj.episode_list(brief, season_number)
+    season_number = int(season_no or _title_season_of_brief(brief, 1))
+    rows = inj.episode_list(brief, season_number, line=line)
     picked = None
     for i, row in enumerate(rows):
         if row.pop("_fnm_ep_idx", i) == index:
@@ -7574,16 +7596,18 @@ def _vod_line_season_detail(guid: str, client) -> JSONResponse | None:
     if not brief or not inj.is_tv(brief):
         return None
     rows = inj.season_list(brief)
+    target_sn = int(season_no or 1)
     row = next((r for r in rows
-                if int(r.get("season_number") or 1) == int(season_no or 1)), None)
+                if int(r.get("season_number") or 1) == target_sn), None)
     if row is None and rows:
         row = rows[0]
     if row is None:
         return None
+    target_sn = int(row.get("season_number") or target_sn or 1)
     # 固定线路身份，保证后续 episode/list 沿同一线路取集
-    row["guid"] = _line_season_guid(og, line, int(season_no or 1))
+    row["guid"] = _line_season_guid(og, line, target_sn)
     row["parent_guid"] = _line_item_guid(og, line, 0)
-    row["season_number"] = int(season_no or 1)
+    row["season_number"] = target_sn
     # Web 端季卡必须可播放且带真实集数，否则不渲染选集入口（见 season_list_route）。
     if client.kind == clientmod.WEB:
         row["can_play"] = 1
@@ -9245,14 +9269,15 @@ async def season_list_route(guid: str, request: Request):
         _brief = store.get_title_by_guid(_og)
         _title = (_brief or chart_cache.get_guid(_og) or
                   catalog.find_brief_by_guid(_og) or {}).get("title", "")
-        _sg = _line_season_guid(_og, "", 1)
+        _sn = _title_season_of_brief(_brief, 1)
+        _sg = _line_season_guid(_og, "", _sn)
         rows = [inj._base_item(
-            guid=_sg, type="Season", title="第1季",
+            guid=_sg, type="Season", title=inj.season_title(_sn),
             parent_guid=_line_item_guid(_og, "", 0) if _brief else guid,
             parent_title=_title, tv_title=_title,
             ancestor_guid=_line_folder_guid(_og), ancestor_name=_title,
             ancestor_category="TV" if (_brief and inj.is_tv(_brief)) else "Movie",
-            season_number=1,
+            season_number=_sn,
             number_of_episodes=_line_episode_count(_og, "") if _brief else 0,
             can_play=None, poster="")]
         return JSONResponse({"code": 0, "msg": "",
@@ -9260,11 +9285,15 @@ async def season_list_route(guid: str, request: Request):
     error = await _load_t4_detail(guid, request)
     if error is not None:
         return error
-    parsed_line = _parse_line_item_guid(guid) or _parse_line_season_guid(guid)
-    fixed_line = parsed_line[1] if parsed_line else None
-    fixed_season = parsed_line[2] if parsed_line else 1
-    if parsed_line:
-        guid = parsed_line[0]
+    parsed_item = _parse_line_item_parts(guid)
+    parsed_season = _parse_line_season_guid(guid)
+    fixed_line, fixed_season = None, None
+    if parsed_item:
+        fixed_line, fixed_season = parsed_item[1], parsed_item[3]
+        guid = parsed_item[0]
+    elif parsed_season:
+        fixed_line, fixed_season = parsed_season[1], parsed_season[2]
+        guid = parsed_season[0]
     brief = _play_brief(guid)
     # 基础季 guid（season_guid(og) 的 md5）是本地身份，官方后端不认识：透传会
     # invalid sign → Web 播放页 404 → 3 秒后自动回首页（GitHub #140）。反查出
@@ -9275,6 +9304,9 @@ async def season_list_route(guid: str, request: Request):
             guid = _season.get("online_guid") or guid
             fixed_season = int(_season.get("season") or fixed_season or 1)
             brief = _play_brief(guid)
+    if (fixed_line and not fixed_season and brief
+            and not _fixed_is_xiaoya_line(fixed_line)):
+        fixed_season = _title_season_of_brief(brief, 1)
     _tv_ok = bool(brief and inj.is_tv(brief))
     if not brief or not _tv_ok:
         return await forward_upstream(request)
@@ -9336,6 +9368,7 @@ async def episode_list_route(guid: str, request: Request):
     parsed_line = (parsed_item[:3] if parsed_item else parsed_season)
     fixed_line = parsed_line[1] if parsed_line else None
     _force_bound = False
+    fixed_season = None
     if not fixed_line:
         # App 选集菜单用基础季 guid（md5）拉集列表，不带线路；若该影片刚以
         # 指定线路播放过，把集列表锁回该线路，否则点任意集会落回 CMS 竞速。
@@ -9347,8 +9380,10 @@ async def episode_list_route(guid: str, request: Request):
                     break
             if fixed_line:
                 break
-    fixed_season = (parsed_item[3] if parsed_item and parsed_item[3]
-                    else parsed_season[2] if parsed_season else None)
+    parsed_fixed_season = (parsed_item[3] if parsed_item and parsed_item[3]
+                           else parsed_season[2] if parsed_season else None)
+    if parsed_fixed_season is not None:
+        fixed_season = parsed_fixed_season
     if parsed_line:
         guid = parsed_line[0]
     season = store.get_season(guid)
@@ -9365,13 +9400,20 @@ async def episode_list_route(guid: str, request: Request):
         return error
     client = _client_of(request)
     season_number = season["season"] if season else fixed_season
+    brief = _play_brief(tv)
+    _xy_fixed = bool(fixed_line and _fixed_is_xiaoya_line(fixed_line))
+    if fixed_line and not _xy_fixed and not season_number:
+        season_number = _title_season_of_brief(brief, 1)
     # titles.json 可能被 4MB 裁剪淘汰净盘-only 剧的 brief；用 _play_brief 兜底
     # （catalog/chart/folders 快照），否则 episode_list 拿空 brief 出 0 集→无选集。
-    rows = inj.episode_list(_play_brief(tv), season_number)
+    if fixed_line and not _xy_fixed:
+        rows = inj.episode_list(brief, season_number, line=fixed_line)
+    else:
+        rows = inj.episode_list(brief, season_number)
     # 小雅/净盘-only 剧的 brief 可能无 CMS lines（titles 裁剪或纯网盘绑定），
     # inj.episode_list 出 0 集→App 无选集。改用已绑定的网盘真实集列表兜底，
     # 集号/季号以绑定文件为准；下方 fixed_line 循环再统一换成带线路 guid。
-    if fixed_line and _is_xiaoya_line_name(fixed_line) and (not rows or _force_bound):
+    if _xy_fixed and (not rows or _force_bound):
         _bound = (_XIAOYA_MAN_EPS.get(tv) or (0, []))[1]
         rows = []
         for i, e in enumerate(_bound):
@@ -9414,6 +9456,11 @@ async def episode_list_route(guid: str, request: Request):
                         episode=True)
                 row["media_guid"] = ep_media_guid(ep_g, fixed_line)
                 row["video_guid"] = ep_video_guid(ep_g, fixed_line)
+                if not _xy_fixed:
+                    _register_line_media(row["media_guid"], tv, fixed_line,
+                                         ep_index, int(season_number or 1))
+                    _register_line_media(row["video_guid"], tv, fixed_line,
+                                         ep_index, int(season_number or 1))
                 row["parent_guid"] = line_season
                 # 集卡季号与季卡（season_number or 1）对齐，避免播放页
                 # 「第 N 季」显示成「特别内容」。
@@ -10189,7 +10236,7 @@ def _vod_play_info_from_snapshot(og: str, line: str, index: int,
     """
     try:
         is_xiaoya = _is_xiaoya_line_name(line)
-        fixed_season = max(1, int(season or 1)) if is_xiaoya else 1
+        fixed_season = max(1, int(season or 1))
         eg = (_xiaoya_episode_guid(og, index, fixed_season)
               if is_xiaoya else episode_guid(og, "", index))
         # 显式集与历史记录必须严格对应：其他集/影片级快照只能补元数据，
@@ -10201,13 +10248,15 @@ def _vod_play_info_from_snapshot(og: str, line: str, index: int,
         brief, snap_ep = _history_from_snapshot(rec)
         if not brief or not snap_ep:
             return None
+        if not is_xiaoya and not season:
+            season = _title_season_of_brief(brief, 1)
+            fixed_season = max(1, int(season or 1))
         snap_ep = dict(snap_ep)
         snap_ep["index"] = index
         snap_ep["episode_number"] = index + 1
         snap_ep["ep_title"] = f"第{index + 1}集"
         snap_ep["ep_guid"] = eg
-        snap_ep["season"] = (fixed_season if is_xiaoya else
-                             snap_ep.get("season") or 1)
+        snap_ep["season"] = fixed_season
         snap_ep["season_guid"] = season_guid(og, int(snap_ep.get("season") or 1))
         # 能从快照重建出 snap_ep（带集序号）即按剧集 Episode 处理；不能依赖
         # is_tv(brief)，因为快照只含当前集线路，_ep_count 会把连载剧误判成电影。
@@ -10218,7 +10267,7 @@ def _vod_play_info_from_snapshot(og: str, line: str, index: int,
             info["video_guid"] = ep_video_guid(eg, line)
             witem = info.get("item") or {}
             _li_guid = _line_item_guid(
-                og, line, index, fixed_season if is_xiaoya else None,
+                og, line, index, fixed_season,
                 episode=True)
             _sn = int(snap_ep.get("season") or 1)
             _lseason = _line_season_guid(og, line, _sn)
@@ -10262,7 +10311,6 @@ def _vod_play_info(guid: str, client, request: Request = None) -> JSONResponse |
     if not parts:
         return None
     og, line, index, fixed_season = parts
-    fixed_season = fixed_season or 1
     _FIXED_LINE_CTX[og] = line
     # store.titles 可能滞后/被裁剪（红果 resolver 的 brief 只在 catalog 内存）：
     # 与 episode_list 同源兜底，否则固定线路 play/info 落快照→未播集 None→透传官方。
@@ -10275,6 +10323,10 @@ def _vod_play_info(guid: str, client, request: Request = None) -> JSONResponse |
     # 弹幕烧录版：清单由本进程生成（已烧进弹幕的 HLS），不解析资源站、不竞速。
     # 与网盘/小雅手动线同构：target 里已带 url/m3u8，本函数只负责套原生 play/info。
     is_burn = dm_burn.is_line(line)
+    if not is_xiaoya and not is_pansou:
+        fixed_season = int(fixed_season or _title_season_of_brief(brief, 1))
+    else:
+        fixed_season = int(fixed_season or 1)
     if not is_burn and request is not None:
         # play/play 只带媒体哈希：反查出烧录 line 时同样要按烧录线处理。
         _rl = _line_media_ref(str(guid))
@@ -10358,7 +10410,7 @@ def _vod_play_info(guid: str, client, request: Request = None) -> JSONResponse |
             _lines = _brief_line_episodes(brief, line)
             if 0 <= index < len(_lines):
                 _e = _lines[index] or {}
-                _sn = int(_e.get("season") or 1)
+                _sn = int(fixed_season or 1)
                 ep = {"ep_guid": eg, "online_guid": og, "index": index,
                       "season": _sn,
                       "episode_number": int(_e.get("episode_number") or index + 1),
@@ -10367,6 +10419,29 @@ def _vod_play_info(guid: str, client, request: Request = None) -> JSONResponse |
         if not ep:
             return _vod_play_info_from_snapshot(
                 og, line, index, client, request, fixed_season)
+        # 普通 CMS 固定线路的集标题/季号以该线路自身的集列表为准：store 的
+        # episode 索引以默认线标题建立，若直接用会把固定线第 k 集显示成默认线
+        # 第 k 集（综艺不同线期数/顺序不同时尤其明显）。
+        if (not is_xiaoya and not is_pansou and not is_burn
+                and brief.get("locator", {}).get("kind") != "t4"):
+            _ln_eps = _brief_line_episodes(brief, line)
+            if 0 <= index < len(_ln_eps):
+                _le = _ln_eps[index] or {}
+                _ep_title = (_le.get("ep_title") or _le.get("title")
+                             or (target or {}).get("ep_title"))
+                _ep_no = _le.get("episode_number") or _le.get("number")
+                try:
+                    _ep_no = int(_ep_no)
+                except (TypeError, ValueError):
+                    _ep_no = 0
+                if _ep_no <= 0:
+                    _ep_no = index + 1
+                ep = dict(ep)
+                if _ep_title:
+                    ep["ep_title"] = _ep_title
+                ep["episode_number"] = _ep_no
+                ep["season"] = fixed_season
+                ep["season_guid"] = season_guid(og, fixed_season)
         # 真实片长（已缓存清单 EXTINF 和）覆盖 ts+60 兜底，恢复 Web 连播判定。
         _rd = _cached_playlist_duration(og, line, index)
         if _rd > 0:
@@ -10390,7 +10465,7 @@ def _vod_play_info(guid: str, client, request: Request = None) -> JSONResponse |
             # guid，使选集链全程锁定本线路（复用已验证的 episode_list_route 固定线路链）。
             _wseason = int(fixed_season or ep.get("season") or 1)
             _wli = _line_item_guid(
-                og, line, index, fixed_season if is_xiaoya else None,
+                og, line, index, fixed_season,
                 episode=True)
             _wlseason = _line_season_guid(og, line, _wseason)
             _witem = info.get("item") or {}
@@ -10428,7 +10503,7 @@ def _vod_play_info(guid: str, client, request: Request = None) -> JSONResponse |
     # 基础集 guid 读取；TV 选集模型外层/内层 parent_guid 均指向带线路的
     # line-season（与 episode/list 集卡一致），保证选集与自动下一集不串回基础线。
     _li_guid = _line_item_guid(og, line, index,
-                               fixed_season if is_xiaoya else None,
+                               fixed_season if (is_tv or is_xiaoya) else None,
                                episode=is_tv)
     info["guid"] = _li_guid
     # 真机对照：官方基础路径（有选集）play/info 返回 type=Episode；固定线路此前
@@ -15114,8 +15189,9 @@ def _history_from_snapshot(rec: dict):
                 "online_guid": brief["guid"],
                 "index": ep_idx,
                 "episode_number": ep_idx + 1,
-                "season": 1,
-                "season_guid": season_guid(brief["guid"]),
+                "season": _title_season_of_brief(brief, 1),
+                "season_guid": season_guid(
+                    brief["guid"], _title_season_of_brief(brief, 1)),
                 "title": brief.get("title", ""),
                 "default_line": default_line,
                 "lines": list(lines.keys()),

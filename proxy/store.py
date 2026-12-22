@@ -128,6 +128,49 @@ def ep_video_guid(ep_g: str, line: str = "") -> str:
     return _h("video:" + ep_g + (f":{line}" if line else ""))
 
 
+_CN_SEASON_DIGITS = {
+    "零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+    "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+}
+_CN_SEASON_UNITS = {"十": 10, "百": 100}
+_TITLE_SEASON_RES = (
+    re.compile(r"第\s*([0-9]{1,3}|[零〇一二两三四五六七八九十百]{1,8})\s*季"),
+    re.compile(r"season\s*([0-9]{1,3})", re.I),
+    re.compile(r"(?<![A-Za-z0-9])S(\d{1,2})(?![0-9])"),
+)
+
+
+def _cn_season_number(text: str) -> int:
+    total = 0
+    current = 0
+    for ch in text:
+        if ch in _CN_SEASON_DIGITS:
+            current = _CN_SEASON_DIGITS[ch]
+        elif ch in _CN_SEASON_UNITS:
+            total += (current or 1) * _CN_SEASON_UNITS[ch]
+            current = 0
+        else:
+            return 0
+    return total + current
+
+
+def title_season_number(title: str) -> int:
+    """从片名解析季号（第 N 季 / Season N / SN），解析不到按第 1 季。
+
+    普通 CMS 的集数据常把 season 写成 0/1，不能反映片名里的「第四季 / 第十季」。
+    季号只由片名决定，保证 store 索引、季卡、集卡、固定线路播放页一致。"""
+    text = str(title or "")
+    for pat in _TITLE_SEASON_RES:
+        m = pat.search(text)
+        if not m:
+            continue
+        raw = m.group(1)
+        num = int(raw) if raw.isdigit() else _cn_season_number(raw)
+        if 1 <= num <= 999:
+            return num
+    return 1
+
+
 def is_online_guid(guid: str) -> bool:
     return store.get_title_by_guid(guid) is not None
 
@@ -304,6 +347,8 @@ class Store:
                        if default_line is _UNSET else default_line)
             if default:
                 line_names = list(brief.get("lines", {}).keys())
+                season_no = title_season_number(brief.get("title", ""))
+                sg = season_guid(g, season_no)
                 # 以默认线路的集数为基准建立集身份，聚合各线路
                 # Each line is filtered once per rebuild, not once per episode.
                 by_line = {ln: self._direct_eps(brief, ln) for ln in line_names}
@@ -322,8 +367,9 @@ class Store:
                                             "xinmo": bool(e.get("xinmo")),
                                             "play_from": e.get("play_from", "")}
                     ep_index[eg] = {
-                        "ep_guid": eg, "online_guid": g, "index": i, "season": 1,
-                        "season_guid": season_guid(g), "title": brief.get("title", ""),
+                        "ep_guid": eg, "online_guid": g, "index": i,
+                        "season": season_no,
+                        "season_guid": sg, "title": brief.get("title", ""),
                         "default_line": default, "lines": list(per_line.keys()),
                         "_per": per_line,
                         "ep_title": base_e.get("title", ""), "line": default,
@@ -560,7 +606,8 @@ class Store:
     def seasons(self, og: str) -> list[dict]:
         brief = self.get_title_by_guid(og) or {}
         if brief.get("locator", {}).get("kind") != "t4":
-            return [{"guid": season_guid(og), "season": 1,
+            sn = title_season_number(brief.get("title", ""))
+            return [{"guid": season_guid(og, sn), "season": sn,
                      "episode_guids": self.tv_episode_guids(og)}]
         rows = [dict(self._season_index[sg], guid=sg)
                 for sg in self._t4_seasons.get(og, [])]
@@ -574,8 +621,12 @@ class Store:
         with self._lock:
             titles_snap = list(self._titles.items())
         for g, brief in titles_snap:
-            if brief.get("locator", {}).get("kind") != "t4" and season_guid(g) == sg:
-                return {"online_guid": g, "season": 1,
+            if brief.get("locator", {}).get("kind") == "t4":
+                continue
+            sn = title_season_number(brief.get("title", ""))
+            # 兼容旧链接里的第 1 季 guid：片名第 4 季时仍映射到真实的第 4 季。
+            if sg in (season_guid(g, sn), season_guid(g, 1)):
+                return {"online_guid": g, "season": sn,
                         "episode_guids": self.tv_episode_guids(g)}
         return None
 
@@ -777,8 +828,13 @@ class Store:
             self._apply_index_changes(changed)
         return briefs
 
-    def remember_merged(self, briefs: list[dict]) -> list[dict]:
-        """保存跨源合并后的 brief（guid 已在 brief 内确定）。"""
+    def remember_merged(self, briefs: list[dict], *,
+                        preserve_lines: bool = False) -> list[dict]:
+        """保存跨源合并后的 brief（guid 已在 brief 内确定）。
+
+        preserve_lines=True 时把线路当作增补摘要：旧线路保留，同线取更长
+        的集列表；默认仍整块替换，供完整刷新时移除已下线的来源。
+        """
         changed: dict[str, dict | None] = {}
         with self._lock:
             for b in briefs:
@@ -795,7 +851,21 @@ class Store:
                     merged = dict(old)
                     for key, value in b.items():
                         if key == "lines":
-                            merged[key] = value
+                            if preserve_lines:
+                                # 搜索/聚合摘要常只带当前线路的 1 集；不能覆盖
+                                # 详情里多线路多集。旧线保留，同线取更长。
+                                old_lines = merged.get("lines") or {}
+                                new_lines = value if isinstance(value, dict) else {}
+                                union = dict(old_lines) if isinstance(old_lines, dict) else {}
+                                for ln, eps in new_lines.items():
+                                    cur = union.get(ln)
+                                    if not isinstance(cur, list) or (
+                                            isinstance(eps, list)
+                                            and len(eps) >= len(cur)):
+                                        union[ln] = eps
+                                merged[key] = union
+                            else:
+                                merged[key] = value
                             continue
                         if key == "locator" and merged.get("locator", {}).get(
                                 "kind") == "t4":
@@ -1351,7 +1421,8 @@ class Store:
             guids = meta["episode_guids"]
             return self.get_episode_target(guids[index]) if 0 <= index < len(guids) else None
         for g in self._titles:
-            if season_guid(g) == season_g:
+            sn = title_season_number(self._titles[g].get("title") or "")
+            if season_g in (season_guid(g, sn), season_guid(g, 1)):
                 ln = self.best_line(g)
                 return self.resolve_episode(g, ln, index)
         return None

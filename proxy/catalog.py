@@ -3134,7 +3134,9 @@ class Catalog:
             for attempt, tmo in enumerate((16.0, 10.0, 8.0)):
                 briefs = await once(tmo)
                 if briefs:
-                    store.remember_merged([b for b in briefs if b.get("lines")])
+                    store.remember_merged(
+                        [b for b in briefs if b.get("lines")],
+                        preserve_lines=True)
                     return briefs
             return []
 
@@ -3167,7 +3169,9 @@ class Catalog:
                         briefs = self._briefs_from_vods(
                             vods, source, route, scope, cat)
                         if briefs:
-                            store.remember_merged([b for b in briefs if b.get("lines")])
+                            store.remember_merged(
+                                [b for b in briefs if b.get("lines")],
+                                preserve_lines=True)
                             return briefs
                 finally:
                     for t in tasks:
@@ -3295,7 +3299,7 @@ class Catalog:
 
         loaded = [ready[b["guid"]] for b in missing if b["guid"] in ready]
         if loaded:
-            store.remember_merged(loaded)
+            store.remember_merged(loaded, preserve_lines=True)
         return [ready[b["guid"]] for b in window if b["guid"] in ready]
 
     # --------------------------------------- 单源独立库：跨四类交错窗口
