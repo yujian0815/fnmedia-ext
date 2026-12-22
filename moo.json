@@ -659,14 +659,26 @@
               "size_mb": 28.81
             }
           }
+        },
+        "1.4.74": {
+          "updated_at": "2026-12-22T13:07:53Z",
+          "changelog": "## 1.4.74 — 2026-12-22（修复点击海报卡顿与自更新后应用中心显示未启用，#176）\n\n修复点击海报/进入详情时偶发卡顿几秒，以及自更新后应用中心仍显示「启用」的问题：\n\n- **全源目录刷新不再重复落库**：`proxy/app.py` 的 `_schedule_folder_full_fallback` 启动的全源聚合任务传 `persist_first_screen=False`，目标 brief 由 `_commit_folder_generation` 权威提交，producer 完结时再异步持久化，避免软超时后在事件循环上对几十个命中 brief 逐个 `merge_source_results` 重建索引，导致同时到达的 `play/info`、`mediadb/list` 等请求排队 3–6 秒。\n- **首屏持久化移出事件循环**：`_aggregate_briefs` 的 `_commit_first_screen` 改为 async，通过 `_persist_search_serialized`（线程 + 串行锁）在 `asyncio.to_thread` 中落库；producer final 的持久化也移到线程，保持索引重建互斥的同时不再阻塞事件循环。\n- **自更新后同步应用中心状态（#176）**：`proxy/updater.py` 生成的 `apply-update.sh` 在 `install.sh` 完成且服务 active 后调用 `appcenter-cli start fnmedia-ext` 刷新应用中心的应用状态，解决自更新只走 systemd 导致应用中心仍显示「启用」的问题；命令缺失或失败仅写日志，不阻断升级。\n- 新增/补充回归：`tests/test_cold_folder_progress.py` 覆盖全源首屏不重复落库与持久化不阻塞事件循环，`tests/test_updater_apply_result.py` 覆盖自升级脚本调用应用中心启用；全量回归通过。",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.74/fnmedia-ext-1.4.74.fpk",
+              "sha256": "35c2bd0010a5e6d5cc113d93cfdfd8126c2159ce3b6de0a3c32c6aad37d13e2e",
+              "size": 30212815,
+              "size_mb": 28.81
+            }
+          }
         }
       },
-      "version": "1.4.73",
-      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.73/fnmedia-ext-1.4.73.fpk",
-      "sha256": "9214fd14fcd89dfa9de4efb7832dca205946aea56f26d8b0d596150ceb141c47",
+      "version": "1.4.74",
+      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.74/fnmedia-ext-1.4.74.fpk",
+      "sha256": "35c2bd0010a5e6d5cc113d93cfdfd8126c2159ce3b6de0a3c32c6aad37d13e2e",
       "size": 28.81,
-      "updated_at": "2026-12-22T02:29:14Z",
-      "changelog": "## 1.4.73 — 2026-12-22（修复综艺季号显示与固定线路集数错位）\n\n修复综艺详情/季列表仍显示第 1 季、线路墙多线路集数不对应以及切线路后播错集的问题：\n\n- **按标题识别综艺季号**：`proxy/store.py` 新增标题季号解析（支持「第N季」「Season N」「Sxx」及中文数字），`proxy/inject.py` 与 `proxy/app.py` 在详情、季列表、集列表、播放信息和历史记录中统一使用该季号，标题为「现在就出发 第四季」的综艺不再显示成第 1 季。\n- **固定线路使用自身集列表**：`proxy/app.py` 的固定线路季/集接口改为读取该线路自己的 `lines` 列表，并按线路身份登记每集 media/video；播放信息优先使用固定线路的集标题与集号，切换线路后不再拿默认线路的顺序套用导致错集。\n- **摘要不再覆盖多线路详细数据**：`proxy/store.py` 的 `remember_merged` 新增 `preserve_lines` 选项，搜索/目录/榜单的局部摘要更新时保留既有线路并同线取更长数据（完整更新仍按原语义替换）；小雅绑定线路季号同步修正。\n- 新增 `tests/test_variety_season_episodes.py`，并更新 `tests/test_catalog_race.py`、`tests/test_cms_window_compat.py` 适配新参数；全量回归通过。",
+      "updated_at": "2026-12-22T13:07:53Z",
+      "changelog": "## 1.4.74 — 2026-12-22（修复点击海报卡顿与自更新后应用中心显示未启用，#176）\n\n修复点击海报/进入详情时偶发卡顿几秒，以及自更新后应用中心仍显示「启用」的问题：\n\n- **全源目录刷新不再重复落库**：`proxy/app.py` 的 `_schedule_folder_full_fallback` 启动的全源聚合任务传 `persist_first_screen=False`，目标 brief 由 `_commit_folder_generation` 权威提交，producer 完结时再异步持久化，避免软超时后在事件循环上对几十个命中 brief 逐个 `merge_source_results` 重建索引，导致同时到达的 `play/info`、`mediadb/list` 等请求排队 3–6 秒。\n- **首屏持久化移出事件循环**：`_aggregate_briefs` 的 `_commit_first_screen` 改为 async，通过 `_persist_search_serialized`（线程 + 串行锁）在 `asyncio.to_thread` 中落库；producer final 的持久化也移到线程，保持索引重建互斥的同时不再阻塞事件循环。\n- **自更新后同步应用中心状态（#176）**：`proxy/updater.py` 生成的 `apply-update.sh` 在 `install.sh` 完成且服务 active 后调用 `appcenter-cli start fnmedia-ext` 刷新应用中心的应用状态，解决自更新只走 systemd 导致应用中心仍显示「启用」的问题；命令缺失或失败仅写日志，不阻断升级。\n- 新增/补充回归：`tests/test_cold_folder_progress.py` 覆盖全源首屏不重复落库与持久化不阻塞事件循环，`tests/test_updater_apply_result.py` 覆盖自升级脚本调用应用中心启用；全量回归通过。",
       "readme_url": "README.md"
     }
   }
