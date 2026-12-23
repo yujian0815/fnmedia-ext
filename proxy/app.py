@@ -6091,6 +6091,7 @@ async def user_get_data(request: Request):
 
 @app.api_route("/v/api/v1/mediadb/list", methods=["GET", "POST"])
 async def mediadb_list(request: Request):
+    _mob_client = _client_of(request)
     upstream = await forward_upstream(request)
     # 当前账号（用于按账号显隐；识别失败/管理员安全放行）
     viewer = fnusers.resolve(request)
@@ -6165,7 +6166,8 @@ async def mediadb_list(request: Request):
                     "title": catalogmod.catalog_title(cat),
                     "poster": ps[0] if ps else "",
                     "posters": ps,
-                    "category": catalogmod.catalog_mdb(cat),
+                    "category": clientmod.mobile_lib_category(
+                _mob_client, catalogmod.catalog_mdb(cat)),
                     "view_type": 0, "poster_type": 0, "refresh_disabled": True,
                 })
         # 3) 单源独立媒体库（用户在管理页为某个源勾选“作为独立媒体库”）
@@ -6220,6 +6222,9 @@ async def mediadb_list(request: Request):
         # 1) 标注库键；2) 过滤“管理员隐藏”与“当前账号无权限”的库
         visible = []
         for d in inserts:
+            # 手机端虚拟库 category 呈现为 Mix（见 client.mobile_lib_category）
+            d["category"] = clientmod.mobile_lib_category(
+                _mob_client, d.get("category"))
             key = guid2key.get(d["guid"], "")
             d["_vkey"] = key
             if key and not vlibs.account_can_see(viewer, key):
@@ -6295,6 +6300,7 @@ async def mediadb_list(request: Request):
 @app.get("/v/api/v1/mdb/{guid}")
 async def mdb_detail(guid: str, request: Request):
     """App（Flutter）打开媒体库前会用 /mdb/<guid> 校验库是否存在。"""
+    _mob_client = _client_of(request)
     # 子账号无权限 / 被隐藏的虚拟库：伪装成“库不存在”，防止直接用 guid 进入
     if not _viewer_can_open_lib(request, guid):
         return JSONResponse({"code": -6, "msg": "此媒体库不存在", "data": None})
@@ -6326,7 +6332,8 @@ async def mdb_detail(guid: str, request: Request):
         payload = {
             "guid": guid,
             "name": chartmod.chart_cat_title(cat),
-            "category": chartmod.chart_cat_mdb(cat),
+            "category": clientmod.mobile_lib_category(
+                _mob_client, chartmod.chart_cat_mdb(cat)),
             "dir_list": [], "lan": "zh-CN", "auto_scrap_subtitle": 0,
             "include_adult": False, "subtitle_lan": "zh-CN",
             "poster": posters[0] if posters else "",
@@ -6399,7 +6406,8 @@ async def mdb_detail(guid: str, request: Request):
         cat = HOT_GUID_CAT.get(guid) or ("tv" if guid == HOT_LEGACY_GUID else "movie")
         return JSONResponse({"code": 0, "msg": "", "data": {
             "guid": guid, "name": chartmod.chart_cat_title(cat),
-            "category": chartmod.chart_cat_mdb(cat),
+            "category": clientmod.mobile_lib_category(
+                _mob_client, chartmod.chart_cat_mdb(cat)),
             "dir_list": [], "lan": "zh-CN", "auto_scrap_subtitle": 0,
             "include_adult": False, "subtitle_lan": "zh-CN",
             "poster": "", "poster_type": 0, "posters": [],
@@ -8778,7 +8786,7 @@ async def _vod_line_folder(parent: str, body: dict, client, request=None) -> JSO
                     "mdb_name": f"{_wcf.get('title') or '线路'} · {_wtf}条线路",
                     "mdb_category": _wcf.get("category") or "Movie",
                     "top_dir": "", "dir": parent, "total": _wtf,
-                    "list": _wrf, "jump_list": None, "partial": True}},
+                    "list": _wrf, "jump_list": clientmod.jump_list_for(client), "partial": True}},
                     headers=_folder_response_headers(parent, _wtf))
     if not _force:
         _wc = _wall_cache_get(parent)
@@ -8823,7 +8831,7 @@ async def _vod_line_folder(parent: str, body: dict, client, request=None) -> JSO
                     "mdb_name": f"{_wc.get('title') or '线路'} · {_wt}条线路",
                     "mdb_category": _wc.get("category") or "Movie",
                     "top_dir": "", "dir": parent, "total": _wt,
-                    "list": _wr, "jump_list": None,
+                    "list": _wr, "jump_list": clientmod.jump_list_for(client),
                     "partial": bool(_w_dropped or _t4_pending)}},
                     headers=_folder_response_headers(parent, _wt))
             # 所有缓存行当前都无法解析：不复用空旧墙，落入下面的重建路径。
@@ -8858,7 +8866,7 @@ async def _vod_line_folder(parent: str, body: dict, client, request=None) -> JSO
         # 不塞占位卡，客户端可重试，后台 producer 完成后落库。
         return JSONResponse({"code": 0, "msg": "", "data": {
             "mdb_name": title or "线路", "mdb_category": "Movie", "top_dir": "",
-            "dir": parent, "total": 0, "list": [], "jump_list": None,
+            "dir": parent, "total": 0, "list": [], "jump_list": clientmod.jump_list_for(client),
             "partial": True}},
             headers=_folder_response_headers(parent, 0))
     index = _vod_resume_index(brief)
@@ -9278,7 +9286,7 @@ async def _vod_line_folder(parent: str, body: dict, client, request=None) -> JSO
     return JSONResponse({"code": 0, "msg": "", "data": {
         "mdb_name": f"{brief.get('title', '')} · {total}条线路",
         "mdb_category": mdb_category, "top_dir": "", "dir": parent,
-        "total": total, "list": rows, "jump_list": None,
+        "total": total, "list": rows, "jump_list": clientmod.jump_list_for(client),
         "partial": _wall_partial}},
         headers=_resp_headers)
 
@@ -9400,7 +9408,7 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
                     catalog.refresh_routes(config.enabled_sources()))
             return JSONResponse({"code": 0, "msg": "", "data": {
                 "mdb_name": lib_name, "mdb_category": "Mix", "top_dir": "",
-                "dir": "", "total": 0, "list": [], "jump_list": None}})
+                "dir": "", "total": 0, "list": [], "jump_list": clientmod.jump_list_for(client)}})
         page = max(1, int(body.get("page") or body.get("page_index") or 1))
         page_size = max(1, min(int(body.get("page_size") or 22), 100))
         offset = int(body["offset"]) if body.get("offset") is not None \
@@ -9432,7 +9440,7 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
             _wall_warm_enqueue(briefs, 2)
         return JSONResponse({"code": 0, "msg": "", "data": {
             "mdb_name": lib_name, "mdb_category": "Mix", "top_dir": "",
-            "dir": "", "total": total, "list": rows, "jump_list": None}})
+            "dir": "", "total": total, "list": rows, "jump_list": clientmod.jump_list_for(client)}})
 
     # —— 海量分类片库：按资源站分类深翻，前端无限滚动逐页请求 ——
     # App/TV 目录导航可能只带 parent_guid：两者任一命中库 guid 即进入本分支。
@@ -9452,12 +9460,12 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
     if ccat is not None:
         mdb_name = (catalogmod.catalog.fine_title(ccat) if _fine
                     else catalogmod.catalog_title(ccat))
-        mdb_cat = catalogmod.catalog_mdb(
-            catalogmod.catalog.fine_coarse(ccat) if _fine else ccat)
+        mdb_cat = clientmod.mobile_lib_category(client, catalogmod.catalog_mdb(
+            catalogmod.catalog.fine_coarse(ccat) if _fine else ccat))
         if not catalog_enabled() or not catalog.available(ccat):
             return JSONResponse({"code": 0, "msg": "", "data": {
                 "mdb_name": mdb_name, "mdb_category": mdb_cat, "top_dir": "",
-                "dir": "", "total": 0, "list": [], "jump_list": None}})
+                "dir": "", "total": 0, "list": [], "jump_list": clientmod.jump_list_for(client)}})
 
         # 路由表过期则后台重建（不阻塞）
         if catalog.routes_stale() and not catalog._refreshing:
@@ -9569,7 +9577,7 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
         return JSONResponse({"code": 0, "msg": "", "data": {
             "mdb_name": mdb_name, "mdb_category": mdb_cat, "top_dir": "",
             "dir": "", "total": total, "list": rows,
-            "jump_list": None}})
+            "jump_list": clientmod.jump_list_for(client)}})
 
     _hg = parent or aguid  # L24：parent 优先，防下钻时 ancestor 库根覆盖细分类
     _hot_all = fine_lib_key(_hg) or ""
@@ -9583,11 +9591,11 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
     if cat is None:
         return await forward_upstream(request)
     mdb_name = chartmod.chart_cat_title(cat)
-    mdb_cat = chartmod.chart_cat_mdb(cat)
+    mdb_cat = clientmod.mobile_lib_category(client, chartmod.chart_cat_mdb(cat))
     if not charts_enabled():
         return JSONResponse({"code": 0, "msg": "", "data": {
             "mdb_name": mdb_name, "mdb_category": mdb_cat, "top_dir": "",
-            "dir": "", "total": 0, "list": [], "jump_list": None,
+            "dir": "", "total": 0, "list": [], "jump_list": clientmod.jump_list_for(client),
         }})
     # 榜单只读、秒开；缓存过期时后台补刷（stale-while-revalidate），不阻塞本次响应。
     interval = max(1800, int(config.get().get("hot_refresh_interval", 6 * 3600)))
@@ -9616,7 +9624,7 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
         "dir": "",
         "total": len(all_rows),
         "list": out_rows,
-        "jump_list": None,
+        "jump_list": clientmod.jump_list_for(client),
     }}
     try:
         _poster_warm_kick(out_rows, 30)

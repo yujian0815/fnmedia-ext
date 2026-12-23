@@ -18,6 +18,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import httpx
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
 import app as appmod
@@ -142,6 +144,51 @@ class VirtualTagListTests(unittest.TestCase):
             "ancestor_guid=0123456789abcdef0123456789abcdef&is_favorite=0")
         upstream.assert_called_once()
         self.assertEqual(json.loads(resp.body)["code"], -6)
+
+
+class VirtualLibraryCategoryTests(unittest.IsolatedAsyncioTestCase):
+    """1.4.86：手机端虚拟库 category 呈现 Mix（真机 Mix 库可打开，Movie/TV 不发库页请求）。"""
+
+    ROWS = [{
+        "guid": "fnmedia-line-folder:abc", "type": "Directory",
+        "title": "测试片", "status": "豆瓣热榜", "genres": ["A"],
+        "release_date": "2026", "air_date": "2026",
+        "poster": "/x.jpg", "poster_width": 0, "poster_height": 0,
+        "vote_average": 8.4, "can_play": 0,
+    }]
+
+    async def _item_list(self, ua):
+        with patch.object(appmod, "charts_enabled", lambda: True), \
+                patch.object(appmod, "_chart_rows_all", lambda body, cat: self.ROWS), \
+                patch.object(appmod.chart_cache, "stale", lambda interval: False), \
+                patch.object(appmod, "_poster_warm_kick", lambda *a, **k: None):
+            async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=appmod.app),
+                    base_url="http://test") as client:
+                resp = await client.post(
+                    "/v/api/v1/item/list",
+                    json={"ancestor_guid": HOT_MOVIE_GUID, "page": 1, "page_size": 22},
+                    headers={"user-agent": ua})
+        return resp
+
+    async def test_mobile_virtual_library_category_is_mix(self):
+        for ua in IOS_UAS + (
+                "Dalvik/2.1.0 (Linux; U; Android 15; V2203A)",):
+            with self.subTest(ua=ua):
+                resp = await self._item_list(ua)
+                self.assertEqual(resp.status_code, 200)
+                data = resp.json()["data"]
+                self.assertEqual(data["mdb_category"], "Mix")
+                self.assertEqual(data["jump_list"], [])
+                self.assertEqual(len(data["list"]), 1)
+
+    async def test_tv_virtual_library_keeps_movie_category(self):
+        resp = await self._item_list(
+            "1.4.2 (com.trim.tv; build:14209; Android 35) okHttp/4.9.0")
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()["data"]
+        self.assertEqual(data["mdb_category"], "Movie")
+        self.assertIsNone(data["jump_list"])
 
 
 if __name__ == "__main__":

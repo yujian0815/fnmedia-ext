@@ -170,6 +170,34 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(detail["genres"], [])
             self.assertEqual(detail["item"]["vote_average"], "7.9")
 
+    def test_mobile_virtual_lib_category_presented_as_mix(self):
+        # 1.4.85 真机：TV 打开热门电影(Movie)正常；Android/iOS 手机端打开
+        # 同库 item/mdb/tag/list 均 200 后不再发库页 item/list，整页网络
+        # 异常；Mix 库（动漫/综艺）手机端正常发 item/list。手机端虚拟库
+        # category 呈现为 Mix，TV/Web 不变。用真机真实 UA 复现。
+        for ua in ("1.13.0 (com.trim.media; build:1130013; Android 15) "
+                   "Flutter/3.11.5",
+                   "1.13.1 (com.trim.media.ios; build:1131051; iOS 27.3) "
+                   "Flutter/3.11.5",
+                   "com.trim.media.ohar"):
+            profile = client.parse_user_agent(ua)
+            self.assertTrue(profile.is_mobile, ua)
+            self.assertEqual(
+                client.mobile_lib_category(profile, "Movie"), "Mix")
+            self.assertEqual(
+                client.mobile_lib_category(profile, "TV"), "Mix")
+            self.assertEqual(
+                client.mobile_lib_category(profile, "Mix"), "Mix")
+            self.assertEqual(client.jump_list_for(profile), [])
+        for ua in ("1.5.2 (com.trim.tv; build:15224; Android 35) "
+                   "okHttp/4.9.0", "trimemedia-web"):
+            profile = client.parse_user_agent(ua)
+            self.assertEqual(
+                client.mobile_lib_category(profile, "Movie"), "Movie")
+            self.assertEqual(
+                client.mobile_lib_category(profile, "TV"), "TV")
+            self.assertIsNone(client.jump_list_for(profile))
+
     def test_nonstrict_responses_are_not_rewritten(self):
         row = {"release_date": "2024", "status": "在线", "can_play": 1}
         for ua in ("trimemedia-web", "unknown-client"):

@@ -36,6 +36,9 @@ class LibPosterTests(unittest.TestCase):
         p = mock.patch("tmdb._lib_whitelist", return_value=["chart", "catalog"])
         p.start()
         self.addCleanup(p.stop)
+        p = mock.patch("douban.blocked", return_value=False)
+        p.start()
+        self.addCleanup(p.stop)
         inject.set_host_dead_provider(None)
 
     def test_list_card_keeps_source_cover_over_douban(self):
@@ -119,6 +122,9 @@ class DoubanPlaceholderTests(unittest.TestCase):
         p = mock.patch("tmdb._lib_whitelist", return_value=["chart", "catalog"])
         p.start()
         self.addCleanup(p.stop)
+        p = mock.patch("douban.blocked", return_value=False)
+        p.start()
+        self.addCleanup(p.stop)
         inject.set_host_dead_provider(None)
 
     def test_placeholder_cover_keeps_source(self):
@@ -146,6 +152,9 @@ class DetailCoverTests(unittest.TestCase):
 
     def setUp(self):
         p = mock.patch("tmdb._lib_whitelist", return_value=["chart", "catalog"])
+        p.start()
+        self.addCleanup(p.stop)
+        p = mock.patch("douban.blocked", return_value=False)
         p.start()
         self.addCleanup(p.stop)
         inject.set_host_dead_provider(None)

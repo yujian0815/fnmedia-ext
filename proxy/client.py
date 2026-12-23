@@ -115,6 +115,31 @@ def parse_user_agent(ua: str | None) -> Client:
     return Client(UNKNOWN, s)
 
 
+def mobile_lib_category(client: Client, category: str | None) -> str:
+    """手机端虚拟库 category 呈现。
+
+    2026-12-23 真机日志对比（1.4.85）：TV 打开热门电影（category=Movie）
+    正常发库页 item/list 并显示 160 项；Android/iOS 手机端打开同一库时
+    item/mdb/tag/list 均 HTTP 200，之后不再发库页 item/list，整页
+    「网络异常」计数 0。而 category=Mix 的动漫新番/热门综艺，iOS 打开后
+    正常发库页 item/list。手机端 Movie/TV 库页与 Mix 库页走不同页面逻辑，
+    前者在虚拟库（无官方筛选维度/dir_list 为空）上断在发 item/list 之前。
+    故手机端把虚拟库 category 一律呈现为 Mix（与卡片 ancestor_category
+    一致），内容/分页不变；TV/Web 保持 Movie/TV 原样不回归。
+    """
+    cat = str(category or "")
+    if getattr(client, "is_mobile", False) and cat in ("Movie", "TV"):
+        return "Mix"
+    return cat
+
+
+def jump_list_for(client: Client):
+    """item/list 信封 jump_list：官方形态为列表（Web 以 ?? [] 兜底、T4 下钻
+    返回真实 trail 列表）。手机端严格模型对 null 整页解析失败的风险高于
+    TV/Web，故手机端下发空数组，其余端保持既有 null 不回归。"""
+    return [] if getattr(client, "is_mobile", False) else None
+
+
 # --------------------------------------------------------------- 出口规整
 
 # TV(Flutter) 列表模型真实接受的本地库卡片字段集合（白名单）。
