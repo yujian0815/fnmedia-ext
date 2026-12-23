@@ -125,15 +125,21 @@ class VirtualTagListTests(unittest.TestCase):
             resp = asyncio.run(endpoint(_request(query, ua)))
         return resp, upstream
 
-    def test_virtual_library_tag_list_phone_forwarded_like_1474(self):
-        # 1.4.87 对照实验：手机端回退 1.4.74 透传官方（本地 code0 空
-        # 筛选疑让手机端在发 item/list 前整页失败，11:29 真机日志）。
+    def test_virtual_library_tag_list_phone_local_empty(self):
+        # 1.4.90：手机端虚拟库也必须本地回 code0 空筛选条。1.4.89 把
+        # 手机端回退官方透传后，15:26 iOS 真机打开热门电影（category
+        # 已是 Mix）仍在 tag/list 收到官方错误信封后整页空白、不再发
+        # item/list；1.4.86 已修正 category，但 1.4.87 的透传回退把它
+        # 重新打破。虚拟库一律本地空筛选，真机才会继续请求 item/list。
         for ua in (IOS_UAS[0],
                    "1.13.0 (com.trim.media; Android 15) Flutter/3.11.5"):
             resp, upstream = self._call(
                 f"ancestor_guid={HOT_MOVIE_GUID}&is_favorite=0&lan=zh-CN", ua)
-            upstream.assert_called_once()
-            self.assertEqual(json.loads(resp.body)["code"], -6)
+            upstream.assert_not_called()
+            payload = json.loads(resp.body)
+            self.assertEqual(payload["code"], 0)
+            self.assertEqual(payload["data"]["genres"], [])
+            self.assertEqual(payload["data"]["locate"], [])
 
     def test_virtual_library_tag_list_tv_web_local_empty(self):
         for ua in ("1.5.2 (com.trim.tv; Android 35) okHttp/4.9.0",

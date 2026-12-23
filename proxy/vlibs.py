@@ -238,4 +238,3 @@ def account_online_allowed(user: dict) -> bool:
         return bool(config.get().get("acl_default_online", True))
     # 已配置账号：用其授权里的特殊标记 "__online__" 决定
     return "__online__" in allow
-

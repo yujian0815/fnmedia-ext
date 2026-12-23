@@ -6137,14 +6137,15 @@ async def mediadb_list(request: Request):
                         ps.append(p)
                     if len(ps) >= 8:
                         break
-                inserts.append({
+                _chart_card = {
                     "guid": CHART_LIB_GUIDS[cat],
                     "title": chartmod.chart_cat_title(cat),
                     "poster": ps[0] if ps else "",
                     "posters": ps,
                     "category": chartmod.chart_cat_mdb(cat),
                     "view_type": 0, "poster_type": 0, "refresh_disabled": True,
-                })
+                }
+                inserts.append(_chart_card)
         # 2) 海量分类片库（资源站深翻）；仅在已建立分类路由时展示。
         # 海报只读本页/密集缓存，绝不在此联网抓取——TV/安卓 App 对该接口超时很敏感，
         # 一次资源站首页请求可能耗时十余秒，导致客户端提示“加载失败/媒体库不存在”。
