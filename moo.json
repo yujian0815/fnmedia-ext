@@ -755,14 +755,26 @@
               "size_mb": 28.89
             }
           }
+        },
+        "1.4.94": {
+          "updated_at": "2026-12-23T16:32:04Z",
+          "changelog": "## 1.4.94\n- 修复 iOS relay 对普通 CMS 带 Referer 直链（如 ❤百度/dbm3u8）在 ffmpeg 启动失败时 502 的问题：带 headers 重试一次。\n- 新增回归测试；不改变默认无 Referer 兼容策略及播放选线/竞速/清单语义。",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.94/fnmedia-ext-1.4.94.fpk",
+              "sha256": "d78591656c9b6d4690281c784a8ce06261b02f65b8894f89a9b6e737ce91dec2",
+              "size": 30300130,
+              "size_mb": 28.9
+            }
+          }
         }
       },
-      "version": "1.4.93",
-      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.93/fnmedia-ext-1.4.93.fpk",
-      "sha256": "8fabf979b411d7bc6b8b8329fdb9a346b22e9b55e2ce1be89de4f5f57f3153ca",
-      "size": 28.89,
-      "updated_at": "2026-12-23T11:44:10Z",
-      "changelog": "## 1.4.93 — 2026-12-23\n\n### 新版 iOS App 红果/源视频 HTTP Error：首次播放元数据先等真实时长与大小\n\n- Issue #143：飞牛播放器 1.38.5（新 bundle `com.trim.app.ios`）在红果短剧(Web容器) 等线路收到 206 后立即报 HTTP Error。首次 `stream/list` 时 relay 刚在后台启动，插件先下发 5400 秒 / 约 2.7GB 的兜底元数据（详情页显示 1 小时 30 分钟 / 2.51GB），而实际文件仅 38–49MB、77–141 秒，约 0.2 秒后真实值才就绪。\n- 修复：iOS relay 先启动后台任务，并在最多 2 秒内等待真实时长（ffprobe 或已就绪清单）后再生成 duration、file.size、wrapper MKV 与 .mkv 路径；超时仍按原逻辑兜底，不阻塞播放。\n- 修复：`parse_user_agent` 支持新版 App bundle `com.trim.app.ios`，不再把主进程 UA 误判为 Android。\n- 不改变播放选线、竞速、清单与分片语义。",
+      "version": "1.4.94",
+      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.94/fnmedia-ext-1.4.94.fpk",
+      "sha256": "d78591656c9b6d4690281c784a8ce06261b02f65b8894f89a9b6e737ce91dec2",
+      "size": 28.9,
+      "updated_at": "2026-12-23T16:32:04Z",
+      "changelog": "## 1.4.94\n- 修复 iOS relay 对普通 CMS 带 Referer 直链（如 ❤百度/dbm3u8）在 ffmpeg 启动失败时 502 的问题：带 headers 重试一次。\n- 新增回归测试；不改变默认无 Referer 兼容策略及播放选线/竞速/清单语义。",
       "readme_url": "README.md"
     }
   }
