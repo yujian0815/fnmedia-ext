@@ -6054,6 +6054,25 @@ async def _refresh_libs_after_visibility() -> None:
 
 
 
+@app.get("/v/api/v1/tag/list")
+async def virtual_tag_list(request: Request):
+    """虚拟库/二级线路墙的筛选条：本地回空，不透传官方。
+
+    虚拟库（热门/海量/独立/T4 等）与 line-folder 都不存在于官方后端；
+    透传会回错误信封（code!=0），iOS App 打开热门电影等虚拟库时在
+    tag/list 这一步就整页「网络异常」，根本不会再发 item/list
+    （2026-12-23 iOS 真机日志实证）。真实本地库仍透传官方。
+    """
+    ag = request.query_params.get("ancestor_guid") \
+        or request.query_params.get("parent_guid") or ""
+    if _parse_line_folder_guid(ag) or (ag and _vkey_for_guid(ag)):
+        return JSONResponse({"code": 0, "msg": "", "data": {
+            "genres": [], "resolutions": [], "color_range": [],
+            "audio_type": [], "locate": [], "decades": [],
+            "recognition_status": []}})
+    return await forward_upstream(request)
+
+
 @app.post("/v/api/v1/user/getData")
 async def user_get_data(request: Request):
     """虚拟库的 per-lib 用户数据：官方后端不认识我们的虚拟库 guid，透传会回

@@ -1,0 +1,138 @@
+"""iOS 真机回归（1.4.82）：热门电影「网络异常」+ 搜索无结果。
+
+根因两条（2026-12-23 iOS 真机日志 + UDS 复现）：
+1. 打开虚拟库时 App 先调 tag/list(ancestor_guid=虚拟库guid)，旧实现透传
+   官方，官方不认识虚拟 guid 回错误信封，iOS 整页「网络异常」且不再发
+   item/list。虚拟库/line-folder 必须本地回空筛选条。
+2. iOS 与 TV 同为 Flutter 严格列表模型，旧实现把 iOS 当宽松端：榜单卡
+   genres 字符串标签、status「豆瓣热榜/在线」、release_date 纯年份下发后
+   整页 fromJson 失败（HTTP 200 有数据，App 显示网络异常/搜索无结果）。
+   iOS 必须走与 TV 相同的严格卡片规整；Web/Android 原样不变。
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
+
+import app as appmod
+import client
+from fastapi.responses import JSONResponse
+from starlette.requests import Request
+
+IOS_UAS = (
+    "1.12.2 (com.trim.media.ios; build:1122011; iOS 27.2) Flutter/3.11.5",
+    "Runner/1.12.2 (com.trim.media.ios; build:1122011; iOS 27.2) "
+    "Alamofire/5.11.2",
+)
+HOT_MOVIE_GUID = "0b10d767319eb8cab9d99373ede48d0a"
+
+
+def _tag_list_endpoint():
+    for route in appmod.app.routes:
+        if getattr(route, "path", "") == "/v/api/v1/tag/list":
+            return route.endpoint
+    raise AssertionError("tag/list route not registered")
+
+
+def _request(query: str) -> Request:
+    return Request({
+        "type": "http", "method": "GET", "path": "/v/api/v1/tag/list",
+        "query_string": query.encode(), "headers": [],
+    })
+
+
+class IosStrictCardTests(unittest.TestCase):
+    def test_ios_native_uas_are_strict(self):
+        for ua in IOS_UAS:
+            with self.subTest(ua=ua):
+                profile = client.parse_user_agent(ua)
+                self.assertEqual(profile.kind, client.IOS)
+                self.assertTrue(profile.is_mobile)
+                self.assertTrue(profile.strict_card)
+
+    def test_hot_chart_card_normalized_for_ios(self):
+        row = {
+            "guid": "fnmedia-line-folder:abc", "type": "Directory",
+            "title": "以他人之名", "status": "豆瓣热榜",
+            "genres": ["A24", "纪录片", "连续上榜4周"],
+            "release_date": "2026", "air_date": "2026",
+            "poster": "/v/api/v1/sys/img/online/x.jpg",
+            "poster_width": 0, "poster_height": 0,
+            "vote_average": 8.4, "can_play": 0,
+            "play_item_guid": "", "play_error": "",
+            "ancestor_guid": HOT_MOVIE_GUID, "ancestor_category": "Mix",
+        }
+        for ua in IOS_UAS:
+            card = client.normalize_card(dict(row), client.parse_user_agent(ua))
+            self.assertNotIn("genres", card)
+            self.assertNotIn("poster_width", card)
+            self.assertEqual(card["status"], "1")
+            self.assertEqual(card["release_date"], "2026-01-01")
+            self.assertEqual(card["air_date"], "2026-01-01")
+            self.assertEqual(card["type"], "Directory")
+            self.assertEqual(card["guid"], row["guid"])
+
+    def test_search_card_normalized_for_ios(self):
+        row = {
+            "guid": "fnmedia-line-folder:def", "type": "Directory",
+            "title": "【在线】庆余年 ·全46集", "status": "在线",
+            "genres": [], "release_date": "2019", "air_date": "2019",
+            "vote_average": 0.0, "can_play": 0,
+            "play_item_guid": "", "play_error": "",
+        }
+        card = client.normalize_card(
+            dict(row), client.parse_user_agent(IOS_UAS[0]))
+        self.assertEqual(card["status"], "1")
+        self.assertEqual(card["release_date"], "2019-01-01")
+        self.assertNotIn("genres", card)
+
+    def test_web_and_android_unchanged(self):
+        row = {"guid": "g", "status": "在线", "release_date": "2024",
+               "genres": ["剧情"]}
+        for ua in ("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) "
+                   "AppleWebKit/605.1.15 Safari/604.1",
+                   "Dalvik/2.1.0 (Linux; U; Android 15; V2203A)"):
+            profile = client.parse_user_agent(ua)
+            self.assertFalse(profile.strict_card)
+            self.assertIs(client.normalize_card(row, profile), row)
+
+
+class VirtualTagListTests(unittest.TestCase):
+    def _call(self, query):
+        endpoint = _tag_list_endpoint()
+        upstream = AsyncMock(return_value=JSONResponse(
+            {"code": -6, "msg": "此媒体库不存在", "data": None}))
+        with patch.object(appmod, "forward_upstream", upstream):
+            resp = asyncio.run(endpoint(_request(query)))
+        return resp, upstream
+
+    def test_virtual_library_tag_list_is_local_empty(self):
+        resp, upstream = self._call(
+            f"ancestor_guid={HOT_MOVIE_GUID}&is_favorite=0&lan=zh-CN")
+        upstream.assert_not_called()
+        payload = json.loads(resp.body)
+        self.assertEqual(payload["code"], 0)
+        self.assertEqual(payload["data"]["genres"], [])
+        self.assertEqual(payload["data"]["locate"], [])
+
+    def test_line_folder_tag_list_is_local_empty(self):
+        resp, upstream = self._call(
+            "parent_guid=fnmedia-line-folder%3Aabc&is_favorite=0")
+        upstream.assert_not_called()
+        self.assertEqual(json.loads(resp.body)["code"], 0)
+
+    def test_real_library_tag_list_still_forwarded(self):
+        resp, upstream = self._call(
+            "ancestor_guid=0123456789abcdef0123456789abcdef&is_favorite=0")
+        upstream.assert_called_once()
+        self.assertEqual(json.loads(resp.body)["code"], -6)
+
+
+if __name__ == "__main__":
+    unittest.main()

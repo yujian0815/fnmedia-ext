@@ -6,7 +6,11 @@
     * TV/盒子（Flutter，UA 含 com.trim.tv，okHttp 栈）最严格——卡片字段必须是它
       真实本地库字段集合的子集，status 必须是数字枚举串、日期必须 yyyy-MM-dd，
       多余字段或形态不符会让整页 fromJson 失败（整库“加载失败/无法播放”）。
-    * iOS/Android 手机端（com.trim.media.ios、Dalvik/okhttp、Alamofire、Dart）较宽松。
+    * iOS（com.trim.media.ios，Flutter/Alamofire）与 TV 同为 Flutter 严格模型：
+      genres 必须是整型 ID、status 数字串、日期 yyyy-MM-dd；下发字符串标签/
+      「在线」status/年份日期会整页 fromJson 失败（2026-12-23 iOS 真机实证：
+      热门电影「网络异常」、搜索无结果，服务端均 HTTP 200 且有数据）。
+    * Android 手机端（Dalvik/okhttp、Dart）较宽松。
     * Web（trimemedia-web）最宽松。
 
 本模块只做“识别 + 规整动作开关”，不发网络请求、无副作用，便于在每个出口统一调用。
@@ -83,7 +87,10 @@ def parse_user_agent(ua: str | None) -> Client:
     # 3) iOS 原生：bundle 标识最可靠；再退到系统/网络栈线索（无浏览器标识时）。
     if "com.trim.media.ios" in low or "iphone" in low or "ipad" in low \
             or "alamofire" in low:
-        return Client(IOS, s, is_mobile=True)
+        # iOS 与 TV 同走严格卡片规整（白名单裁剪 + status/日期归一）：
+        # 榜单卡 genres 字符串标签、status「豆瓣热榜/在线」、release_date
+        # 纯年份都会让 iOS 整页解析失败。Web/Android 不受影响。
+        return Client(IOS, s, is_mobile=True, strict_card=True)
 
     # 4) Android 手机/平板：Dalvik/ART 运行时 UA；裸 okhttp 多为安卓原生网络栈。
     #    注意：TV 的 UA 也含 okHttp，但已在第 1 步优先拦截，不会落到这里。
@@ -147,7 +154,7 @@ def _strict_date(v) -> str:
 def normalize_card(row: dict, client: Client) -> dict:
     """按端规整“媒体库/搜索列表卡片”。
 
-    仅对 TV 严格模型做白名单裁剪 + 枚举/日期规整；其它端原样返回（它们更宽松，
+    仅对 TV/iOS 严格模型做白名单裁剪 + 枚举/日期规整；其它端原样返回（它们更宽松，
     额外字段无害，裁剪反而会丢信息）。对单条与列表都安全（不修改入参）。
     """
     if not isinstance(row, dict):
@@ -197,7 +204,7 @@ def normalize_detail(obj, client: Client):
     才能进入播放页，故这里【绝不裁剪字段】，只把 TV 严格端会解析失败的形态归一：
       * 年份/日期/空值 -> 合法 yyyy-MM-dd 或空串，状态与列表枚举一致。
       * 递归处理内嵌的 item / Episode / Season 对象与列表。
-    手机/iOS/Web 原样返回。返回新对象，不修改入参。
+    手机 Android/Web 原样返回；iOS 与 TV 一样只归一日期/status。返回新对象，不修改入参。
     """
     if not client.strict_card or not isinstance(obj, dict):
         return obj

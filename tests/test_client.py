@@ -83,10 +83,12 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(card["release_date"], "2026-01-01")
         self.assertNotIn("genres", card)
 
-    def test_ios_bundle_remains_non_strict(self):
+    def test_ios_bundle_is_strict_like_tv(self):
+        # iOS 与 TV 同为 Flutter 严格列表模型（2026-12-23 真机实证：
+        # 字符串 genres/「在线」status/年份日期致整页解析失败）。
         profile = client.parse_user_agent("com.trim.media.ios Alamofire/5.11.2")
         self.assertEqual(profile.kind, client.IOS)
-        self.assertFalse(profile.strict_card)
+        self.assertTrue(profile.strict_card)
 
     def test_mobile_browser_is_web_not_native_app(self):
         # 移动浏览器 UA 含 iPhone/Android，但走 Web HLS 播放链；误判原生
@@ -127,7 +129,7 @@ class ClientTests(unittest.TestCase):
     def test_nonstrict_responses_are_not_rewritten(self):
         row = {"release_date": "2024", "status": "在线", "can_play": 1}
         for ua in ("trimemedia-web", "Dalvik/2.1.0 Android",
-                   "com.trim.media.ios", "unknown-client"):
+                   "unknown-client"):
             with self.subTest(ua=ua):
                 profile = client.parse_user_agent(ua)
                 self.assertIs(client.normalize_card(row, profile), row)
