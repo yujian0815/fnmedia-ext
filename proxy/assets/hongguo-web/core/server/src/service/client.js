@@ -664,14 +664,40 @@ async function searchPage(query, maxItemsArg, skip) {
 const APP_DETAIL_RETRIES = 2;
 const APP_DETAIL_RETRY_DELAY_MS = 400;
 
+/**
+ * 详情接口空 data 时轮换本地设备身份的冷却时间。
+ *
+ * 2026-12-23 线上实测：上游会对旧 device_id 的详情接口恒定返回 HTTP 200 + 空 data
+ * （同一身份搜索仍正常），换一个新 device_id 后立即能取到全部分集。旧的 api()
+ * 只在错误信息明确说 device_id 被拒时才轮换，覆盖不到这种静默软拦截；这里按冷却
+ * 时间轮换一次，后续所有请求都会使用新身份。env / config 指定的身份不可轮换。
+ */
+const EMPTY_DETAIL_ROTATE_COOLDOWN_MS = 60000;
+let lastEmptyDetailRotateAt = 0;
+
+/** 在详情空 data 且重试无效时轮换一次本地 device_id；成功返回 true。 */
+function rotateIdentityForEmptyDetail() {
+  const now = Date.now();
+  if (lastEmptyDetailRotateAt !== 0
+      && now - lastEmptyDetailRotateAt < EMPTY_DETAIL_ROTATE_COOLDOWN_MS) return false;
+  const current = IDENTITY.deviceId;
+  const nextId = Device.rotateDeviceId(BASE_QUERY, IDENTITY, current);
+  if (nextId === null || nextId === current) return false;
+  lastEmptyDetailRotateAt = now;
+  Log.warn('详情接口持续返回空 data，疑似设备身份被风控，已更换本地 device_id 并重试');
+  return true;
+}
+
 /** 详情缓存 6 小时。 */
 const EPISODE_CACHE_TTL_SEC = 21600;
 
 /** 取 App 详情；空 data 时重试，成功返回解析结果，全部落空才抛错。 */
 async function fetchAppEpisodes(sid) {
   let last = null;
+  let skipDelay = false;
   for (let attempt = 0; attempt <= APP_DETAIL_RETRIES; attempt++) {
-    if (attempt > 0) await Safeguards.sleep(APP_DETAIL_RETRY_DELAY_MS);
+    if (attempt > 0 && !skipDelay) await Safeguards.sleep(APP_DETAIL_RETRY_DELAY_MS);
+    skipDelay = false;
     const j = await api('POST', '/novel/player/multi_video_detail/v1',
       episodesBody(sid), null, 3, true);
     const data = Json.optObj(j.data);
@@ -680,6 +706,9 @@ async function fetchAppEpisodes(sid) {
     const result = parseEpisodeDetail(sid, vd);
     if (result.episodes.length > 0) return result;
     last = new Error('App 未返回剧集列表（空 data，疑似风控）');
+    if (attempt === APP_DETAIL_RETRIES - 1) {
+      skipDelay = rotateIdentityForEmptyDetail();
+    }
   }
   throw last;
 }
@@ -759,6 +788,9 @@ async function getEpisodesBatch(seriesIds, batchSizeArg) {
       }
     }
     pending = next;
+    if (round === APP_DETAIL_RETRIES - 1 && pending.length > 0) {
+      rotateIdentityForEmptyDetail();
+    }
   }
   for (const sid of pending) {
     const f = Json.obj();

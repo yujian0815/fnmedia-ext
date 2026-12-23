@@ -1,8 +1,8 @@
-红果web 1.4.2  ·  Linux-x64
+红果web 1.4.2+fnmedia.1  ·  Linux-x64（上游 1.4.2 + 插件本地设备身份轮换补丁）
 
 启动：
   bash scripts/start.sh
 
 Node 运行时：已内置 Node.js v26.14.0（linux/x64），无需另行安装。
 如需查看生效配置：node server/src/main.js --config
-版本      ：1.4.2
+版本      ：1.4.2+fnmedia.1

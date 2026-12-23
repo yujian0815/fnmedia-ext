@@ -23,7 +23,7 @@ from pathlib import Path
 
 import httpx
 
-RUNTIME_VERSION = "1.4.2"
+RUNTIME_VERSION = "1.4.2+fnmedia.1"
 UNIT_NAME = "hongguo-web.service"
 PORT = int(os.environ.get("HONGGUO_NATIVE_PORT", "8787"))
 # 内核 package.json 声明 engines.node >= 18；这里留一点余量要求 20+，
