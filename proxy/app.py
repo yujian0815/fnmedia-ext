@@ -9316,6 +9316,10 @@ async def item_list(request: Request):
         body = {}
     aguid, parent = _item_list_guids(body)
     client = _client_of(request)
+    _log.info("item_list diag client=%s aguid=%s parent=%s page=%s page_size=%s fav=%s tags=%s sort=%s/%s",
+              client.label, aguid, parent, body.get("page"), body.get("page_size"),
+              body.get("is_favorite"), type(body.get("tags")).__name__,
+              body.get("sort_column"), body.get("sort_type"))
 
     # 子账号无权限 / 被隐藏的虚拟库：直接透传官方（官方不认识该 guid → 库不存在）
     if not parent:
@@ -9601,7 +9605,8 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
     # 榜单库只有 140~160 条，安卓端一次给完最省事：一次 200 条（不足就全给）。
     # 榜单是本地缓存不联网，给 200 条几乎不增加耗时，反而减少 App 反复
     # 请求 page2/3；Web/TV 仍按自己的 page_size 分页（#127）。
-    if getattr(client, "is_mobile", False):
+    # 强制 200 条是安卓优化；iOS 严格分页模型按 page_size 下发，避免整页解析失败。
+    if getattr(client, "kind", "") == "android":
         end = min(len(all_rows), start + max(page_size, 200))
     out_rows = all_rows[start:end]
     out_rows = clientmod.normalize_cards(out_rows, client)
@@ -9728,7 +9733,8 @@ async def search_list(request: Request):
         _poster_warm_kick(online, 24)
     except Exception:
         pass
-    if search_meta:
+    # iOS/TV 严格信封模型不下发扩展字段，避免整包解析失败丢弃结果。
+    if search_meta and not getattr(_client_of(request), "strict_card", False):
         data["fnmedia_search"] = search_meta
     headers = {"Content-Type": "application/json; charset=utf-8"}
     if search_cache_control:
