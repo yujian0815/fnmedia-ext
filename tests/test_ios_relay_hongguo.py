@@ -213,6 +213,50 @@ class HongguoIosRelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("_hongguo_mode_hls", spawned[0])
         self.assertNotIn("_direct_mp4", spawned[0])
 
+    async def test_stream_post_waits_for_real_metadata_before_responding(self):
+        # #143 新版 iOS App：stream 首次不能再返回 5400s/2.7GB 猜测值，
+        # 必须等刚启动的 relay 拿到真实时长/大小，与随后 206 Content-Range 一致。
+        target = _hg_target()
+        target["direct"] = True
+        brief = _brief()
+        eg = episode_guid("og", "", 0)
+        mg = ep_media_guid(eg, HG_LINE)
+        sl = {"files": [{"guid": "f", "name": "第1集", "size": 0}],
+              "video_streams": [{"guid": "v", "media_guid": "f",
+                                 "resolution_type": "原画", "bps": 0}],
+              "audio_streams": []}
+
+        async def create_job(tgt):
+            await asyncio.sleep(0.08)
+            key = appmod._relay_key(dict(tgt, _relay_start=0))
+            appmod._RELAY_JOBS[key] = {
+                "key": key, "start": 0, "duration": 98,
+                "duration_source": "ffprobe", "size_est": 49_000_000,
+                "zero_based": False, "proc": None, "index_task": None}
+
+        def fake_spawn(tgt, req):
+            return asyncio.create_task(create_job(tgt))
+
+        with patch.object(appmod, "_xlib_on", return_value=False, create=True), \
+                patch.object(appmod, "_fixed_media_target", return_value=None), \
+                patch.object(appmod.store, "resolve_media_guid", return_value=target), \
+                patch.object(appmod.store, "get_title_by_guid", return_value=brief), \
+                patch.object(appmod, "_play_brief", return_value=brief), \
+                patch.object(appmod, "_ios_resume_seconds", return_value=0), \
+                patch.object(appmod, "_qualities", return_value=[]), \
+                patch.object(appmod, "_ios_stream_playlist_meta",
+                             new=AsyncMock(return_value={})), \
+                patch.object(appmod.inj, "stream_list", return_value=sl), \
+                patch.object(appmod, "_hongguo_hls_mode", return_value=True), \
+                patch.object(appmod, "_relay_spawn_background", side_effect=fake_spawn), \
+                patch.object(appmod, "_stream_play_link", return_value="/relay/test"), \
+                patch.object(appmod, "_schedule_next_episode_prewarm"):
+            response = await appmod.stream_post(_ios_stream_request(mg))
+        self.assertEqual(response.status_code, 200)
+        data = json.loads(response.body)["data"]
+        self.assertEqual(data["video_stream"]["duration"], 98)
+        self.assertEqual(data["file_stream"]["size"], 49_000_000)
+
     async def test_cold_probe_and_first_range_use_extended_hongguo_wait(self):
         """#143：低配 NAS 红果冷启动首片慢，首包不能按普通线路 10/12s 提前 503。"""
         target = _hg_target()

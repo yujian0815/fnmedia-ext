@@ -10578,6 +10578,43 @@ def _ios_relay_duration(target: dict | None, brief: dict,
         return 0
 
 
+_IOS_META_WAIT = 2.0
+
+
+def _ios_relay_meta_known(target: dict, request: Request = None) -> bool:
+    """真实时长是否已可用于 stream 元数据（不接受 brief.runtime 猜测）。"""
+    try:
+        if _relay_duration_fallback(target) > 0:
+            return True
+        j, _resume, _key = _ios_relay_job_for(target, request)
+        return (bool(j) and float(j.get("duration") or 0) > 0
+                and j.get("duration_source") != "brief")
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def _ios_relay_wait_meta(target: dict, request: Request, task=None,
+                               timeout: float = None) -> None:
+    """首次冷启后短等真实时长/大小就绪，避免 stream 先报 5400s/2.7GB。
+
+    只等待有界时间；一旦 spawn 任务失败且未建 job 立即返回，不阻塞普通播放。"""
+    if not target:
+        return
+    if timeout is None:
+        timeout = _IOS_META_WAIT
+    deadline = _clock.monotonic() + max(0.0, float(timeout))
+    while not _ios_relay_meta_known(target, request):
+        if isinstance(task, asyncio.Task) and task.done():
+            try:
+                if not _ios_relay_job_for(target, request)[0]:
+                    return
+            except Exception:  # noqa: BLE001
+                return
+        if _clock.monotonic() >= deadline:
+            return
+        await asyncio.sleep(0.05)
+
+
 def _ios_zero_timeline_play_info(info: dict, target: dict,
                                  request: Request) -> dict:
     """把全片历史进度转换为实际零基MKV的播放位置与剩余时间轴。"""
@@ -10836,11 +10873,17 @@ async def _stream_list_impl(guid: str, request: Request):
             # iOS fncache relay：stream/list 与 stream POST 共用同一 MKV 元数据。
             _og = target.get("online_guid", "")
             _tb = (store.get_title_by_guid(_og) or _play_brief(_og) or {})
-            _apply_ios_relay_metadata(sl, _tb, target, request)
+            _task = None
             try:
-                _relay_spawn_background(target, request)
+                _task = _relay_spawn_background(target, request)
             except Exception:  # noqa: BLE001
                 pass
+            if isinstance(_task, asyncio.Task):
+                try:
+                    await _ios_relay_wait_meta(target, request, _task)
+                except Exception:  # noqa: BLE001
+                    pass
+            _apply_ios_relay_metadata(sl, _tb, target, request)
     return JSONResponse({"code": 0, "msg": "", "data": sl})
 
 
@@ -12131,11 +12174,17 @@ async def stream_post(request: Request):
         # wrapper MKV + 非零 duration/size + .mkv path；预热 remux 掩盖起播延迟。
         _og = target["online_guid"]
         _b = (store.get_title_by_guid(_og) or _play_brief(_og) or {})
-        _apply_ios_relay_metadata(sl, _b, target, request)
+        _task = None
         try:
-            _relay_spawn_background(target, request)
+            _task = _relay_spawn_background(target, request)
         except Exception:  # noqa: BLE001
             pass
+        if isinstance(_task, asyncio.Task):
+            try:
+                await _ios_relay_wait_meta(target, request, _task)
+            except Exception:  # noqa: BLE001
+                pass
+        _apply_ios_relay_metadata(sl, _b, target, request)
     quals = _qualities(target)
     if quals:
         # 高亮必须与【实际播放线路 target.line】一致，不能盲目标第一条，

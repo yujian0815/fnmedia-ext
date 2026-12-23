@@ -142,6 +142,12 @@ class ClientTests(unittest.TestCase):
              "Flutter/3.11.5", client.IOS),
             ("Runner/1.12.2 (com.trim.media.ios; build:1122011; iOS 27.2) "
              "Alamofire/5.11.2", client.IOS),
+            # 新版 App 1.38.5 的 iOS bundle，仍为原生 iOS 客户端；
+            # 旧规则只认 com.trim.media.ios，会把 Flutter UA 误判为 Android。
+            ("1.38.5 (com.trim.app.ios; build:1385043; iOS 27.3.1) "
+             "Flutter/3.11.5", client.IOS),
+            ("Runner/1.38.5 (com.trim.app.ios; build:1385043; iOS 27.3.1) "
+             "Alamofire/5.11.2", client.IOS),
             ("Dalvik/2.1.0 (Linux; U; Android 15; V2203A)", client.ANDROID),
             ("okhttp/4.12.0", client.ANDROID),
             ("1.4.2 (com.trim.tv; build:14209; Android 35) okHttp/4.9.0",

@@ -89,8 +89,9 @@ def parse_user_agent(ua: str | None) -> Client:
         return Client(WEB, s, is_web=True)
 
     # 3) iOS 原生：bundle 标识最可靠；再退到系统/网络栈线索（无浏览器标识时）。
-    if "com.trim.media.ios" in low or "iphone" in low or "ipad" in low \
-            or "alamofire" in low:
+    if ("com.trim.media.ios" in low or "com.trim.app.ios" in low
+            or "iphone" in low or "ipad" in low
+            or "alamofire" in low):
         # iOS 与 TV 同走严格卡片规整（白名单裁剪 + status/日期归一）：
         # 榜单卡 genres 字符串标签、status「豆瓣热榜/在线」、release_date
         # 纯年份都会让原生端整页解析失败。Web 不受影响。
@@ -319,5 +320,4 @@ def normalize_detail(obj, client: Client):
         return o
 
     return _norm(obj)
-
 
