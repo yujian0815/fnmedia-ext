@@ -367,3 +367,50 @@ def test_for_title_stops_after_deadline(monkeypatch, tmp_path):
     assert r["items"] == [] and len(tried) <= 2, tried
     monkeypatch.setattr(danmaku.time, "monotonic", real)
 
+
+def test_pick_episode_uses_display_episode_title():
+    """综艺按展示集号「第3期上」匹配，不能落到播放列表内部序号 E25。"""
+    episodes = []
+    for i in range(1, 26):
+        episodes.append({"episodeId": 5000 + i, "episodeTitle": f"第{i}期"})
+    episodes[2] = {"episodeId": 6003, "episodeTitle": "第3期上"}
+    episodes[23] = {"episodeId": 6025, "episodeTitle": "第25期"}
+    episodes.append({"episodeId": 6006, "episodeTitle": "第6期加更"})
+    animes = [{"animeTitle": "现在就出发 第四季", "episodes": episodes}]
+    got = danmaku._pick_episode(animes, "现在就出发", 4, 25, ep_title="第3期上")
+    assert got and got["episode_id"] == 6003, got
+    got_down = danmaku._pick_episode(animes, "现在就出发", 4, 25,
+                                     ep_title="第3期下")
+    assert got_down and got_down["episode_id"] != 6006
+
+
+def test_part_marks_and_display_episode():
+    assert danmaku._part_marks("第3期上") == {"上"}
+    assert danmaku._part_marks("第3期下") == {"下"}
+    assert danmaku._part_marks("第6期加更") == {"加更"}
+    assert danmaku._part_marks("普通第3期") == set()
+
+
+def test_match_display_episode_title_cache_separate(monkeypatch):
+    monkeypatch.setattr(danmaku, "_external", lambda: True)
+    monkeypatch.setattr(danmaku, "ensure_running", _always_true)
+    calls = []
+
+    async def fake_get(path, params=None, timeout=40.0):
+        calls.append((params or {}).get("anime"))
+        return {"animes": [{"animeTitle": "现在就出发 第四季", "episodes": [
+            {"episodeId": 7001, "episodeTitle": "第3期上"},
+            {"episodeId": 7002, "episodeTitle": "第3期下"},
+            {"episodeId": 7025, "episodeTitle": "第25期"},
+        ]}]}
+
+    async def no_post(path, body, timeout=20.0):
+        raise AssertionError("不应回退到 /match")
+
+    monkeypatch.setattr(danmaku, "_get", fake_get)
+    monkeypatch.setattr(danmaku, "_post", no_post)
+    up = asyncio.run(danmaku.match("现在就出发", 4, 25, refresh=True, ep_title="第3期上"))
+    down = asyncio.run(danmaku.match("现在就出发", 4, 25, refresh=True, ep_title="第3期下"))
+    assert up["episode_id"] == 7001 and down["episode_id"] == 7002
+    again = asyncio.run(danmaku.match("现在就出发", 4, 25, ep_title="第3期上"))
+    assert again.get("cached") is True and again["episode_id"] == 7001

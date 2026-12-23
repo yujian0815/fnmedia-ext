@@ -70,6 +70,11 @@ class SubGuidTests(unittest.TestCase):
     def test_bad_guid(self):
         self.assertIsNone(appmod._dm_sub_decode("danmaku.!!!"))
 
+    def test_roundtrip_episode_title(self):
+        guid = appmod._dm_sub_guid("现在就出发", 4, 3, "第3期上")
+        self.assertEqual(appmod._dm_sub_decode(guid),
+                         ("现在就出发", 4, 3, "第3期上"))
+
 
 def _req(path: str = "/v/api/v1/play/info") -> Request:
     return Request({
@@ -104,6 +109,20 @@ class StampTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["is_subtitle_external"], 1)
         self.assertTrue(data["subtitle_link"].startswith(
             "https://media.example.com/v/api/v1/subtitle/dl/danmaku."))
+
+    async def test_stamp_uses_display_episode_title(self):
+        # 综艺显示集号「第3期上」优先于播放列表内部序号 E25
+        obj = {"code": 0, "data": {"guid": "line-item-g", "item": {
+            "tv_title": "现在就出发", "season_number": 4, "episode_number": 25}}}
+        with patch.object(appmod.config, "get", lambda: self._cfg()), \
+             patch.object(appmod, "_client_of",
+                          lambda r: type("C", (), {"kind": clientmod.IOS})()), \
+             patch.object(appmod, "_parse_line_item_parts",
+                          lambda g: ("og-1", "ln-1", 24, 4) if g else None), \
+             patch.object(appmod, "_dm_ep_title_for", lambda og, ln, idx: "第3期上"):
+            self.assertTrue(appmod._dm_stamp_payload(obj, _req()))
+        self.assertEqual(appmod._dm_sub_decode(obj["data"]["subtitle_guid"]),
+                         ("现在就出发", 4, 3, "第3期上"))
 
     async def test_web_client_menu_only_not_autoselected(self):
         # 批3：Web 只挂字幕菜单轨、不设 subtitle_guid 自动选中

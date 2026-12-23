@@ -4115,20 +4115,29 @@ def _dm_sub_on() -> bool:
         return False
 
 
-def _dm_sub_guid(title: str, season: int, episode: int) -> str:
-    raw = json.dumps([str(title), int(season or 0), int(episode or 0)],
-                     ensure_ascii=False).encode("utf-8")
+def _dm_sub_guid(title: str, season: int, episode: int,
+                 ep_title: str = "") -> str:
+    payload = [str(title), int(season or 0), int(episode or 0)]
+    # 综艺「第3期上/下」同集号不同分段：把展示集标题一并编码，ASS 才能区分。
+    if str(ep_title or "").strip():
+        payload.append(str(ep_title).strip())
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     return _DM_SUB_PREFIX + base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 
-def _dm_sub_decode(guid: str) -> tuple[str, int, int] | None:
+def _dm_sub_decode(guid: str) -> tuple | None:
     body = guid[len(_DM_SUB_PREFIX):] if guid.startswith(_DM_SUB_PREFIX) else ""
     if not body:
         return None
     try:
         raw = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))
-        title, season, episode = json.loads(raw.decode("utf-8"))
-        return str(title), int(season), int(episode)
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, list) or len(data) not in (3, 4):
+            return None
+        base = (str(data[0]), int(data[1]), int(data[2]))
+        if len(data) == 4 and str(data[3] or "").strip():
+            return base + (str(data[3]).strip(),)
+        return base
     except Exception:
         return None
 
@@ -4167,27 +4176,87 @@ def _dm_rec_is_movie(rec: dict) -> bool:
         return False
 
 
-def _dm_title_from_path(request: Request) -> tuple[str, int, int]:
-    """stream/list/<线路卡 guid> → (剧名, 季, 集)。查不到返回空串。"""
+_DM_EP_NUM_RE = re.compile(r"第\s*(\d{1,4})\s*(?:集|期|话)")
+
+
+def _dm_episode_display(ep_title: str, fallback: int = 0) -> int:
+    """从展示集标题（第3期上 / 第12集 / 第 11 季 第 2 集）解析真实集号。"""
+    m = _DM_EP_NUM_RE.search(str(ep_title or ""))
+    if m:
+        try:
+            n = int(m.group(1))
+            if n > 0:
+                return n
+        except (TypeError, ValueError):
+            pass
+    return int(fallback or 0)
+
+
+def _dm_season_number(title: str, rec: dict | None = None) -> int:
+    """季号优先取记录，其次从片名「第 N 季」解析；解析不到按第 1 季。"""
+    rec = rec or {}
+    try:
+        s = int(rec.get("season_number") or rec.get("season") or 0)
+    except (TypeError, ValueError):
+        s = 0
+    if s:
+        return s
+    try:
+        return int(store.title_season_number(title) or 1)
+    except Exception:
+        return 0
+
+
+def _dm_ep_title_for(og: str, line: str, idx: int) -> str:
+    """取某线路某集的展示标题；取不到返回空串。"""
+    try:
+        ep = store.resolve_episode(og, line, idx)
+        if ep:
+            t = str(ep.get("ep_title") or "")
+            if t:
+                return t
+    except Exception:
+        pass
+    try:
+        eg = ""
+        try:
+            eg = store.episode_guid_at(og, int(idx)) or ""
+        except Exception:
+            eg = ""
+        if not eg:
+            eg = episode_guid(og, "", int(idx))
+        ge = store.get_episode(eg) if eg else None
+        if ge:
+            return str(ge.get("ep_title") or "")
+    except Exception:
+        pass
+    return ""
+
+
+def _dm_title_from_path(request: Request) -> tuple[str, int, int, str]:
+    """stream/list/<线路卡 guid> → (剧名, 季, 集, 展示集标题)。查不到返回空串。"""
     path = request.url.path
     pre = "/v/api/v1/stream/list/"
     if not path.startswith(pre):
-        return "", 0, 0
+        return "", 0, 0, ""
     try:
         raw = urllib.parse.unquote(path[len(pre):].strip("/"))
         parts = _parse_line_item_parts(raw)
         if not parts:
-            return "", 0, 0
-        og, _line, idx = parts[0], parts[1], parts[2]
+            return "", 0, 0, ""
+        og, line, idx = parts[0], parts[1], parts[2]
         rec = store.get_title_by_guid(og) or {}
         title = str(rec.get("title") or "").strip()
         if not title:
-            return "", 0, 0
+            return "", 0, 0, ""
         if _dm_rec_is_movie(rec):
-            return title, 0, 0
-        return title, int(rec.get("season") or 0), int(idx) + 1
+            return title, 0, 0, ""
+        ep_title = _dm_ep_title_for(og, line, idx)
+        episode = _dm_episode_display(ep_title, int(idx) + 1)
+        season = int(parts[3]) if len(parts) > 3 and parts[3] else _dm_season_number(title, rec)
+        return title, season, episode, ep_title
     except Exception:
-        return "", 0, 0
+        return "", 0, 0, ""
 
 
 def _dm_stamp_payload(obj: dict, request: Request, guid_hint: str = "") -> bool:
@@ -4218,6 +4287,7 @@ def _dm_stamp_payload(obj: dict, request: Request, guid_hint: str = "") -> bool:
         return False
     item = data.get("item") if isinstance(data.get("item"), dict) else {}
     title = str(item.get("tv_title") or item.get("title") or "").strip()
+    ep_title = ""
     if title.lower() in _DM_GENERIC_TITLES:
         title = ""          # 泛称标题走下面的反查链，不生成错片字幕
     try:
@@ -4227,7 +4297,7 @@ def _dm_stamp_payload(obj: dict, request: Request, guid_hint: str = "") -> bool:
         season = episode = 0
     if not title:
         # stream/list 没有 item：从路径里的线路卡 guid 反查剧名与集号
-        title, season, episode = _dm_title_from_path(request)
+        title, season, episode, ep_title = _dm_title_from_path(request)
     if not title:
         # play/info 的 item 偶尔没带标题：用线路卡登记表 / 媒体库标题兜底
         try:
@@ -4241,7 +4311,9 @@ def _dm_stamp_payload(obj: dict, request: Request, guid_hint: str = "") -> bool:
                     title = str(rec.get("title") or "").strip()
                     if title:
                         season = int(rec.get("season") or season or 0)
-                        episode = episode or (int(ref[2]) + 1)
+                        ep_title = _dm_ep_title_for(ref[0], ref[1], ref[2])
+                        episode = _dm_episode_display(
+                            ep_title, episode or (int(ref[2]) + 1))
                         break
         except Exception:
             title = title or ""
@@ -4263,13 +4335,51 @@ def _dm_stamp_payload(obj: dict, request: Request, guid_hint: str = "") -> bool:
             if title:
                 if str(target.get("kind") or rec.get("kind") or "") == "episode":
                     season = int(target.get("season") or rec.get("season") or season or 0)
-                    episode = int(target.get("index", 0) or 0) + 1 or episode
+                    _tidx = int(target.get("index", 0) or 0)
+                    ep_title = _dm_ep_title_for(
+                        str(target.get("online_guid") or rec.get("guid") or ""),
+                        str(target.get("line") or ""), _tidx)
+                    episode = _dm_episode_display(ep_title,
+                                                  episode or (_tidx + 1))
                 else:
                     season, episode = 0, 0
     if not title:
         # 宁可不下发，也不要给客户端一条空字幕轨
         _DM_STATS["skipped_no_title"] += 1
         return False
+    # 播放列表内部序号（index+1）不等于展示集号（第3期上 / 第 11 季 第 2 集）：
+    # 弹幕按展示集号匹配，统一从线路卡/集卡反查 ep_title 修正。
+    if not ep_title:
+        try:
+            for _g in (item.get("guid"), guid_hint, data.get("guid"),
+                       data.get("media_guid")):
+                _parts = _parse_line_item_parts(str(_g or "")) if _g else None
+                if not _parts:
+                    continue
+                if len(_parts) > 3 and _parts[3] and not season:
+                    season = int(_parts[3])
+                _et = _dm_ep_title_for(_parts[0], _parts[1], _parts[2])
+                if _et:
+                    ep_title = _et
+                    episode = _dm_episode_display(_et, episode)
+                    break
+        except Exception:
+            pass
+    if not season:
+        try:
+            _rec_for_season = None
+            for _rg in (item.get("guid"), item.get("parent_guid"), guid_hint):
+                _p = _parse_line_item_parts(str(_rg or "")) if _rg else None
+                _og = _p[0] if _p else str(_rg or "")
+                try:
+                    _rec_for_season = store.get_title_by_guid(_og) or None
+                except Exception:
+                    _rec_for_season = None
+                if _rec_for_season:
+                    break
+            season = _dm_season_number(title, _rec_for_season)
+        except Exception:
+            pass
     # 单集影片统一 0/0：同一部电影在不同接口里会给出 (0,0)/(0,1)/(1,1)，
     # 三个 guid 各生成一份 ASS，App 选中空的那份就等于没有弹幕。
     try:
@@ -4281,10 +4391,10 @@ def _dm_stamp_payload(obj: dict, request: Request, guid_hint: str = "") -> bool:
                     _movie = True
                     break
         if _movie:
-            season, episode = 0, 0
+            season, episode, ep_title = 0, 0, ""
     except Exception:  # noqa: BLE001
         pass
-    guid = _dm_sub_guid(title, season, episode)
+    guid = _dm_sub_guid(title, season, episode, ep_title)
     link = f"{_dm_origin(request)}/v/api/v1/subtitle/dl/{guid}"
     if is_web:
         # Web：菜单里可选「弹幕」轨，默认仍走 canvas 层（不自动选中）。
@@ -4311,7 +4421,10 @@ def _dm_stamp_payload(obj: dict, request: Request, guid_hint: str = "") -> bool:
         pass
     # 开播即预热：play/info 一解析出片名就在后台生成 ASS，用户打开字幕菜单时
     # 往往已经就绪（play/record 也会预热，两处互补；同片 10 分钟只跑一次）。
-    _dm_warm(title, season, episode)
+    if ep_title:
+        _dm_warm(title, season, episode, ep_title)
+    else:
+        _dm_warm(title, season, episode)
     return True
 
 
@@ -15690,7 +15803,7 @@ _DM_NODATA: dict[str, float] = {}
 _DM_NODATA_TTL = 1800
 
 
-def _dm_warm(title: str, season: int, episode: int) -> None:
+def _dm_warm(title: str, season: int, episode: int, ep_title: str = "") -> None:
     """播放开始就预热该片弹幕（后台任务，不占用起播路径）。
 
     作用：用户打开字幕菜单时 ASS 往往已经生成好，避免“等 1–7 秒才出弹幕”；
@@ -15698,7 +15811,7 @@ def _dm_warm(title: str, season: int, episode: int) -> None:
     """
     if not title:
         return
-    key = f"{title}|{season}|{episode}"
+    key = f"{title}|{season}|{episode}" + (f"|{ep_title}" if ep_title else "")
     now = time.time()
     if now - float(_DM_WARM.get(key) or 0) < 600:
         return
@@ -15713,7 +15826,10 @@ def _dm_warm(title: str, season: int, episode: int) -> None:
 
     async def _run() -> None:
         try:
-            await danmaku.for_title(title, season, episode)
+            if ep_title:
+                await danmaku.for_title(title, season, episode, ep_title=ep_title)
+            else:
+                await danmaku.for_title(title, season, episode)
         except Exception:  # noqa: BLE001
             pass
 
@@ -15726,24 +15842,29 @@ def _dm_warm(title: str, season: int, episode: int) -> None:
 def _dm_capture_play(ig: str, body: dict, line: str = "") -> None:
     """记录当前播放片名/季集/进度，供 /v/api/ext/danmaku/now 给浮层取用。"""
     try:
-        title, season, ep = "", 0, 0
+        title, season, ep, ep_title = "", 0, 0, ""
         e = store.get_episode(ig)
         brief = None
         if e:
             brief = store.get_title_by_guid(e.get("online_guid", ""))
-            ep = int(e.get("index") or 0) + 1
+            ep_title = str(e.get("ep_title") or "")
+            base_ep = int(e.get("episode_number") or 0) or (int(e.get("index") or 0) + 1)
+            ep = _dm_episode_display(ep_title, base_ep)
         if brief is None:
             brief = store.get_title_by_guid(ig)
         if brief:
             title = str(brief.get("title") or brief.get("tv_title") or "")
-            season = int(brief.get("season_number") or 0)
+            season = _dm_season_number(title, brief)
         if not title:
             return
         if brief and _dm_rec_is_movie(brief):
-            season, ep = 0, 0
+            season, ep, ep_title = 0, 0, ""
         try:
             if config.get().get("danmaku_native_sub", True):
-                _dm_warm(title, season, ep)
+                if ep_title:
+                    _dm_warm(title, season, ep, ep_title)
+                else:
+                    _dm_warm(title, season, ep)
         except Exception:  # noqa: BLE001
             pass
         _DM_NOW.update({
@@ -26674,11 +26795,13 @@ def _dm_sub_offset() -> float:
         return 0.0
 
 
-def _dm_ass_cache_path(title: str, season: int, episode: int, offset: float = 0.0):
+def _dm_ass_cache_path(title: str, season: int, episode: int, offset: float = 0.0,
+                       ep_title: str = ""):
     try:
         import hashlib
         import state_paths
-        key = hashlib.sha1(f"{title}|{season}|{episode}|{offset:+.0f}".encode("utf-8")).hexdigest()[:20]
+        raw = f"{title}|{season}|{episode}|{offset:+.0f}" + (f"|{ep_title}" if ep_title else "")
+        key = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:20]
         d = Path(state_paths.data_dir("danmaku-ass"))   # data_dir 返回 str，已建好目录
         return d / f"{key}.ass"
     except Exception:  # noqa: BLE001
@@ -26704,12 +26827,18 @@ _DM_SLOW_TTL = 120
 
 
 async def _dm_ass_build(title: str, season: int, episode: int, offset: float,
-                        cache) -> Response:
-    res = await danmaku.for_title(title, season, episode)
+                        cache, ep_title: str = "") -> Response:
+    if ep_title:
+        res = await danmaku.for_title(title, season, episode, ep_title=ep_title)
+    else:
+        res = await danmaku.for_title(title, season, episode)
     if not (res.get("items") or []):
         # 组件刚启动/缓存冷时首次抓评论可能超时：等一拍再试一次
         await asyncio.sleep(1.5)
-        res = await danmaku.for_title(title, season, episode)
+        if ep_title:
+            res = await danmaku.for_title(title, season, episode, ep_title=ep_title)
+        else:
+            res = await danmaku.for_title(title, season, episode)
     if not (res.get("items") or []) and (season or episode):
         # 电影的季/集在不同接口里不一致（0/0、0/1、1/1），命中的那个可能没有评论；
         # 统一按「单集影片」再取一次，避免用户选中「弹幕」却是空字幕。
@@ -26725,8 +26854,8 @@ async def _dm_ass_build(title: str, season: int, episode: int, offset: float,
                 res = alt
                 break
     try:
-        _log.info("danmaku ass title=%s s=%s e=%s matched=%s reason=%s count=%s file=%s",
-                  title, season, episode, res.get("matched"),
+        _log.info("danmaku ass title=%s s=%s e=%s ep=%s matched=%s reason=%s count=%s file=%s",
+                  title, season, episode, ep_title, res.get("matched"),
                   res.get("reason") or "", res.get("count"),
                   res.get("episode_id"))
     except Exception:  # noqa: BLE001
@@ -26736,7 +26865,7 @@ async def _dm_ass_build(title: str, season: int, episode: int, offset: float,
         # 而不是一条什么都没有的空字幕让人以为功能坏了。不写正缓存，等数据上线会自动重取。
         if len(_DM_NODATA) > 500:
             _DM_NODATA.clear()
-        _DM_NODATA[f"{title}|{season}|{episode}"] = time.time()
+        _DM_NODATA[f"{title}|{season}|{episode}" + (f"|{ep_title}" if ep_title else "")] = time.time()
         return _dm_ass_notice(title, offset)
     text = danmaku.ass_for(res.get("items") or [], offset=offset,
                            title=f"{title} S{season:02d}E{episode:02d}"
@@ -26755,7 +26884,8 @@ async def _dm_ass_build(title: str, season: int, episode: int, offset: float,
                  "Access-Control-Allow-Origin": "*"})
 
 
-async def _dm_ass_response(title: str, season: int, episode: int) -> Response:
+async def _dm_ass_response(title: str, season: int, episode: int,
+                           ep_title: str = "") -> Response:
     """按片名+季集取弹幕，生成 ASS 字幕轨（滚动用 \\move）。
 
     同一片名并发生成只跑一次（App 会连开多个字幕请求），并且最多等
@@ -26763,11 +26893,14 @@ async def _dm_ass_response(title: str, season: int, episode: int) -> Response:
     用户下次进/重开字幕就是完整弹幕，不会把播放页挂住。
     """
     offset = _dm_sub_offset()
-    _nd_key = f"{title}|{season}|{episode}"
+    _nd_key = f"{title}|{season}|{episode}" + (f"|{ep_title}" if ep_title else "")
     _nd_at = float(_DM_NODATA.get(_nd_key) or 0)
     if _nd_at and time.time() - _nd_at < _DM_NODATA_TTL:
         return _dm_ass_notice(title, offset)
-    cache = _dm_ass_cache_path(title, season, episode, offset)
+    if ep_title:
+        cache = _dm_ass_cache_path(title, season, episode, offset, ep_title)
+    else:
+        cache = _dm_ass_cache_path(title, season, episode, offset)
     if cache is not None:
         try:
             if cache.stat().st_size > 64 and (time.time() - cache.stat().st_mtime) < _DM_ASS_TTL:
@@ -26783,10 +26916,14 @@ async def _dm_ass_response(title: str, season: int, episode: int) -> Response:
     _slow_at = float(_DM_SLOW.get(_nd_key) or 0)
     if _slow_at and time.time() - _slow_at < _DM_SLOW_TTL:
         return _dm_ass_notice(title, offset, reason="生成较慢，已在后台继续，稍后重开字幕即可")
-    key = f"{title}|{season}|{episode}|{offset}"
+    key = f"{title}|{season}|{episode}|{offset}" + (f"|{ep_title}" if ep_title else "")
     task = _DM_ASS_INFLIGHT.get(key)
     if task is None or task.done():
-        task = asyncio.ensure_future(_dm_ass_build(title, season, episode, offset, cache))
+        if ep_title:
+            task = asyncio.ensure_future(
+                _dm_ass_build(title, season, episode, offset, cache, ep_title))
+        else:
+            task = asyncio.ensure_future(_dm_ass_build(title, season, episode, offset, cache))
         _DM_ASS_INFLIGHT[key] = task
 
         def _cleanup(t, _k=key):
@@ -26817,7 +26954,10 @@ async def dm_subtitle_dl(guid: str, request: Request):
         if not parsed:
             return JSONResponse({"code": -1, "msg": "bad danmaku guid", "data": None},
                                 status_code=400)
-        title, season, episode = parsed
+        title, season, episode = parsed[:3]
+        ep_title = parsed[3] if len(parsed) > 3 else ""
+        if ep_title:
+            return await _dm_ass_response(title, season, episode, ep_title)
         return await _dm_ass_response(title, season, episode)
     return await forward_upstream(request)
 
@@ -26835,6 +26975,10 @@ async def dm_ass_manual(request: Request):
             return max(0, int(q.get(name) or 0))
         except (TypeError, ValueError):
             return 0
+    ep_title = str(q.get("episode_title") or q.get("ep_title") or q.get("ep") or "").strip()
+    if ep_title:
+        return await _dm_ass_response(title, _i("season") or _i("s"),
+                                      _i("episode") or _i("e"), ep_title)
     return await _dm_ass_response(title, _i("season") or _i("s"), _i("episode") or _i("e"))
 
 
@@ -26895,7 +27039,12 @@ async def ext_danmaku_search(request: Request):
         return {"code": 400, "msg": "缺少片名", "data": {}}
     season = max(0, min(99, int(body.get("season") or 1)))
     episode = max(0, min(9999, int(body.get("episode") or 1)))
-    data = await danmaku.match(title, season, episode, refresh=bool(body.get("refresh")))
+    ep_title = str(body.get("episode_title") or body.get("ep_title") or "").strip()
+    if ep_title:
+        data = await danmaku.match(title, season, episode,
+                                   refresh=bool(body.get("refresh")), ep_title=ep_title)
+    else:
+        data = await danmaku.match(title, season, episode, refresh=bool(body.get("refresh")))
     return {"code": 0, "msg": "", "data": data}
 
 
@@ -26914,7 +27063,12 @@ async def ext_danmaku_comments(request: Request):
         return {"code": 400, "msg": "缺少 episode_id 或片名", "data": {"count": 0, "items": []}}
     season = max(0, min(99, int(body.get("season") or 1)))
     episode = max(0, min(9999, int(body.get("episode") or 1)))
-    data = await danmaku.for_title(title, season, episode, refresh=bool(body.get("refresh")))
+    ep_title = str(body.get("episode_title") or body.get("ep_title") or "").strip()
+    if ep_title:
+        data = await danmaku.for_title(title, season, episode,
+                                       refresh=bool(body.get("refresh")), ep_title=ep_title)
+    else:
+        data = await danmaku.for_title(title, season, episode, refresh=bool(body.get("refresh")))
     # 自带播放页按「有没有可用后端」展示弹幕：开关只控制 fnOS 自带播放器的注入，
     # 不该拦住用户主动打开的弹幕页。
     data = dict(data or {}, enabled=bool(danmaku.enabled() or danmaku._external() or danmaku.running()))

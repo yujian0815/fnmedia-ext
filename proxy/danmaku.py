@@ -579,13 +579,15 @@ async def _post(path: str, body: dict, timeout: float = 20.0) -> Any:
         return r.json()
 
 
-def _cache_path(title: str, season: int, episode: int) -> Path:
-    key = hashlib.sha1(f"{title}|{season}|{episode}".encode("utf-8")).hexdigest()[:16]
+def _cache_path(title: str, season: int, episode: int, ep_title: str = "") -> Path:
+    raw = f"{title}|{season}|{episode}" + (f"|{ep_title}" if ep_title else "")
+    key = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
     return _cache_dir() / f"{key}.json"
 
 
-def _cache_read(title: str, season: int, episode: int) -> dict | None:
-    p = _cache_path(title, season, episode)
+def _cache_read(title: str, season: int, episode: int,
+                ep_title: str = "") -> dict | None:
+    p = _cache_path(title, season, episode, ep_title)
     try:
         d = json.loads(p.read_text(encoding="utf-8"))
         if time.time() - float(d.get("ts") or 0) < MATCH_TTL:
@@ -595,10 +597,12 @@ def _cache_read(title: str, season: int, episode: int) -> dict | None:
     return None
 
 
-def _cache_write(title: str, season: int, episode: int, data: dict) -> None:
+def _cache_write(title: str, season: int, episode: int, data: dict,
+                 ep_title: str = "") -> None:
     try:
-        d = dict(data, ts=time.time(), title=title, season=season, episode=episode)
-        _cache_path(title, season, episode).write_text(
+        d = dict(data, ts=time.time(), title=title, season=season, episode=episode,
+                 ep_title=ep_title)
+        _cache_path(title, season, episode, ep_title).write_text(
             json.dumps(d, ensure_ascii=False), encoding="utf-8")
     except OSError:
         pass
@@ -705,8 +709,26 @@ def _title_candidates(title: str) -> list[str]:
     return out
 
 
+_PART_KEYS = ("加更", "先导", "抢先", "超前", "纯享", "会员", "番外", "特辑",
+              "花絮", "彩蛋", "完整版", "未删减", "发布会", "直拍", "未播")
+
+
+def _part_marks(text: str) -> set:
+    """识别分上下半集/加更/先导等标记，避免第3期上串到加更期。"""
+    s = str(text or "").strip()
+    out = {k for k in _PART_KEYS if k in s}
+    up_tail = r"(?:集|半|期|部|篇)?\s*[）)]?$"
+    if (re.search(r"第\s*\d+\s*[期集话]\s*上" + up_tail, s)
+            or re.search(r"(?:^|[\s（(])上(?:集|半|期|部|篇)?" + up_tail, s)):
+        out.add("上")
+    if (re.search(r"第\s*\d+\s*[期集话]\s*下" + up_tail, s)
+            or re.search(r"(?:^|[\s（(])下(?:集|半|期|部|篇)?" + up_tail, s)):
+        out.add("下")
+    return out
+
+
 def _pick_episode(animes: list, title: str, season: int, episode: int,
-                  relax: bool = False) -> dict | None:
+                  relax: bool = False, ep_title: str = "") -> dict | None:
     """从 search/episodes 的结果里挑「最像」的一集。
 
     danmu_api 的 /api/v2/match 会给出一个 episodeId，但那个 ID 不一定在它的
@@ -715,6 +737,12 @@ def _pick_episode(animes: list, title: str, season: int, episode: int,
     """
     want_season = int(season or 0)
     want_ep = int(episode or 0)
+    want_title = str(ep_title or "").strip()
+    # 综艺等节目展示集号（第3期上）与播放列表内部序号（E25）不一致：按展示集号匹配
+    wm = re.search(r"第\s*(\d{1,4})\s*(?:集|期|话)", want_title)
+    if wm:
+        want_ep = int(wm.group(1))
+    want_parts = _part_marks(want_title)
     best, best_score = None, -1
     for a in animes or []:
         if not isinstance(a, dict):
@@ -738,7 +766,7 @@ def _pick_episode(animes: list, title: str, season: int, episode: int,
                 continue
             etitle = str(e.get("episodeTitle") or "")
             es = 0
-            em = re.search(r"第\s*(\d+)\s*集", etitle)
+            em = re.search(r"第\s*(\d+)\s*(?:集|期|话)", etitle)
             if em:
                 if not want_ep:
                     es += 1 if idx == 0 else 0
@@ -748,6 +776,18 @@ def _pick_episode(animes: list, title: str, season: int, episode: int,
                     es -= 2
             elif want_ep and idx + 1 == want_ep:
                 es += 3
+            have_parts = _part_marks(etitle)
+            if want_parts or have_parts:
+                if want_parts == have_parts:
+                    es += 4
+                elif not want_parts:
+                    es -= 2
+                elif not have_parts:
+                    es -= 3
+                elif want_parts & have_parts:
+                    es += 1
+                else:
+                    es -= 3
             if score + es > best_score:
                 best_score, best = score + es, {
                     "episode_id": int(e.get("episodeId") or 0),
@@ -779,10 +819,10 @@ def _cn_num(tok: str) -> int:
 
 
 async def match(title: str, season: int = 1, episode: int = 1,
-                refresh: bool = False) -> dict:
+                refresh: bool = False, ep_title: str = "") -> dict:
     """按片名+季集匹配 danmu_api 的剧集条目，命中结果缓存 12h。"""
     if not refresh:
-        hit = _cache_read(title, season, episode)
+        hit = _cache_read(title, season, episode, ep_title)
         if hit:
             return dict(hit, cached=True)
     if not await ensure_running():
@@ -791,7 +831,8 @@ async def match(title: str, season: int = 1, episode: int = 1,
     for cand in _title_candidates(title):
         try:
             d = await _get("/api/v2/search/episodes", {"anime": cand})
-            picked = _pick_episode(d.get("animes") or [], cand, season, episode)
+            picked = _pick_episode(d.get("animes") or [], cand, season, episode,
+                                   ep_title=ep_title)
         except Exception:  # noqa: BLE001
             picked = None
         if picked:
@@ -818,7 +859,7 @@ async def match(title: str, season: int = 1, episode: int = 1,
         "episode_title": picked.get("episode_title") or "",
         "file": _file_name(title, season, episode),
     }
-    _cache_write(title, season, episode, out)
+    _cache_write(title, season, episode, out, ep_title)
     return out
 
 
@@ -886,7 +927,7 @@ async def comments(episode_id: int) -> dict:
 
 
 async def for_title(title: str, season: int = 1, episode: int = 1,
-                    refresh: bool = False) -> dict:
+                    refresh: bool = False, ep_title: str = "") -> dict:
     """一步到位：匹配 + 取弹幕。调用方只需片名与季集。
 
     「使徒行者2：谍影行动 粤语版」这种片名会有多个候选：先搜全名可能命中同名
@@ -894,7 +935,7 @@ async def for_title(title: str, season: int = 1, episode: int = 1,
     候选回写到匹配缓存，下次直接从缓存起。
     """
     if not refresh:
-        hit = _cache_read(title, season, episode)
+        hit = _cache_read(title, season, episode, ep_title)
         if hit and hit.get("matched") and hit.get("episode_id"):
             c = await comments(int(hit["episode_id"]))
             if c.get("items"):
@@ -913,7 +954,8 @@ async def for_title(title: str, season: int = 1, episode: int = 1,
     for cand in _title_candidates(title):
         try:
             d = await _get("/api/v2/search/episodes", {"anime": cand})
-            picked = _pick_episode(d.get("animes") or [], cand, season, episode)
+            picked = _pick_episode(d.get("animes") or [], cand, season, episode,
+                                   ep_title=ep_title)
         except Exception:  # noqa: BLE001
             picked = None
         if not picked:
@@ -925,7 +967,7 @@ async def for_title(title: str, season: int = 1, episode: int = 1,
                    "anime_title": picked.get("anime_title", ""),
                    "episode_title": picked.get("episode_title", ""),
                    "file": _file_name(title, season, episode)}
-            _cache_write(title, season, episode, out)
+            _cache_write(title, season, episode, out, ep_title)
             return dict(out, count=c.get("count", 0), items=c.get("items", []))
         empties.append(f"{eid}:0")
         if time.monotonic() > deadline:
@@ -935,7 +977,7 @@ async def for_title(title: str, season: int = 1, episode: int = 1,
         try:
             d = await _get("/api/v2/search/episodes", {"anime": alias})
             picked = _pick_episode(d.get("animes") or [], alias, season, episode,
-                                   relax=True)
+                                   relax=True, ep_title=ep_title)
         except Exception:  # noqa: BLE001
             picked = None
         if not picked:
@@ -948,7 +990,7 @@ async def for_title(title: str, season: int = 1, episode: int = 1,
                    "episode_title": picked.get("episode_title", ""),
                    "alias": alias,
                    "file": _file_name(title, season, episode)}
-            _cache_write(title, season, episode, out)
+            _cache_write(title, season, episode, out, ep_title)
             return dict(out, count=c.get("count", 0), items=c.get("items", []))
         empties.append(f"alias:{alias}:{eid}:0")
     # 搜索候选都没有评论：回退 danmu_api 的文件名匹配
@@ -964,7 +1006,7 @@ async def for_title(title: str, season: int = 1, episode: int = 1,
                        "anime_title": matches[0].get("animeTitle") or "",
                        "episode_title": matches[0].get("episodeTitle") or "",
                        "file": _file_name(title, season, episode)}
-                _cache_write(title, season, episode, out)
+                _cache_write(title, season, episode, out, ep_title)
                 return dict(out, count=c.get("count", 0), items=c.get("items", []))
             empties.append(f"match:{eid}:0")
     except Exception:  # noqa: BLE001
