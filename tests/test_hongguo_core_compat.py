@@ -59,9 +59,10 @@ class TranscodeSourceGuards(unittest.TestCase):
         self.assertNotIn("#EXT-X-DISCONTINUITY'", self.text)
 
     def test_timeout_keeps_live_transcode_worker(self):
-        # 慢 NAS 上首片可能超过 15s；超时只能让本次请求 503，不能杀掉仍在
+        # 慢 NAS 上首片可能超过 45s；超时只能让本次请求 503，不能杀掉仍在
         # 正常推进的转码进程，否则重试会反复从整集下载/解密重新开始。
         self.assertIn("HONGGUO_TC_WAIT_MS", self.text)
+        self.assertIn("Number(process.env.HONGGUO_TC_WAIT_MS) || 45000", self.text)
         self.assertIn("if (workerAlive(w))", self.text)
         self.assertIn("保留转码继续等待", self.text)
 

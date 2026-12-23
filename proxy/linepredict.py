@@ -8,7 +8,7 @@
 - 探测出的本片最快线写入记忆，点播放时直接零竞速起播，真正做到秒播；
 - 播放时的 per-title 竞速（app._race_fastest）仍是最终裁决，二者共用记忆。
 
-仅保存在内存（重启清空，随后由浏览预热自然回填），不写盘、不打全站。
+默认落盘持久化（config linepredict_persist，重启恢复未过期记忆），不打全站。
 """
 from __future__ import annotations
 
@@ -21,8 +21,36 @@ from pathlib import Path
 # ep_key -> (ts, line, latency_seconds)
 _FAST: "OrderedDict[str, tuple[float, str, float]]" = OrderedDict()
 _LOCK = threading.Lock()
-_TTL = 30 * 60          # 本片最快线记忆 30 分钟（预热与播放竞速共用）
+# 本片最快线记忆（预热与播放竞速共用）。2026-12-22 阈值调优：30→60 分钟，
+# 与 app._LINE_FAST_TTL（竞速记忆 1 小时）对齐。模拟（重访中位 45min、
+# 冠军失效 tau=2h）：命中率 27%→51%、重竞速 15.3→12.3 次/20 次重访，
+# 命中但已失效 3.9%→11.9%（失效靠坏线记忆/竞速兜底，不钉死）；
+# 120 分钟命中但已失效达 27%，不取。config linepredict_ttl_min 此前
+# 只在管理页展示、从未生效，现经 configure() 真正注入。
+_TTL = 60 * 60
 _MAX = 4000             # 最多记忆的集数，超出淘汰最旧
+# 线路墙吞吐证据窗：真实播放吞吐只供墙展示排序（title_line_speed），
+# 与播放竞速/切线用的新鲜窗 _SEG_TTL(180s) 分开——墙证据放宽到 30 分钟
+# （与本片实测延迟证据 _LINELAT_TTL 同窗），竞速语义不变。
+_WALL_RATE_TTL = 30 * 60
+
+
+def configure(ttl_sec=None, wall_rate_ttl_sec=None) -> dict:
+    """热调冠军记忆 TTL 与墙吞吐证据窗（带钳制）；返回生效值。"""
+    global _TTL, _WALL_RATE_TTL
+    with _LOCK:
+        try:
+            if ttl_sec is not None:
+                _TTL = max(300, min(6 * 3600, float(ttl_sec)))
+        except (TypeError, ValueError):
+            pass
+        try:
+            if wall_rate_ttl_sec is not None:
+                _WALL_RATE_TTL = max(60, min(2 * 3600,
+                                             float(wall_rate_ttl_sec)))
+        except (TypeError, ValueError):
+            pass
+    return {"ttl_sec": _TTL, "wall_rate_ttl_sec": _WALL_RATE_TTL}
 
 # ---- 冠军线记忆持久化（方案B，仅 persist 模式启用）----
 _STATE = Path(__file__).resolve().parent.parent / "state" / "linepredict_fast.json"
@@ -66,8 +94,12 @@ def load_persisted() -> int:
 
 def _persist_now() -> None:
     try:
+        now = time.time()
         with _LOCK:
-            snapshot = {k: list(v) for k, v in _FAST.items()}
+            # 落盘前清过期项：文件格式不变 {"fast": {key: [ts, line, lat]}}，
+            # 旧文件可直接恢复（load_persisted 同样按 _TTL 丢过期）。
+            snapshot = {k: list(v) for k, v in _FAST.items()
+                        if now - v[0] < _TTL}
         _STATE.parent.mkdir(parents=True, exist_ok=True)
         tmp = _STATE.with_suffix(".tmp")
         tmp.write_text(json.dumps({"fast": snapshot}, ensure_ascii=False,
@@ -134,6 +166,33 @@ _SWITCH_COOLDOWN = 25.0
 _LAST_SWITCH_MAX = 3000
 _LAST_SWITCH: "OrderedDict[str, float]" = OrderedDict()
 
+# 二级索引：墙渲染每行都要查 title_line_speed，旧实现每次全表扫描
+# _SEG_RATE(≤3000)+_LINELAT(≤4000) 且持锁复制 list，60 行墙要扫 120 遍
+# （角标+排序键各一次），实测 p50≈140ms、还阻塞事件循环。索引只改查找
+# 路径，证据语义（跨集 max 吞吐 / min 延迟）不变。
+_SEG_RATE_IDX: dict[str, set[str]] = {}   # "og|line" -> seg keys
+_LINELAT_IDX: dict[str, set[str]] = {}    # "og|line" -> linelat keys
+_SEG_IDX: dict[str, set[str]] = {}        # "og|index" -> seg keys
+
+
+def _idx_add(idx: dict, group: str, key: str) -> None:
+    idx.setdefault(group, set()).add(key)
+
+
+def _idx_discard(idx: dict, group: str, key: str) -> None:
+    bucket = idx.get(group)
+    if bucket is not None:
+        bucket.discard(key)
+        if not bucket:
+            idx.pop(group, None)
+
+
+def _seg_groups(key: str) -> tuple[str, str]:
+    """seg key "og|index|line" -> ("og|line", "og|index")。og 为 md5 无竖线。"""
+    og, _, rest = key.partition("|")
+    index, _, line = rest.partition("|")
+    return f"{og}|{line}", f"{og}|{index}"
+
 
 def _seg_key(og: str, index: int, line: str) -> str:
     return f"{og}|{int(index or 0)}|{line}"
@@ -152,16 +211,20 @@ def record_seg(og: str, index: int, line: str, seconds: float,
         samples = samples[-_SEG_WIN:]
         _SEG[key] = (now, samples)
         _SEG.move_to_end(key)
+        _idx_add(_SEG_IDX, f"{og}|{int(index or 0)}", key)
         while len(_SEG) > _SEG_MAX:
-            _SEG.popitem(last=False)
+            old_key, _ = _SEG.popitem(last=False)
+            _idx_discard(_SEG_IDX, _seg_groups(old_key)[1], old_key)
         if nbytes > 0 and seconds > 0:
             rate = float(nbytes) / float(seconds)
             old_rate = _SEG_RATE.get(key)
             rates = (old_rate[1] if old_rate else []) + [rate]
             _SEG_RATE[key] = (now, rates[-_SEG_WIN:])
             _SEG_RATE.move_to_end(key)
+            _idx_add(_SEG_RATE_IDX, f"{og}|{line}", key)
             while len(_SEG_RATE) > _SEG_MAX:
-                _SEG_RATE.popitem(last=False)
+                old_key, _ = _SEG_RATE.popitem(last=False)
+                _idx_discard(_SEG_RATE_IDX, _seg_groups(old_key)[0], old_key)
 
 
 def _median(v: list[float]) -> float:
@@ -181,8 +244,14 @@ def throughput(og: str, index: int, line: str) -> float | None:
     now = time.time()
     with _SEG_LOCK:
         rec = _SEG_RATE.get(key)
-        if not rec or now - rec[0] > _SEG_TTL or not rec[1]:
-            _SEG_RATE.pop(key, None)
+        if not rec or not rec[1]:
+            return None
+        if now - rec[0] > _SEG_TTL:
+            # 竞速/切线只认 180s 新鲜吞吐；但不删记录——线路墙展示
+            # 证据窗更长（_WALL_RATE_TTL），超墙窗才真正清理。
+            if now - rec[0] > _WALL_RATE_TTL:
+                _SEG_RATE.pop(key, None)
+                _idx_discard(_SEG_RATE_IDX, f"{og}|{line}", key)
             return None
         return _median(rec[1])
 
@@ -214,8 +283,10 @@ def record_line_latency(og: str, index: int, line: str,
     with _LOCK:
         _LINELAT[key] = (time.time(), lat)
         _LINELAT.move_to_end(key)
+        _idx_add(_LINELAT_IDX, f"{og}|{line}", key)
         while len(_LINELAT) > _LINELAT_MAX:
-            _LINELAT.popitem(last=False)
+            old_key, _ = _LINELAT.popitem(last=False)
+            _idx_discard(_LINELAT_IDX, _seg_groups(old_key)[0], old_key)
 
 
 def line_latency(og: str, index: int, line: str) -> float | None:
@@ -227,7 +298,8 @@ def line_latency(og: str, index: int, line: str) -> float | None:
     with _LOCK:
         rec = _LINELAT.get(key)
         if not rec or now - rec[0] > _LINELAT_TTL:
-            _LINELAT.pop(key, None)
+            if _LINELAT.pop(key, None) is not None:
+                _idx_discard(_LINELAT_IDX, f"{og}|{line}", key)
             return None
         return rec[1]
 
@@ -240,21 +312,21 @@ def title_line_speed(og: str, line: str) -> tuple[str, float] | None:
     if not og or not line:
         return None
     now = time.time()
-    prefix = f"{og}|"
-    suffix = f"|{line}"
+    group = f"{og}|{line}"
     rates: list[float] = []
     lats: list[float] = []
     with _SEG_LOCK:
-        for k, rec in list(_SEG_RATE.items()):
-            if (k.startswith(prefix) and k.endswith(suffix)
-                    and now - rec[0] <= _SEG_TTL and rec[1]):
+        for k in list(_SEG_RATE_IDX.get(group, ())):
+            rec = _SEG_RATE.get(k)
+            # 墙展示证据窗（默认 30 分钟）；竞速 throughput() 仍是 180s。
+            if rec and now - rec[0] <= _WALL_RATE_TTL and rec[1]:
                 rates.append(_median(rec[1]))
     if rates:
         return ("rate", max(rates))
     with _LOCK:
-        for k, rec in list(_LINELAT.items()):
-            if (k.startswith(prefix) and k.endswith(suffix)
-                    and now - rec[0] <= _LINELAT_TTL):
+        for k in list(_LINELAT_IDX.get(group, ())):
+            rec = _LINELAT.get(k)
+            if rec and now - rec[0] <= _LINELAT_TTL:
                 lats.append(rec[1])
     if lats:
         return ("latency", min(lats))
@@ -271,15 +343,13 @@ def pick_faster_line(og: str, index: int, cur_line: str) -> str | None:
     with _SEG_LOCK:
         if now - _LAST_SWITCH.get(cool_key, 0) < _SWITCH_COOLDOWN:
             return None
-        # 清理过期
-        for k in list(_SEG.keys()):
-            if now - _SEG[k][0] > _SEG_TTL:
-                _SEG.pop(k, None)
-        # 冷却记忆同样有界：过期项无用，随手清理（防长会话无界增长）
-        for k in list(_LAST_SWITCH.keys()):
-            if now - _LAST_SWITCH[k] > _SWITCH_COOLDOWN:
-                _LAST_SWITCH.pop(k, None)
+        # 只清理本集的过期样本（旧实现每次全表扫描 _SEG/_LAST_SWITCH；
+        # 其它集的过期项由容量淘汰与各自访问时清理，结果语义不变）。
         pref = f"{og}|{int(index or 0)}|"
+        for k in list(_SEG_IDX.get(cool_key, ())):
+            if k in _SEG and now - _SEG[k][0] > _SEG_TTL:
+                _SEG.pop(k, None)
+                _idx_discard(_SEG_IDX, cool_key, k)
         cur = _SEG.get(_seg_key(og, index, cur_line))
         if not cur:
             return None
@@ -291,9 +361,11 @@ def pick_faster_line(og: str, index: int, cur_line: str) -> str | None:
         if cur_med < SEG_SLOW_SEC:
             return None
         best_line, best_med = None, cur_med * SEG_SWITCH_RATIO
-        for k, (_, v) in _SEG.items():
-            if not k.startswith(pref):
+        for k in list(_SEG_IDX.get(cool_key, ())):
+            rec = _SEG.get(k)
+            if rec is None:
                 continue
+            _, v = rec
             line = k[len(pref):]
             if line == cur_line or len(v) < 2:
                 continue
@@ -314,6 +386,8 @@ def reset_seg_timing() -> None:
         _SEG.clear()
         _SEG_RATE.clear()
         _LAST_SWITCH.clear()
+        _SEG_IDX.clear()
+        _SEG_RATE_IDX.clear()
 
 
 # 慢档阈值：实测延迟 ≥ 该值视为“不够秒播”，允许后续重探纠正（首探时绑定尚未
@@ -449,10 +523,13 @@ def reset() -> None:
     with _LOCK:
         _FAST.clear()
         _LINELAT.clear()
+        _LINELAT_IDX.clear()
     with _SEG_LOCK:
         _SEG.clear()
         _SEG_RATE.clear()
         _LAST_SWITCH.clear()
+        _SEG_IDX.clear()
+        _SEG_RATE_IDX.clear()
     with _INFLIGHT_LOCK:
         _INFLIGHT.clear()
     if _persist_enabled:

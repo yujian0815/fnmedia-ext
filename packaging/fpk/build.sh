@@ -11,11 +11,20 @@ VERSION="$(head -n1 "${REPO_ROOT}/VERSION" | tr -d '[:space:]')"
 
 # 私有源码副本/临时文件：排除项来自单一事实源，别在脚本里另抄一份。
 JUNK_ARGS=()
-while IFS= read -r _pat || [ -n "$_pat" ]; do
-  case "$_pat" in ''|'#'*) continue ;; esac
-  JUNK_ARGS+=(--exclude="$_pat")
-done < "${REPO_ROOT}/tools/junk-patterns.txt"
-[ "${#JUNK_ARGS[@]}" -gt 0 ] || { echo "ERROR: tools/junk-patterns.txt 为空或缺失" >&2; exit 1; }
+if [ -f "${REPO_ROOT}/tools/junk-patterns.txt" ]; then
+  while IFS= read -r _pat || [ -n "$_pat" ]; do
+    case "$_pat" in ''|'#'*) continue ;; esac
+    JUNK_ARGS+=(--exclude="$_pat")
+  done < "${REPO_ROOT}/tools/junk-patterns.txt"
+fi
+if [ "${#JUNK_ARGS[@]}" -eq 0 ]; then
+  # 公开克隆不含 tools/junk-patterns.txt（发布门禁文件）：回退到通用
+  # 编辑器临时文件模式，让公开源码可构建；完整版仍以该文件为单一事实源。
+  echo "[fpk] tools/junk-patterns.txt 缺失或为空，使用内置通用排除模式" >&2
+  for _pat in '*.bak' '*.bak-*' '*~' '*.orig' '*.rej'; do
+    JUNK_ARGS+=(--exclude="$_pat")
+  done
+fi
 
 FNPACK_BIN="${FNPACK:-}"; STAGE=""; STAGE_ONLY=0; OUT_DIR="${REPO_ROOT}/dist"; PUBLIC=0
 while [ $# -gt 0 ]; do
@@ -139,7 +148,10 @@ if ! "${FNPACK_BIN}" --help 2>&1 | grep -qE '^[[:space:]]+cert[[:space:]]'; then
   exit 1
 fi
 SIGN_ARGS=()
-if "${FNPACK_BIN}" cert status >/dev/null 2>&1; then
+# fnpack cert status 未配置证书时退出码仍为 0，必须解析输出判定，
+# 否则无证书机器会误判已签名并在签名校验处失败。
+CERT_STATUS="$("${FNPACK_BIN}" cert status 2>&1 || true)"
+if ! printf '%s' "${CERT_STATUS}" | grep -qiE 'not configured|missing'; then
   echo "[fpk] 检测到已导入开发者证书，将签名安装包"
 else
   echo "[fpk] 未导入可用开发者证书，产出未签名包（仅本地调试）" >&2

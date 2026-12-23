@@ -81,8 +81,10 @@ class CandidateTests(_Base):
         }
         with patch.dict(appmod.sourcehealth._STATS, stats, clear=True):
             out = appmod._wall_speed_candidates("og", 0, "片", lines)
+        # 2026-12-22 阈值调优：slow 均值 9s、样本 4 已判慢（grade1），
+        # 未知源（中性权重）优先于已知慢源被探测，死源仍最后。
         self.assertEqual([c["line"] for c in out],
-                         ["fast::a", "slow::a", "new::a", "dead::a"])
+                         ["fast::a", "new::a", "slow::a", "dead::a"])
 
 
 class ProbeWorkerTests(_Base):

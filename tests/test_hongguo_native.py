@@ -136,6 +136,7 @@ class NativeRuntimeTests(unittest.TestCase):
         self.assertIn("PORT=8787", text)
         self.assertIn("HONGGUO_STREAM_CACHE=", text)
         self.assertIn("HONGGUO_DOWNLOAD_DIR=", text)
+        self.assertIn("HONGGUO_TC_WAIT_MS=45000", text)
         self.assertIn("HG_OPEN_BROWSER=0", text)
         self.assertNotIn("venv", text)
         self.assertNotIn("HONGGUO_PYTHON", text)

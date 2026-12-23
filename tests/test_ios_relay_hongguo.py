@@ -238,6 +238,59 @@ class HongguoIosRelayTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status_code, 503)
             self.assertEqual(wait.await_args.args[2], 2.5)
 
+    async def test_stream_post_title_falls_back_to_play_brief_when_store_evicted(self):
+        # titles.json 裁剪后 store 可能没有该片；仍要从 _play_brief 兜底拿片名，
+        # 不能把 relay 文件名回落成通用的 video.mkv（#143 截图）。
+        target = _hg_target()
+        brief = _brief()
+        eg = episode_guid("og", "", 0)
+        mg = ep_media_guid(eg, HG_LINE)
+        sl = {"files": [{"guid": "f", "name": "第1集", "size": 1024}],
+              "video_streams": [{"guid": "v", "media_guid": "f",
+                                 "resolution_type": "原画", "bps": 0}],
+              "audio_streams": []}
+        with patch.object(appmod, "_xlib_on", return_value=False, create=True), \
+                patch.object(appmod, "_fixed_media_target", return_value=None), \
+                patch.object(appmod.store, "resolve_media_guid", return_value=target), \
+                patch.object(appmod.store, "get_title_by_guid", return_value=None), \
+                patch.object(appmod, "_play_brief", return_value=brief), \
+                patch.object(appmod, "_qualities", return_value=[]), \
+                patch.object(appmod, "_ios_stream_playlist_meta",
+                             new=AsyncMock(return_value={})), \
+                patch.object(appmod.inj, "stream_list", return_value=sl), \
+                patch.object(appmod, "_hongguo_hls_mode", return_value=True), \
+                patch.object(appmod, "_relay_spawn_background"), \
+                patch.object(appmod, "_stream_play_link", return_value="/relay/test"), \
+                patch.object(appmod, "_schedule_next_episode_prewarm"):
+            response = await appmod.stream_post(_ios_stream_request(mg))
+        self.assertEqual(response.status_code, 200)
+        data = json.loads(response.body)["data"]
+        self.assertEqual(data["file_stream"]["file_name"], "红果测试剧.mkv")
+        self.assertTrue(data["file_stream"]["path"].endswith("/红果测试剧.mkv"))
+
+    async def test_cold_full_get_uses_extended_hongguo_wait(self):
+        # #143：红果冷启动的整包 GET 也不能按普通 12s 窗口提前 503。
+        target = _hg_target()
+        key = appmod._relay_key(dict(target, _relay_start=0))
+        pending = asyncio.create_task(asyncio.sleep(60))
+        self.addCleanup(pending.cancel)
+        job = {"proc": _Proc(),
+               "path": os.path.join(self.tmp.name, "absent.mkv"),
+               "ts": time.time(), "duration": 0, "size_est": 0,
+               "active": 0, "key": key, "start": 0,
+               "has_media": None, "index_task": pending}
+        appmod._RELAY_JOBS[key] = job
+        request = _ios_get_request()
+        with patch.object(appmod, "_pick_episode", return_value=target), \
+                patch.object(appmod, "_ensure_relay_job",
+                             new=AsyncMock(return_value=job)), \
+                patch.object(appmod, "_RELAY_HONGGUO_COLD_WAIT", 0.15):
+            t0 = time.monotonic()
+            response = await appmod.ios_relay("mg", request)
+            elapsed = time.monotonic() - t0
+        self.assertEqual(response.status_code, 503)
+        self.assertGreaterEqual(elapsed, 0.12)
+
 
 if __name__ == "__main__":
     unittest.main()

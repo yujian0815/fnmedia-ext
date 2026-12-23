@@ -604,7 +604,7 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("原有主演", data["overview"])
                 self.assertTrue(data["posters"].startswith("/v/api/v1/sys/img/online/"))
                 self.assertEqual(data["vote_average"],
-                                 "8.5" if ua in ("com.trim.tv", "com.trim.media.ios") else 8.5)
+                                 8.5 if ua == "trimemedia-web" else "8.5")
                 self.assertTrue(data["release_date"].startswith("2024"))
             info = (await self.client.post("/v/api/v1/play/info",
                                            json={"item_guid": eg})).json()["data"]

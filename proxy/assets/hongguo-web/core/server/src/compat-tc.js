@@ -38,9 +38,10 @@ const TC_ROOT = process.env.HONGGUO_TC_DIR || path.join(os.tmpdir(), 'hg-tc');
 const SEG_SEC = 2;
 const MAX_JOBS = 2;
 // 慢机器（如 Celeron J3455）整集下载+解密+首片转码可能超过 15s；
-// 可用 HONGGUO_TC_WAIT_MS 调整，默认仍为 15s。
+// 可用 HONGGUO_TC_WAIT_MS 调整。默认 45s（上限 60s）：低配 NAS 上 3 分钟级
+// 整集下载+解密+转码常要 30~50s，15s 会让每个新剧首片必 503（#143）。
 const WAIT_SEG_MS = Math.max(100, Math.min(60000,
-  Number(process.env.HONGGUO_TC_WAIT_MS) || 15000));
+  Number(process.env.HONGGUO_TC_WAIT_MS) || 45000));
 const IDLE_KILL_MS = 90 * 1000;
 const TTL_MS = 30 * 60 * 1000;
 const DEFAULT_DURATION = 600;

@@ -304,6 +304,8 @@ def _unit_text() -> str:
         f"Environment=HONGGUO_DOWNLOAD_DIR={DOWNLOAD}",
         f"Environment=HONGGUO_TC_DIR={TC_CACHE}",
         "Environment=HONGGUO_CACHE_MAX_FILES=30",
+        # 红果内核整集下载+解密+首片转码的等待上限；低配 NAS 冷启动需 30s+。
+        "Environment=HONGGUO_TC_WAIT_MS=45000",
         "Environment=HG_OPEN_BROWSER=0",
     ]
     lib = _NODE_CACHE.get("lib") or ""

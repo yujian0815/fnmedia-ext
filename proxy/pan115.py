@@ -16,11 +16,15 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import logging
 import os
 import re
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 
@@ -75,6 +79,9 @@ _WEBAPI = "https://webapi.115.com"
 
 class PanError(RuntimeError):
     pass
+
+
+_log = logging.getLogger("fnmedia.pan115")
 
 
 def _now() -> int:
@@ -158,13 +165,64 @@ def _list_field(j: dict, *keys) -> list:
     return []
 
 
-def _client(cookie: str = "") -> httpx.Client:
-    h = {"User-Agent": _UA_WEB, "Accept": "application/json, text/plain, */*",
-         "Referer": "https://115.com/", "Origin": "https://115.com"}
-    if cookie:
-        h["Cookie"] = cookie
-    return httpx.Client(verify=False, trust_env=False, timeout=30,
-                        follow_redirects=True, headers=h)
+# 共享连接池：旧实现每个请求新建 httpx.Client，snap/ensure/receive/dir
+# 每一步都要重新 TCP+TLS 握手。按 cookie 哈希缓存一个 Client 复用连接；
+# 调用方仍用 with，但退出不关闭共享池（httpx Client 线程安全）。
+_CLIENTS: dict[str, httpx.Client] = {}
+_CLIENTS_LOCK = threading.Lock()
+_SAVE_DIR_CACHE: dict[str, str] = {}
+
+
+def _cookie_key(cookie: str) -> str:
+    return hashlib.sha256((cookie or "").encode()).hexdigest()[:16]
+
+
+class _SharedClient:
+    def __init__(self, inner: httpx.Client):
+        self._inner = inner
+
+    def __enter__(self):
+        return self._inner
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _client(cookie: str = "") -> _SharedClient:
+    key = _cookie_key(cookie)
+    with _CLIENTS_LOCK:
+        cli = _CLIENTS.get(key)
+        if cli is None or cli.is_closed:
+            h = {"User-Agent": _UA_WEB,
+                 "Accept": "application/json, text/plain, */*",
+                 "Referer": "https://115.com/", "Origin": "https://115.com"}
+            if cookie:
+                h["Cookie"] = cookie
+            cli = httpx.Client(
+                verify=False, trust_env=False, timeout=30,
+                follow_redirects=True, headers=h,
+                limits=httpx.Limits(max_connections=8,
+                                    max_keepalive_connections=8))
+            # 只保留当前账号的池，换号/登出不留旧连接
+            for old in list(_CLIENTS.values()):
+                try:
+                    old.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            _CLIENTS.clear()
+            _CLIENTS[key] = cli
+    return _SharedClient(cli)
+
+
+def _reset_session_caches() -> None:
+    with _CLIENTS_LOCK:
+        for cli in _CLIENTS.values():
+            try:
+                cli.close()
+            except Exception:  # noqa: BLE001
+                pass
+        _CLIENTS.clear()
+    _SAVE_DIR_CACHE.clear()
 
 
 def logged_in() -> bool:
@@ -355,6 +413,7 @@ def set_cookie(raw: str) -> dict:
     st = _load()
     st.update(cookies=cookies, nickname=nickname, uid=uid, saved_ts=_now())
     _save(st)
+    _reset_session_caches()
     return {"nickname": nickname, "uid": uid}
 
 
@@ -363,6 +422,7 @@ def logout() -> None:
     for k in ("cookies", "cookie", "nickname", "uid", "saved_ts"):
         st.pop(k, None)
     _save(st)
+    _reset_session_caches()
 
 
 # --------------------------------------------------------------- 115 参数加密
@@ -510,7 +570,17 @@ def _snap_entries(j: dict) -> tuple[dict, list]:
 
 
 def _ensure_save_dir(cookie: str) -> str:
-    """找到/创建固定转存目录，返回其 cid。"""
+    """找到/创建固定转存目录，返回其 cid（成功结果按账号缓存，省一次 RTT）。"""
+    cached = _SAVE_DIR_CACHE.get(_cookie_key(cookie))
+    if cached:
+        return cached
+    cid = _ensure_save_dir_uncached(cookie)
+    if cid and cid != "0":
+        _SAVE_DIR_CACHE[_cookie_key(cookie)] = cid
+    return cid
+
+
+def _ensure_save_dir_uncached(cookie: str) -> str:
     with _client(cookie) as c:
         try:
             j = _json_obj(c.get(f"{_WEBAPI}/files/getid",
@@ -579,19 +649,32 @@ def resolve_share(url: str, passcode_hint: str = "") -> dict:
     share_code, code = parse_share(url)
     if passcode_hint and not code:
         code = passcode_hint
+    _t0 = time.monotonic()
     root, lst = _snap_entries(_snap_list(cookie, share_code, code))
     title = str(root.get("share_title") or root.get("title") or "115分享")
     items = list(lst)
-    # 单层子目录（剧集常在子文件夹里）
-    for it in [x for x in lst if str(x.get("t")) == "0" or x.get("dir")][:6]:
-        did = str(it.get("cid") or it.get("fid") or "")
-        if not did:
-            continue
+    # 单层子目录（剧集常在子文件夹里）：最多 6 个子目录有界并行列取，
+    # 旧实现逐个串行等 RTT。结果按原目录顺序合并，单目录失败仍忽略。
+    sub_dirs = [str(x.get("cid") or x.get("fid") or "")
+                for x in lst if str(x.get("t")) == "0" or x.get("dir")][:6]
+    sub_dirs = [d for d in sub_dirs if d]
+    if len(sub_dirs) == 1:
         try:
-            _, sub = _snap_entries(_snap_list(cookie, share_code, code, did))
+            _, sub = _snap_entries(
+                _snap_list(cookie, share_code, code, sub_dirs[0]))
             items += sub
         except Exception:  # noqa: BLE001
             pass
+    elif sub_dirs:
+        def _sub(did):
+            try:
+                return _snap_entries(
+                    _snap_list(cookie, share_code, code, did))[1]
+            except Exception:  # noqa: BLE001
+                return []
+        with ThreadPoolExecutor(max_workers=min(6, len(sub_dirs))) as ex:
+            for sub in ex.map(_sub, sub_dirs):
+                items += sub
     vids, seen = [], set()
     for it in items:
         nm = str(it.get("n") or it.get("file_name") or "")
@@ -605,18 +688,31 @@ def resolve_share(url: str, passcode_hint: str = "") -> dict:
                      "fid": fid, "fid_token": str(it.get("pc") or "")})
     if not vids:
         raise PanError("分享内没有可播放的视频文件")
+    _t_snap = time.monotonic()
     to_cid = _ensure_save_dir(cookie)
     # 转存（已存在同名文件时 115 会返回失败，后续按文件名找回即可）
-    try:
+    # 转存请求彼此独立：有界并行（4）替代逐个串行等 RTT；
+    # 任一请求异常仍按旧语义整体报「转存失败」。
+    def _receive(v):
         with _client(cookie) as c:
-            for v in vids[:30]:
-                c.post(f"{_WEBAPI}/share/receive",
-                       data={"share_code": share_code, "receive_code": code,
-                             "file_id": v["fid"], "cid": to_cid},
-                       headers={"Referer": f"https://115.com/s/{share_code}"})
+            c.post(f"{_WEBAPI}/share/receive",
+                   data={"share_code": share_code, "receive_code": code,
+                         "file_id": v["fid"], "cid": to_cid},
+                   headers={"Referer": f"https://115.com/s/{share_code}"})
+    try:
+        targets = vids[:30]
+        if len(targets) == 1:
+            _receive(targets[0])
+        elif targets:
+            with ThreadPoolExecutor(max_workers=min(4, len(targets))) as ex:
+                list(ex.map(_receive, targets))
     except Exception as exc:  # noqa: BLE001
         raise PanError(f"转存失败：{str(exc)[:120]}")
+    _t_recv = time.monotonic()
     saved = _wait_files(cookie, to_cid, {v["name"] for v in vids})
+    _log.info("pan115 resolve snap_ms=%d recv_ms=%d wait_ms=%d vids=%d",
+              int((_t_snap - _t0) * 1000), int((_t_recv - _t_snap) * 1000),
+              int((time.monotonic() - _t_recv) * 1000), len(vids))
     out = []
     for v in vids:
         it = saved.get(v["name"])

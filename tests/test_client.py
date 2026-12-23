@@ -90,6 +90,29 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(profile.kind, client.IOS)
         self.assertTrue(profile.strict_card)
 
+    def test_android_and_harmony_are_strict_like_ios(self):
+        # Android/鸿蒙与 iOS/TV 同为 Flutter 严格模型（2026-12-23 MuMu
+        # 安卓模拟器实证：热门电影无数据、搜索无结果，服务端均 200 有数据）。
+        for ua, kind in (
+            ("Dalvik/2.1.0 (Linux; U; Android 15; MuMu)", client.ANDROID),
+            ("okhttp/4.12.0", client.ANDROID),
+            ("Dart/3.11 (dart:io)", client.ANDROID),
+            ("com.trim.media.ohar Flutter/3.11.5", client.HARMONY),
+        ):
+            with self.subTest(ua=ua):
+                profile = client.parse_user_agent(ua)
+                self.assertEqual(profile.kind, kind)
+                self.assertTrue(profile.strict_card)
+                card = client.normalize_card(
+                    {"guid": "g", "title": "t", "vote_average": 8.4,
+                     "genres": ["剧情"], "status": "豆瓣热榜",
+                     "release_date": "2026", "poster": "/p.jpg"}, profile)
+                self.assertEqual(card["vote_average"], "8.4")
+                self.assertEqual(card["genres"], [])
+                self.assertEqual(card["status"], "1")
+                self.assertEqual(card["release_date"], "2026-01-01")
+                self.assertEqual(card["posters"], "/p.jpg")
+
     def test_mobile_browser_is_web_not_native_app(self):
         # 移动浏览器 UA 含 iPhone/Android，但走 Web HLS 播放链；误判原生
         # iOS 会改道 MKV relay 转封装导致 Web 播放失败（2026-12-23 实证）。
@@ -129,7 +152,9 @@ class ClientTests(unittest.TestCase):
     def test_strict_vote_average_is_string_like_official_contract(self):
         # 官方 schema vote_average 为字符串；1.4.76 改 float 后 iOS 整页解析
         # 失败（热门网络异常/搜索无结果）。严格端必须回字符串，详情同理。
-        for ua in ("com.trim.media.ios Alamofire", "com.trim.tv"):
+        for ua in ("com.trim.media.ios Alamofire", "com.trim.tv",
+                   "Dalvik/2.1.0 (Linux; U; Android 15; MuMu)",
+                   "Dart/3.11 (dart:io)", "com.trim.media.ohar"):
             profile = client.parse_user_agent(ua)
             card = client.normalize_card(
                 {"guid": "g", "vote_average": 8.4, "genres": ["剧情", 18],
@@ -147,8 +172,7 @@ class ClientTests(unittest.TestCase):
 
     def test_nonstrict_responses_are_not_rewritten(self):
         row = {"release_date": "2024", "status": "在线", "can_play": 1}
-        for ua in ("trimemedia-web", "Dalvik/2.1.0 Android",
-                   "unknown-client"):
+        for ua in ("trimemedia-web", "unknown-client"):
             with self.subTest(ua=ua):
                 profile = client.parse_user_agent(ua)
                 self.assertIs(client.normalize_card(row, profile), row)

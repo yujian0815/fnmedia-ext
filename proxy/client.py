@@ -10,7 +10,11 @@
       genres 必须是整型 ID、status 数字串、日期 yyyy-MM-dd；下发字符串标签/
       「在线」status/年份日期会整页 fromJson 失败（2026-12-23 iOS 真机实证：
       热门电影「网络异常」、搜索无结果，服务端均 HTTP 200 且有数据）。
-    * Android 手机端（Dalvik/okhttp、Dart）较宽松。
+    * Android 手机端（Dalvik/okhttp、Dart）与 iOS/TV 同为 Flutter 严格模型
+      （2026-12-23 MuMu 安卓模拟器实证：热门电影「无数据」计数 0、搜索无
+      结果，服务端 HTTP 200 且有数据；当时 Android 仍下发 float
+      vote_average、字符串 genres、「豆瓣热榜」status、纯年份日期）。
+    * 鸿蒙端同为 Flutter 客户端，按严格模型处理。
     * Web（trimemedia-web）最宽松。
 
 本模块只做“识别 + 规整动作开关”，不发网络请求、无副作用，便于在每个出口统一调用。
@@ -65,7 +69,7 @@ def parse_user_agent(ua: str | None) -> Client:
     # 当成 Android。该端原生播放器不会补全相对 play_link，需要独立画像。
     if ("com.trim.media.ohar" in low or "openharmony" in low
             or "harmonyos" in low or re.search(r"\bohar\b", low)):
-        return Client(HARMONY, s, is_mobile=True)
+        return Client(HARMONY, s, is_mobile=True, strict_card=True)
 
     # 1) TV/盒子：com.trim.tv 是 Android TV 可靠标识；FnTV/com.fn.tv 与 tvOS
     # 是 Apple TV 标识，必须先于 Alamofire/iOS 判定，否则整库 JSON 模型不匹配。
@@ -89,17 +93,20 @@ def parse_user_agent(ua: str | None) -> Client:
             or "alamofire" in low:
         # iOS 与 TV 同走严格卡片规整（白名单裁剪 + status/日期归一）：
         # 榜单卡 genres 字符串标签、status「豆瓣热榜/在线」、release_date
-        # 纯年份都会让 iOS 整页解析失败。Web/Android 不受影响。
+        # 纯年份都会让原生端整页解析失败。Web 不受影响。
         return Client(IOS, s, is_mobile=True, strict_card=True)
 
     # 4) Android 手机/平板：Dalvik/ART 运行时 UA；裸 okhttp 多为安卓原生网络栈。
     #    注意：TV 的 UA 也含 okHttp，但已在第 1 步优先拦截，不会落到这里。
+    #    Android 与 iOS/TV 同为 Flutter 严格模型，必须走严格卡片规整
+    #    （2026-12-23 安卓模拟器实证，见模块 docstring）。
     if "dalvik" in low or "android" in low or low.startswith("okhttp"):
-        return Client(ANDROID, s, is_mobile=True)
+        return Client(ANDROID, s, is_mobile=True, strict_card=True)
 
-    # 5) Dart/Flutter 通用网络栈（未带 bundle 标识）：手机端常见，按宽松手机处理。
+    # 5) Dart/Flutter 通用网络栈（未带 bundle 标识）：原生 Flutter 客户端，
+    #    同样按严格模型处理。
     if "dart/" in low or "flutter/" in low:
-        return Client(ANDROID, s, is_mobile=True)
+        return Client(ANDROID, s, is_mobile=True, strict_card=True)
 
     # 6) 明显是浏览器（Mozilla）但无 trim 标识：按 Web/宽松处理。
     if "mozilla" in low:
@@ -156,7 +163,7 @@ def _strict_vote(v) -> str:
     1.4.74 及以前全部卡片亦为字符串）。1.4.76 为修 Web NaN 改成 float 后，
     iOS/TV Flutter 严格模型整页 fromJson 失败：热门库网络异常、搜索无结果，
     服务端却 HTTP 200 且有数据（2026-12-23 真机实证）。严格端一律回字符串，
-    Web/Android 保持 float 不受影响。"""
+    Web 保持 float 不受影响。"""
     try:
         f = float(v)
     except (TypeError, ValueError):
@@ -236,7 +243,8 @@ def normalize_detail(obj, client: Client):
     才能进入播放页，故这里【绝不裁剪字段】，只把 TV 严格端会解析失败的形态归一：
       * 年份/日期/空值 -> 合法 yyyy-MM-dd 或空串，状态与列表枚举一致。
       * 递归处理内嵌的 item / Episode / Season 对象与列表。
-    手机 Android/Web 原样返回；iOS 与 TV 一样只归一日期/status。返回新对象，不修改入参。
+    Web 原样返回；原生端（iOS/Android/TV/鸿蒙）只归一日期/status/vote/genres。
+    返回新对象，不修改入参。
     """
     if not client.strict_card or not isinstance(obj, dict):
         return obj

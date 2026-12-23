@@ -2301,7 +2301,8 @@ def _schedule_folder_full_fallback(guid: str, title: str,
             agg = asyncio.create_task(_aggregate_folder_briefs(
                 title, _CHART_BIND_MAXN, include_t4=False,
                 wait_complete=True, refresh=retry_refresh,
-                progress_out=progress, soft_timeout=_wall_soft))
+                progress_out=progress, soft_timeout=_wall_soft,
+                persist_first_screen=False))
             early = False
             early_lines = 0
             early_ms = 0
@@ -4639,8 +4640,12 @@ def _ensure_aggregate_task(keyword: str, *, refresh: bool = False,
             # generation is partial (a permanently dead source must not stop search
             # cards from being opened).  Only a complete generation enters the 120s
             # authoritative cache below; partial commits never mark a folder done.
-            if current_generation:
-                _persist_search_briefs(final["items"], progress, complete=complete)
+            if current_generation and final["items"]:
+                try:
+                    # 索引重建/深拷贝很重：放到线程里，别卡住事件循环。
+                    await asyncio.to_thread(_persist_search_serialized, final["items"], progress, complete=complete)
+                except Exception as exc:  # noqa: BLE001
+                    _log.warning("search final persist failed: %r", exc)
             if complete and current_generation:
                 _AGG_CACHE[key] = (time.time(), progress)
                 _acap = _cache_cap("agg_items", _AGG_CACHE_MAX)
@@ -4744,6 +4749,15 @@ def _persist_search_briefs(merged: list[dict], progress: dict, *,
             store.remember_merged(t4_cards)
         except Exception as exc:  # noqa: BLE001
             _log.warning("search t4 persist failed err=%r", exc)
+
+
+_PERSIST_SEARCH_LOCK = threading.Lock()
+
+
+def _persist_search_serialized(*args, **kwargs):
+    """Serialize worker-thread persists: progress marks + store revisions are shared."""
+    with _PERSIST_SEARCH_LOCK:
+        return _persist_search_briefs(*args, **kwargs)
 
 
 def _aggregate_snapshot(keyword: str, key: tuple[str, int, str], progress: dict,
@@ -4917,6 +4931,7 @@ async def _aggregate_briefs(keyword: str, maxn: int | None = None,
                             early_min_results: int | None = None,
                             wait_complete: bool = False,
                             late_grace: float = 0.0,
+                            persist_first_screen: bool = True,
                             progress_out: dict | None = None) -> SearchResult:
     """Return a partial first screen or join the one final source generation."""
     del early_min_wait, early_min_results  # result counts never cancel producers
@@ -4928,7 +4943,7 @@ async def _aggregate_briefs(keyword: str, maxn: int | None = None,
     wait_full = wait_complete or (not fast_only and soft_timeout is None)
     now = time.time()
 
-    def _commit_first_screen(snapshot: SearchResult, progress: dict) -> SearchResult:
+    async def _commit_first_screen(snapshot: SearchResult, progress: dict) -> SearchResult:
         """Persist successful briefs of the returned screen before it leaves.
 
         A client opens a card as soon as it is drawn; waiting for the producer's
@@ -4950,22 +4965,25 @@ async def _aggregate_briefs(keyword: str, maxn: int | None = None,
             if _aggregate_key(keyword, key[2]) != key:
                 return snapshot
             items = snapshot.get("items") or []
-            if items:
-                _persist_search_briefs(items, progress,
-                                       complete=bool(snapshot.get("complete")))
+            # 全源目录任务自己用 _commit_folder_generation 权威落库；这里再逐条
+            # 重提交所有命中 brief 会在事件循环上重建大标题索引，阻塞数秒。
+            if items and persist_first_screen:
+                await asyncio.to_thread(
+                    _persist_search_serialized, items, progress,
+                    complete=bool(snapshot.get("complete")))
         except Exception as exc:  # noqa: BLE001 - never fail a search on persistence
             _log.warning("search first-screen persist failed: %r", exc)
         return snapshot
     hit = None if refresh else _AGG_CACHE.get(key)
     if hit and now - hit[0] < AGG_CACHE_TTL:
-        return _commit_first_screen(
+        return await _commit_first_screen(
             _aggregate_snapshot(keyword, key, hit[1], maxn=maxn,
                                 fast_only=fast_only, include_t4=include_t4), hit[1])
     current = _AGG_INFLIGHT.get(key)
     if current is None or current.done():
         partial = None if refresh else _AGG_PARTIAL.get(key)
         if partial and now - partial[0] < _AGG_PARTIAL_TTL and not wait_full:
-            return _commit_first_screen(
+            return await _commit_first_screen(
                 _aggregate_snapshot(keyword, key, partial[1], maxn=maxn,
                                     fast_only=fast_only, include_t4=include_t4),
                 partial[1])
@@ -5002,7 +5020,7 @@ async def _aggregate_briefs(keyword: str, maxn: int | None = None,
         else:
             snapshot = _snap_cache
         if snapshot["final"]:
-            return _commit_first_screen(snapshot, progress)
+            return await _commit_first_screen(snapshot, progress)
         # Exact title+year is useful immediately, even before the 2s boundary.
         # 完整聚合仍等待慢源；把同一代已计算的首屏交给目录的早提交逻辑。
         # 只复制展示数据，绝不在共享 producer 中伪造完成态。
@@ -5013,7 +5031,7 @@ async def _aggregate_briefs(keyword: str, maxn: int | None = None,
                                 sources=dict(progress["sources"]),
                                 source_status=dict(snapshot["source_status"]))
         if not wait_full and _exact_query_hit(keyword, snapshot["items"]):
-            return _commit_first_screen(snapshot, progress)
+            return await _commit_first_screen(snapshot, progress)
         left = deadline - _clock.monotonic()
         if left <= 0:
             # 搜索首屏后最痛的是“目标片名还没到、先返回一堆无关片”。只在
@@ -5044,8 +5062,8 @@ async def _aggregate_briefs(keyword: str, maxn: int | None = None,
                               "pending=%s", keyword,
                               int(float(budget) * 1000),
                               len(snapshot.get("pending_sources") or []))
-                    return _commit_first_screen(_shadow, progress)
-            return _commit_first_screen(snapshot, progress)
+                    return await _commit_first_screen(_shadow, progress)
+            return await _commit_first_screen(snapshot, progress)
         if first_rows:
             first_rows = False
             signal = asyncio.get_running_loop().create_future()
@@ -6052,25 +6070,6 @@ async def _refresh_libs_after_visibility() -> None:
             _schedule_lib_refresh("")
 
 
-
-
-@app.get("/v/api/v1/tag/list")
-async def virtual_tag_list(request: Request):
-    """虚拟库/二级线路墙的筛选条：本地回空，不透传官方。
-
-    虚拟库（热门/海量/独立/T4 等）与 line-folder 都不存在于官方后端；
-    透传会回错误信封（code!=0），iOS App 打开热门电影等虚拟库时在
-    tag/list 这一步就整页「网络异常」，根本不会再发 item/list
-    （2026-12-23 iOS 真机日志实证）。真实本地库仍透传官方。
-    """
-    ag = request.query_params.get("ancestor_guid") \
-        or request.query_params.get("parent_guid") or ""
-    if _parse_line_folder_guid(ag) or (ag and _vkey_for_guid(ag)):
-        return JSONResponse({"code": 0, "msg": "", "data": {
-            "genres": [], "resolutions": [], "color_range": [],
-            "audio_type": [], "locate": [], "decades": [],
-            "recognition_status": []}})
-    return await forward_upstream(request)
 
 
 @app.post("/v/api/v1/user/getData")
@@ -9602,12 +9601,9 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
     # 再取榜单，避免热门四库在 App/TV 根目录显示为空。
     all_rows = _chart_rows_all({**body, "parent_guid": ""}, cat)
     page_size, start, end = _page_args(body, len(all_rows))
-    # 榜单库只有 140~160 条，安卓端一次给完最省事：一次 200 条（不足就全给）。
-    # 榜单是本地缓存不联网，给 200 条几乎不增加耗时，反而减少 App 反复
-    # 请求 page2/3；Web/TV 仍按自己的 page_size 分页（#127）。
-    # 强制 200 条是安卓优化；iOS 严格分页模型按 page_size 下发，避免整页解析失败。
-    if getattr(client, "kind", "") == "android":
-        end = min(len(all_rows), start + max(page_size, 200))
+    # 榜单按 page_size 分页下发。旧「安卓一次强制 200 条」优化已取消：
+    # Android 与 iOS/TV 同为 Flutter 严格分页模型（2026-12-23 安卓模拟器
+    # 实证热门电影无数据），无视 page_size 整页下发会解析失败。
     out_rows = all_rows[start:end]
     out_rows = clientmod.normalize_cards(out_rows, client)
     # 热门四库直接平铺榜单影片（不再插影视分类目录）；分类目录只保留在
@@ -10715,7 +10711,8 @@ async def _stream_list_impl(guid: str, request: Request):
                 and _guess_wrapper(target)[1] \
                 and not _is_xiaoya_line_name(target.get("line", "")):
             # iOS fncache relay：stream/list 与 stream POST 共用同一 MKV 元数据。
-            _tb = store.get_title_by_guid(target.get("online_guid", "")) or {}
+            _og = target.get("online_guid", "")
+            _tb = (store.get_title_by_guid(_og) or _play_brief(_og) or {})
             _apply_ios_relay_metadata(sl, _tb, target, request)
             try:
                 _relay_spawn_background(target, request)
@@ -12009,7 +12006,8 @@ async def stream_post(request: Request):
     elif _client_of(request).kind == clientmod.IOS and _guess_wrapper(target)[1]:
         # iOS HLS(fncache) 零分片坏路径 → 渐进式 MKV relay。镜像本地契约：
         # wrapper MKV + 非零 duration/size + .mkv path；预热 remux 掩盖起播延迟。
-        _b = store.get_title_by_guid(target["online_guid"]) or {}
+        _og = target["online_guid"]
+        _b = (store.get_title_by_guid(_og) or _play_brief(_og) or {})
         _apply_ios_relay_metadata(sl, _b, target, request)
         try:
             _relay_spawn_background(target, request)
@@ -12165,8 +12163,10 @@ _RELAY_FULL_OPEN_WAIT = 12.0  # ffmpeg 需先取到输入清单才会建输出�
 _RELAY_FIRST_RANGE_WAIT = _RELAY_FULL_OPEN_WAIT  # 首个正式 Range 与 full GET 共用冷启动窗口
 # 红果短剧走本机转码：首片前要完成整集下载+解密+转码，低配 NAS（J3455/4GB）
 # 冷启动可能超过 12s。仅对红果冷启动首包延长等待，避免硬件慢时首播必报错；
+# 内核首片等待已放宽到 45s（整集下载+解密+转码），这里需覆盖 45s+resolver
+# 回源与 remux 启动开销，给到 70s；仍只作用于红果首个冷包。
 # 其他线路保持原窗口不变（#143）。
-_RELAY_HONGGUO_COLD_WAIT = 30.0
+_RELAY_HONGGUO_COLD_WAIT = 70.0
 # 顺序拉到已产出的边缘（s ≈ produced）时多等一会儿：iOS fncache 以产出边缘为起点
 # 持续做开放 Range 拉取，1.2s 内没新字节就 503，客户端会弃流并整轮重开（#162/#123/#175）。
 # 只覆盖紧贴产出边缘的顺序读，远处拖动仍走 _RELAY_SEEK_WAIT，不与之冲突。
@@ -14648,7 +14648,11 @@ async def ios_relay(mg: str, request: Request):
     try:
         stream_file = open(path, "rb")
     except OSError:
-        open_deadline = time.monotonic() + _RELAY_FULL_OPEN_WAIT
+        _full_wait = _RELAY_FULL_OPEN_WAIT
+        if (_is_hongguo_line(target) and j["proc"].returncode is None
+                and not j.get("delivered")):
+            _full_wait = _RELAY_HONGGUO_COLD_WAIT
+        open_deadline = time.monotonic() + _full_wait
         while (stream_file is None and j["proc"].returncode is None
                and time.monotonic() < open_deadline):
             await asyncio.sleep(0.05)
@@ -17678,9 +17682,15 @@ async def _verify_rewritten_first_seg(body: str, request: Request,
             return True
         if _SEG_OK_CACHE.get(real) and now - _SEG_OK_CACHE[real] < _SEG_OK_TTL:
             return True
-        if segprefetch.inflight(real) and await segprefetch.wait_result(real, .45):
-            _SEG_OK_CACHE[real] = now
-            return True
+        if segprefetch.inflight(real):
+            if await segprefetch.wait_result(real, .45):
+                _SEG_OK_CACHE[real] = now
+                return True
+            # 等待预取期间并行的 Range 验活可能已经完成并写入正缓存；
+            # 此时必须复用它，不能再启动第二次验活（#143 首片验活单飞）。
+            if (_SEG_OK_CACHE.get(real)
+                    and now - _SEG_OK_CACHE[real] < _SEG_OK_TTL):
+                return True
         # 预热/竞速已启动的首片 Range 验活直接复用；否则单飞启动一次并等待。
         return await _await_seg_verify(
             _seg_verify_task(request, picked, real, now))
@@ -18674,6 +18684,7 @@ async def _resolve_if_needed_inner(picked: dict, request: Request) -> dict:
     # 墙前预解析缓存复用（第十一节）：同集同线同原始地址且未过期时直接
     # 套用解析结果，省掉点开后的串行解析；未命中走下方原流程，语义不变。
     # 网盘线从不进缓存（preresolve.classify 恒拒绝），不会被此路径触碰。
+    # 独立 if 而非 elif 链：缓存未命中时绝不能跳过下方私有线解析分支。
     if picked.get("online_guid") and preresolve.apply_cached(
             picked, _playlist_cache_key(picked)):
         return picked
@@ -19845,7 +19856,6 @@ def _m3u8_resp(body, request: Request, headers: dict = None) -> Response:
         _digest = _hl.blake2b(body, digest_size=12).hexdigest()
         _seen = _M3U8_CHAIN_SEEN.get(_digest)
         if _seen and time.time() - _seen[0] < 120:
-            # 热拉/复播：只保留首片供预取，不再逐片登记整条链。
             _items = [_seen[1]] if _seen[1] else []
         else:
             _items = _seg_items(body)

@@ -1,5 +1,6 @@
 """海报图源策略：四库优先豆瓣封面、已知死图床直接降级（展示层，不碰播放）。"""
 import base64
+import json
 import os
 import sys
 import unittest
@@ -156,12 +157,16 @@ class DetailCoverTests(unittest.TestCase):
                 mock.patch("tmdb.enrich", return_value=meta):
             row = inject.detail_item(b)
         self.assertIn("doubanio.com", _decode(row["posters"]))
-        self.assertIn("doubanio.com", _decode(row["backdrops"]))
-        self.assertNotIn("src.example", _decode(row["backdrops"]))
+        bd = json.loads(_decode(row["backdrops"]))
+        self.assertIn("doubanio.com", bd["u"])
+        self.assertNotIn("src.example", bd["u"])
+        # alt 只作高清图拉不到时的回退，不改变主图仍优先豆瓣。
+        self.assertEqual(bd.get("a"), "http://src.example/watermark.jpg")
+        self.assertTrue(row["backdrops"].endswith("?hd=1"))
 
-    def test_detail_tmdb_backdrop_url_still_uses_local_douban(self):
-        # image.tmdb.org 在本网络基本不可达，_cover 一直会把 TMDB 图床换成豆瓣/片名海报；
-        # 这里锁定该既有兜底不被详情页改动破坏。
+    def test_detail_tmdb_backdrop_keeps_tmdb_for_hd_proxy_fallback(self):
+        # 批4：详情大图优先 TMDB 原图（代理按 hd=1 升 w780），拉不到时由 token
+        # alt 回退源站封面；不再在 token 阶段把 TMDB 图换成豆瓣/片名占位。
         b = _lib_brief()
         meta = {"poster": "https://img1.doubanio.com/p.jpg",
                 "backdrop": "https://image.tmdb.org/t/p/w780/bd.jpg"}
@@ -169,7 +174,10 @@ class DetailCoverTests(unittest.TestCase):
                 mock.patch("tmdb.enrich", return_value=meta), \
                 mock.patch("douban.lookup", return_value={"poster": "https://img3.doubanio.com/x.jpg"}):
             row = inject.detail_item(b)
-        self.assertIn("doubanio.com", _decode(row["backdrops"]))
+        bd = json.loads(_decode(row["backdrops"]))
+        self.assertEqual(bd["u"], "https://image.tmdb.org/t/p/w780/bd.jpg")
+        self.assertEqual(bd.get("a"), "http://src.example/a.jpg")
+        self.assertTrue(row["backdrops"].endswith("?hd=1"))
 
     def test_detail_dead_source_falls_back_to_douban(self):
         b = _lib_brief(poster="http://dead.example/d.jpg")

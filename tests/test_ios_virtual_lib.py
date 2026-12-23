@@ -94,15 +94,23 @@ class IosStrictCardTests(unittest.TestCase):
         self.assertEqual(card["genres"], [])
         self.assertEqual(card["vote_average"], "0")
 
-    def test_web_and_android_unchanged(self):
+    def test_web_unchanged_android_strict(self):
+        # Web 宽松原样；Android 与 iOS 同为严格模型（2026-12-23 安卓
+        # 模拟器实证），必须规整。
         row = {"guid": "g", "status": "在线", "release_date": "2024",
                "genres": ["剧情"]}
-        for ua in ("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) "
-                   "AppleWebKit/605.1.15 Safari/604.1",
-                   "Dalvik/2.1.0 (Linux; U; Android 15; V2203A)"):
-            profile = client.parse_user_agent(ua)
-            self.assertFalse(profile.strict_card)
-            self.assertIs(client.normalize_card(row, profile), row)
+        web = client.parse_user_agent(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) "
+            "AppleWebKit/605.1.15 Safari/604.1")
+        self.assertFalse(web.strict_card)
+        self.assertIs(client.normalize_card(row, web), row)
+        android = client.parse_user_agent(
+            "Dalvik/2.1.0 (Linux; U; Android 15; V2203A)")
+        self.assertTrue(android.strict_card)
+        card = client.normalize_card(dict(row), android)
+        self.assertEqual(card["status"], "1")
+        self.assertEqual(card["release_date"], "2024-01-01")
+        self.assertEqual(card["genres"], [])
 
 
 class VirtualTagListTests(unittest.TestCase):
