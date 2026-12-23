@@ -731,14 +731,26 @@
               "size_mb": 28.89
             }
           }
+        },
+        "1.4.92": {
+          "updated_at": "2026-12-23T09:59:43Z",
+          "changelog": "## v1.4.92 — 弹幕按展示集号匹配，修复综艺/多季剧串集\n\n修复综艺、多季剧弹幕按播放列表内部序号匹配导致串集的问题（Issue #151）。\n\n- 根因：展示集号「第3期上」（或「第 11 季 第 2 集 第20261208期」）与播放列表内部序号 E25 不一致，弹幕只按内部序号选集与缓存，「第3期上」会串到「第6期加更」。\n- 修复：字幕轨、字幕 GUID、ASS 缓存与弹幕匹配统一使用展示集标题解析出的真实集号；支持 `第N集/期/话`，并区分上/下、加更、先导、抢先、超前、纯享、会员、番外等分段；旧字幕 GUID/缓存保持兼容。\n- 弹幕全局偏移仍为管理后台 `danmaku_sub_offset`；播放中实时偏移、手动重新匹配不在本版范围。\n- 未改动播放选线、竞速、清单与分片策略。",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.92/fnmedia-ext-1.4.92.fpk",
+              "sha256": "b56343586acbfab29eaa8bebeef254dbe1e89600884243e9656afaf79aba853f",
+              "size": 30296526,
+              "size_mb": 28.89
+            }
+          }
         }
       },
-      "version": "1.4.91",
-      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.91/fnmedia-ext-1.4.91.fpk",
-      "sha256": "3a4f87f16874ba49c6a12c809e9229fedcee2eb360103faf95d5ae882515e1f4",
+      "version": "1.4.92",
+      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.92/fnmedia-ext-1.4.92.fpk",
+      "sha256": "b56343586acbfab29eaa8bebeef254dbe1e89600884243e9656afaf79aba853f",
       "size": 28.89,
-      "updated_at": "2026-12-23T09:17:34Z",
-      "changelog": "## v1.4.91 — 红果详情空 data：自动轮换设备身份并重试\n\n修复红果线路（Web 容器）播放部分剧集时 302 后报 HTTP Error 的问题。\n\n- 根因：旧 `device_id` 被上游静默风控，详情接口恒返回空 data，检索仍正常；内核只在错误文案明确提示 device_id 时轮换，导致该软拦截持续存在，所有剧集详情报 502、播放失败。\n- 修复：内置红果内核升级 `1.4.2+fnmedia.1`，单剧/批量详情连续空 data 重试无效后自动轮换本地 `device_id` 并立即重试，新身份持久化到 `apikeys.json`（60s 冷却，环境变量/配置显式指定身份不轮换）。\n- 未改动任何播放选线、竞速、清单或分片策略。",
+      "updated_at": "2026-12-23T09:59:43Z",
+      "changelog": "## v1.4.92 — 弹幕按展示集号匹配，修复综艺/多季剧串集\n\n修复综艺、多季剧弹幕按播放列表内部序号匹配导致串集的问题（Issue #151）。\n\n- 根因：展示集号「第3期上」（或「第 11 季 第 2 集 第20261208期」）与播放列表内部序号 E25 不一致，弹幕只按内部序号选集与缓存，「第3期上」会串到「第6期加更」。\n- 修复：字幕轨、字幕 GUID、ASS 缓存与弹幕匹配统一使用展示集标题解析出的真实集号；支持 `第N集/期/话`，并区分上/下、加更、先导、抢先、超前、纯享、会员、番外等分段；旧字幕 GUID/缓存保持兼容。\n- 弹幕全局偏移仍为管理后台 `danmaku_sub_offset`；播放中实时偏移、手动重新匹配不在本版范围。\n- 未改动播放选线、竞速、清单与分片策略。",
       "readme_url": "README.md"
     }
   }
