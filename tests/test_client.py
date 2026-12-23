@@ -81,7 +81,7 @@ class ClientTests(unittest.TestCase):
                                       "release_date": "2026"}, profile)
         self.assertEqual(card["status"], "1")
         self.assertEqual(card["release_date"], "2026-01-01")
-        self.assertNotIn("genres", card)
+        self.assertEqual(card["genres"], [])
 
     def test_ios_bundle_is_strict_like_tv(self):
         # iOS 与 TV 同为 Flutter 严格列表模型（2026-12-23 真机实证：
@@ -125,6 +125,25 @@ class ClientTests(unittest.TestCase):
         for ua, kind in cases:
             with self.subTest(ua=ua):
                 self.assertEqual(client.parse_user_agent(ua).kind, kind)
+
+    def test_strict_vote_average_is_string_like_official_contract(self):
+        # 官方 schema vote_average 为字符串；1.4.76 改 float 后 iOS 整页解析
+        # 失败（热门网络异常/搜索无结果）。严格端必须回字符串，详情同理。
+        for ua in ("com.trim.media.ios Alamofire", "com.trim.tv"):
+            profile = client.parse_user_agent(ua)
+            card = client.normalize_card(
+                {"guid": "g", "vote_average": 8.4, "genres": ["剧情", 18],
+                 "poster": "/p.jpg"}, profile)
+            self.assertEqual(card["vote_average"], "8.4")
+            self.assertEqual(card["genres"], [18])
+            self.assertEqual(card["posters"], "/p.jpg")
+            self.assertEqual(card["poster_width"], 0)
+            detail = client.normalize_detail(
+                {"vote_average": 0.0, "genres": ["剧情"],
+                 "item": {"vote_average": 7.9}}, profile)
+            self.assertEqual(detail["vote_average"], "0")
+            self.assertEqual(detail["genres"], [])
+            self.assertEqual(detail["item"]["vote_average"], "7.9")
 
     def test_nonstrict_responses_are_not_rewritten(self):
         row = {"release_date": "2024", "status": "在线", "can_play": 1}

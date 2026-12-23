@@ -117,7 +117,7 @@ def parse_user_agent(ua: str | None) -> Client:
 TV_CARD_KEEP = (
     "guid", "video_guid", "lan", "imdb_id", "trim_id", "tv_title",
     "parent_guid", "parent_title", "title", "type", "poster",
-    "posters", "backdrops",
+    "posters", "backdrops", "poster_width", "poster_height", "genres",
     "is_favorite", "watched", "watched_ts", "vote_average", "media_stream",
     "release_date", "season_number", "episode_number", "air_date",
     "number_of_seasons", "number_of_episodes",
@@ -151,6 +151,29 @@ def _strict_date(v) -> str:
     return ""
 
 
+def _strict_vote(v) -> str:
+    """官方卡片契约 vote_average 是字符串（Web 端 schema: string, default "0"；
+    1.4.74 及以前全部卡片亦为字符串）。1.4.76 为修 Web NaN 改成 float 后，
+    iOS/TV Flutter 严格模型整页 fromJson 失败：热门库网络异常、搜索无结果，
+    服务端却 HTTP 200 且有数据（2026-12-23 真机实证）。严格端一律回字符串，
+    Web/Android 保持 float 不受影响。"""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return "0"
+    if f != f or f in (float("inf"), float("-inf")) or f <= 0:
+        return "0"
+    return f"{f:.1f}"
+
+
+def _strict_genres(v) -> list:
+    """官方 genres 是整型 ID 数组；字符串标签（豆瓣 tags/类型名）必须剥离，
+    但键本身要保留为空数组，缺键在严格模型里同样可能整页失败。"""
+    if not isinstance(v, list):
+        return []
+    return [x for x in v if isinstance(x, int) and not isinstance(x, bool)]
+
+
 def normalize_card(row: dict, client: Client) -> dict:
     """按端规整“媒体库/搜索列表卡片”。
 
@@ -163,6 +186,15 @@ def normalize_card(row: dict, client: Client) -> dict:
         return row
     out = {k: row[k] for k in TV_CARD_KEEP if k in row}
     out["status"] = "1"
+    out["vote_average"] = _strict_vote(row.get("vote_average"))
+    out["genres"] = _strict_genres(row.get("genres"))
+    # 官方 schema 中 posters/backdrops/poster_width/poster_height 为带默认值的
+    # 必备键；榜单/搜索卡构造时只有 poster，严格端补齐同值/0，不缺键。
+    out.setdefault("poster", "")
+    out.setdefault("posters", out.get("poster") or "")
+    out.setdefault("backdrops", out.get("poster") or "")
+    out.setdefault("poster_width", 0)
+    out.setdefault("poster_height", 0)
     # 仅在原卡确实带日期键时才输出（补成完整日期）；缺键给空串而非字符串 "None"，
     # 否则比缺键更易触发严格模型解析失败。
     if "release_date" in row:
@@ -217,6 +249,10 @@ def normalize_detail(obj, client: Client):
                     x[k] = _strict_date(v)
                 elif k == "status":
                     x[k] = "1"
+                elif k == "vote_average":
+                    x[k] = _strict_vote(v)
+                elif k == "genres":
+                    x[k] = _strict_genres(v)
                 else:
                     x[k] = _norm(v)
             return x

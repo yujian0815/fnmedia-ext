@@ -70,8 +70,9 @@ class IosStrictCardTests(unittest.TestCase):
         }
         for ua in IOS_UAS:
             card = client.normalize_card(dict(row), client.parse_user_agent(ua))
-            self.assertNotIn("genres", card)
-            self.assertNotIn("poster_width", card)
+            self.assertEqual(card["genres"], [])
+            self.assertEqual(card["poster_width"], 0)
+            self.assertEqual(card["vote_average"], "8.4")
             self.assertEqual(card["status"], "1")
             self.assertEqual(card["release_date"], "2026-01-01")
             self.assertEqual(card["air_date"], "2026-01-01")
@@ -90,7 +91,8 @@ class IosStrictCardTests(unittest.TestCase):
             dict(row), client.parse_user_agent(IOS_UAS[0]))
         self.assertEqual(card["status"], "1")
         self.assertEqual(card["release_date"], "2019-01-01")
-        self.assertNotIn("genres", card)
+        self.assertEqual(card["genres"], [])
+        self.assertEqual(card["vote_average"], "0")
 
     def test_web_and_android_unchanged(self):
         row = {"guid": "g", "status": "在线", "release_date": "2024",

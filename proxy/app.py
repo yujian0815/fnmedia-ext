@@ -9903,7 +9903,7 @@ async def item_detail(guid: str, request: Request):
             poster="", logic_type=0)
         data["play_item_guid"] = ""
         data["play_error"] = ""
-        return JSONResponse({"code": 0, "msg": "", "data": data})
+        return JSONResponse({"code": 0, "msg": "", "data": clientmod.normalize_detail(data, client)})
     # TVBox 加固源专区库根节点
     # 小雅分类库：库根节点 + 影片详情
     # 库内分类目录 / 「全部资源」入口的根节点（App 进入目录会请求 item/<guid>）。
@@ -9939,7 +9939,7 @@ async def item_detail(guid: str, request: Request):
             poster="", logic_type=0)
         data["play_item_guid"] = ""
         data["play_error"] = ""
-        return JSONResponse({"code": 0, "msg": "", "data": data})
+        return JSONResponse({"code": 0, "msg": "", "data": clientmod.normalize_detail(data, client)})
     # 榜单虚拟媒体库根节点（进入媒体库时前端会请求 item/<库guid>）。
     # 必须在透传前拦截，否则官方后端返回 -6，页面提示「此媒体库不存在」。
     if guid in CHART_GUID_CAT or is_hot_guid(guid):
@@ -9953,7 +9953,7 @@ async def item_detail(guid: str, request: Request):
             poster="", logic_type=0)
         data["play_item_guid"] = ""
         data["play_error"] = ""
-        return JSONResponse({"code": 0, "msg": "", "data": data})
+        return JSONResponse({"code": 0, "msg": "", "data": clientmod.normalize_detail(data, client)})
     # 榜单条目：按需用片名搜源解析；成功后复用标准详情，失败返回“暂无片源”。
     if chart_cache.is_chart_guid(guid):
         meta = chart_cache.get_guid(guid) or {}
