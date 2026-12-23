@@ -13061,6 +13061,14 @@ def _relay_input_args(target: dict) -> list[str]:
                 lines.append(f"{labels[name]}: {value}\r\n")
         if lines:
             args += ["-headers", "".join(lines)]
+        # HLS demuxer 默认按扩展名白名单拒绝分片（hls.c 的 allowed_segment_extensions），
+        # 但部分 CMS 源把 TS 分片伪装成 .jpeg/.jpg 等图片后缀（如 ❤百度/dbm3u8）。
+        # 普通 CMS 的 m3u8 输入关闭扩展名校验；MP4 直链/红果直出 MP4 不传该 HLS 选项。
+        path = str(target.get("url") or "").split("?", 1)[0].lower()
+        if (not target.get("_xiaoya_manual") and not target.get("_direct_mp4")
+                and (path.endswith(".m3u8") or "/m3u8/" in path
+                     or path.endswith("/getm3u8"))):
+            args += ["-extension_picky", "0"]
     # 生产 args 只有编码/头参数，永不携带输入标记或占位地址；出现即契约被破坏。
     # 静默清洗会留下悬空 `-i`（ffmpeg 会吞下一个 token），头值里的 protocol 哨兵
     # 更会被 ffmpeg 当 URL 打开，所以一律中止而不是过滤。
@@ -13074,25 +13082,6 @@ def _relay_input_args(target: dict) -> list[str]:
         if "pansou://" in arg or "xiaoya://" in arg:
             raise _RelayManualPending(_relay_sentinel_kind(target) or "xiaoya", "invalid_input_args")
     return args
-
-
-def _relay_referer_retry_target(target: dict) -> dict | None:
-    """普通 CMS 直链未带 Referer 时 ffmpeg 失败，允许一次带 Referer 重试。
-
-    普通 CMS 默认沿用去 Referer 的兼容策略；但部分源（如 ❤百度/dbm3u8）
-    的 CDN 只在带显式 Referer 时才放行。这里只构造重试目标，不改默认路径。
-    """
-    if not isinstance(target, dict) or target.get("_xiaoya_manual"):
-        return None
-    raw = target.get("headers") or {}
-    headers = {str(k).lower(): str(v) for k, v in raw.items()}
-    if not headers.get("referer"):
-        return None
-    if target.get("_relay_full_headers") or any(
-            target.get(k) for k in ("resolve", "redirect", "xsrc", "catvod",
-                                    "drpy", "guard", "spider_src")):
-        return None
-    return dict(target, _relay_full_headers=True)
 
 
 def _relay_codec_args(target: dict) -> list[str]:
@@ -14436,8 +14425,6 @@ async def ios_relay(mg: str, request: Request):
             request.query_params.get("start", 0),
             request.query_params.get("season", 0))
     if target:
-        if request is not None and request.query_params.get("rh") == "1":
-            target = dict(target, _relay_full_headers=True)
         target = dict(target, _relay_gid=relay_gid)
     if not target or not target.get("url"):
         # R1：行级 guid（fnmedia-line-item:…）本来就不是 relay 的合法身份，
@@ -14510,35 +14497,18 @@ async def ios_relay(mg: str, request: Request):
     if _stale_job():
         return _stale_response()
 
-    def _redirect_to_job(job: dict, extra: dict | None = None):
+    def _redirect_to_job(job: dict):
         _bind_ios_relay_play_context(mg, job, request)
         params = {
             "line": target.get("line", ""), "index": target.get("index", 0),
             "start": int(job.get("start") or 0),
             "g": str(job.get("generation") or ""),
         }
-        if extra:
-            params.update(extra)
         query = urllib.parse.urlencode(params)
         return RedirectResponse(
             url=f"{ONLINE_PREFIX}/{mg}/relay?{query}", status_code=302,
             headers={"Cache-Control": "no-store", "Connection": "close"},
         )
-
-    async def _retry_with_referer():
-        if request is None or request.query_params.get("rh") == "1":
-            return None
-        retry_target = _relay_referer_retry_target(target)
-        if retry_target is None:
-            return None
-        try:
-            new_job = await _ensure_relay_job(retry_target, request)
-        except Exception as exc:  # noqa: BLE001
-            _log.warning("iOS relay referer retry spawn failed: %r", exc)
-            return None
-        _log.info("iOS relay retry with referer line=%s",
-                  str(target.get("line") or ""))
-        return _redirect_to_job(new_job, {"rh": "1"})
 
     job_generation = str(j.get("generation") or "")
     requested_generation = request.query_params.get("g") or ""
@@ -14752,9 +14722,6 @@ async def ios_relay(mg: str, request: Request):
             if sz <= s:
                 if rc is not None:
                     if rc != 0:
-                        retry = await _retry_with_referer()
-                        if retry is not None:
-                            return retry
                         task = j.get("stderr_task")
                         if task is not None and not task.done():
                             try:
@@ -14877,9 +14844,6 @@ async def ios_relay(mg: str, request: Request):
     if stream_file is None:
         _open_rc = j["proc"].returncode
         if _open_rc not in (None, 0):
-            retry = await _retry_with_referer()
-            if retry is not None:
-                return retry
             task = j.get("stderr_task")
             if task is not None and not task.done():
                 try:

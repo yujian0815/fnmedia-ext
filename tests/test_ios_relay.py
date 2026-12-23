@@ -529,44 +529,17 @@ class IosRelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Referer", forwarded)
         self.assertIn("Cookie: session=ok", forwarded)
 
-    def test_plain_cms_referer_retry_target_includes_referer(self):
-        target = dict(_target(), headers={"User-Agent": "SourceAgent",
-                                          "Referer": "https://api.test/"})
-        retry = appmod._relay_referer_retry_target(target)
-        self.assertIsNotNone(retry)
-        self.assertTrue(retry.get("_relay_full_headers"))
-        args = appmod._relay_input_args(retry)
-        forwarded = args[args.index("-headers") + 1]
-        self.assertIn("Referer: https://api.test/", forwarded)
-        self.assertIsNone(appmod._relay_referer_retry_target(
-            dict(target, _relay_full_headers=True)))
-        self.assertIsNone(appmod._relay_referer_retry_target(
-            dict(_target(), headers={"User-Agent": "UA"})))
-        self.assertIsNone(appmod._relay_referer_retry_target(
-            dict(target, xsrc=True)))
+    def test_hls_input_disables_extension_picky_for_disguised_segments(self):
+        target = dict(_target(), url="https://cdn.test/video/index.m3u8")
+        args = appmod._relay_input_args(target)
+        self.assertEqual(args[args.index("-extension_picky") + 1], "0")
 
-    async def test_plain_cms_failed_relay_retries_with_referer(self):
-        target = dict(_target(), headers={"User-Agent": "SourceAgent",
-                                          "Referer": "https://api.test/"})
-        failed = self._job(b"", returncode=1)
-        failed.update(key=appmod._relay_key(target), generation="old")
-        healthy = self._job(b"\x1a\x45\xdf\xa3" + b"x" * 5000, size_est=5000)
-        healthy.update(key=appmod._relay_key(target), generation="new")
-        seen = []
-
-        async def spawn_job(t, request=None):
-            seen.append(dict(t))
-            return failed if len(seen) == 1 else healthy
-
-        request = _request(b"g=old")
-        request.scope["headers"].append((b"range", b"bytes=0-1"))
-        with patch.object(appmod, "_pick_episode", return_value=target), \
-                patch.object(appmod, "_ensure_relay_job", new=AsyncMock(side_effect=spawn_job)):
-            response = await appmod.ios_relay("mg", request)
-        self.assertEqual(response.status_code, 302)
-        self.assertIn("rh=1", response.headers["location"])
-        self.assertGreaterEqual(len(seen), 2)
-        self.assertTrue(seen[1].get("_relay_full_headers"))
+    def test_hls_extension_option_not_passed_to_mp4_inputs(self):
+        for target in (
+            dict(_target(), url="https://cdn.test/video/movie.mp4"),
+            dict(_target(), url="https://cdn.test/play/1.m3u8", _direct_mp4=True),
+        ):
+            self.assertNotIn("-extension_picky", appmod._relay_input_args(target))
 
     async def test_non_range_stream_holds_job_until_response_closes(self):
         proc = _Proc(returncode=0)
