@@ -707,14 +707,26 @@
               "size_mb": 28.89
             }
           }
+        },
+        "1.4.90": {
+          "updated_at": "2026-12-23T07:49:44Z",
+          "changelog": "## v1.4.90 — 移动端媒体库空白修复\n\n修复 iOS/Android 飞牛播放器点开热门电影等虚拟媒体库后整页空白、不再加载资源列表的问题。\n\n- 根因：手机端虚拟库 `tag/list` 仍透传官方，官方不认识虚拟库 guid 会直接返回错误信封，客户端整页解析失败；1.4.87 的回退基于尚未部署 1.4.86 的混淆实测，导致 1.4.89 回归。\n- 修复：所有虚拟库（含手机端）统一由扩展本地返回 `code=0` 的空筛选条，客户端可继续正常请求 `item/list`；真实本地媒体库仍走官方。\n- 保留手机端虚拟库 `category=Mix`、`jump_list=[]` 与原有内容/分页/排序；移除 1.4.89 的克隆对照库，不再出现两张同名「热门电影」。\n- 未改动任何播放选线、竞速、清单或分片策略。",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.90/fnmedia-ext-1.4.90.fpk",
+              "sha256": "778b9716949fb31956b8f83f9da0525583b6fb5705869482f638994c7ba01e3d",
+              "size": 30291131,
+              "size_mb": 28.89
+            }
+          }
         }
       },
-      "version": "1.4.89",
-      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.89/fnmedia-ext-1.4.89.fpk",
-      "sha256": "7185bc8d70e1941c9e881734a9210e344b11a99099cd7f1bb88371731874a6d2",
+      "version": "1.4.90",
+      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.90/fnmedia-ext-1.4.90.fpk",
+      "sha256": "778b9716949fb31956b8f83f9da0525583b6fb5705869482f638994c7ba01e3d",
       "size": 28.89,
-      "updated_at": "2026-12-23T04:58:01Z",
-      "changelog": "## 1.4.89 — 2026-12-23（#177 管理页写操作 CSRF 误拒修复）\n\n- **现象与根因**：手机飞牛 App（WebView + FN Connect/反代）下管理页能正常打开，但一键检测、添加源、测活等所有写请求都返回 403「跨站请求被拒绝（CSRF 防护）」。服务端把 Host/X-Forwarded-Host 与 Origin/Referer 做严格同源比对，并且只取整条 X-Forwarded-Host（多级代理会拼成逗号列表）；手机端反代改写主机、X-Forwarded-Host 多值或 WebView 异常 Origin 时，合法同页请求被误判为跨站。\n- **修复**：管理页所有同源 `/v/api/ext/`、`/v/ext/` 写请求统一附带 `X-Fnmedia-Admin: 1`（跨站表单无法设置该头，跨站 fetch 必须预检而 ext 接口不提供 CORS 许可），服务端将其作为 CSRF 证明并仍执行原有管理员登录/权限校验。没有该头时继续按 Origin/Referer 同源校验，且 X-Forwarded-Host 支持多级逗号列表任一项与 Host 一起作为候选匹配。CSRF 拒绝日志补充脱敏的 origin/referer/host/xfh/sec-fetch-site 便于后续定位。不触碰播放策略。\n- 新增回归 tests/test_ext_auth_p0.py：自定义头、管理员鉴权、恶意 Origin 拒绝、多级 X-Forwarded-Host、日志脱敏、管理页注入。\n\n说明：本版本同时包含此前未发布的 1.4.75–1.4.88 全部改动。",
+      "updated_at": "2026-12-23T07:49:44Z",
+      "changelog": "## v1.4.90 — 移动端媒体库空白修复\n\n修复 iOS/Android 飞牛播放器点开热门电影等虚拟媒体库后整页空白、不再加载资源列表的问题。\n\n- 根因：手机端虚拟库 `tag/list` 仍透传官方，官方不认识虚拟库 guid 会直接返回错误信封，客户端整页解析失败；1.4.87 的回退基于尚未部署 1.4.86 的混淆实测，导致 1.4.89 回归。\n- 修复：所有虚拟库（含手机端）统一由扩展本地返回 `code=0` 的空筛选条，客户端可继续正常请求 `item/list`；真实本地媒体库仍走官方。\n- 保留手机端虚拟库 `category=Mix`、`jump_list=[]` 与原有内容/分页/排序；移除 1.4.89 的克隆对照库，不再出现两张同名「热门电影」。\n- 未改动任何播放选线、竞速、清单或分片策略。",
       "readme_url": "README.md"
     }
   }
