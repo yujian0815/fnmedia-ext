@@ -743,14 +743,26 @@
               "size_mb": 28.89
             }
           }
+        },
+        "1.4.93": {
+          "updated_at": "2026-12-23T11:44:10Z",
+          "changelog": "## 1.4.93 — 2026-12-23\n\n### 新版 iOS App 红果/源视频 HTTP Error：首次播放元数据先等真实时长与大小\n\n- Issue #143：飞牛播放器 1.38.5（新 bundle `com.trim.app.ios`）在红果短剧(Web容器) 等线路收到 206 后立即报 HTTP Error。首次 `stream/list` 时 relay 刚在后台启动，插件先下发 5400 秒 / 约 2.7GB 的兜底元数据（详情页显示 1 小时 30 分钟 / 2.51GB），而实际文件仅 38–49MB、77–141 秒，约 0.2 秒后真实值才就绪。\n- 修复：iOS relay 先启动后台任务，并在最多 2 秒内等待真实时长（ffprobe 或已就绪清单）后再生成 duration、file.size、wrapper MKV 与 .mkv 路径；超时仍按原逻辑兜底，不阻塞播放。\n- 修复：`parse_user_agent` 支持新版 App bundle `com.trim.app.ios`，不再把主进程 UA 误判为 Android。\n- 不改变播放选线、竞速、清单与分片语义。",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.93/fnmedia-ext-1.4.93.fpk",
+              "sha256": "8fabf979b411d7bc6b8b8329fdb9a346b22e9b55e2ce1be89de4f5f57f3153ca",
+              "size": 30298598,
+              "size_mb": 28.89
+            }
+          }
         }
       },
-      "version": "1.4.92",
-      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.92/fnmedia-ext-1.4.92.fpk",
-      "sha256": "b56343586acbfab29eaa8bebeef254dbe1e89600884243e9656afaf79aba853f",
+      "version": "1.4.93",
+      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.93/fnmedia-ext-1.4.93.fpk",
+      "sha256": "8fabf979b411d7bc6b8b8329fdb9a346b22e9b55e2ce1be89de4f5f57f3153ca",
       "size": 28.89,
-      "updated_at": "2026-12-23T09:59:43Z",
-      "changelog": "## v1.4.92 — 弹幕按展示集号匹配，修复综艺/多季剧串集\n\n修复综艺、多季剧弹幕按播放列表内部序号匹配导致串集的问题（Issue #151）。\n\n- 根因：展示集号「第3期上」（或「第 11 季 第 2 集 第20261208期」）与播放列表内部序号 E25 不一致，弹幕只按内部序号选集与缓存，「第3期上」会串到「第6期加更」。\n- 修复：字幕轨、字幕 GUID、ASS 缓存与弹幕匹配统一使用展示集标题解析出的真实集号；支持 `第N集/期/话`，并区分上/下、加更、先导、抢先、超前、纯享、会员、番外等分段；旧字幕 GUID/缓存保持兼容。\n- 弹幕全局偏移仍为管理后台 `danmaku_sub_offset`；播放中实时偏移、手动重新匹配不在本版范围。\n- 未改动播放选线、竞速、清单与分片策略。",
+      "updated_at": "2026-12-23T11:44:10Z",
+      "changelog": "## 1.4.93 — 2026-12-23\n\n### 新版 iOS App 红果/源视频 HTTP Error：首次播放元数据先等真实时长与大小\n\n- Issue #143：飞牛播放器 1.38.5（新 bundle `com.trim.app.ios`）在红果短剧(Web容器) 等线路收到 206 后立即报 HTTP Error。首次 `stream/list` 时 relay 刚在后台启动，插件先下发 5400 秒 / 约 2.7GB 的兜底元数据（详情页显示 1 小时 30 分钟 / 2.51GB），而实际文件仅 38–49MB、77–141 秒，约 0.2 秒后真实值才就绪。\n- 修复：iOS relay 先启动后台任务，并在最多 2 秒内等待真实时长（ffprobe 或已就绪清单）后再生成 duration、file.size、wrapper MKV 与 .mkv 路径；超时仍按原逻辑兜底，不阻塞播放。\n- 修复：`parse_user_agent` 支持新版 App bundle `com.trim.app.ios`，不再把主进程 UA 误判为 Android。\n- 不改变播放选线、竞速、清单与分片语义。",
       "readme_url": "README.md"
     }
   }
