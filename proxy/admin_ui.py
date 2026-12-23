@@ -2392,6 +2392,36 @@ html.ui-smooth{scroll-behavior:auto}
 <script>
 const $=(id)=>document.getElementById(id);
 const $$=(sel)=>Array.from(document.querySelectorAll(sel));
+/* 管理页写请求统一附带自定义头：手机 App WebView/FN Connect 下反代可能改写
+   Host 或带多级 X-Forwarded-Host，导致 Origin/Host 同源校验误拒；该头跨站表单
+   无法附带、跨站 fetch 需预检（服务端不发放 CORS 许可），由服务端作为 CSRF 证明。 */
+(function(){
+  const nf=window.fetch&&window.fetch.bind(window);
+  if(!nf)return;
+  const safe={GET:1,HEAD:1,OPTIONS:1};
+  function isExtApi(u){
+    try{
+      const x=new URL(String(u||""),location.href);
+      if(x.origin!==location.origin)return false;
+      return x.pathname==="/v/api/ext"||x.pathname.startsWith("/v/api/ext/")||
+        x.pathname==="/v/ext"||x.pathname.startsWith("/v/ext/");
+    }catch(_){return false;}
+  }
+  window.fetch=function(input,init){
+    try{
+      const u=typeof input==="string"?input:(input&&input.url)||"";
+      const m=String((init&&init.method)||(input&&input.method)||"GET").toUpperCase();
+      if(isExtApi(u)&&!safe[m]){
+        const o=init?Object.assign({},init):{};
+        const h=new Headers(o.headers||(input&&input.headers)||undefined);
+        h.set("X-Fnmedia-Admin","1");
+        o.headers=h;
+        init=o;
+      }
+    }catch(_){}
+    return nf(input,init);
+  };
+})();
 const ICON_PATHS={
   movie:'<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 5v14M17 5v14M3 9h4M3 15h4M17 9h4M17 15h4M10 10l5 2-5 2z"/>',
   tv:'<rect x="3" y="5" width="18" height="13" rx="2"/><path d="m9 2 3 3 3-3M8 22h8"/>',

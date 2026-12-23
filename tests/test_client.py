@@ -83,16 +83,16 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(card["release_date"], "2026-01-01")
         self.assertEqual(card["genres"], [])
 
-    def test_ios_bundle_is_strict_like_tv(self):
-        # iOS 与 TV 同为 Flutter 严格列表模型（2026-12-23 真机实证：
-        # 字符串 genres/「在线」status/年份日期致整页解析失败）。
+    def test_ios_bundle_is_loose_like_1474(self):
+        # 1.4.88 最后对照：手机端卡片整体回退 1.4.74 宽松形态（Jan 确认
+        # 当时能用），不再走 TV 严格规整。
         profile = client.parse_user_agent("com.trim.media.ios Alamofire/5.11.2")
         self.assertEqual(profile.kind, client.IOS)
-        self.assertTrue(profile.strict_card)
+        self.assertFalse(profile.strict_card)
 
-    def test_android_and_harmony_are_strict_like_ios(self):
-        # Android/鸿蒙与 iOS/TV 同为 Flutter 严格模型（2026-12-23 MuMu
-        # 安卓模拟器实证：热门电影无数据、搜索无结果，服务端均 200 有数据）。
+    def test_android_and_harmony_are_loose_like_1474(self):
+        # 1.4.88：Android/鸿蒙同 iOS 回退 1.4.74 宽松形态——不裁剪、
+        # genres/status/日期原样，仅 vote_average 回字符串。
         for ua, kind in (
             ("Dalvik/2.1.0 (Linux; U; Android 15; MuMu)", client.ANDROID),
             ("okhttp/4.12.0", client.ANDROID),
@@ -102,16 +102,18 @@ class ClientTests(unittest.TestCase):
             with self.subTest(ua=ua):
                 profile = client.parse_user_agent(ua)
                 self.assertEqual(profile.kind, kind)
-                self.assertTrue(profile.strict_card)
+                self.assertFalse(profile.strict_card)
                 card = client.normalize_card(
                     {"guid": "g", "title": "t", "vote_average": 8.4,
                      "genres": ["剧情"], "status": "豆瓣热榜",
-                     "release_date": "2026", "poster": "/p.jpg"}, profile)
+                     "release_date": "2026", "poster": "/p.jpg",
+                     "extra_1474": 1}, profile)
                 self.assertEqual(card["vote_average"], "8.4")
-                self.assertEqual(card["genres"], [])
-                self.assertEqual(card["status"], "1")
-                self.assertEqual(card["release_date"], "2026-01-01")
-                self.assertEqual(card["posters"], "/p.jpg")
+                self.assertEqual(card["genres"], ["剧情"])
+                self.assertEqual(card["status"], "豆瓣热榜")
+                self.assertEqual(card["release_date"], "2026")
+                self.assertEqual(card["extra_1474"], 1)
+                self.assertNotIn("posters", card)
 
     def test_mobile_browser_is_web_not_native_app(self):
         # 移动浏览器 UA 含 iPhone/Android，但走 Web HLS 播放链；误判原生
@@ -149,10 +151,18 @@ class ClientTests(unittest.TestCase):
             with self.subTest(ua=ua):
                 self.assertEqual(client.parse_user_agent(ua).kind, kind)
 
-    def test_strict_vote_average_is_string_like_official_contract(self):
-        # 官方 schema vote_average 为字符串；1.4.76 改 float 后 iOS 整页解析
-        # 失败（热门网络异常/搜索无结果）。严格端必须回字符串，详情同理。
-        for ua in ("com.trim.media.ios Alamofire", "com.trim.tv",
+    def test_vote_average_is_string_tv_strict_mobile_loose(self):
+        # vote_average 字符串为 1.4.74/官方形态。TV 严格规整不变；手机端
+        # 宽松形态仅评分回字符串，genres 等原样（1.4.88 对照）。
+        tv = client.parse_user_agent("com.trim.tv")
+        card = client.normalize_card(
+            {"guid": "g", "vote_average": 8.4, "genres": ["剧情", 18],
+             "poster": "/p.jpg"}, tv)
+        self.assertEqual(card["vote_average"], "8.4")
+        self.assertEqual(card["genres"], [18])
+        self.assertEqual(card["posters"], "/p.jpg")
+        self.assertEqual(card["poster_width"], 0)
+        for ua in ("com.trim.media.ios Alamofire",
                    "Dalvik/2.1.0 (Linux; U; Android 15; MuMu)",
                    "Dart/3.11 (dart:io)", "com.trim.media.ohar"):
             profile = client.parse_user_agent(ua)
@@ -160,14 +170,16 @@ class ClientTests(unittest.TestCase):
                 {"guid": "g", "vote_average": 8.4, "genres": ["剧情", 18],
                  "poster": "/p.jpg"}, profile)
             self.assertEqual(card["vote_average"], "8.4")
-            self.assertEqual(card["genres"], [18])
-            self.assertEqual(card["posters"], "/p.jpg")
-            self.assertEqual(card["poster_width"], 0)
+            self.assertEqual(card["genres"], ["剧情", 18])
+            self.assertNotIn("posters", card)
             detail = client.normalize_detail(
-                {"vote_average": 0.0, "genres": ["剧情"],
+                {"vote_average": 0.0, "genres": ["剧情"], "status": "在线",
+                 "release_date": "2026",
                  "item": {"vote_average": 7.9}}, profile)
             self.assertEqual(detail["vote_average"], "0")
-            self.assertEqual(detail["genres"], [])
+            self.assertEqual(detail["genres"], ["剧情"])
+            self.assertEqual(detail["status"], "在线")
+            self.assertEqual(detail["release_date"], "2026")
             self.assertEqual(detail["item"]["vote_average"], "7.9")
 
     def test_mobile_virtual_lib_category_presented_as_mix(self):

@@ -75,6 +75,61 @@ class AuthorizeTests(unittest.TestCase):
             "POST", "/v/api/ext/config", GW, ANON, enabled=False)[0])
 
 
+class CsrfProxyFixTests(unittest.TestCase):
+    """#177：手机 App WebView/FN Connect 反代下 Origin/Host 同源判断误拒。"""
+
+    def test_admin_header_is_csrf_proof_even_if_origin_differs(self):
+        h = {"host": "nas.local:6688",
+             "origin": "https://office.app.5ddd.com:61418",
+             "sec-fetch-site": "cross-site",
+             "x-fnmedia-admin": "1"}
+        self.assertTrue(ext_auth.csrf_ok(h))
+        self.assertTrue(ext_auth.authorize(
+            "POST", "/v/api/ext/config", h, ADMIN)[0])
+
+    def test_admin_header_still_requires_admin_login(self):
+        h = {"host": "nas.local:6688", "origin": "http://nas.local:6688",
+             "x-fnmedia-admin": "1"}
+        ok, code, msg = ext_auth.authorize(
+            "POST", "/v/api/ext/config", h, ANON)
+        self.assertFalse(ok)
+        self.assertEqual(code, 403)
+        self.assertIn("管理员", msg)
+
+    def test_origin_mismatch_without_admin_header_still_rejected(self):
+        h = {"host": "nas.local:6688",
+             "origin": "https://office.app.5ddd.com:61418"}
+        self.assertFalse(ext_auth.csrf_ok(h))
+        self.assertFalse(ext_auth.authorize(
+            "POST", "/v/api/ext/config", h, ADMIN)[0])
+
+    def test_forwarded_host_list_accepts_any_matching_candidate(self):
+        h = {"host": "127.0.0.1:5666",
+             "x-forwarded-host": "office.app.5ddd.com, office.app.5ddd.com:61418",
+             "origin": "https://office.app.5ddd.com:61418"}
+        self.assertTrue(ext_auth.csrf_ok(h))
+        self.assertFalse(ext_auth.csrf_ok(dict(h, origin="http://evil.example")))
+
+    def test_origin_debug_is_sanitized(self):
+        info = ext_auth.origin_debug({
+            "origin": "https://x.example:61418/app?token=1",
+            "referer": "https://x.example/admin/secret?t=2",
+            "host": "nas.local:6688",
+            "x-forwarded-host": "x.example, nas.local",
+            "sec-fetch-site": "cross-site",
+            "x-fnmedia-admin": "1"})
+        self.assertEqual(info["origin"], "x.example")
+        self.assertNotIn("token", str(info))
+        self.assertNotIn("secret", str(info))
+
+    def test_admin_ui_fetch_wrapper_sets_header_for_ext_writes(self):
+        import admin_ui
+        html = admin_ui.ADMIN_HTML
+        self.assertIn('h.set("X-Fnmedia-Admin","1")', html)
+        self.assertIn('x.pathname.startsWith("/v/api/ext/")', html)
+        self.assertIn("window.fetch=function(input,init)", html)
+
+
 class SecretTests(unittest.TestCase):
     def test_status_no_tmdb_proxy_credential(self):
         import app as appmod
@@ -141,6 +196,12 @@ class MiddlewareTests(unittest.TestCase):
     def test_csrf_write_403_even_admin(self):
         r = self._post(dict(GW, origin="http://evil.example"), ADMIN)
         self.assertEqual(r.status_code, 403)
+
+    def test_gateway_mobile_origin_with_admin_header_ok(self):
+        h = dict(GW, origin="https://office.app.5ddd.com:61418",
+                 **{"x-fnmedia-admin": "1"})
+        self.assertEqual(self._post(h, ADMIN).status_code, 200)
+        self.assertEqual(self._post(h, ANON).status_code, 403)
 
     def test_switch_off(self):
         with patch.object(self.appmod.fnusers, "resolve", return_value=ANON), \

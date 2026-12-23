@@ -42,21 +42,22 @@ def _tag_list_endpoint():
     raise AssertionError("tag/list route not registered")
 
 
-def _request(query: str) -> Request:
+def _request(query: str, ua: str = "") -> Request:
+    headers = [(b"user-agent", ua.encode())] if ua else []
     return Request({
         "type": "http", "method": "GET", "path": "/v/api/v1/tag/list",
-        "query_string": query.encode(), "headers": [],
+        "query_string": query.encode(), "headers": headers,
     })
 
 
-class IosStrictCardTests(unittest.TestCase):
-    def test_ios_native_uas_are_strict(self):
+class IosLooseCard1474Tests(unittest.TestCase):
+    def test_ios_native_uas_are_loose_like_1474(self):
         for ua in IOS_UAS:
             with self.subTest(ua=ua):
                 profile = client.parse_user_agent(ua)
                 self.assertEqual(profile.kind, client.IOS)
                 self.assertTrue(profile.is_mobile)
-                self.assertTrue(profile.strict_card)
+                self.assertFalse(profile.strict_card)
 
     def test_hot_chart_card_normalized_for_ios(self):
         row = {
@@ -72,12 +73,13 @@ class IosStrictCardTests(unittest.TestCase):
         }
         for ua in IOS_UAS:
             card = client.normalize_card(dict(row), client.parse_user_agent(ua))
-            self.assertEqual(card["genres"], [])
+            # 1.4.88 回退 1.4.74 宽松形态：仅评分回字符串，其余原样。
+            self.assertEqual(card["genres"], row["genres"])
             self.assertEqual(card["poster_width"], 0)
             self.assertEqual(card["vote_average"], "8.4")
-            self.assertEqual(card["status"], "1")
-            self.assertEqual(card["release_date"], "2026-01-01")
-            self.assertEqual(card["air_date"], "2026-01-01")
+            self.assertEqual(card["status"], "豆瓣热榜")
+            self.assertEqual(card["release_date"], "2026")
+            self.assertEqual(card["air_date"], "2026")
             self.assertEqual(card["type"], "Directory")
             self.assertEqual(card["guid"], row["guid"])
 
@@ -91,14 +93,13 @@ class IosStrictCardTests(unittest.TestCase):
         }
         card = client.normalize_card(
             dict(row), client.parse_user_agent(IOS_UAS[0]))
-        self.assertEqual(card["status"], "1")
-        self.assertEqual(card["release_date"], "2019-01-01")
+        self.assertEqual(card["status"], "在线")
+        self.assertEqual(card["release_date"], "2019")
         self.assertEqual(card["genres"], [])
         self.assertEqual(card["vote_average"], "0")
 
-    def test_web_unchanged_android_strict(self):
-        # Web 宽松原样；Android 与 iOS 同为严格模型（2026-12-23 安卓
-        # 模拟器实证），必须规整。
+    def test_web_unchanged_android_loose_1474(self):
+        # Web 宽松原样；Android 1.4.88 回退 1.4.74 宽松形态。
         row = {"guid": "g", "status": "在线", "release_date": "2024",
                "genres": ["剧情"]}
         web = client.parse_user_agent(
@@ -108,34 +109,47 @@ class IosStrictCardTests(unittest.TestCase):
         self.assertIs(client.normalize_card(row, web), row)
         android = client.parse_user_agent(
             "Dalvik/2.1.0 (Linux; U; Android 15; V2203A)")
-        self.assertTrue(android.strict_card)
+        self.assertFalse(android.strict_card)
         card = client.normalize_card(dict(row), android)
-        self.assertEqual(card["status"], "1")
-        self.assertEqual(card["release_date"], "2024-01-01")
-        self.assertEqual(card["genres"], [])
+        self.assertEqual(card["status"], "在线")
+        self.assertEqual(card["release_date"], "2024")
+        self.assertEqual(card["genres"], ["剧情"])
 
 
 class VirtualTagListTests(unittest.TestCase):
-    def _call(self, query):
+    def _call(self, query, ua=""):
         endpoint = _tag_list_endpoint()
         upstream = AsyncMock(return_value=JSONResponse(
             {"code": -6, "msg": "此媒体库不存在", "data": None}))
         with patch.object(appmod, "forward_upstream", upstream):
-            resp = asyncio.run(endpoint(_request(query)))
+            resp = asyncio.run(endpoint(_request(query, ua)))
         return resp, upstream
 
-    def test_virtual_library_tag_list_is_local_empty(self):
-        resp, upstream = self._call(
-            f"ancestor_guid={HOT_MOVIE_GUID}&is_favorite=0&lan=zh-CN")
-        upstream.assert_not_called()
-        payload = json.loads(resp.body)
-        self.assertEqual(payload["code"], 0)
-        self.assertEqual(payload["data"]["genres"], [])
-        self.assertEqual(payload["data"]["locate"], [])
+    def test_virtual_library_tag_list_phone_forwarded_like_1474(self):
+        # 1.4.87 对照实验：手机端回退 1.4.74 透传官方（本地 code0 空
+        # 筛选疑让手机端在发 item/list 前整页失败，11:29 真机日志）。
+        for ua in (IOS_UAS[0],
+                   "1.13.0 (com.trim.media; Android 15) Flutter/3.11.5"):
+            resp, upstream = self._call(
+                f"ancestor_guid={HOT_MOVIE_GUID}&is_favorite=0&lan=zh-CN", ua)
+            upstream.assert_called_once()
+            self.assertEqual(json.loads(resp.body)["code"], -6)
+
+    def test_virtual_library_tag_list_tv_web_local_empty(self):
+        for ua in ("1.5.2 (com.trim.tv; Android 35) okHttp/4.9.0",
+                   "Mozilla/5.0 AppleWebKit/605.1.15 Safari/604.1"):
+            resp, upstream = self._call(
+                f"ancestor_guid={HOT_MOVIE_GUID}&is_favorite=0&lan=zh-CN", ua)
+            upstream.assert_not_called()
+            payload = json.loads(resp.body)
+            self.assertEqual(payload["code"], 0)
+            self.assertEqual(payload["data"]["genres"], [])
+            self.assertEqual(payload["data"]["locate"], [])
 
     def test_line_folder_tag_list_is_local_empty(self):
         resp, upstream = self._call(
-            "parent_guid=fnmedia-line-folder%3Aabc&is_favorite=0")
+            "parent_guid=fnmedia-line-folder%3Aabc&is_favorite=0",
+            "1.13.0 (com.trim.media; Android 15) Flutter/3.11.5")
         upstream.assert_not_called()
         self.assertEqual(json.loads(resp.body)["code"], 0)
 

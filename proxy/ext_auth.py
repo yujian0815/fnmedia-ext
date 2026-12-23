@@ -19,8 +19,12 @@ webui_gateway）转发进来，与本机进程直连 socket 在传输层不可�
    Authorization 头时断流；它们不回显秘密。
 
 CSRF：写接口若带 Origin/Referer，其 host 必须与 Host/X-Forwarded-Host
-一致；Sec-Fetch-Site: cross-site 直接拒绝。无 Origin/Referer 的原生
-客户端（显式 token 头）不受 CSRF 影响，放行到鉴权层。
+一致（X-Forwarded-Host 支持多级代理拼接的逗号列表）；Sec-Fetch-Site:
+cross-site 直接拒绝。管理页自己的写请求带自定义头 X-Fnmedia-Admin: 1，
+该头不能由跨站表单附带、跨站 fetch 也必须先通过预检，因此可作为不依赖
+Origin/Host 同源判断的 CSRF 证明（手机 App WebView、FN Connect 等改写
+Host 后仍可操作）。无 Origin/Referer 的原生客户端（显式 token 头）不受
+CSRF 影响，放行到鉴权层。
 
 回滚开关：config ``ext_auth_enabled``（默认 True）。关掉后恢复旧行为
 （不鉴权），仅供锁死时本机改 state/config.json 自救。
@@ -148,14 +152,23 @@ def is_local_direct(headers, client: str | None = None) -> bool:
 
 
 def csrf_ok(headers) -> bool:
-    """写接口 CSRF 校验：Origin/Referer 存在时 host 必须同源。"""
+    """写接口 CSRF 校验：自定义管理头或 Origin/Referer 同源。"""
     try:
         get = headers.get
     except AttributeError:
         return False
+    if (get("x-fnmedia-admin") or "").strip() == "1":
+        return True
     if (get("sec-fetch-site") or "").strip().lower() == "cross-site":
         return False
-    host = _host_only(get("x-forwarded-host") or get("host") or "")
+    hosts = set()
+    for value in (get("x-forwarded-host") or "").split(","):
+        h = _host_only(value)
+        if h:
+            hosts.add(h)
+    host = _host_only(get("host") or "")
+    if host:
+        hosts.add(host)
     for name in ("origin", "referer"):
         value = (get(name) or "").strip()
         if not value:
@@ -164,9 +177,36 @@ def csrf_ok(headers) -> bool:
             origin_host = _host_only(urllib.parse.urlsplit(value).netloc)
         except Exception:
             return False
-        if not origin_host or (host and origin_host != host):
+        if not origin_host or (hosts and origin_host not in hosts):
             return False
     return True
+
+
+def origin_debug(headers) -> dict:
+    """CSRF 拒绝日志的脱敏字段：只保留 host，不带 URL 路径/查询/凭据。"""
+    def _val(name):
+        try:
+            return (headers.get(name) or "").strip()
+        except Exception:
+            return ""
+
+    def _origin_host(value):
+        if not value:
+            return ""
+        try:
+            return _host_only(urllib.parse.urlsplit(value).netloc) or "null"
+        except Exception:
+            return "bad"
+
+    return {
+        "origin": _origin_host(_val("origin")),
+        "referer": _origin_host(_val("referer")),
+        "host": _host_only(_val("host")),
+        "xfh": ",".join(p.strip() for p in _val("x-forwarded-host").split(",")
+                         if p.strip())[:240],
+        "sfs": _val("sec-fetch-site").lower()[:32],
+        "admin": "1" if _val("x-fnmedia-admin") == "1" else "",
+    }
 
 
 def authorize(method: str, path: str, headers, user: dict | None,

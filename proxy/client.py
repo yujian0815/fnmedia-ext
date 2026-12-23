@@ -69,7 +69,7 @@ def parse_user_agent(ua: str | None) -> Client:
     # 当成 Android。该端原生播放器不会补全相对 play_link，需要独立画像。
     if ("com.trim.media.ohar" in low or "openharmony" in low
             or "harmonyos" in low or re.search(r"\bohar\b", low)):
-        return Client(HARMONY, s, is_mobile=True, strict_card=True)
+        return Client(HARMONY, s, is_mobile=True)
 
     # 1) TV/盒子：com.trim.tv 是 Android TV 可靠标识；FnTV/com.fn.tv 与 tvOS
     # 是 Apple TV 标识，必须先于 Alamofire/iOS 判定，否则整库 JSON 模型不匹配。
@@ -94,19 +94,19 @@ def parse_user_agent(ua: str | None) -> Client:
         # iOS 与 TV 同走严格卡片规整（白名单裁剪 + status/日期归一）：
         # 榜单卡 genres 字符串标签、status「豆瓣热榜/在线」、release_date
         # 纯年份都会让原生端整页解析失败。Web 不受影响。
-        return Client(IOS, s, is_mobile=True, strict_card=True)
+        return Client(IOS, s, is_mobile=True)
 
     # 4) Android 手机/平板：Dalvik/ART 运行时 UA；裸 okhttp 多为安卓原生网络栈。
     #    注意：TV 的 UA 也含 okHttp，但已在第 1 步优先拦截，不会落到这里。
     #    Android 与 iOS/TV 同为 Flutter 严格模型，必须走严格卡片规整
     #    （2026-12-23 安卓模拟器实证，见模块 docstring）。
     if "dalvik" in low or "android" in low or low.startswith("okhttp"):
-        return Client(ANDROID, s, is_mobile=True, strict_card=True)
+        return Client(ANDROID, s, is_mobile=True)
 
     # 5) Dart/Flutter 通用网络栈（未带 bundle 标识）：原生 Flutter 客户端，
     #    同样按严格模型处理。
     if "dart/" in low or "flutter/" in low:
-        return Client(ANDROID, s, is_mobile=True, strict_card=True)
+        return Client(ANDROID, s, is_mobile=True)
 
     # 6) 明显是浏览器（Mozilla）但无 trim 标识：按 Web/宽松处理。
     if "mozilla" in low:
@@ -214,6 +214,18 @@ def normalize_card(row: dict, client: Client) -> dict:
     """
     if not isinstance(row, dict):
         return row
+    if getattr(client, "is_mobile", False):
+        # 1.4.88 最后对照：手机端卡片整体回退 1.4.74 宽松形态（Jan 确认
+        # 当时能用）。1.4.74 手机端不做白名单裁剪/枚举/日期规整，字段
+        # 集合与类型原样下发；唯一与当前构造器的差异是 vote_average
+        # 当时为字符串（1.4.76 改 float），故仅把评分回字符串，其余
+        # genres/status/release_date 等一律按 1.4.74 原样。TV 严格
+        # 规整与 Web float 均不变。
+        if "vote_average" not in row:
+            return row
+        out = dict(row)
+        out["vote_average"] = _strict_vote(row.get("vote_average"))
+        return out
     if not client.strict_card:
         return row
     out = {k: row[k] for k in TV_CARD_KEEP if k in row}
@@ -251,8 +263,8 @@ def normalize_card(row: dict, client: Client) -> dict:
 
 
 def normalize_cards(rows, client: Client):
-    """批量规整列表卡片；非严格端零拷贝原样返回。"""
-    if not rows or not client.strict_card:
+    """批量规整列表卡片；Web/未知端零拷贝原样返回，手机端仅评分回字符串。"""
+    if not rows or not (client.strict_card or getattr(client, "is_mobile", False)):
         return rows
     return [normalize_card(r, client) for r in rows]
 
@@ -271,7 +283,20 @@ def normalize_detail(obj, client: Client):
     Web 原样返回；原生端（iOS/Android/TV/鸿蒙）只归一日期/status/vote/genres。
     返回新对象，不修改入参。
     """
-    if not client.strict_card or not isinstance(obj, dict):
+    if not isinstance(obj, dict):
+        return obj
+    if getattr(client, "is_mobile", False):
+        # 1.4.88：手机端详情同列表卡回退 1.4.74 形态——不规整日期/
+        # status/genres，仅 vote_average 回字符串（递归内嵌对象）。
+        def _vote_only(o):
+            if isinstance(o, dict):
+                return {k: (_strict_vote(v) if k == "vote_average"
+                            else _vote_only(v)) for k, v in o.items()}
+            if isinstance(o, list):
+                return [_vote_only(v) for v in o]
+            return o
+        return _vote_only(obj)
+    if not client.strict_card:
         return obj
 
     def _norm(o):

@@ -6356,7 +6356,8 @@ async def mdb_detail(guid: str, request: Request):
         payload = {
             "guid": guid,
             "name": catalogmod.catalog_title(cat),
-            "category": catalogmod.catalog_mdb(cat),
+            "category": clientmod.mobile_lib_category(
+                _mob_client, catalogmod.catalog_mdb(cat)),
             "dir_list": [], "lan": "zh-CN", "auto_scrap_subtitle": 0,
             "include_adult": False, "subtitle_lan": "zh-CN",
             "poster": posters[0] if posters else "",
@@ -23159,9 +23160,19 @@ async def _ext_auth_guard(request: Request, call_next):
         request.method, request.url.path, request.headers, user,
         client=_client)
     if not ok:
-        _log.warning("ext auth denied %s %s known=%s admin=%s",
+        extra = ""
+        if msg.startswith("跨站"):
+            try:
+                info = ext_auth.origin_debug(request.headers)
+                extra = (" origin=%s referer=%s host=%s xfh=%s sfs=%s admin=%s" % (
+                    info.get("origin", ""), info.get("referer", ""),
+                    info.get("host", ""), info.get("xfh", ""),
+                    info.get("sfs", ""), info.get("admin", "")))
+            except Exception:  # noqa: BLE001 - 诊断日志不得影响鉴权结果
+                extra = ""
+        _log.warning("ext auth denied %s %s known=%s admin=%s%s",
                      request.method, request.url.path,
-                     bool(user.get("known")), bool(user.get("is_admin")))
+                     bool(user.get("known")), bool(user.get("is_admin")), extra)
         return JSONResponse({"code": 403, "msg": msg, "data": None},
                             status_code=status)
     return await call_next(request)
