@@ -719,14 +719,26 @@
               "size_mb": 28.89
             }
           }
+        },
+        "1.4.91": {
+          "updated_at": "2026-12-23T09:17:34Z",
+          "changelog": "## v1.4.91 — 红果详情空 data：自动轮换设备身份并重试\n\n修复红果线路（Web 容器）播放部分剧集时 302 后报 HTTP Error 的问题。\n\n- 根因：旧 `device_id` 被上游静默风控，详情接口恒返回空 data，检索仍正常；内核只在错误文案明确提示 device_id 时轮换，导致该软拦截持续存在，所有剧集详情报 502、播放失败。\n- 修复：内置红果内核升级 `1.4.2+fnmedia.1`，单剧/批量详情连续空 data 重试无效后自动轮换本地 `device_id` 并立即重试，新身份持久化到 `apikeys.json`（60s 冷却，环境变量/配置显式指定身份不轮换）。\n- 未改动任何播放选线、竞速、清单或分片策略。",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.91/fnmedia-ext-1.4.91.fpk",
+              "sha256": "3a4f87f16874ba49c6a12c809e9229fedcee2eb360103faf95d5ae882515e1f4",
+              "size": 30293806,
+              "size_mb": 28.89
+            }
+          }
         }
       },
-      "version": "1.4.90",
-      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.90/fnmedia-ext-1.4.90.fpk",
-      "sha256": "778b9716949fb31956b8f83f9da0525583b6fb5705869482f638994c7ba01e3d",
+      "version": "1.4.91",
+      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.91/fnmedia-ext-1.4.91.fpk",
+      "sha256": "3a4f87f16874ba49c6a12c809e9229fedcee2eb360103faf95d5ae882515e1f4",
       "size": 28.89,
-      "updated_at": "2026-12-23T07:49:44Z",
-      "changelog": "## v1.4.90 — 移动端媒体库空白修复\n\n修复 iOS/Android 飞牛播放器点开热门电影等虚拟媒体库后整页空白、不再加载资源列表的问题。\n\n- 根因：手机端虚拟库 `tag/list` 仍透传官方，官方不认识虚拟库 guid 会直接返回错误信封，客户端整页解析失败；1.4.87 的回退基于尚未部署 1.4.86 的混淆实测，导致 1.4.89 回归。\n- 修复：所有虚拟库（含手机端）统一由扩展本地返回 `code=0` 的空筛选条，客户端可继续正常请求 `item/list`；真实本地媒体库仍走官方。\n- 保留手机端虚拟库 `category=Mix`、`jump_list=[]` 与原有内容/分页/排序；移除 1.4.89 的克隆对照库，不再出现两张同名「热门电影」。\n- 未改动任何播放选线、竞速、清单或分片策略。",
+      "updated_at": "2026-12-23T09:17:34Z",
+      "changelog": "## v1.4.91 — 红果详情空 data：自动轮换设备身份并重试\n\n修复红果线路（Web 容器）播放部分剧集时 302 后报 HTTP Error 的问题。\n\n- 根因：旧 `device_id` 被上游静默风控，详情接口恒返回空 data，检索仍正常；内核只在错误文案明确提示 device_id 时轮换，导致该软拦截持续存在，所有剧集详情报 502、播放失败。\n- 修复：内置红果内核升级 `1.4.2+fnmedia.1`，单剧/批量详情连续空 data 重试无效后自动轮换本地 `device_id` 并立即重试，新身份持久化到 `apikeys.json`（60s 冷却，环境变量/配置显式指定身份不轮换）。\n- 未改动任何播放选线、竞速、清单或分片策略。",
       "readme_url": "README.md"
     }
   }
