@@ -188,6 +188,39 @@ class BrowseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r["title"] for r in data["list"]], ["Test T4", "Test T4 (2)"])
         self.assertNotEqual(data["list"][0]["guid"], data["list"][1]["guid"])
 
+    async def test_t4_directory_cards_use_title_poster_fallback(self):
+        root = await self.listing()
+        self.assertTrue(all(r["poster"].startswith("/v/api/ext/poster/title?")
+                            for r in root["list"]))
+        home = await self.listing(root["list"][0]["guid"])
+        by_title = {r["title"]: r for r in home["list"]}
+        for title in ("电视剧", "网盘目录", "最近更新"):
+            self.assertEqual(by_title[title]["poster"],
+                             inject.title_poster_path(title))
+        # A directory that actually carries vod_pic still uses the upstream image.
+        category = by_title["电视剧"]["guid"]
+        with patch.object(self.browser, "_window", return_value=([{
+                "vod_id": "pan-pic", "vod_name": "带图目录",
+                "vod_tag": "folder", "vod_pic": "https://img.test/x.jpg"}], 1)):
+            nested = await self.listing(category)
+        self.assertEqual(nested["list"][0]["title"], "年份")
+        self.assertEqual(nested["list"][0]["poster"], inject.title_poster_path("年份"))
+        folder = next(r for r in nested["list"] if r["title"] == "带图目录")
+        self.assertTrue(folder["poster"].startswith(
+            "/v/api/v1/sys/img/online/"))
+        # Untyped search/title placeholders also get the local title poster.
+        brief = inject.brief_of(t4.map_title(
+            {"vod_id": "poster-fallback", "vod_name": "无图条目"}, self.source))
+        self.assertEqual(self.browser.media_card(brief)["poster"],
+                         inject.title_poster_path("无图条目"))
+        # TV strict cards also expose the fallback through posters/backdrops.
+        self.client.headers["User-Agent"] = "com.trim.tv"
+        tv = await self.listing()
+        expected = inject.title_poster_path("Test T4")
+        self.assertEqual(tv["list"][0]["poster"], expected)
+        self.assertEqual(tv["list"][0]["posters"], expected)
+        self.assertEqual(tv["list"][0]["backdrops"], expected)
+
     async def test_full_plugin_library_pagination_never_starts_crawlers(self):
         self.config.save({"sources": []})
         self.config.import_t4_sources([dict(

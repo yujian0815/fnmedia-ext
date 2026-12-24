@@ -98,12 +98,12 @@ class T4Browser:
         node = self._nodes[guid]
         return inject._base_item(
             guid=guid, type="Directory", title=node["title"], can_play=0,
+            poster=inject.title_poster_path(node["title"]),
             path="/".join(row["base_name"] for row in self._trail(guid)),
             file_name=node["title"], runtime=0, video_guid="",
             parent_guid="" if node["parent"] == LIB_GUID else node["parent"],
             ancestor_guid=LIB_GUID, ancestor_name=LIB_TITLE, ancestor_category="Mix",
-            play_item_guid="", play_error="", logic_type=0,
-            posters="", backdrops="")
+            play_item_guid="", play_error="", logic_type=0)
 
     def library(self, *, detail=False):
         row = {"guid": LIB_GUID, "title": LIB_TITLE, "category": "Mix",
@@ -124,7 +124,9 @@ class T4Browser:
                              keyword=brief["locator"]["search_keyword"],
                              year=brief["locator"].get("search_year", ""))
             card = self.card(guid)
-            card["poster"] = inject._poster(brief.get("poster") or "")
+            poster = inject._poster(brief.get("poster") or "")
+            if poster:
+                card["poster"] = poster
             self._save()
             return card
         old = self.store.get_title_by_guid(brief["guid"])
@@ -138,7 +140,9 @@ class T4Browser:
             guid = self._put(source, "title", brief["title"], parent,
                              key=brief["guid"], target_guid=brief["guid"])
             card = self.card(guid)
-            card["poster"] = inject._poster(brief.get("poster") or "")
+            poster = inject._poster(brief.get("poster") or "")
+            if poster:
+                card["poster"] = poster
             self._save()
             return card
         return inject.search_item(display)
@@ -264,7 +268,9 @@ class T4Browser:
                                      parent, tid=raw_id, filters={}, schema=[],
                                      category_type_name=type_hint)
                     card = self.card(guid)
-                    card["poster"] = inject._poster(str(row.get("vod_pic") or ""))
+                    poster = inject._poster(str(row.get("vod_pic") or ""))
+                    if poster:
+                        card["poster"] = poster
                     cards.append(card)
                 continue
             title = t4.map_title(row, source)

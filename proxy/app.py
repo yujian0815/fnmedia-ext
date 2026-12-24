@@ -20919,6 +20919,11 @@ async def _fetch_playlist(request: Request, url: str, headers: dict,
         except Exception:
             return None, cur
         if r.status_code != 200:
+            # 上游 4xx/5xx 的诊断线索：解析器/源站把原因写在正文里（如「媒体域族
+            # 拒绝」），只回 502 时无从判断是 CDN 换域名还是源站改版。
+            _log.info("upstream playlist status=%s url_host=%s body=%s",
+                      r.status_code, urllib.parse.urlsplit(cur).hostname or "",
+                      (r.text or "")[:200].replace("\n", " "))
             return None, cur
         text = r.text
         if not text.strip():
