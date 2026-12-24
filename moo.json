@@ -827,14 +827,26 @@
               "size_mb": 28.9
             }
           }
+        },
+        "1.4.100": {
+          "updated_at": "2026-12-24T07:22:15Z",
+          "changelog": "## v1.4.100 — #183 删掉的自定义 T4 源更新后不再复活\n\n- 修复：删除自定义 T4 源时在订阅记录里写入线路指纹与源 ID 墓碑；订阅刷新/插件更新后按墓碑过滤，不再把已删除的 T4 重新导回。\n- 升级迁移：旧版已删除但没墓碑的 T4，首次刷新会按“快照中已启用但源已不存在”补记墓碑。\n- 仅影响用户主动删除过的 T4 源，不改变普通 CMS/其他线路导入与播放策略。\n- 回归：新增 tests/test_t4_delete_tombstone.py；全量 3077 passed, 53 skipped, 505 subtests passed。",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.100/fnmedia-ext-1.4.100.fpk",
+              "sha256": "aca375095322db304bd93af4037db6e4a24201a8ad5adbab545a53b46cb01235",
+              "size": 30310334,
+              "size_mb": 28.91
+            }
+          }
         }
       },
-      "version": "1.4.99",
-      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.99/fnmedia-ext-1.4.99.fpk",
-      "sha256": "c1a047ea0bf8f7510c226eb4b35bb3605077b6d9ab6f00c8ab97ba56249a815e",
-      "size": 28.9,
-      "updated_at": "2026-12-24T06:34:06Z",
-      "changelog": "## v1.4.99 — #143 运行中显式 Range 流式补全\n\n- 修复 iOS 播放器一次请求整片（如 `Range: bytes=0-<total-1>`）时，relay 任务运行中只返回已产出的一小段 206，导致播放器把响应判为截断文件并报 HTTP Error。\n- 运行中显式 Range 改为 206 + StreamingResponse 持续输出到请求末端，ffmpeg 完成后照常补 Void 定稿；已公布总长、开放区间 4MB 上限和运行中 seek 503 约定均保持不变。\n- 新增 `tests/test_ios_relay.py` 回归并更新 `tests/test_relay_range_contract_qa.py` 契约；不改变选线、竞速、清单与分片语义。",
+      "version": "1.4.100",
+      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.100/fnmedia-ext-1.4.100.fpk",
+      "sha256": "aca375095322db304bd93af4037db6e4a24201a8ad5adbab545a53b46cb01235",
+      "size": 28.91,
+      "updated_at": "2026-12-24T07:22:15Z",
+      "changelog": "## v1.4.100 — #183 删掉的自定义 T4 源更新后不再复活\n\n- 修复：删除自定义 T4 源时在订阅记录里写入线路指纹与源 ID 墓碑；订阅刷新/插件更新后按墓碑过滤，不再把已删除的 T4 重新导回。\n- 升级迁移：旧版已删除但没墓碑的 T4，首次刷新会按“快照中已启用但源已不存在”补记墓碑。\n- 仅影响用户主动删除过的 T4 源，不改变普通 CMS/其他线路导入与播放策略。\n- 回归：新增 tests/test_t4_delete_tombstone.py；全量 3077 passed, 53 skipped, 505 subtests passed。",
       "readme_url": "README.md"
     }
   }
