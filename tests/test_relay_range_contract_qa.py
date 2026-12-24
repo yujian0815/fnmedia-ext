@@ -207,8 +207,9 @@ class RelayRangeContractTests(unittest.TestCase):
         self.assertEqual(clock.t, started,
                          f"{_loc('_relay_wait_size(')} 第③类不得推进时钟")
 
-    def test_clamp_cross_tail_206_same_origin(self):
-        # 真实字节：produced 必须等于磁盘大小，跨末尾的 end 收到 produced-1
+    def test_running_explicit_cross_tail_206_streams_to_requested_end(self):
+        # #143：运行中的显式 Range（App 一次请求整片）不能提前在 produced-1
+        # 结束 206，否则播放器把响应当截断文件报 HTTP Error；改为流式到请求末端。
         self._require_contract()
         real = 2048
         with tempfile.TemporaryDirectory() as tmp:
@@ -216,12 +217,15 @@ class RelayRangeContractTests(unittest.TestCase):
                 _job(tmp, size=real, key="qa-clamp", size_est=BIG_PUBLISHED),
                 "bytes=1024-4095", real))
         hdrs = _headers(resp)
-        self.assertEqual(resp.status_code, 206, resp.body[:60])
+        self.assertEqual(resp.status_code, 206)
+        self.assertTrue(hasattr(resp, "body_iterator"),
+                        "运行中显式 Range 应返回 StreamingResponse 而不是截断的 206")
         m = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", hdrs.get("content-range", ""))
         self.assertIsNotNone(m, hdrs.get("content-range"))
         start, end, total = (int(x) for x in m.groups())
-        self.assertEqual(end, real - 1,
-                         f"{_loc('Content-Range')} 206 终点未 clamp 到 produced-1：{end}")
+        self.assertEqual(start, 1024)
+        self.assertEqual(end, 4095,
+                         f"{_loc('Content-Range')} 运行中显式 Range 应承诺到请求末端：{end}")
         self.assertEqual(int(hdrs.get("content-length", "-1")), end - start + 1,
                          f"{_loc('Content-Range')} Content-Length 与 Content-Range 不同源")
         self.assertEqual(total, BIG_PUBLISHED,

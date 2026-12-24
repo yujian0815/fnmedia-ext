@@ -361,6 +361,35 @@ class IosRelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.headers["Content-Length"], "10")
         self.assertEqual(response.headers["Content-Range"], "bytes 0-9/100")
 
+    async def test_running_explicit_range_streams_to_end_and_finalizes(self):
+        # #143 第2集：iOS 一次请求整片 bytes=0-<total-1>，运行中的 relay 曾只回
+        # 当前已产出的一小段 206，播放器当截断文件报 HTTP Error；必须流式补全。
+        path = os.path.join(self.tmp.name, "stream-range.mkv")
+        _write_index_test_mkv(path, [_index_test_cluster(0, payload_size=2000)])
+        original = os.path.getsize(path)
+        total = original + 1024
+        key = appmod._relay_key(dict(_target(), _relay_start=0))
+        job = {"proc": _Proc(None), "path": path, "ts": time.time(), "duration": 0,
+               "size_est": total, "active": 0, "key": key, "start": 0,
+               "published_total": total, "cues": [(0, original)],
+               "index_finalized": True}
+        appmod._RELAY_JOBS[key] = job
+        asyncio.get_running_loop().call_later(
+            0.15, lambda: setattr(job["proc"], "returncode", 0))
+        response = await self._serve(job, f"bytes=0-{total - 1}")
+        self.assertEqual(response.status_code, 206)
+        self.assertEqual(response.headers["Content-Range"],
+                         f"bytes 0-{total - 1}/{total}")
+        self.assertEqual(response.headers["Content-Length"], str(total))
+        body = b"".join([chunk async for chunk in response.body_iterator])
+        self.assertEqual(len(body), total)
+        self.assertEqual(body[:4], b"\x1a\x45\xdf\xa3")
+        self.assertEqual(os.path.getsize(path), total)
+        self.assertTrue(job.get("size_finalized"))
+        self.assertEqual(job.get("delivered"), total)
+        self.assertEqual(job["active"], 0)
+        self.assertEqual(appmod._RELAY_JOBS.get(key), job)
+
     async def test_completed_file_beyond_eof_returns_416_not_empty_206(self):
         response = await self._serve(
             self._job(b"abc", returncode=0, size_est=3), "bytes=10-20")

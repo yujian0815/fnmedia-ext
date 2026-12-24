@@ -14893,6 +14893,81 @@ async def ios_relay(mg: str, request: Request):
                 return Response("媒体尚未生成到请求位置", status_code=503,
                                 headers={"Cache-Control": "no-store", "Retry-After": "1"})
             produced = _relay_produced(j)
+            # 显式 Range 的末端尚未产出时，不能只把当前已产出的一点字节塞进 206：
+            # iOS 播放器会一次请求整片（如 bytes=0-<total-1>），拿到被截断的
+            # Content-Length 后直接判 HTTP Error，且不会补发后续 Range。
+            # 此时用同一个 206 头流式输出到请求末端，ffmpeg 结束后照常补 Void 定稿。
+            if e is not None and e + 1 > produced:
+                total = _total(sz)
+                if total <= produced:
+                    total = _total(sz, e + 1)
+                final_end = min(e, total - 1)
+                try:
+                    range_file = open(path, "rb")
+                    range_file.seek(s)
+                except OSError:
+                    return Response("relay 文件暂不可用", status_code=503,
+                                    headers={**H, "Retry-After": "1"})
+                j["active"] = j.get("active", 0) + 1
+                range_state = {"finished": False}
+
+                def _finish_range():
+                    if range_state["finished"]:
+                        return
+                    range_state["finished"] = True
+                    try:
+                        range_file.close()
+                    except OSError:
+                        pass
+                    j["active"] = max(0, j.get("active", 1) - 1)
+                    j["ts"] = time.time()
+
+                async def pump_range():
+                    try:
+                        with range_file as f:
+                            pos = s
+                            while pos <= final_end:
+                                chunk = f.read(min(65536, final_end + 1 - pos))
+                                if chunk:
+                                    pos += len(chunk)
+                                    j["ts"] = time.time()
+                                    j["delivered"] = j.get("delivered", 0) + len(chunk)
+                                    task = j.get("index_task")
+                                    if task is None or task.done():
+                                        await _relay_refresh_index(j)
+                                    yield chunk
+                                    continue
+                                if j["proc"].returncode is not None:
+                                    if j["proc"].returncode == 0:
+                                        finalized = await asyncio.to_thread(
+                                            _relay_finalize_file_size, j)
+                                        try:
+                                            fd_size = os.fstat(f.fileno()).st_size
+                                        except OSError:
+                                            break
+                                        if fd_size > f.tell():
+                                            pos = f.tell()
+                                            continue
+                                        if not finalized:
+                                            break
+                                    break
+                                await asyncio.sleep(0.2)
+                    finally:
+                        _finish_range()
+
+                _log.info(
+                    "iOS relay Range stream file=%s request=%s produced=%s total=%s "
+                    "end=%s", os.path.basename(path), rng, produced, total, final_end)
+                _relay_seek_metric("relay_seek_ok")
+                _relay_dead_clear_job(j)
+                from starlette.background import BackgroundTask
+                return StreamingResponse(
+                    pump_range(), status_code=206,
+                    media_type="application/octet-stream",
+                    headers={**_hdr(total, produced),
+                             "Content-Range": f"bytes {s}-{final_end}/{total}",
+                             "Content-Length": str(final_end - s + 1)},
+                    background=BackgroundTask(_finish_range))
             produced_end = produced - 1
             requested_end = e if e is not None else max(produced_end, sz - 1)
             end = min(requested_end, produced_end)
