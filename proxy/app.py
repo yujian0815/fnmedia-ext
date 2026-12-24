@@ -25793,7 +25793,9 @@ async def ext_import_subscription(request: Request):
         for _old_line in (_prev_sub.get("lines") or []):
             if str(_old_line.get("format") or "") != "t4":
                 continue
-            if str(_old_line.get("status") or "") == "duplicate":
+            # 只有跨订阅去重（dup_of）才代表线路归别的订阅所有；同一个 T4 源
+            # 已存在时快照同样标成 duplicate，用户删源后必须视为已删除。
+            if _old_line.get("dup_of"):
                 continue
             _old_sid = str(_old_line.get("source_id") or "")
             if not _old_sid or _old_sid in _existing_source_ids:

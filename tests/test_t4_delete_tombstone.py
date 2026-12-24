@@ -123,8 +123,10 @@ def test_refresh_migrates_previously_deleted_t4_to_tombstone(tmp_path, monkeypat
     _isolate(tmp_path, monkeypatch)
     sid = t4.source_id(API, None)
     fp = subscriptions.line_fp({"name": NAME, "api": API})
+    # 自动刷新后已存在的 T4 在线路快照里会被标成 duplicate，不能因此漏迁移。
+    line = dict(_t4_line(sid), status="duplicate")
     subscriptions.register(SUB_URL, name="我的订阅", refresh_days=1,
-                           lines=[_t4_line(sid)])
+                           lines=[line])
 
     res = _refresh(SUB_URL, monkeypatch)
     assert res["code"] == 0
@@ -134,6 +136,21 @@ def test_refresh_migrates_previously_deleted_t4_to_tombstone(tmp_path, monkeypat
 
     res2 = _refresh(SUB_URL, monkeypatch)
     assert res2["code"] == 0 and res2["data"]["t4"]["added"] == 0
+
+
+def test_cross_subscription_duplicate_line_not_tombstoned(tmp_path, monkeypatch):
+    """跨订阅去重的线路归更早订阅所有，不应被当作用户删除而写墓碑。"""
+    _isolate(tmp_path, monkeypatch)
+    sid = t4.source_id(API, None)
+    line = dict(_t4_line(sid), status="duplicate",
+                dup_of={"url": "http://other.test/tv.json", "name": "其他订阅"},
+                reason="与订阅「其他订阅」重复，已剔除")
+    subscriptions.register(SUB_URL, name="我的订阅", refresh_days=1, lines=[line])
+
+    res = _refresh(SUB_URL, monkeypatch)
+    assert res["code"] == 0
+    assert subscriptions.blocked_fps(SUB_URL) == set()
+    assert subscriptions.blocked_ids(SUB_URL) == set()
 
 
 def test_t4_source_id_tombstone_survives_line_rename(tmp_path, monkeypatch):
