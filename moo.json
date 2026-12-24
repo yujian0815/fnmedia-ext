@@ -863,14 +863,26 @@
               "size_mb": 28.91
             }
           }
+        },
+        "1.4.103": {
+          "updated_at": "2026-12-24T10:58:34Z",
+          "changelog": "## v1.4.103 — #184 T4 源里直链 m3u8 的普通 CMS 接口无法播放\n\n- **#184 新评论反馈**：把 https://xsd.sdzyapi.com/api.php/provide/vod 配置为 T4 源后，浏览能出影片信息，但播放时经常提示「服务不存在」。排查确认该地址是普通苹果CMS接口：vod_play_url 已经直接给出 https://.../index.m3u8 直链，而接口会忽略 T4 的 ?play=...&flag=... 请求并返回默认首页列表（无 url），导致 T4 播放链路拿不到媒体地址并返回 502。\n- **修复**：proxy/t4.py 的 player() 对 play_id 本身是绝对 http(s) 媒体直链（路径以 .m3u8/.mp4/.mkv/.mpd 结尾）的分集直接按该直链播放，不再向这类接口请求无意义的 ?play=；标准 T4 源的 play_id 仍走原播放接口。\n- **范围**：只影响 T4 直链播放分支；T4 浏览/协议解析、普通 CMS 播放、选线/竞速/清单/分片策略均未改动。该源没有 T4 的 class 分类且不支持搜索，因此在 T4 源里只显示「最近更新」；如需完整分类与搜索，建议按普通 CMS 源添加（本次只修复播放失败）。\n- **同版包含**：无其他未发布改动。\n\n## 自动化验证\n\n- 定向：tests/test_t4_state.py、test_t4_app.py、test_t4_browse.py、test_t4_coexistence.py、test_playback_baseline_242.py 共 106 passed, 64 subtests passed。\n- 全量：3086 passed, 52 skipped, 16 warnings, 505 subtests passed（319.40s）。\n- 公开剥离泄漏探针：PASS（自检 + deploy/build/publish 三个 profile 干跑无泄漏）。\n\n## 升级说明\n\n- 直接升级到 1.4.103；已删除的 T4 源仍由 1.4.101 墓碑机制拦截，T4 目录卡封面沿用 1.4.102 修复。\n- 未触碰播放选线、竞速、清单与分片语义。",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.103/fnmedia-ext-1.4.103.fpk",
+              "sha256": "caf9577be05d96c4ab26c008adae0790f45ceb238f68933998878e203a9f1755",
+              "size": 30313774,
+              "size_mb": 28.91
+            }
+          }
         }
       },
-      "version": "1.4.102",
-      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.102/fnmedia-ext-1.4.102.fpk",
-      "sha256": "91b028cfd2a9ddcac40e7a25e1f6d1199caab7737e2d7397ffdb4c29ccd47f2c",
+      "version": "1.4.103",
+      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.103/fnmedia-ext-1.4.103.fpk",
+      "sha256": "caf9577be05d96c4ab26c008adae0790f45ceb238f68933998878e203a9f1755",
       "size": 28.91,
-      "updated_at": "2026-12-24T09:59:39Z",
-      "changelog": "## v1.4.102 — #184 T4 频道封面 + dx150 域族兼容\n\n- **#184 T4 源频道分类不显示封面**：T4 协议 `class` 只有 `type_id`/`type_name`，没有图片字段；`T4Browser.card()` 构造目录卡时封面为空，且写死空 `posters`/`backdrops`，导致频道、筛选项与「最近更新」只显示灰色文件夹占位，TV 严格归一化还会保留空值。\n- 现在 T4 根库/插件库/频道分类/筛选项/最近更新等目录卡统一用本地片名占位海报（`inject.title_poster_path`）兜底；目录行或未类型条目真实带 `vod_pic` 时仍优先使用源图；移除空 `posters`/`backdrops`，TV 严格端由归一化补齐为同一占位图。浏览、分页、搜索、播放与普通 CMS 策略均未改动。\n- **首次进入频道约 2 秒后才显示内容**：这是 T4 上游实时取分类列表的耗时（60 秒缓存内再次进入会更快）；`docs/T4_COEXISTENCE.md` 明确禁止 T4 后台预热，本版未改加载流程，服务端也没有返回空数据。\n- **同版包含**：已合入工作区并验证的 dx150 加密源域族更新（`bustvg.cn`/`xafakw.cn` 与 `MR_MEDIA_ORIGIN_EXTRA` 追加），修复其 `main.m3u8` 502。该项此前在 CHANGELOG 未发布段，本次随 1.4.102 一并发布。\n\n## 自动化验证\n\n- 定向：`tests/test_t4_browse.py`、`tests/test_t4_coexistence.py`、`tests/test_playback_baseline_242.py` 共 49 passed；dx150 回归见 CHANGELOG。\n- 全量：3084 passed, 52 skipped, 15 warnings, 505 subtests passed（323.89s）。\n- 公开剥离泄漏探针：PASS（self-check + deploy/build/publish 三个 profile 干跑无泄漏）。\n\n## 升级说明\n\n- 直接升级到 1.4.102；已删除的 T4 源仍由 1.4.101 墓碑机制拦截。\n- 未触碰播放选线、竞速、清单与分片语义。",
+      "updated_at": "2026-12-24T10:58:34Z",
+      "changelog": "## v1.4.103 — #184 T4 源里直链 m3u8 的普通 CMS 接口无法播放\n\n- **#184 新评论反馈**：把 https://xsd.sdzyapi.com/api.php/provide/vod 配置为 T4 源后，浏览能出影片信息，但播放时经常提示「服务不存在」。排查确认该地址是普通苹果CMS接口：vod_play_url 已经直接给出 https://.../index.m3u8 直链，而接口会忽略 T4 的 ?play=...&flag=... 请求并返回默认首页列表（无 url），导致 T4 播放链路拿不到媒体地址并返回 502。\n- **修复**：proxy/t4.py 的 player() 对 play_id 本身是绝对 http(s) 媒体直链（路径以 .m3u8/.mp4/.mkv/.mpd 结尾）的分集直接按该直链播放，不再向这类接口请求无意义的 ?play=；标准 T4 源的 play_id 仍走原播放接口。\n- **范围**：只影响 T4 直链播放分支；T4 浏览/协议解析、普通 CMS 播放、选线/竞速/清单/分片策略均未改动。该源没有 T4 的 class 分类且不支持搜索，因此在 T4 源里只显示「最近更新」；如需完整分类与搜索，建议按普通 CMS 源添加（本次只修复播放失败）。\n- **同版包含**：无其他未发布改动。\n\n## 自动化验证\n\n- 定向：tests/test_t4_state.py、test_t4_app.py、test_t4_browse.py、test_t4_coexistence.py、test_playback_baseline_242.py 共 106 passed, 64 subtests passed。\n- 全量：3086 passed, 52 skipped, 16 warnings, 505 subtests passed（319.40s）。\n- 公开剥离泄漏探针：PASS（自检 + deploy/build/publish 三个 profile 干跑无泄漏）。\n\n## 升级说明\n\n- 直接升级到 1.4.103；已删除的 T4 源仍由 1.4.101 墓碑机制拦截，T4 目录卡封面沿用 1.4.102 修复。\n- 未触碰播放选线、竞速、清单与分片语义。",
       "readme_url": "README.md"
     }
   }
