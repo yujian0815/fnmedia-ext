@@ -779,14 +779,26 @@
               "size_mb": 28.9
             }
           }
+        },
+        "1.4.96": {
+          "updated_at": "2026-12-24T03:01:00Z",
+          "changelog": "## 修复\n\n- **#180 收藏更新/重启后消失且数量变少**：收藏记录保存在 `state/marks.json`，但收藏夹只认内存 `titles` 或榜单缓存；更新/重启后 `titles` 被裁剪，收藏条目被跳过，导致缺卡且总数变少。现在找不到 `titles`/榜单时用收藏时已保存的片名/类型/海报/年份/备注还原同契约卡片，不访问网络、不改变播放选线。\n- **#181 手动替换红果内核被一键修复覆盖**：内核状态提示改为明确说明「当前插件尚未集成该版本，请等待插件发布新版后再点一键修复；手动替换会被一键修复覆盖，且上游包缺少兼容补丁」。\n- **#143 relay 播放途中总长缩小导致 HTTP Error**：iOS relay 定稿时原先把超过 4MB 的估算偏差直接收敛为实测值（红果短剧 58.5MB→44.7MB），同一 URL 的 `File-Size`/`Content-Range` 总长在播放途中变小且首块与后续块来自不同版本文件。现在偏差在 35%（至少 4MB）内用 Void 补足、兑现已公布总长；失真估算（如 5400s/2.7GB）仍收敛到实测。`stream/list` 文件大小优先取 relay 已公布的 `published_total`，与播放响应头一致。\n- 不改变播放选线、竞速、清单与分片策略。\n\n## 验证\n\n- 定向回归：`tests/test_ios_relay.py`、`tests/test_ios_relay_hongguo.py`、`tests/test_ios_zero_timeline.py`、`tests/test_hongguo_kernel_check.py`、`tests/test_favorite_restore.py`、`tests/test_playback_baseline_242.py` 共 `140 passed, 2 subtests passed`。\n- 全量测试与公开构建剥离检查通过后发布。",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.96/fnmedia-ext-1.4.96.fpk",
+              "sha256": "406707e7ba578eaafb97a009fcb3cef5e66df57bb50008f31a55ccff8825b333",
+              "size": 30304189,
+              "size_mb": 28.9
+            }
+          }
         }
       },
-      "version": "1.4.95",
-      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.95/fnmedia-ext-1.4.95.fpk",
-      "sha256": "a1b22aa27cb184b99ac1239bca1fa31886114dcbac818d6e47f976764b82550d",
+      "version": "1.4.96",
+      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.96/fnmedia-ext-1.4.96.fpk",
+      "sha256": "406707e7ba578eaafb97a009fcb3cef5e66df57bb50008f31a55ccff8825b333",
       "size": 28.9,
-      "updated_at": "2026-12-23T17:03:59Z",
-      "changelog": "## 修复\n\n- iOS/飞牛播放器播放部分普通 CMS 线路（如 ❤百度 `dbm3u8`）时，`media/range` 302 后 relay 返回 502 `remux_failed`，而 Web 端可正常播放。\n- 根因：上游 HLS 分片 URL 伪装为 `.jpeg`（实际为 JPEG 头 + MPEG-TS），ffmpeg 的 HLS 解复用器默认按扩展名白名单拒绝 `.jpeg` 分片；Web 端走插件分片代理不受该限制。\n- 修复：iOS relay 与 ffprobe 对 HLS 输入关闭 `extension_picky` 扩展名校验（仅 HLS 目标；MP4/红果直出 MP4 不传该 HLS 选项），并回退 1.4.94 无效的普通 CMS Referer 重试。\n- 不改变播放选线、竞速、清单与分片策略。\n\n## 验证\n\n- 全量测试 `3062 passed, 53 skipped, 15 warnings, 503 subtests passed`。\n- 未触碰播放选线/竞速/清单策略；仅修复 iOS relay/ffprobe 的 HLS 输入扩展名校验。",
+      "updated_at": "2026-12-24T03:01:00Z",
+      "changelog": "## 修复\n\n- **#180 收藏更新/重启后消失且数量变少**：收藏记录保存在 `state/marks.json`，但收藏夹只认内存 `titles` 或榜单缓存；更新/重启后 `titles` 被裁剪，收藏条目被跳过，导致缺卡且总数变少。现在找不到 `titles`/榜单时用收藏时已保存的片名/类型/海报/年份/备注还原同契约卡片，不访问网络、不改变播放选线。\n- **#181 手动替换红果内核被一键修复覆盖**：内核状态提示改为明确说明「当前插件尚未集成该版本，请等待插件发布新版后再点一键修复；手动替换会被一键修复覆盖，且上游包缺少兼容补丁」。\n- **#143 relay 播放途中总长缩小导致 HTTP Error**：iOS relay 定稿时原先把超过 4MB 的估算偏差直接收敛为实测值（红果短剧 58.5MB→44.7MB），同一 URL 的 `File-Size`/`Content-Range` 总长在播放途中变小且首块与后续块来自不同版本文件。现在偏差在 35%（至少 4MB）内用 Void 补足、兑现已公布总长；失真估算（如 5400s/2.7GB）仍收敛到实测。`stream/list` 文件大小优先取 relay 已公布的 `published_total`，与播放响应头一致。\n- 不改变播放选线、竞速、清单与分片策略。\n\n## 验证\n\n- 定向回归：`tests/test_ios_relay.py`、`tests/test_ios_relay_hongguo.py`、`tests/test_ios_zero_timeline.py`、`tests/test_hongguo_kernel_check.py`、`tests/test_favorite_restore.py`、`tests/test_playback_baseline_242.py` 共 `140 passed, 2 subtests passed`。\n- 全量测试与公开构建剥离检查通过后发布。",
       "readme_url": "README.md"
     }
   }
