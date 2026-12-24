@@ -12421,12 +12421,19 @@ _RELAY_EDGE_SLACK = 64 * 1024
 _RELAY_PAD_MAX = 4 * 1024 * 1024  # 估值超出实测这么多就不再补 Void，直接收敛
 # 估算与实测的偏差在总长这一比例内时仍补 Void 兑现已公布总长，避免同一 URL
 # 在播放途中缩小 Content-Range/File-Size 总长导致 iOS 播放器 HTTP Error（#143）。
-_RELAY_PAD_RATIO = 0.35
+# 红果 HLS 转码的实际码率约 2.2–3.1Mbps，而启动估值固定按 4Mbps 计算；ep2/ep3
+# 实测总长只有估值的 56%–63%，旧 0.35 比例会把已公布的 70.5MB/69.5MB 收敛成
+# 44.1MB/39.2MB，导致第 2/3 集 206 后仍 HTTP Error。已知真实时长时放宽到 0.75
+# （覆盖低至 ~1Mbps 的实际码率），时长仍是兜底值时保持 0.35，防止 5400s 伪估算
+# 被补写成几 GB 的 Void。
+_RELAY_PAD_RATIO = 0.75
+_RELAY_PAD_RATIO_UNKNOWN = 0.35
 
 
-def _relay_pad_limit(total: int) -> int:
+def _relay_pad_limit(total: int, known_duration: bool = True) -> int:
     """返回本次定稿允许补 Void 的最大差值；超过则认为估值失真、收敛到实测。"""
-    return max(_RELAY_PAD_MAX, int(max(0, int(total or 0)) * _RELAY_PAD_RATIO))
+    ratio = _RELAY_PAD_RATIO if known_duration else _RELAY_PAD_RATIO_UNKNOWN
+    return max(_RELAY_PAD_MAX, int(max(0, int(total or 0)) * ratio))
 _RELAY_JOBS: dict = {}
 # Guard 订阅站点后台探测（解除 fnOS 网关 30s 对 home/search/category 探测的限制）。
 _GUARD_IMPORT_JOBS: dict = {}
@@ -13863,7 +13870,9 @@ def _relay_finalize_file_size(j: dict) -> bool:
             actual = os.path.getsize(path)
             total = max(actual, int(j.get("published_total")
                                     or j.get("size_est") or 0))
-            if total - actual > _relay_pad_limit(total):
+            known_duration = (j.get("duration_source") in ("playlist", "ffprobe")
+                              and float(j.get("duration") or 0) > 0)
+            if total - actual > _relay_pad_limit(total, known_duration):
                 # 估值远大于实测（例如 5400s 兜底估算）：不补几百 MB/GB 的 Void，
                 # 把总长收敛到真实大小；比例内的小偏差优先兑现已公布总长。
                 j["published_total"] = actual

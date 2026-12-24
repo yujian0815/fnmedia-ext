@@ -879,21 +879,41 @@ class IosRelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(Path(path).read_bytes(), new_bytes)
 
     async def test_proportional_gap_pads_instead_of_shrinking_published_total(self):
-        # #143：红果短剧 117s 估算 58.5MB、实测 44.7MB，差值超过旧 4MB 上限，
-        # 旧逻辑在播放途中把总长缩小 → 客户端按旧 File-Size 续读时 HTTP Error。
-        path = os.path.join(self.tmp.name, "proportional-pad.mkv")
+        # #143 第2/3集：红果 HLS 4Mbps 估算 70.5MB/69.5MB，实测 44.1MB/39.2MB，
+        # 差值占公布总长的 37.5%/43.8%，旧 0.35 比例会收敛成小文件，导致 206 后
+        # 客户端按旧 File-Size 续读时 HTTP Error。已知真实时长时必须补 Void 兑现。
+        for scale in (1.6, 1.78):
+            with self.subTest(scale=scale):
+                path = os.path.join(self.tmp.name, f"proportional-pad-{scale}.mkv")
+                _write_index_test_mkv(path, [_index_test_cluster(0)])
+                original = os.path.getsize(path)
+                total = int(original * scale)
+                self.assertGreater(total - original, 256)
+                key = appmod._relay_key(dict(_target(), _relay_start=0))
+                job = dict(self._job(b"", returncode=0, size_est=total),
+                           path=path, key=key, start=0, published_total=total,
+                           duration=141, duration_source="playlist")
+                with patch.object(appmod, "_RELAY_PAD_MAX", 256):
+                    self.assertTrue(appmod._relay_finalize_file_size(job))
+                self.assertEqual(job["published_total"], total)
+                self.assertEqual(job["size_est"], total)
+                self.assertEqual(os.path.getsize(path), total)
+                self.assertTrue(job.get("size_finalized"))
+
+    async def test_unknown_duration_gap_still_converges_to_actual_size(self):
+        # 兜底时长（如 5400s）的估值不可信，即使差距只有 50% 也必须收敛。
+        path = os.path.join(self.tmp.name, "unknown-duration-gap.mkv")
         _write_index_test_mkv(path, [_index_test_cluster(0)])
         original = os.path.getsize(path)
-        total = int(original * 1.25)
-        self.assertGreater(total - original, 256)
+        total = int(original * 2)
         key = appmod._relay_key(dict(_target(), _relay_start=0))
         job = dict(self._job(b"", returncode=0, size_est=total),
-                   path=path, key=key, start=0, published_total=total)
+                   path=path, key=key, start=0, published_total=total,
+                   duration=5400, duration_source="brief")
         with patch.object(appmod, "_RELAY_PAD_MAX", 256):
             self.assertTrue(appmod._relay_finalize_file_size(job))
-        self.assertEqual(job["published_total"], total)
-        self.assertEqual(job["size_est"], total)
-        self.assertEqual(os.path.getsize(path), total)
+        self.assertEqual(job["published_total"], original)
+        self.assertEqual(os.path.getsize(path), original)
         self.assertTrue(job.get("size_finalized"))
 
     async def test_oversized_gap_still_converges_to_actual_size(self):
@@ -904,7 +924,8 @@ class IosRelayTests(unittest.IsolatedAsyncioTestCase):
         total = original * 10
         key = appmod._relay_key(dict(_target(), _relay_start=0))
         job = dict(self._job(b"", returncode=0, size_est=total),
-                   path=path, key=key, start=0, published_total=total)
+                   path=path, key=key, start=0, published_total=total,
+                   duration=117, duration_source="ffprobe")
         with patch.object(appmod, "_RELAY_PAD_MAX", 256):
             self.assertTrue(appmod._relay_finalize_file_size(job))
         self.assertEqual(job["published_total"], original)
