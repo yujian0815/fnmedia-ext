@@ -803,14 +803,26 @@
               "size_mb": 28.9
             }
           }
+        },
+        "1.4.98": {
+          "updated_at": "2026-12-24T04:51:56Z",
+          "changelog": "## v1.4.98 — #143 冷启动首次流元数据与 relay 总长一致\n\n- 修复红果 Web 容器冷启动时 iOS 首次 `stream/list` 仍返回兜底 5400s / 2.7GB、而 relay 首个 206 实际只有 44.2MB 的问题。\n- iOS relay 元数据等待从 2 秒提高到 8 秒（有界），并在返回前把已就绪清单时长同步写入 relay job 的 duration/size_est，使首次 relay 请求按已知时长估算总长（如 141s→70.5MB），配合 1.4.97 的补 Void 策略兑现完整总长。\n- 新增 `tests/test_ios_relay.py` 冷启动回归；定向 151 passed、4 subtests。未改变选线、竞速、清单与分片语义。",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.98/fnmedia-ext-1.4.98.fpk",
+              "sha256": "92692996fc18de45c3ebdfbf9978a4f4c6af8084ddeb705c295b86e10ada42c2",
+              "size": 30306159,
+              "size_mb": 28.9
+            }
+          }
         }
       },
-      "version": "1.4.97",
-      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.97/fnmedia-ext-1.4.97.fpk",
-      "sha256": "df61baa9faa7254183679823291b25a18523aad004f342147295c2b940539e42",
+      "version": "1.4.98",
+      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.98/fnmedia-ext-1.4.98.fpk",
+      "sha256": "92692996fc18de45c3ebdfbf9978a4f4c6af8084ddeb705c295b86e10ada42c2",
       "size": 28.9,
-      "updated_at": "2026-12-24T04:10:04Z",
-      "changelog": "## v1.4.97 — #143 红果第 2/3 集 HTTP Error 修复\n\n- 修复 iOS relay 在真实时长已知时仍把已公布总长收缩的问题：第 2/3 集实测 44.1MB/39.2MB，公布 70.5MB/69.5MB，旧 35% 补 Void 阈值不够。\n- 真实时长（playlist/ffprobe）下补 Void 比例放宽到 75%；未知/兜底时长保持 35%，仍会收敛 5400s 级失真估算。\n- 回归测试覆盖 1.6x/1.78x 比例和兜底时长场景；未改变选线、竞速、清单与分片语义。",
+      "updated_at": "2026-12-24T04:51:56Z",
+      "changelog": "## v1.4.98 — #143 冷启动首次流元数据与 relay 总长一致\n\n- 修复红果 Web 容器冷启动时 iOS 首次 `stream/list` 仍返回兜底 5400s / 2.7GB、而 relay 首个 206 实际只有 44.2MB 的问题。\n- iOS relay 元数据等待从 2 秒提高到 8 秒（有界），并在返回前把已就绪清单时长同步写入 relay job 的 duration/size_est，使首次 relay 请求按已知时长估算总长（如 141s→70.5MB），配合 1.4.97 的补 Void 策略兑现完整总长。\n- 新增 `tests/test_ios_relay.py` 冷启动回归；定向 151 passed、4 subtests。未改变选线、竞速、清单与分片语义。",
       "readme_url": "README.md"
     }
   }
