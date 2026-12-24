@@ -209,6 +209,27 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         local = await self.client.get("/v/api/v1/item/official-guid")
         self.assertEqual(local.json(), {"code": 0, "data": []})
 
+    async def test_direct_media_url_in_t4_play_id_skips_play_endpoint(self):
+        self.detail_override = {
+            "vod_id": "movie-1", "vod_name": "测试剧", "type_name": "电视剧",
+            "vod_play_from": "sdm3u8",
+            "vod_play_url": "第02集$https://media.test/direct.m3u8",
+        }
+        _, eg = await self.load_episode()
+        info = (await self.client.post("/v/api/v1/play/info", json={"item_guid": eg})).json()["data"]
+        response = await self.client.post("/v/api/v1/play/play", json={
+            "media_guid": info["media_guid"]})
+        data = response.json()["data"]
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(data["wrapper"], "HLS")
+        self.assertTrue(data["play_link"].startswith("http://fnmedia.test/v/media/online/"))
+        self.assertFalse(any("play" in r.url.params for r in self.calls))
+        handoff = await self.client.get(data["play_link"])
+        self.assertEqual(handoff.status_code, 302)
+        self.assertEqual(handoff.headers["location"], "https://media.test/direct.m3u8")
+        media_calls = [r for r in self.calls if r.url.host == "media.test"]
+        self.assertEqual([r.url.path for r in media_calls], ["/direct.m3u8"])
+
     async def test_history_isolated_per_fnos_login_account(self):
         """同一在线集在两个飞牛账号下进度与继续观看列表必须完全隔离。"""
         _, eg = await self.load_episode()

@@ -113,6 +113,30 @@ class T4StateTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("secret=runtime", state)
 
 
+    async def test_direct_media_url_play_id_skips_play_endpoint(self):
+        guid = self.remember_card()
+        calls = []
+        row = {"vod_id": "movie-1", "vod_name": "Test Series", "type_name": "电视剧",
+               "vod_play_from": "sdm3u8",
+               "vod_play_url": "第01集$https://cdn.test/ep1.m3u8"}
+
+        async def handler(request):
+            calls.append(dict(request.url.params))
+            return httpx.Response(200, json={"list": [row]})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            await self.service.ensure_detail(client, guid)
+            target = self.store.get_episode_target(
+                self.store.tv_episode_guids(guid)[0], "sdm3u8")
+            result = await self.service.resolve(client, target)
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("play", calls[0])
+        self.assertEqual(result.url, "https://cdn.test/ep1.m3u8")
+        self.assertEqual(result.wrapper, "HLS")
+        self.assertEqual(result.headers, {})
+        self.assertFalse(result.needs_proxy)
+
+
     async def test_player_singleflight_short_cache_and_invalidation(self):
         guid = self.remember_card()
         played = []

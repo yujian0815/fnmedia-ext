@@ -442,6 +442,15 @@ def playback(result: dict, api: str) -> Playback:
 
 async def player(client: httpx.AsyncClient, source: dict,
                  play_id: str, flag: str) -> Playback:
+    # Some plain AppleCMS-compatible endpoints are configured as T4 sources:
+    # their vod_play_url already contains the media URL and their API ignores
+    # ?play=..., returning the default list instead.  Use that direct URL
+    # instead of asking the play endpoint for a non-existent link.
+    direct = str(play_id or "").strip()
+    parts = urlsplit(direct)
+    if parts.scheme in ("http", "https") and parts.hostname and \
+            parts.path.lower().endswith((".m3u8", ".mp4", ".mkv", ".mpd")):
+        return playback({"url": direct}, source["api"])
     result = await request(client, source, {"play": play_id, "flag": flag})
     return playback(result, source["api"])
 
