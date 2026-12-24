@@ -716,6 +716,19 @@ class IosRelayTests(unittest.IsolatedAsyncioTestCase):
         appmod._apply_ios_relay_metadata(sl, brief, target, _request(b"start=1200"))
         self.assertEqual(sl["files"][0]["size"], 1_800_000_000)
 
+    async def test_metadata_size_prefers_published_total_over_size_est(self):
+        target = _target()
+        brief = {"title": "demo", "runtime": 60}
+        key = appmod._relay_key(dict(target, _relay_start=0))
+        job = self._job(b"abc", size_est=58_500_000)
+        job.update({"start": 0, "duration": 117, "duration_source": "ffprobe",
+                    "published_total": 58_500_000, "key": key})
+        appmod._RELAY_JOBS[key] = job
+        sl = {"files": [{"path": "在线/demo.m3u8", "size": 0}],
+              "video_streams": [{"duration": 0}]}
+        appmod._apply_ios_relay_metadata(sl, brief, target, _request())
+        self.assertEqual(sl["files"][0]["size"], 58_500_000)
+
     async def test_query_index_change_rebinds_episode_identity(self):
         base = dict(_target(), kind="title", ep_guid="episode-1", index=0)
         selected = dict(base, index=1, ep_guid="")
@@ -864,6 +877,39 @@ class IosRelayTests(unittest.IsolatedAsyncioTestCase):
         appmod._RELAY_JOBS[key] = {"index_task": None}
         self.assertFalse(appmod._relay_finalize_file_size(job))
         self.assertEqual(Path(path).read_bytes(), new_bytes)
+
+    async def test_proportional_gap_pads_instead_of_shrinking_published_total(self):
+        # #143：红果短剧 117s 估算 58.5MB、实测 44.7MB，差值超过旧 4MB 上限，
+        # 旧逻辑在播放途中把总长缩小 → 客户端按旧 File-Size 续读时 HTTP Error。
+        path = os.path.join(self.tmp.name, "proportional-pad.mkv")
+        _write_index_test_mkv(path, [_index_test_cluster(0)])
+        original = os.path.getsize(path)
+        total = int(original * 1.25)
+        self.assertGreater(total - original, 256)
+        key = appmod._relay_key(dict(_target(), _relay_start=0))
+        job = dict(self._job(b"", returncode=0, size_est=total),
+                   path=path, key=key, start=0, published_total=total)
+        with patch.object(appmod, "_RELAY_PAD_MAX", 256):
+            self.assertTrue(appmod._relay_finalize_file_size(job))
+        self.assertEqual(job["published_total"], total)
+        self.assertEqual(job["size_est"], total)
+        self.assertEqual(os.path.getsize(path), total)
+        self.assertTrue(job.get("size_finalized"))
+
+    async def test_oversized_gap_still_converges_to_actual_size(self):
+        # 5400s/2.7GB 级别的失真估算仍必须收敛，不能写几 GB Void。
+        path = os.path.join(self.tmp.name, "oversized-gap.mkv")
+        _write_index_test_mkv(path, [_index_test_cluster(0)])
+        original = os.path.getsize(path)
+        total = original * 10
+        key = appmod._relay_key(dict(_target(), _relay_start=0))
+        job = dict(self._job(b"", returncode=0, size_est=total),
+                   path=path, key=key, start=0, published_total=total)
+        with patch.object(appmod, "_RELAY_PAD_MAX", 256):
+            self.assertTrue(appmod._relay_finalize_file_size(job))
+        self.assertEqual(job["published_total"], original)
+        self.assertEqual(os.path.getsize(path), original)
+        self.assertTrue(job.get("size_finalized"))
 
     async def test_single_byte_gap_rounds_up_to_two_byte_void(self):
         path = os.path.join(self.tmp.name, "single-byte-gap.mkv")

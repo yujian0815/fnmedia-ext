@@ -10665,7 +10665,10 @@ def _apply_ios_relay_metadata(sl: dict, brief: dict, target: dict = None,
             v["duration"] = 5400
     estimated_duration = (videos[0].get("duration") if videos else 0) or 5400
     # 零基duration已经是remaining，不能再减一次resume；旧绝对时间轴job才需要扣start。
-    estimated_size = int(relay_job.get("size_est") or 0)
+    # published_total 是 relay 已公布给客户端的稳定总长；优先与 relay 响应头
+    # File-Size/Content-Range 保持一致，避免 stream/list 与播放请求各说各话（#143）。
+    estimated_size = int(relay_job.get("published_total")
+                         or relay_job.get("size_est") or 0)
     if not estimated_size:
         size_duration = (estimated_duration
                          if not (target and target.get("t4")) and
@@ -11057,6 +11060,74 @@ async def item_watched_del(request: Request):
     return JSONResponse({"code": 0, "msg": "", "data": {"guid": guid}})
 
 
+def _favorite_fallback_card(rec: dict) -> dict | None:
+    """store/chart 都记不住条目时，用收藏时保存的元信息还原卡片。
+
+    在线标题 brief 只存在内存 titles（重启/升级后按需重建）与榜单缓存里，
+    收藏夹却跨重启持久化在 state/marks.json。旧逻辑只认这两处，导致更新
+    后收藏的影片/剧集从收藏夹消失、数量也变少（#180）。marks.add_favorite
+    与 remember_meta 已保存 title/type/poster/year/remarks，这里据此生成
+    同契约卡片；不访问网络、不触发豆瓣/测速，等待重新打开详情时再绑定源。
+    """
+    guid = str(rec.get("guid") or "")
+    title = str(rec.get("title") or "").strip()
+    if not guid or not title:
+        return None
+    typ = str(rec.get("type") or "").strip()
+    if typ.lower() in ("tv", "mix", "episode", "season"):
+        typ = "TV"
+    else:
+        typ = "Movie"
+    year = inj.clean_year(rec.get("year"))
+    remarks = str(rec.get("remarks") or "")
+    # 统一走本地片名/缓存海报 token：不阻塞、不依赖外网图床，HTTP 失败时
+    # 由图片代理降级为片名海报。
+    poster = inj._poster_titled(str(rec.get("poster") or ""), title, year)
+    row = {
+        "guid": guid,
+        "video_guid": video_guid(guid),
+        "path": "",
+        "runtime": 0,
+        "lan": "zh-CN",
+        "imdb_id": "",
+        "trim_id": "",
+        "tv_title": "",
+        "parent_guid": "",
+        "parent_title": "",
+        "title": inj.ONLINE_TAG + title + (
+            f" ·{remarks}" if remarks else ""),
+        "type": typ,
+        "genres": [],
+        "poster": poster,
+        "poster_width": 0,
+        "poster_height": 0,
+        "is_favorite": 0,
+        "watched": 0,
+        "watched_ts": 0,
+        "vote_average": 0,
+        "media_stream": {"resolutions": None, "audio_type": None,
+                         "color_range_type": None},
+        "release_date": year,
+        "season_number": 0,
+        "episode_number": 0,
+        "air_date": year,
+        "number_of_seasons": 1 if typ == "TV" else 0,
+        "number_of_episodes": 0,
+        "local_number_of_seasons": 0,
+        "local_number_of_episodes": 0,
+        "status": "在线",
+        "overview": "",
+        "ancestor_guid": "",
+        "ancestor_name": rec.get("ancestor_name") or "🌐在线资源",
+        "ancestor_category": typ,
+        "ts": 0,
+        "duration": 0,
+        "single_child_guid": "",
+        "file_name": "",
+    }
+    return row
+
+
 def _favorite_card(rec: dict) -> dict | None:
     guid = rec.get("guid", "")
     brief = store.get_title_by_guid(guid)
@@ -11070,7 +11141,10 @@ def _favorite_card(rec: dict) -> dict | None:
             return None
         row = chart_card(meta)
     else:
-        return None  # 剧集子节点 / 已失效条目暂不在收藏夹展示
+        # 更新/重启后 titles 常被裁剪，仅剩 marks.json 里的收藏记录。
+        row = _favorite_fallback_card(rec)
+        if not row:
+            return None  # 无任何元信息的旧条目仍暂不展示
     _apply_marks(row)
     return row
 
@@ -12345,6 +12419,14 @@ _RELAY_HONGGUO_COLD_WAIT = 70.0
 _RELAY_EDGE_WAIT = 8.0
 _RELAY_EDGE_SLACK = 64 * 1024
 _RELAY_PAD_MAX = 4 * 1024 * 1024  # 估值超出实测这么多就不再补 Void，直接收敛
+# 估算与实测的偏差在总长这一比例内时仍补 Void 兑现已公布总长，避免同一 URL
+# 在播放途中缩小 Content-Range/File-Size 总长导致 iOS 播放器 HTTP Error（#143）。
+_RELAY_PAD_RATIO = 0.35
+
+
+def _relay_pad_limit(total: int) -> int:
+    """返回本次定稿允许补 Void 的最大差值；超过则认为估值失真、收敛到实测。"""
+    return max(_RELAY_PAD_MAX, int(max(0, int(total or 0)) * _RELAY_PAD_RATIO))
 _RELAY_JOBS: dict = {}
 # Guard 订阅站点后台探测（解除 fnOS 网关 30s 对 home/search/category 探测的限制）。
 _GUARD_IMPORT_JOBS: dict = {}
@@ -13781,8 +13863,9 @@ def _relay_finalize_file_size(j: dict) -> bool:
             actual = os.path.getsize(path)
             total = max(actual, int(j.get("published_total")
                                     or j.get("size_est") or 0))
-            if total - actual > _RELAY_PAD_MAX:
-                # 估值远大于实测：不补几十/几百MB 的 Void，把总长收敛到真实大小。
+            if total - actual > _relay_pad_limit(total):
+                # 估值远大于实测（例如 5400s 兜底估算）：不补几百 MB/GB 的 Void，
+                # 把总长收敛到真实大小；比例内的小偏差优先兑现已公布总长。
                 j["published_total"] = actual
                 j["size_est"] = actual
                 if key:

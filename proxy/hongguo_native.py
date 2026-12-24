@@ -611,7 +611,8 @@ def kernel_status(force: bool = False) -> dict:
                        % (RUNTIME_VERSION, latest, local_version))
         else:
             message = ("上游有新版 v%s（本地 v%s，插件内置 v%s）；"
-                       "请升级插件后使用「一键修复」，不要手动替换插件文件。"
+                       "当前插件尚未集成该版本，请等待插件发布新版后再点「一键修复」；"
+                       "手动替换会被一键修复覆盖，且上游包缺少兼容补丁，不要手动替换插件文件。"
                        % (latest, local_version, RUNTIME_VERSION))
         out.update({"status": "new", "update_available": True,
                     "message": message})

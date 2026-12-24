@@ -109,7 +109,9 @@ class KernelStatusTests(unittest.TestCase):
     def test_upstream_newer_than_bundled_tells_user_to_upgrade_plugin(self):
         data, _ = self._status(_release("v1.4.3"), local="1.4.2", bundled="1.4.2")
         self.assertTrue(data["update_available"])
-        self.assertIn("升级插件", data["message"])
+        self.assertIn("等待插件发布新版", data["message"])
+        self.assertIn("不要手动替换插件文件", data["message"])
+        self.assertIn("手动替换会被一键修复覆盖", data["message"])
         self.assertNotIn("docs/HONGGUO_CORE.md", data["message"])
 
     def test_cache_short_circuits_within_ttl(self):
