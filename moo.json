@@ -815,14 +815,26 @@
               "size_mb": 28.9
             }
           }
+        },
+        "1.4.99": {
+          "updated_at": "2026-12-24T06:34:06Z",
+          "changelog": "## v1.4.99 — #143 运行中显式 Range 流式补全\n\n- 修复 iOS 播放器一次请求整片（如 `Range: bytes=0-<total-1>`）时，relay 任务运行中只返回已产出的一小段 206，导致播放器把响应判为截断文件并报 HTTP Error。\n- 运行中显式 Range 改为 206 + StreamingResponse 持续输出到请求末端，ffmpeg 完成后照常补 Void 定稿；已公布总长、开放区间 4MB 上限和运行中 seek 503 约定均保持不变。\n- 新增 `tests/test_ios_relay.py` 回归并更新 `tests/test_relay_range_contract_qa.py` 契约；不改变选线、竞速、清单与分片语义。",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.99/fnmedia-ext-1.4.99.fpk",
+              "sha256": "c1a047ea0bf8f7510c226eb4b35bb3605077b6d9ab6f00c8ab97ba56249a815e",
+              "size": 30307710,
+              "size_mb": 28.9
+            }
+          }
         }
       },
-      "version": "1.4.98",
-      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.98/fnmedia-ext-1.4.98.fpk",
-      "sha256": "92692996fc18de45c3ebdfbf9978a4f4c6af8084ddeb705c295b86e10ada42c2",
+      "version": "1.4.99",
+      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.99/fnmedia-ext-1.4.99.fpk",
+      "sha256": "c1a047ea0bf8f7510c226eb4b35bb3605077b6d9ab6f00c8ab97ba56249a815e",
       "size": 28.9,
-      "updated_at": "2026-12-24T04:51:56Z",
-      "changelog": "## v1.4.98 — #143 冷启动首次流元数据与 relay 总长一致\n\n- 修复红果 Web 容器冷启动时 iOS 首次 `stream/list` 仍返回兜底 5400s / 2.7GB、而 relay 首个 206 实际只有 44.2MB 的问题。\n- iOS relay 元数据等待从 2 秒提高到 8 秒（有界），并在返回前把已就绪清单时长同步写入 relay job 的 duration/size_est，使首次 relay 请求按已知时长估算总长（如 141s→70.5MB），配合 1.4.97 的补 Void 策略兑现完整总长。\n- 新增 `tests/test_ios_relay.py` 冷启动回归；定向 151 passed、4 subtests。未改变选线、竞速、清单与分片语义。",
+      "updated_at": "2026-12-24T06:34:06Z",
+      "changelog": "## v1.4.99 — #143 运行中显式 Range 流式补全\n\n- 修复 iOS 播放器一次请求整片（如 `Range: bytes=0-<total-1>`）时，relay 任务运行中只返回已产出的一小段 206，导致播放器把响应判为截断文件并报 HTTP Error。\n- 运行中显式 Range 改为 206 + StreamingResponse 持续输出到请求末端，ffmpeg 完成后照常补 Void 定稿；已公布总长、开放区间 4MB 上限和运行中 seek 503 约定均保持不变。\n- 新增 `tests/test_ios_relay.py` 回归并更新 `tests/test_relay_range_contract_qa.py` 契约；不改变选线、竞速、清单与分片语义。",
       "readme_url": "README.md"
     }
   }
