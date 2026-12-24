@@ -58,12 +58,16 @@ def register(url: str, *, name: str = "", refresh_days=1,
     old = items.get(url) or {}
     keep = _prepare_lines(lines) if isinstance(lines, list) else \
         _prepare_lines(old.get("lines") or [])
+    keep_blocked = [str(x) for x in (old.get("blocked") or []) if str(x)]
+    keep_blocked_ids = [str(x) for x in (old.get("blocked_ids") or []) if str(x)]
     rec = {"url": url, "name": name or old.get("name", ""),
            "refresh_days": _days(refresh_days if refresh_days is not None
                                   else old.get("refresh_days", 1)),
            "created": int(old.get("created") or time.time()),
            "last_sync": int(time.time()), "fail_streak": 0, "last_error": "",
            "kind": kind or old.get("kind", ""),
+           "blocked": keep_blocked,
+           "blocked_ids": keep_blocked_ids,
            "lines": keep}
     items[url] = rec
     _save(items)
@@ -324,6 +328,40 @@ def find_line(url: str, fp: str) -> dict:
     return {}
 
 
+def block_line(url: str, fp: str, source_id: str = "") -> dict:
+    """记住用户明确删除的线路指纹/源 ID，订阅刷新时不再自动导入该线路。"""
+    items = _load()
+    rec = items.get(str(url or "").strip())
+    fp = str(fp or "").strip()
+    sid = str(source_id or "").strip()
+    if rec is None or (not fp and not sid):
+        return {}
+    blocked = [str(x) for x in (rec.get("blocked") or []) if str(x)]
+    blocked_ids = [str(x) for x in (rec.get("blocked_ids") or []) if str(x)]
+    changed = False
+    if fp and fp not in blocked:
+        blocked.append(fp)
+        changed = True
+    if sid and sid not in blocked_ids:
+        blocked_ids.append(sid)
+        changed = True
+    if changed:
+        rec["blocked"] = blocked
+        rec["blocked_ids"] = blocked_ids
+        _save(items)
+    return rec
+
+
+def blocked_fps(url: str) -> set[str]:
+    rec = _load().get(str(url or "").strip()) or {}
+    return {str(x) for x in (rec.get("blocked") or []) if str(x)}
+
+
+def blocked_ids(url: str) -> set[str]:
+    rec = _load().get(str(url or "").strip()) or {}
+    return {str(x) for x in (rec.get("blocked_ids") or []) if str(x)}
+
+
 def tidy_duplicates(known_ids: set | None = None) -> dict:
     """全库去重：按订阅创建时间先后，后出现的同名同地址线路标为重复。
 
@@ -355,4 +393,3 @@ def tidy_duplicates(known_ids: set | None = None) -> dict:
     if marked:
         _save({str(r.get("url")): r for r in subs})
     return {"marked": sum(marked.values()), "by_url": marked}
-

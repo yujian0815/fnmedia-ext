@@ -25150,7 +25150,9 @@ async def ext_driver_site_auto_status(request: Request):
 @app.post("/v/api/ext/source/delete")
 async def ext_source_delete(request: Request):
     body = await request.json()
-    ok, info = config.remove_source(body.get("id", ""))
+    sid = str(body.get("id", "") or "")
+    _remember_deleted_t4_source(sid)
+    ok, info = config.remove_source(sid)
     if not ok:
         return JSONResponse({"code": 404, "msg": info}, status_code=404)
     _search_cache.clear(); _AGG_CACHE.clear()
@@ -25514,6 +25516,8 @@ async def ext_source_delete_dead(request: Request):
                     await asyncio.to_thread(_drpym.remove_remote, key)
             except Exception:  # noqa: BLE001
                 pass
+        if engine:
+            _remember_deleted_t4_source(sid)
         try:
             ok, _msg = config.remove_source(sid)
         except Exception:
@@ -25778,7 +25782,34 @@ async def ext_import_subscription(request: Request):
         return True
 
     _t4_all = []
+    _blocked_t4 = _submod.blocked_fps(subscription)
+    _blocked_t4_ids = _submod.blocked_ids(subscription)
+    # 旧版本删除 T4 时还没有墓碑；升级后的首次刷新若发现快照里某条已启用
+    # T4 的源已不在配置中，视作用户删除并补记墓碑，避免它被重新导入。
+    _prev_sub = _submod.get(subscription)
+    if _prev_sub:
+        _existing_source_ids = {str(s.get("id") or "")
+                                for s in config.all_sources()}
+        for _old_line in (_prev_sub.get("lines") or []):
+            if str(_old_line.get("format") or "") != "t4":
+                continue
+            if str(_old_line.get("status") or "") == "duplicate":
+                continue
+            _old_sid = str(_old_line.get("source_id") or "")
+            if not _old_sid or _old_sid in _existing_source_ids:
+                continue
+            _old_fp = str(_old_line.get("fp") or _submod.line_fp(_old_line))
+            _submod.block_line(subscription, _old_fp, _old_sid)
+            _blocked_t4.add(_old_fp)
+            _blocked_t4_ids.add(_old_sid)
+    import t4 as _t4mod_filter
     for _t in (groups.get("t4") or []):
+        _t4_fp = _submod.line_fp({"name": str(_t.get("name") or ""),
+                                   "api": str(_t.get("api") or "")})
+        _t4_sid = _t4mod_filter.source_id(str(_t.get("api") or ""),
+                                          _t.get("ext"))
+        if _t4_fp in _blocked_t4 or _t4_sid in _blocked_t4_ids:
+            continue
         if not _sub_dup("t4", str(_t.get("name") or ""), str(_t.get("api") or "")):
             _t4_all.append(_t)
     groups["t4"] = _t4_all
@@ -26400,6 +26431,39 @@ async def _delete_sub_source(line: dict) -> int:
     return 1 if ok else 0
 
 
+def _remember_deleted_t4_source(sid: str) -> int:
+    """把被删 T4 源对应的订阅线路记为已删除，刷新订阅时避免自动复活。"""
+    import subscriptions as _subs
+    sid = str(sid or "")
+    if not sid:
+        return 0
+    src = next((s for s in config.all_sources()
+                if str(s.get("id") or "") == sid), None)
+    is_t4 = (str(src.get("kind") or "") == "t4" or bool(src.get("t4")))
+    if src is None:
+        is_t4 = sid.startswith("t4_")
+    if not is_t4:
+        return 0
+    blocked = 0
+    for rec in _subs.list_subscriptions():
+        url = str(rec.get("url") or "")
+        if not url:
+            continue
+        for line in rec.get("lines") or []:
+            if str(line.get("format") or "") != "t4":
+                continue
+            match = str(line.get("source_id") or "") == sid
+            if not match and src is not None:
+                found = _sub_line_source(line)
+                match = bool(found and str(found.get("id") or "") == sid)
+            if not match:
+                continue
+            fp = str(line.get("fp") or _subs.line_fp(line))
+            if _subs.block_line(url, fp, sid):
+                blocked += 1
+    return blocked
+
+
 @app.post("/v/api/ext/subscriptions/line")
 async def ext_subscriptions_line(request: Request):
     """订阅内单条线路操作：{url, fp, action: enable|disable|delete}。"""
@@ -26434,6 +26498,8 @@ async def ext_subscriptions_line(request: Request):
         return {"code": 0, "msg": "ok", "data": {"url": url, "fp": fp,
                                                  "in_wall": action == "enable"}}
     if action == "delete":
+        if str(line.get("format") or "") == "t4":
+            _subs.block_line(url, fp, str(line.get("source_id") or ""))
         removed = await _delete_sub_source(line)
         rest = [ln for ln in (rec.get("lines") or [])
                 if str(ln.get("fp") or _subs.line_fp(ln)) != fp]
