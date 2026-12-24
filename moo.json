@@ -851,14 +851,26 @@
               "size_mb": 28.91
             }
           }
+        },
+        "1.4.102": {
+          "updated_at": "2026-12-24T09:59:39Z",
+          "changelog": "## v1.4.102 — #184 T4 频道封面 + dx150 域族兼容\n\n- **#184 T4 源频道分类不显示封面**：T4 协议 `class` 只有 `type_id`/`type_name`，没有图片字段；`T4Browser.card()` 构造目录卡时封面为空，且写死空 `posters`/`backdrops`，导致频道、筛选项与「最近更新」只显示灰色文件夹占位，TV 严格归一化还会保留空值。\n- 现在 T4 根库/插件库/频道分类/筛选项/最近更新等目录卡统一用本地片名占位海报（`inject.title_poster_path`）兜底；目录行或未类型条目真实带 `vod_pic` 时仍优先使用源图；移除空 `posters`/`backdrops`，TV 严格端由归一化补齐为同一占位图。浏览、分页、搜索、播放与普通 CMS 策略均未改动。\n- **首次进入频道约 2 秒后才显示内容**：这是 T4 上游实时取分类列表的耗时（60 秒缓存内再次进入会更快）；`docs/T4_COEXISTENCE.md` 明确禁止 T4 后台预热，本版未改加载流程，服务端也没有返回空数据。\n- **同版包含**：已合入工作区并验证的 dx150 加密源域族更新（`bustvg.cn`/`xafakw.cn` 与 `MR_MEDIA_ORIGIN_EXTRA` 追加），修复其 `main.m3u8` 502。该项此前在 CHANGELOG 未发布段，本次随 1.4.102 一并发布。\n\n## 自动化验证\n\n- 定向：`tests/test_t4_browse.py`、`tests/test_t4_coexistence.py`、`tests/test_playback_baseline_242.py` 共 49 passed；dx150 回归见 CHANGELOG。\n- 全量：3084 passed, 52 skipped, 15 warnings, 505 subtests passed（323.89s）。\n- 公开剥离泄漏探针：PASS（self-check + deploy/build/publish 三个 profile 干跑无泄漏）。\n\n## 升级说明\n\n- 直接升级到 1.4.102；已删除的 T4 源仍由 1.4.101 墓碑机制拦截。\n- 未触碰播放选线、竞速、清单与分片语义。",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.102/fnmedia-ext-1.4.102.fpk",
+              "sha256": "91b028cfd2a9ddcac40e7a25e1f6d1199caab7737e2d7397ffdb4c29ccd47f2c",
+              "size": 30312622,
+              "size_mb": 28.91
+            }
+          }
         }
       },
-      "version": "1.4.101",
-      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.101/fnmedia-ext-1.4.101.fpk",
-      "sha256": "66c4b08c075ab90d81fc19fb11bc98233b14ef34c5cd7989e9686de53b5185af",
+      "version": "1.4.102",
+      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.102/fnmedia-ext-1.4.102.fpk",
+      "sha256": "91b028cfd2a9ddcac40e7a25e1f6d1199caab7737e2d7397ffdb4c29ccd47f2c",
       "size": 28.91,
-      "updated_at": "2026-12-24T07:43:42Z",
-      "changelog": "## 修复内容\n\n- **#183 补充**：修复升级迁移漏判。订阅每次刷新时，已存在的 T4 源在线路快照里也会被标记为 `duplicate`；1.4.100 的迁移逻辑误把它当跨订阅重复而跳过，导致升级前已删除的 T4 仍可能被重新导入。\n- 现在只跳过带 `dup_of` 的跨订阅重复线路，其余旧快照中 `source_id` 已不在当前配置的 T4 线路按用户删除补记墓碑，刷新/更新后不再复活。\n- 新增回归：已存在 T4 的 `duplicate` 快照需迁移；跨订阅重复不得误写墓碑。\n\n不改变 T4 去重语义、播放选线、竞速、清单或普通订阅导入流程。\n\n## 自动化验证\n\n- 定向：33 passed, 2 subtests passed（`test_t4_delete_tombstone.py` 及订阅/T4 相关回归）。\n- 全量：见发布当日测试记录（3078 passed, 53 skipped, 505 subtests passed）。\n\n## 升级说明\n\n- 直接升级到 1.4.101 即可；已删除的 T4 源会在下一次订阅刷新时被墓碑拦住。",
+      "updated_at": "2026-12-24T09:59:39Z",
+      "changelog": "## v1.4.102 — #184 T4 频道封面 + dx150 域族兼容\n\n- **#184 T4 源频道分类不显示封面**：T4 协议 `class` 只有 `type_id`/`type_name`，没有图片字段；`T4Browser.card()` 构造目录卡时封面为空，且写死空 `posters`/`backdrops`，导致频道、筛选项与「最近更新」只显示灰色文件夹占位，TV 严格归一化还会保留空值。\n- 现在 T4 根库/插件库/频道分类/筛选项/最近更新等目录卡统一用本地片名占位海报（`inject.title_poster_path`）兜底；目录行或未类型条目真实带 `vod_pic` 时仍优先使用源图；移除空 `posters`/`backdrops`，TV 严格端由归一化补齐为同一占位图。浏览、分页、搜索、播放与普通 CMS 策略均未改动。\n- **首次进入频道约 2 秒后才显示内容**：这是 T4 上游实时取分类列表的耗时（60 秒缓存内再次进入会更快）；`docs/T4_COEXISTENCE.md` 明确禁止 T4 后台预热，本版未改加载流程，服务端也没有返回空数据。\n- **同版包含**：已合入工作区并验证的 dx150 加密源域族更新（`bustvg.cn`/`xafakw.cn` 与 `MR_MEDIA_ORIGIN_EXTRA` 追加），修复其 `main.m3u8` 502。该项此前在 CHANGELOG 未发布段，本次随 1.4.102 一并发布。\n\n## 自动化验证\n\n- 定向：`tests/test_t4_browse.py`、`tests/test_t4_coexistence.py`、`tests/test_playback_baseline_242.py` 共 49 passed；dx150 回归见 CHANGELOG。\n- 全量：3084 passed, 52 skipped, 15 warnings, 505 subtests passed（323.89s）。\n- 公开剥离泄漏探针：PASS（self-check + deploy/build/publish 三个 profile 干跑无泄漏）。\n\n## 升级说明\n\n- 直接升级到 1.4.102；已删除的 T4 源仍由 1.4.101 墓碑机制拦截。\n- 未触碰播放选线、竞速、清单与分片语义。",
       "readme_url": "README.md"
     }
   }
