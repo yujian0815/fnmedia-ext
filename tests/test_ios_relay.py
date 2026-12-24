@@ -729,6 +729,26 @@ class IosRelayTests(unittest.IsolatedAsyncioTestCase):
         appmod._apply_ios_relay_metadata(sl, brief, target, _request())
         self.assertEqual(sl["files"][0]["size"], 58_500_000)
 
+    async def test_cold_job_syncs_playlist_duration_before_metadata(self):
+        # #143 冷启动：job 在 probe 完成前先返回 stream/list，不能把当前已产出
+        # 字节锁成最终总长；只要清单时长已知，就先写入估算总长供首次 relay 使用。
+        target = _target()
+        key = appmod._relay_key(dict(target, _relay_start=0))
+        job = self._job(b"abc", size_est=0)
+        job.update({"start": 0, "duration": 0, "duration_source": "",
+                    "published_total": 0, "key": key})
+        appmod._RELAY_JOBS[key] = job
+        sl = {"files": [{"path": "在线/demo.m3u8", "size": 0}],
+              "video_streams": [{"duration": 0}]}
+        with patch.object(appmod, "_relay_duration_fallback", return_value=141):
+            appmod._apply_ios_relay_metadata(
+                sl, {"title": "demo", "runtime": 90}, target, _request())
+        self.assertEqual(sl["video_streams"][0]["duration"], 141)
+        self.assertEqual(sl["files"][0]["size"], 70_500_000)
+        self.assertEqual(job["duration"], 141)
+        self.assertEqual(job["duration_source"], "playlist")
+        self.assertEqual(job["size_est"], 70_500_000)
+
     async def test_query_index_change_rebinds_episode_identity(self):
         base = dict(_target(), kind="title", ep_guid="episode-1", index=0)
         selected = dict(base, index=1, ep_guid="")

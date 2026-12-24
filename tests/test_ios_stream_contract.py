@@ -266,6 +266,8 @@ class IosStreamContractTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(appmod, "_ensure_resume_duration", side_effect=lambda x: x), \
                 patch.object(appmod, "_pick_episode", return_value=target), \
                 patch.object(appmod, "_ios_prepare_playlist") as prepare, \
+                patch.object(appmod, "_relay_spawn_background",
+                             return_value=None), \
                 patch.object(appmod.clientmod, "normalize_detail",
                              side_effect=lambda value, client: value):
             response = await appmod.play_info(request)

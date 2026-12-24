@@ -10578,7 +10578,25 @@ def _ios_relay_duration(target: dict | None, brief: dict,
         return 0
 
 
-_IOS_META_WAIT = 2.0
+_IOS_META_WAIT = 8.0
+
+
+def _relay_sync_job_meta(j: dict, target: dict) -> None:
+    """把清单/ffprobe 已知时长同步到 job 的估算总长，避免首个 relay 请求
+    在 probe 尚未完成时把当前已产出字节锁成最终 File-Size（#143 冷启动）。"""
+    if not j or j.get("published_total"):
+        return
+    src = str(j.get("duration_source") or "")
+    dur = float(j.get("duration") or 0)
+    if src not in ("playlist", "ffprobe") or dur <= 0:
+        fb = _relay_duration_fallback(target)
+        if fb > 0:
+            j["duration"] = fb
+            j["duration_source"] = "playlist"
+            dur = float(fb)
+    if dur > 0 and not j.get("size_est"):
+        j["size_est"] = int(max(0.0, dur - float(j.get("start") or 0))
+                             * 4_000_000 / 8)
 
 
 def _ios_relay_meta_known(target: dict, request: Request = None) -> bool:
@@ -10653,9 +10671,11 @@ def _apply_ios_relay_metadata(sl: dict, brief: dict, target: dict = None,
     客户端判可播和稳定 Range 估算，绝不参与时间轴换算。两个 stream 入口必须共用
     同一 duration/size 规则。
     """
-    duration = _ios_relay_duration(target, brief, request)
     relay_job, resume, _key = (_ios_relay_job_for(target, request)
                                if target else ({}, 0, ""))
+    if relay_job:
+        _relay_sync_job_meta(relay_job, target)
+    duration = _ios_relay_duration(target, brief, request)
     videos = sl.get("video_streams") or []
     for v in videos:
         v["wrapper"] = "MKV"
