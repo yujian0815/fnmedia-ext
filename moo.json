@@ -875,14 +875,26 @@
               "size_mb": 28.91
             }
           }
+        },
+        "1.4.104": {
+          "updated_at": "2026-12-24T13:40:42Z",
+          "changelog": "",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.104/fnmedia-ext-1.4.104.fpk",
+              "sha256": "d56c19193cbf56e95805217ab4c1de88e517dcfdb82781cb7194c266a4473090",
+              "size": 30353284,
+              "size_mb": 28.95
+            }
+          }
         }
       },
-      "version": "1.4.103",
-      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.103/fnmedia-ext-1.4.103.fpk",
-      "sha256": "caf9577be05d96c4ab26c008adae0790f45ceb238f68933998878e203a9f1755",
-      "size": 28.91,
-      "updated_at": "2026-12-24T10:58:34Z",
-      "changelog": "## v1.4.103 — #184 T4 源里直链 m3u8 的普通 CMS 接口无法播放\n\n- **#184 新评论反馈**：把 https://xsd.sdzyapi.com/api.php/provide/vod 配置为 T4 源后，浏览能出影片信息，但播放时经常提示「服务不存在」。排查确认该地址是普通苹果CMS接口：vod_play_url 已经直接给出 https://.../index.m3u8 直链，而接口会忽略 T4 的 ?play=...&flag=... 请求并返回默认首页列表（无 url），导致 T4 播放链路拿不到媒体地址并返回 502。\n- **修复**：proxy/t4.py 的 player() 对 play_id 本身是绝对 http(s) 媒体直链（路径以 .m3u8/.mp4/.mkv/.mpd 结尾）的分集直接按该直链播放，不再向这类接口请求无意义的 ?play=；标准 T4 源的 play_id 仍走原播放接口。\n- **范围**：只影响 T4 直链播放分支；T4 浏览/协议解析、普通 CMS 播放、选线/竞速/清单/分片策略均未改动。该源没有 T4 的 class 分类且不支持搜索，因此在 T4 源里只显示「最近更新」；如需完整分类与搜索，建议按普通 CMS 源添加（本次只修复播放失败）。\n- **同版包含**：无其他未发布改动。\n\n## 自动化验证\n\n- 定向：tests/test_t4_state.py、test_t4_app.py、test_t4_browse.py、test_t4_coexistence.py、test_playback_baseline_242.py 共 106 passed, 64 subtests passed。\n- 全量：3086 passed, 52 skipped, 16 warnings, 505 subtests passed（319.40s）。\n- 公开剥离泄漏探针：PASS（自检 + deploy/build/publish 三个 profile 干跑无泄漏）。\n\n## 升级说明\n\n- 直接升级到 1.4.103；已删除的 T4 源仍由 1.4.101 墓碑机制拦截，T4 目录卡封面沿用 1.4.102 修复。\n- 未触碰播放选线、竞速、清单与分片语义。",
+      "version": "1.4.104",
+      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.104/fnmedia-ext-1.4.104.fpk",
+      "sha256": "d56c19193cbf56e95805217ab4c1de88e517dcfdb82781cb7194c266a4473090",
+      "size": 28.95,
+      "updated_at": "2026-12-24T13:40:42Z",
+      "changelog": "",
       "readme_url": "README.md"
     }
   }
