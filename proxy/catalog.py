@@ -1983,6 +1983,59 @@ class Catalog:
                         return b
         return None
 
+    def search_by_initials(self, prefix: str, limit: int = 12) -> list[dict]:
+        """按中文片名拼音首字母前缀检索已缓存片库（TV 端首字母搜索）。"""
+        key = str(prefix or "").strip().lower()
+        if not re.fullmatch(r"[a-z]{2,12}", key):
+            return []
+        try:
+            import pinyin_initials
+        except Exception:
+            return []
+        with self._lock:
+            rows: list[dict] = []
+            for briefs in list(self._dense.values()):
+                if isinstance(briefs, list):
+                    rows.extend(briefs)
+            for _ts, briefs, _ttl in list(self._page_cache.values()):
+                if isinstance(briefs, list):
+                    rows.extend(briefs)
+            for _ts, briefs, _tot in list(self._standalone_cache.values()):
+                if isinstance(briefs, list):
+                    rows.extend(briefs)
+        best: dict[str, tuple[str, dict]] = {}
+        adult_off = not _adult_on()
+        for b in rows:
+            if not isinstance(b, dict):
+                continue
+            guid = str(b.get("guid") or "")
+            title = str(b.get("title") or "")
+            if not guid or not title or guid in best or not b.get("lines"):
+                continue
+            if is_redline(title, str(b.get("remarks") or "")):
+                continue
+            cat = str(b.get("catalog_cat") or b.get("type_name") or "")
+            if adult_off and _is_adult_category(cat):
+                continue
+            ini = pinyin_initials.initials(title)
+            if not ini or not ini.startswith(key):
+                continue
+            best[guid] = (ini, b)
+
+        def _year(b: dict) -> int:
+            m = re.match(r"(19|20)\d{2}", str(b.get("year") or ""))
+            return int(m.group(0)) if m else 0
+
+        ordered = sorted(best.values(), key=lambda pair: (
+            0 if pair[0] == key else 1,
+            -_year(pair[1]),
+            len(str(pair[1].get("title") or "")),
+            str(pair[1].get("title") or ""),
+            str(pair[1].get("guid") or ""),
+        ))
+        n = max(1, int(limit or 12))
+        return [dict(b) for _ini, b in ordered[:n]]
+
     def pagecount(self, cat: str, scope: str = AGG_SCOPE) -> int:
         routes = self._live_routes(scope, cat)
         if not routes:

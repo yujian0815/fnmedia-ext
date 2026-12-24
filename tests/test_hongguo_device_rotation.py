@@ -47,6 +47,12 @@ stub('util/http.js', {
   send: async (opts) => {
     const r = responses[Math.min(replyIndex++, responses.length - 1)];
     calls.push(['send', opts.method]);
+    calls.push(['sendMeta', {
+      url: String(opts.url || '').slice(0, 100),
+      method: opts.method || 'GET',
+      bodyGzip: !!(opts.body && opts.body.length >= 2 && opts.body[0] === 0x1f && opts.body[1] === 0x8b),
+      encoding: (opts.headers || {})['Content-Encoding'] || '',
+    }]);
     return {
       status: r.status === undefined ? 200 : r.status,
       header: () => (r.retryAfter === undefined ? null : r.retryAfter),
@@ -55,7 +61,22 @@ stub('util/http.js', {
   },
 });
 stub('core/pure-sign.js', {
-  signPlaybackV5: (url, values) => ({ url: url + '?iid=' + values.iid, headers: {} }),
+  signPlaybackV5: () => { throw new Error('旧 pure-sign 签名器不应再被播放链路使用'); },
+  sign: () => { throw new Error('旧 pure-sign 签名器不应再被播放链路使用'); },
+});
+stub('core/playback-v5.js', {
+  signPlaybackV5: (input) => {
+    calls.push(['signV5', {
+      base: String(input.base || ''),
+      bodyGzip: !!(input.body && input.body.length >= 2 && input.body[0] === 0x1f && input.body[1] === 0x8b),
+      version: input.values && input.values.version_code,
+      deviceId: input.values && input.values.device_id,
+    }]);
+    return {
+      url: input.base + '?iid=' + input.values.iid,
+      headers: { 'x-khronos': '1', 'x-helios': 'helios', 'x-medusa': 'medusa' },
+    };
+  },
 });
 const AppSource = require(path.join(ROOT, 'service/app-source.js'));
 AppSource.fetch('7716029213534325784', 'auto').then(
@@ -82,6 +103,22 @@ def _run_fetch(responses: list[dict], rotate_allowed: bool = True) -> dict:
 
 @unittest.skipUnless(NODE, "需要 node")
 class DeviceRotationTests(unittest.TestCase):
+    def test_playback_uses_new_v5_signer_with_gzip_body(self):
+        result = _run_fetch([{"text": ""}, {"text": ""}, {"text": ""}])
+        sign_calls = [c[1] for c in result["calls"] if c[0] == "signV5"]
+        self.assertGreaterEqual(len(sign_calls), 1)
+        single = [c for c in sign_calls if c["base"] == "https://reading.snssdk.com/novel/player/video_model/v1/"]
+        self.assertTrue(single, "应优先请求单集播放接口")
+        self.assertTrue(all(c["bodyGzip"] for c in single))
+        self.assertTrue(all(c["version"] == "74532" for c in single))
+        self.assertTrue(all(c["deviceId"] == "old-device" for c in single))
+        send_meta = [c[1] for c in result["calls"] if c[0] == "sendMeta"]
+        single_meta = [m for m in send_meta
+                       if m["url"].startswith("https://reading.snssdk.com/novel/player/video_model/v1/")]
+        self.assertTrue(single_meta)
+        self.assertTrue(all(m["method"] == "POST" and m["bodyGzip"] and m["encoding"] == "gzip"
+                            for m in single_meta))
+
     def test_empty_response_resets_rejected_device_and_warns(self):
         result = _run_fetch([{"text": ""}, {"text": ""}, {"text": ""}])
         self.assertFalse(result["ok"])

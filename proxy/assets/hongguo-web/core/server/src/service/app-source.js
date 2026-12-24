@@ -42,7 +42,7 @@
 const crypto = require('crypto');
 const zlib = require('zlib');
 const Spade = require('../core/spade');
-const PureSign = require('../core/pure-sign');
+const { signPlaybackV5 } = require('../core/playback-v5');
 const Safeguards = require('../core/safeguards');
 const { getPlaybackDevice, resetPlaybackDevice } = require('./playback-device');
 const Guard = require('./upstream-guard');
@@ -102,6 +102,34 @@ const V5_PLAYER_DEVICE = {
   os_version: '12',
   update_version_code: '74332',
 };
+
+/**
+ * 2026-12-24 上游播放接口同样改为校验新 V5 签名（旧 thl-sign 的
+ * Medusa/Helios/Khronos 以及旧 V5 envelope 都会返回 HTTP 200 + 0 字节）。
+ * 实测 74532 / 7.4.5.32 设备族 + gzip 请求体 + 新版 V5 签名可恢复单集、
+ * player 与 multi_video_model 三条播放接口。
+ */
+const PLAYBACK_PROFILE_745 = {
+  aid: '8662',
+  app_name: 'novelread',
+  version_code: '74532',
+  version_name: '7.4.5.32',
+  update_version_code: '74532',
+  manifest_version_code: '74532',
+  os: 'android',
+  ssmix: 'a',
+  channel: 'update_64',
+  device_platform: 'android',
+  device_type: '25053RT47C',
+  device_brand: 'Redmi',
+  os_version: '16',
+  os_api: '36',
+  ac: 'wifi',
+  language: 'zh',
+  host_abi: 'arm64-v8a',
+};
+
+const PLAYBACK_V5_UA = 'okhttp/4.12.0';
 
 /** 请求域名白名单（他的 checkedUrl 域名表，防签名 body 被带往第三方）。 */
 const API_DOMAINS = ['fqnovel.com', 'snssdk.com'];
@@ -419,9 +447,9 @@ function isRecoverableEmpty(error) {
  * @returns {Promise<object>} 本集的 video_model
  */
 async function recoverFromVideoTab(vid, identity, original) {
-  // query 用 73932 / 7.3.9.32 版本族（VIDEO_TAB_DEVICE，与注册 body 版本一致），
   // 业务参数全字符串、含空的 from_video_id；_rticket 由签名函数补齐。
-  const values = Object.assign({}, VIDEO_TAB_DEVICE, {
+  // GET 无正文：body 传 null，签名因此不带 Content-Type / x-ss-stub
+  const v5Values = Object.assign({}, PLAYBACK_PROFILE_745, {
     iid: identity.iid,
     cdid: identity.cdid,
     device_id: identity.device_id,
@@ -435,11 +463,13 @@ async function recoverFromVideoTab(vid, identity, original) {
     source: '0',
     from_video_id: '',
   });
-  // GET 无正文：body 传 null，签名因此不带 Content-Type / x-ss-stub
-  const signed = PureSign.signPlaybackV5(VIDEO_TAB_API, values, null, Date.now());
+  const signed = signPlaybackV5({
+    base: VIDEO_TAB_API, values: v5Values, body: null, now: Date.now(),
+  });
 
   const headers = {};
-  headers['User-Agent'] = VIDEO_UA;
+  headers['User-Agent'] = PLAYBACK_V5_UA;
+  headers.Accept = 'application/json';
   headers['Accept-Language'] = 'zh-CN,zh;q=0.9';
   Object.assign(headers, signed.headers);
 
@@ -593,18 +623,20 @@ async function postPlaybackV5(body, vid, identity) {
   // reportEmpty 会释放它，而 HTTP 403/429、超时、注册失败等分支都是直接
   // 抛错 —— 不在这里兜底释放，probing 会永久为 true，进程再也取不到流。
   try {
-    const values = Object.assign({}, V5_PLAYER_DEVICE, {
+    const values = Object.assign({}, PLAYBACK_PROFILE_745, {
       iid: identity.iid,
       cdid: identity.cdid,
       device_id: identity.device_id,
     });
-    const signed = PureSign.signPlaybackV5(V5_PLAYER_API, values, body, Date.now());
+    const signed = signPlaybackV5({
+      base: V5_PLAYER_API, values, body, now: Date.now(),
+    });
 
     const headers = {};
-    headers['User-Agent'] = V5_PLAYER_UA;
+    headers['User-Agent'] = PLAYBACK_V5_UA;
     headers.Accept = 'application/json';
+    headers['Content-Type'] = 'application/json; charset=utf-8';
     headers['Content-Encoding'] = 'gzip';
-    headers['x-ss-stub'] = crypto.createHash('md5').update(body).digest('hex').toUpperCase();
     Object.assign(headers, signed.headers);
 
     const res = await Http.send({
@@ -631,9 +663,8 @@ async function postPlaybackV5(body, vid, identity) {
 /**
  * 单集片源请求（主路径）。
  *
- * 与旧 player/v1 的差异：明文 JSON（不 gzip）、query 用 73932 / 7.3.9.32
- * 设备族并带 ts、签名头由 core/thl-sign.js 产出。响应 data.video_model
- * 就是本集的模型（没有 1004/vid 外层）。
+ * 使用 74532 / 7.4.5.32 设备族、gzip 请求体与新 V5 签名。响应
+ * data.video_model 就是本集的模型（没有 1004/vid 外层）。
  *
  * @param {string} vid 分集 id
  * @param {{device_id,iid,cdid}} identity 注册身份
@@ -649,28 +680,21 @@ async function postVideoModel(vid, identity) {
 
   try {
     const now = Date.now();
-    // signPlaybackV5 内部用同一个 now 推导 khronos，query 的 ts 必须与之一致
-    const values = Object.assign({}, VIDEO_TAB_DEVICE, {
+    const values = Object.assign({}, PLAYBACK_PROFILE_745, {
       iid: identity.iid,
       cdid: identity.cdid,
       device_id: identity.device_id,
-      ts: String(Math.floor(now / 1000)),
     });
-    const body = Buffer.from(Json.stringify(singlePayload(vid)));
-    const signed = PureSign.signPlaybackV5(SINGLE_MODEL_API, values, body, now);
+    const body = zlib.gzipSync(Buffer.from(JSON.stringify(singlePayload(vid))));
+    const signed = signPlaybackV5({
+      base: SINGLE_MODEL_API, values, body, now,
+    });
 
     const headers = {};
-    headers['User-Agent'] = VIDEO_UA;
+    headers['User-Agent'] = PLAYBACK_V5_UA;
     headers.Accept = 'application/json; charset=utf-8,application/x-protobuf';
-    headers['Content-Type'] = 'application/json; charset=UTF-8';
-    headers['x-xs-from-web'] = '0';
-    headers['x-ss-req-ticket'] = String(now);
-    headers['x-tt-request-tag'] = 't=0;n=0';
-    headers['sdk-version'] = '2';
-    headers['passport-sdk-version'] = '50561';
-    headers['x-vc-bdturing-sdk-version'] = '3.7.2.cn';
-    headers['x-ss-stub'] = crypto.createHash('md5').update(body).digest('hex').toUpperCase();
-    headers['x-tt-dt'] = '';
+    headers['Content-Type'] = 'application/json; charset=utf-8';
+    headers['Content-Encoding'] = 'gzip';
     Object.assign(headers, signed.headers);
 
     const res = await Http.send({

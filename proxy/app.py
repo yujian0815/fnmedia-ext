@@ -5685,6 +5685,41 @@ def _should_online(q: str) -> bool:
     return len(q) >= 7
 
 
+_TV_INITIAL_RE = re.compile(r"^[A-Za-z]{2,12}$")
+
+
+def _tv_initial_keyword(q: str, client) -> str:
+    """仅 TV 端纯字母首字母查询返回小写串；其余返回空串。"""
+    if getattr(client, "kind", "") != clientmod.TV:
+        return ""
+    raw = str(q or "").strip()
+    if not _TV_INITIAL_RE.fullmatch(raw):
+        return ""
+    return raw.lower()
+
+
+def _tv_initial_search_cards(q: str, request: Request) -> list:
+    """TV 首字母搜索：从在线片库缓存按片名首字母匹配并转搜索卡。"""
+    key = _tv_initial_keyword(q, _client_of(request))
+    if not key:
+        return []
+    try:
+        limit = max(1, int(config.peek().get("max_per_keyword", 12)))
+    except Exception:
+        limit = 12
+    try:
+        briefs = catalog.search_by_initials(key, limit)
+    except Exception:
+        return []
+    cards = []
+    for brief in briefs:
+        try:
+            cards.append(_search_result_card(brief))
+        except Exception:
+            continue
+    return cards
+
+
 # ------------------------------------------------------------- 在线热门媒体库
 
 def _brief_line_flags(brief: dict) -> tuple[str, int | None, set]:
@@ -9824,8 +9859,11 @@ async def search_list(request: Request):
         # Compatibility for extensions/tests which still provide a plain list.
         online = list(online_result or [])
     # 在线片库更齐全，默认把在线结果排到前面；可在管理页关闭
+    _client = _client_of(request)
+    if not online:
+        online = _tv_initial_search_cards(q, request)
     if online:
-        online = clientmod.normalize_cards(online, _client_of(request))
+        online = clientmod.normalize_cards(online, _client)
     # 官方库转发失败时（例如客户端清理缓存后签名失效，上游回 code=5000
     # "invalid sign"），data 里已经合并了可用的在线检索结果；若仍原样带着
     # 错误 code/msg，客户端会把整包当成失败并丢弃 data，表现为“搜索不到
@@ -9853,7 +9891,7 @@ async def search_list(request: Request):
     except Exception:
         pass
     # iOS/TV 严格信封模型不下发扩展字段，避免整包解析失败丢弃结果。
-    if search_meta and not getattr(_client_of(request), "strict_card", False):
+    if search_meta and not getattr(_client, "strict_card", False):
         data["fnmedia_search"] = search_meta
     headers = {"Content-Type": "application/json; charset=utf-8"}
     if search_cache_control:

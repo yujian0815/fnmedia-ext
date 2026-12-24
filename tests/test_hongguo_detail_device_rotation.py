@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""红果内核详情接口空 data 时轮换设备身份的回归测试。
+"""红果内核详情接口（video_detail/v1）与空 data 轮换设备身份的回归测试。
 
-2026-12-23 线上复现：旧 device_id 的 multi_video_detail/v1 恒定返回 HTTP 200 + 空 data，
-搜索接口却仍正常；换一个新 device_id 后同一部剧立即返回 62 集。这里用 node 加载真实
-client.js，mock HTTP 与签名，验证详情/批量详情在重试仍空后会轮换并持久化 device_id，
-且 env 指定的身份不会被覆盖。
+2026-12-23 线上复现：旧 device_id 的详情接口恒定返回 HTTP 200 + 空 data，搜索接口却
+仍正常；换一个新 device_id 后同一部剧立即返回 62 集。2026-12-24 上游
+multi_video_detail/v1 与 video_detail/v1 都变成 HTTP 200 + 0 字节空 body，根因是旧
+便携签名头被拒；新协议改用 video_detail/v1 + gzip 请求体 + 新 Argus/Ladon 签名，
+并支持多域名回退。这里用 node 加载真实 client.js，mock HTTP 与签名，验证新协议、
+gzip 请求、域名回退，以及空 data 时轮换并持久化 device_id（env 指定身份不覆盖）。
 """
 from __future__ import annotations
 
@@ -26,47 +28,89 @@ SID2 = "7662389093166238783"
 
 NODE_SCRIPT = r"""
 const path = require('path');
+const zlib = require('zlib');
 const SRC = process.env.HG_SRC;
 const SID = '7662389093166238782';
 const SID2 = '7662389093166238783';
 const OLD_ID = '1111111111111111';
 const MODE = process.env.HG_MODE || 'single';
 const calls = [];
-function reply(url) {
-  const dev = new URL(url).searchParams.get('device_id') || '';
+const hosts = [];
+const metas = [];
+const signCalls = [];
+function reply(req) {
+  const u = new URL(req.url);
+  const dev = u.searchParams.get('device_id') || '';
+  const gzip = !!(req.body && req.body.length >= 2 && req.body[0] === 0x1f && req.body[1] === 0x8b);
+  let sid = '';
+  try {
+    const raw = gzip ? zlib.gunzipSync(req.body) : req.body;
+    sid = raw ? JSON.parse(raw.toString()).series_id || '' : '';
+  } catch (e) {}
   calls.push(dev);
-  if (dev === OLD_ID) return JSON.stringify({ code: 0, data: {} });
-  const data = {};
-  for (const sid of [SID, SID2]) {
-    data[sid] = { video_data: { video_list: [{ vid_index: 1, vid: 'v1', title: '第1集', duration: 60 }] } };
+  hosts.push(u.host);
+  metas.push({
+    host: u.host, path: u.pathname, gzip, sid,
+    encoding: (req.headers || {})['Content-Encoding'] || '',
+    stub: (req.headers || {})['x-ss-stub'] || '',
+    ua: (req.headers || {})['User-Agent'] || '',
+  });
+  if (u.pathname !== '/novel/player/video_detail/v1/') {
+    return JSON.stringify({ code: 404, msg: 'wrong endpoint: ' + u.pathname });
   }
-  return JSON.stringify({ code: 0, data });
+  if (MODE === 'fallback') {
+    if (u.host === 'reading.snssdk.com') return '';
+    return JSON.stringify({ code: 0, data: {
+      video_data: { video_list: [{ vid_index: 1, vid: 'v1', title: '第1集', duration: 60 }] },
+    } });
+  }
+  if (dev === OLD_ID) return JSON.stringify({ code: 0, data: {} });
+  return JSON.stringify({ code: 0, data: {
+    video_data: { video_list: [{ vid_index: 1, vid: 'v1', title: '第1集', duration: 60 }] },
+  } });
 }
 const httpPath = require.resolve(path.join(SRC, 'util/http.js'));
 require.cache[httpPath] = { id: httpPath, filename: httpPath, loaded: true, exports: {
-  send: async (req) => ({ status: 200, text: () => reply(req.url) }),
+  send: async (req) => ({ status: 200, text: () => reply(req) }),
 } };
 const signPath = require.resolve(path.join(SRC, 'core/pure-sign.js'));
 require.cache[signPath] = { id: signPath, filename: signPath, loaded: true, exports: {
   branchOf: () => 0,
   sign: () => ({}),
 } };
+const playerSignPath = require.resolve(path.join(SRC, 'core/playback-signature.js'));
+require.cache[playerSignPath] = { id: playerSignPath, filename: playerSignPath, loaded: true, exports: {
+  signPlayer: (input) => {
+    signCalls.push({
+      ts: input.ts,
+      gzip: !!(input.body && input.body.length >= 2 && input.body[0] === 0x1f && input.body[1] === 0x8b),
+      query: String(input.query || ''),
+    });
+    return {
+      'x-ss-req-ticket': '1', 'x-khronos': '1', 'x-ladon': 'ladon',
+      'x-argus': 'argus', 'x-ss-stub': 'stub',
+    };
+  },
+} };
 const client = require(path.join(SRC, 'service/client.js'));
 (async () => {
   if (MODE === 'batch') {
     const [out, failed] = await client.getEpisodesBatch([SID, SID2], 20);
-    console.log('RESULT:' + JSON.stringify({ mode: MODE, calls, outKeys: Object.keys(out || {}), failed }));
+    console.log('RESULT:' + JSON.stringify({ mode: MODE, calls, hosts, metas, signCalls, outKeys: Object.keys(out || {}), failed }));
+  } else if (MODE === 'fallback') {
+    const r1 = await client.getEpisodes(SID);
+    console.log('RESULT:' + JSON.stringify({ mode: MODE, calls, hosts, metas, signCalls, eps1: r1.episodes.length }));
   } else if (MODE === 'env') {
     try {
       await client.getEpisodes(SID);
-      console.log('RESULT:' + JSON.stringify({ mode: MODE, calls, ok: true }));
+      console.log('RESULT:' + JSON.stringify({ mode: MODE, calls, hosts, metas, signCalls, ok: true }));
     } catch (e) {
-      console.log('RESULT:' + JSON.stringify({ mode: MODE, calls, ok: false, error: e.message }));
+      console.log('RESULT:' + JSON.stringify({ mode: MODE, calls, hosts, metas, signCalls, ok: false, error: e.message }));
     }
   } else {
     const r1 = await client.getEpisodes(SID);
     const r2 = await client.getEpisodes(SID2);
-    console.log('RESULT:' + JSON.stringify({ mode: MODE, calls, eps1: r1.episodes.length, eps2: r2.episodes.length, identity: client.identity() }));
+    console.log('RESULT:' + JSON.stringify({ mode: MODE, calls, hosts, metas, signCalls, eps1: r1.episodes.length, eps2: r2.episodes.length, identity: client.identity() }));
   }
 })().catch((e) => {
   console.log('RESULT:' + JSON.stringify({ error: String((e && e.stack) || e) }));
@@ -113,13 +157,24 @@ class DetailDeviceRotationTests(unittest.TestCase):
         result, stored = _run("single")
         self.assertEqual(result["eps1"], 1)
         self.assertEqual(result["eps2"], 1)
-        self.assertEqual(result["calls"], [OLD_ID, OLD_ID, stored["device_id"], stored["device_id"]])
+        self.assertEqual(result["calls"], [OLD_ID, stored["device_id"], stored["device_id"]])
+        self.assertEqual(result["hosts"], ["reading.snssdk.com"] * 3)
+        self.assertEqual(len(result["signCalls"]), 3)
+        self.assertTrue(all(s["gzip"] for s in result["signCalls"]))
+        self.assertEqual([m["sid"] for m in result["metas"]], [SID, SID, SID2])
+        for meta in result["metas"]:
+            self.assertEqual(meta["path"], "/novel/player/video_detail/v1/")
+            self.assertTrue(meta["gzip"])
+            self.assertEqual(meta["encoding"], "gzip")
+            self.assertNotEqual(meta["stub"], "")
         self.assertNotEqual(stored["device_id"], OLD_ID)
         self.assertEqual(result["identity"]["deviceId"], stored["device_id"])
 
     def test_batch_detail_rotates_device_id_after_empty_data(self):
         result, stored = _run("batch")
-        self.assertEqual(result["calls"], [OLD_ID, OLD_ID, stored["device_id"]])
+        self.assertEqual(result["calls"], [OLD_ID, stored["device_id"], stored["device_id"]])
+        self.assertEqual(len(result["signCalls"]), 3)
+        self.assertTrue(all(s["gzip"] for s in result["signCalls"]))
         self.assertEqual(sorted(result["outKeys"]), sorted([SID, SID2]))
         self.assertEqual(result["failed"], [])
         self.assertNotEqual(stored["device_id"], OLD_ID)
@@ -128,7 +183,18 @@ class DetailDeviceRotationTests(unittest.TestCase):
         result, stored = _run("env", device_id_env=OLD_ID)
         self.assertFalse(result["ok"])
         self.assertIn("空 data", result["error"])
-        self.assertEqual(result["calls"], [OLD_ID, OLD_ID, OLD_ID])
+        self.assertEqual(result["calls"], [OLD_ID, OLD_ID])
+        self.assertEqual(len(result["signCalls"]), 2)
+        self.assertTrue(all(s["gzip"] for s in result["signCalls"]))
+        self.assertEqual(stored["device_id"], OLD_ID)
+
+    def test_empty_body_falls_back_to_next_detail_host(self):
+        result, stored = _run("fallback")
+        self.assertEqual(result["eps1"], 1)
+        self.assertEqual(result["hosts"], ["reading.snssdk.com", "api5-normal-sinfonlineb.fqnovel.com"])
+        self.assertEqual(len(result["signCalls"]), 2)
+        self.assertTrue(all(s["gzip"] for s in result["signCalls"]))
+        self.assertTrue(all(m["gzip"] for m in result["metas"]))
         self.assertEqual(stored["device_id"], OLD_ID)
 
 
