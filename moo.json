@@ -839,14 +839,26 @@
               "size_mb": 28.91
             }
           }
+        },
+        "1.4.101": {
+          "updated_at": "2026-12-24T07:43:42Z",
+          "changelog": "## 修复内容\n\n- **#183 补充**：修复升级迁移漏判。订阅每次刷新时，已存在的 T4 源在线路快照里也会被标记为 `duplicate`；1.4.100 的迁移逻辑误把它当跨订阅重复而跳过，导致升级前已删除的 T4 仍可能被重新导入。\n- 现在只跳过带 `dup_of` 的跨订阅重复线路，其余旧快照中 `source_id` 已不在当前配置的 T4 线路按用户删除补记墓碑，刷新/更新后不再复活。\n- 新增回归：已存在 T4 的 `duplicate` 快照需迁移；跨订阅重复不得误写墓碑。\n\n不改变 T4 去重语义、播放选线、竞速、清单或普通订阅导入流程。\n\n## 自动化验证\n\n- 定向：33 passed, 2 subtests passed（`test_t4_delete_tombstone.py` 及订阅/T4 相关回归）。\n- 全量：见发布当日测试记录（3078 passed, 53 skipped, 505 subtests passed）。\n\n## 升级说明\n\n- 直接升级到 1.4.101 即可；已删除的 T4 源会在下一次订阅刷新时被墓碑拦住。",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.101/fnmedia-ext-1.4.101.fpk",
+              "sha256": "66c4b08c075ab90d81fc19fb11bc98233b14ef34c5cd7989e9686de53b5185af",
+              "size": 30310621,
+              "size_mb": 28.91
+            }
+          }
         }
       },
-      "version": "1.4.100",
-      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.100/fnmedia-ext-1.4.100.fpk",
-      "sha256": "aca375095322db304bd93af4037db6e4a24201a8ad5adbab545a53b46cb01235",
+      "version": "1.4.101",
+      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.101/fnmedia-ext-1.4.101.fpk",
+      "sha256": "66c4b08c075ab90d81fc19fb11bc98233b14ef34c5cd7989e9686de53b5185af",
       "size": 28.91,
-      "updated_at": "2026-12-24T07:22:15Z",
-      "changelog": "## v1.4.100 — #183 删掉的自定义 T4 源更新后不再复活\n\n- 修复：删除自定义 T4 源时在订阅记录里写入线路指纹与源 ID 墓碑；订阅刷新/插件更新后按墓碑过滤，不再把已删除的 T4 重新导回。\n- 升级迁移：旧版已删除但没墓碑的 T4，首次刷新会按“快照中已启用但源已不存在”补记墓碑。\n- 仅影响用户主动删除过的 T4 源，不改变普通 CMS/其他线路导入与播放策略。\n- 回归：新增 tests/test_t4_delete_tombstone.py；全量 3077 passed, 53 skipped, 505 subtests passed。",
+      "updated_at": "2026-12-24T07:43:42Z",
+      "changelog": "## 修复内容\n\n- **#183 补充**：修复升级迁移漏判。订阅每次刷新时，已存在的 T4 源在线路快照里也会被标记为 `duplicate`；1.4.100 的迁移逻辑误把它当跨订阅重复而跳过，导致升级前已删除的 T4 仍可能被重新导入。\n- 现在只跳过带 `dup_of` 的跨订阅重复线路，其余旧快照中 `source_id` 已不在当前配置的 T4 线路按用户删除补记墓碑，刷新/更新后不再复活。\n- 新增回归：已存在 T4 的 `duplicate` 快照需迁移；跨订阅重复不得误写墓碑。\n\n不改变 T4 去重语义、播放选线、竞速、清单或普通订阅导入流程。\n\n## 自动化验证\n\n- 定向：33 passed, 2 subtests passed（`test_t4_delete_tombstone.py` 及订阅/T4 相关回归）。\n- 全量：见发布当日测试记录（3078 passed, 53 skipped, 505 subtests passed）。\n\n## 升级说明\n\n- 直接升级到 1.4.101 即可；已删除的 T4 源会在下一次订阅刷新时被墓碑拦住。",
       "readme_url": "README.md"
     }
   }
