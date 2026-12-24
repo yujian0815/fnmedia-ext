@@ -791,14 +791,26 @@
               "size_mb": 28.9
             }
           }
+        },
+        "1.4.97": {
+          "updated_at": "2026-12-24T04:10:04Z",
+          "changelog": "## v1.4.97 — #143 红果第 2/3 集 HTTP Error 修复\n\n- 修复 iOS relay 在真实时长已知时仍把已公布总长收缩的问题：第 2/3 集实测 44.1MB/39.2MB，公布 70.5MB/69.5MB，旧 35% 补 Void 阈值不够。\n- 真实时长（playlist/ffprobe）下补 Void 比例放宽到 75%；未知/兜底时长保持 35%，仍会收敛 5400s 级失真估算。\n- 回归测试覆盖 1.6x/1.78x 比例和兜底时长场景；未改变选线、竞速、清单与分片语义。",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.97/fnmedia-ext-1.4.97.fpk",
+              "sha256": "df61baa9faa7254183679823291b25a18523aad004f342147295c2b940539e42",
+              "size": 30305261,
+              "size_mb": 28.9
+            }
+          }
         }
       },
-      "version": "1.4.96",
-      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.96/fnmedia-ext-1.4.96.fpk",
-      "sha256": "406707e7ba578eaafb97a009fcb3cef5e66df57bb50008f31a55ccff8825b333",
+      "version": "1.4.97",
+      "download_url": "https://github.com/yujian0815/fnmedia-ext/releases/download/v1.4.97/fnmedia-ext-1.4.97.fpk",
+      "sha256": "df61baa9faa7254183679823291b25a18523aad004f342147295c2b940539e42",
       "size": 28.9,
-      "updated_at": "2026-12-24T03:01:00Z",
-      "changelog": "## 修复\n\n- **#180 收藏更新/重启后消失且数量变少**：收藏记录保存在 `state/marks.json`，但收藏夹只认内存 `titles` 或榜单缓存；更新/重启后 `titles` 被裁剪，收藏条目被跳过，导致缺卡且总数变少。现在找不到 `titles`/榜单时用收藏时已保存的片名/类型/海报/年份/备注还原同契约卡片，不访问网络、不改变播放选线。\n- **#181 手动替换红果内核被一键修复覆盖**：内核状态提示改为明确说明「当前插件尚未集成该版本，请等待插件发布新版后再点一键修复；手动替换会被一键修复覆盖，且上游包缺少兼容补丁」。\n- **#143 relay 播放途中总长缩小导致 HTTP Error**：iOS relay 定稿时原先把超过 4MB 的估算偏差直接收敛为实测值（红果短剧 58.5MB→44.7MB），同一 URL 的 `File-Size`/`Content-Range` 总长在播放途中变小且首块与后续块来自不同版本文件。现在偏差在 35%（至少 4MB）内用 Void 补足、兑现已公布总长；失真估算（如 5400s/2.7GB）仍收敛到实测。`stream/list` 文件大小优先取 relay 已公布的 `published_total`，与播放响应头一致。\n- 不改变播放选线、竞速、清单与分片策略。\n\n## 验证\n\n- 定向回归：`tests/test_ios_relay.py`、`tests/test_ios_relay_hongguo.py`、`tests/test_ios_zero_timeline.py`、`tests/test_hongguo_kernel_check.py`、`tests/test_favorite_restore.py`、`tests/test_playback_baseline_242.py` 共 `140 passed, 2 subtests passed`。\n- 全量测试与公开构建剥离检查通过后发布。",
+      "updated_at": "2026-12-24T04:10:04Z",
+      "changelog": "## v1.4.97 — #143 红果第 2/3 集 HTTP Error 修复\n\n- 修复 iOS relay 在真实时长已知时仍把已公布总长收缩的问题：第 2/3 集实测 44.1MB/39.2MB，公布 70.5MB/69.5MB，旧 35% 补 Void 阈值不够。\n- 真实时长（playlist/ffprobe）下补 Void 比例放宽到 75%；未知/兜底时长保持 35%，仍会收敛 5400s 级失真估算。\n- 回归测试覆盖 1.6x/1.78x 比例和兜底时长场景；未改变选线、竞速、清单与分片语义。",
       "readme_url": "README.md"
     }
   }
