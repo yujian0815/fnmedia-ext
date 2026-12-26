@@ -159,6 +159,17 @@ class RelayDeadTombstoneTests(unittest.TestCase):
         self.assertTrue(hasattr(appmod, "_RELAY_DEAD_GENERATIONS"),
                         "缺少墓碑表 _RELAY_DEAD_GENERATIONS")
         self._bound_drop("url:qa", "k-old", "oldgen0000000001")
+        # 写入侧日志必须与重放命中侧同构（ident= 前 16 位），可脱离单测对账。
+        ident = "url:" + "a" * 32
+        with self.assertLogs("fnmedia", level="INFO") as captured:
+            self._bound_drop(ident, "k-log", "genlog0000000001")
+        rec = [ln for ln in captured.output
+               if "iOS relay dead generation recorded" in ln]
+        self.assertTrue(rec, "写墓碑成功必须打 recorded 行")
+        self.assertIn("ident=" + ident[:16], rec[-1])
+        self.assertNotIn(ident, rec[-1], "ident 只打前 16 位，与重放侧日志同构")
+        self.assertIn("generation=genlog0000000001", rec[-1])
+        self.assertIn("reason=remux_failed", rec[-1])
         self._bound_drop("url:qa", "k-new", "newgen0000000002")
         entry = appmod._RELAY_DEAD_GENERATIONS.get("url:qa") or {}
         self.assertEqual(entry.get("generation"), "newgen0000000002",

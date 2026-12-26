@@ -157,6 +157,44 @@ class SearchResultCacheTests(unittest.IsolatedAsyncioTestCase):
     async def test_partial_payload_cached_and_reused(self):
         appmod._search_cache.clear()
         appmod._SEARCH_STABLE.clear()
+
+    async def test_empty_partial_not_reused_while_producer_pending(self):
+        """慢源仍在跑时，空首屏缓存不能遮住随后到达的结果。"""
+        appmod._search_cache.clear()
+        appmod._SEARCH_STABLE.clear()
+        empty = appmod.SearchResult({
+            "items": [], "complete": False, "partial": True, "final": False,
+            "cache_control": "no-store", "refetch": True})
+        filled = appmod.SearchResult({
+            "items": [_brief("g1", "大将军扛楼养活百万大军", remarks="全80集")],
+            "complete": False, "partial": True, "final": False,
+            "cache_control": "no-store", "refetch": True})
+        calls = []
+
+        async def fake_aggregate(*a, **k):
+            calls.append(1)
+            return empty if len(calls) == 1 else filled
+
+        key = appmod._aggregate_key("大将军扛楼", "fast")
+        missing = object()
+        old = appmod._AGG_PROGRESS.get(key, missing)
+        appmod._AGG_PROGRESS[key] = {"final": False}
+        try:
+            with patch.object(appmod, "config", _FakeConfig()), \
+                    patch.object(appmod, "_aggregate_briefs", fake_aggregate):
+                first = await appmod.online_search("大将军扛楼", None, fast_only=True)
+                second = await appmod.online_search("大将军扛楼", None, fast_only=True)
+        finally:
+            if old is missing:
+                appmod._AGG_PROGRESS.pop(key, None)
+            else:
+                appmod._AGG_PROGRESS[key] = old
+            appmod._search_cache.clear()
+            appmod._SEARCH_STABLE.clear()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(first["items"], [])
+        self.assertEqual(len(second["items"]), 1)
+        self.assertIn("大将军", str(second["items"][0].get("title") or ""))
         partial = appmod.SearchResult({
             "items": [_brief("g1", "庆余年", "2024", remarks="全46集")],
             "complete": False, "partial": True, "final": False,

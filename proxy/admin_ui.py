@@ -2040,7 +2040,7 @@ html.ui-smooth{scroll-behavior:auto}
         <label class="switch-row"><input type="checkbox" id="linepredict"/>
           <span>本片线路预测<span class="sub">浏览海报时轻量探活预测本片最快线，点播放零竞速；关闭只影响预热，不改选线</span></span></label>
         <label class="switch-row"><input type="checkbox" id="iosNextPreload"/>
-          <span>iOS 下一集预加载<span class="sub">当前集播放稳定（转封装完成、CPU 回落）后，后台准备同剧同线下一集，最多 1 集、仅片长 >1 分钟；默认关闭，失败不影响当前播放，关闭即回原行为</span></span></label>
+          <span>iOS 下一集预加载<span class="sub">当前集播放稳定（转封装完成、CPU 回落）后，后台准备同剧同线下一集，最多 1 集、仅片长 >1 分钟；默认关闭，失败不影响当前播放，关闭即回原行为。低配 NAS 开启后可能增加 CPU/带宽占用，短剧/低配设备收益有限，建议按需开启。</span></span></label>
         <label class="switch-row"><input type="checkbox" id="directPlay"/>
           <span>混合直连（视频分片不经 NAS 中转）<span class="sub">仅对验证可裸连的普通 HLS 直放线生效，播放端直连源站分片以省 NAS 带宽/负载；加密、去广告、解析线、网盘等自动回退中转。默认关闭。</span></span></label>
         <div class="btn-row"><button class="primary small" onclick="saveLines()">保存播放设置</button></div>
@@ -2932,6 +2932,28 @@ async function copyDiagnosis(){
         (dv.events||[]).slice(0,12).reverse().forEach(e=>{
           lines.push(`  ${e.status} [${e.origin}] ${STAGE_NAME[e.stage]||e.stage} ${String(e.p||"").replace(/[&<>]/g,"")} ${e.note||""}`);
         });
+      }
+      // 错误计数可能来自当前线路之外或更早的请求；只复制成功日志会让反馈缺失
+      // 真正的错误明细（#143 诊断“错误11”但正文全是 200/206）。这里把会话错误与
+      // 设备最近事件中的错误合并去重，排不进去时明确提示已被环形缓冲覆盖。
+      const seenErr=new Set();
+      const errRows=[];
+      const addErr=(e)=>{
+        if(!e)return;
+        const key=[e.t,e.status,e.stage,e.p].join("|");
+        if(seenErr.has(key))return;
+        seenErr.add(key);errRows.push(e);
+      };
+      ((dv.session&&dv.session.errors)||[]).forEach(addErr);
+      (dv.events||[]).filter(e=>e&&e.err).reverse().forEach(addErr);
+      if(errRows.length){
+        lines.push("错误记录（旧→新，共"+errRows.length+"条，累计错误"+dv.errors+"次）:");
+        errRows.sort((a,b)=>Number(a.t||0)-Number(b.t||0)).slice(-40).forEach(e=>{
+          const detail=String(e.p||"").replace(/[&<>]/g,"");
+          lines.push(`  ${clockOf(e.t)} ${e.status} [${liveLine(e.line)||e.origin||"-"}] ${STAGE_NAME[e.stage]||e.stage} ${detail} ${e.note||""}`);
+        });
+      }else if(dv.errors){
+        lines.push("错误记录：最近事件缓冲未保留错误明细（累计错误"+dv.errors+"次，可能已被环形缓冲覆盖）");
       }
     });
     const text=lines.join("\n");

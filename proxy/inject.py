@@ -465,6 +465,19 @@ def _poster_for_brief(b: dict) -> str:
                 douban.prefetch(b)
             except Exception:  # noqa: BLE001
                 pass
+        # 源站无图时的第二层兜底：若该片已在详情/TMDB 富化中缓存了海报，
+        # 直接复用缓存（不发新请求、不扩大列表墙 TMDB 抓取范围），避免仍显示
+        # 片名占位。未命中时继续本地片名海报；热门/海量四库的预取逻辑仍在
+        # _lib_poster 内按原有白名单和既有预算执行。
+        if not cover:
+            try:
+                import tmdb
+                if tmdb.enabled():
+                    _tp = tmdb.cached_poster(b)
+                    if _tp:
+                        return _poster_titled(_tp, _t, _y)
+            except Exception:  # noqa: BLE001
+                pass
         return (title_poster_path(_f(b, "title") or b.get("title"),
                                   _f(b, "year") or b.get("year") or "")
                 or _poster(cover))

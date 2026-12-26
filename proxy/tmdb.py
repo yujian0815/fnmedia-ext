@@ -220,7 +220,8 @@ def _proxy() -> str:
     return _explicit_proxy() or _fallback_proxy()
 
 
-def _get(path: str, params: dict) -> dict | None:
+def _get(path: str, params: dict, diag: dict | None = None) -> dict | None:
+    """请求 TMDB；diag 仅收集脱敏后的通道/错误类别，供连接自检使用。"""
     key = _key()
     if not key:
         return None
@@ -233,6 +234,11 @@ def _get(path: str, params: dict) -> dict | None:
     # 维持「直连优先、失败回退资源站代理」的旧行为。
     explicit = _explicit_proxy()
     proxy = explicit or _fallback_proxy()
+    if diag is not None:
+        diag.update({"explicit_proxy": bool(explicit),
+                     "fallback_proxy": bool(proxy),
+                     "proxy_mode": "explicit" if explicit else ("fallback" if proxy else "none"),
+                     "attempts": []})
     if explicit:
         channels = [proxy, None, proxy]
     else:
@@ -241,6 +247,9 @@ def _get(path: str, params: dict) -> dict | None:
                 and time.time() < float(_CHANNEL_GOOD["until"]):
             channels = [proxy, None, proxy]
     for attempt, proxy in enumerate(channels):
+        channel = "proxy" if proxy else "direct"
+        if diag is not None:
+            diag.setdefault("attempts", []).append(channel)
         try:
             if proxy:
                 _pu = urllib.parse.urlsplit(proxy)
@@ -261,17 +270,75 @@ def _get(path: str, params: dict) -> dict | None:
                     if proxy:
                         _CHANNEL_GOOD.update(proxy=proxy,
                                              until=time.time() + 300)
+                    if diag is not None:
+                        diag["last_status"] = 200
                     return json.loads(r.content)
+                if diag is not None:
+                    diag["last_status"] = int(r.status)
                 if r.status in (429, 500, 502, 503, 504):
                     time.sleep(0.8 + attempt)
                     continue
                 return None
-        except Exception:
+        except Exception as exc:
+            if diag is not None:
+                diag["last_error"] = type(exc).__name__
+                diag["last_error_channel"] = channel
             if attempt < len(channels) - 1:
                 time.sleep(0.5 + attempt * 0.5)
                 continue
             return None
     return None
+
+
+def probe() -> dict:
+    """连接/Key 自检：区分无 Key、网络/代理不可达、HTTP 错误、200 空结果。
+
+    返回值只包含脱敏的通道标记（direct/proxy）与错误类别，绝不返回 Key 或
+    代理地址（避免管理台/日志/反馈泄露凭证）。
+    """
+    from time import monotonic
+
+    key = _key()
+    if not key:
+        return {"ok": False, "reason": "no_key", "msg": "未配置 TMDB API Key"}
+    diag: dict = {}
+    started = monotonic()
+    res = _get("/search/movie", {"query": "Inception"}, diag=diag)
+    elapsed = int((monotonic() - started) * 1000)
+    mode = str(diag.get("proxy_mode") or "none")
+    base = {"elapsed_ms": elapsed, "proxy_mode": mode,
+            "attempts": list(diag.get("attempts") or []),
+            "http_status": diag.get("last_status")}
+    rows = len((res or {}).get("results") or []) if isinstance(res, dict) else 0
+    if res is not None:
+        if rows:
+            via = {"explicit": "，经 TMDB 专用代理",
+                   "fallback": "，经资源站/更新代理",
+                   "none": "，直连"}.get(mode, "")
+            return {**base, "ok": True, "reason": "ok", "rows": rows,
+                    "msg": "TMDB 连接正常%s，返回 %d 条，%dms" % (via, rows, elapsed)}
+        return {**base, "ok": False, "reason": "empty", "rows": 0,
+                "msg": "TMDB 已连通但返回 0 条结果（可能被上游限流/风控），%dms" % elapsed}
+    status = diag.get("last_status")
+    if status in (401, 403):
+        return {**base, "ok": False, "reason": "auth",
+                "msg": "TMDB Key 无效或无权限（HTTP %d）" % status}
+    if status == 429:
+        return {**base, "ok": False, "reason": "rate_limit",
+                "msg": "TMDB 限流（HTTP 429），请稍后重试"}
+    if status and status >= 500:
+        return {**base, "ok": False, "reason": "upstream",
+                "msg": "TMDB 上游错误（HTTP %d），请稍后重试" % status}
+    if status:
+        return {**base, "ok": False, "reason": "http",
+                "msg": "TMDB 返回异常状态（HTTP %d）" % status}
+    err = str(diag.get("last_error") or "")
+    via = {"explicit": "已配置 TMDB 专用代理",
+           "fallback": "仅配置资源站/更新代理",
+           "none": "未配置代理（直连）"}.get(mode, "")
+    return {**base, "ok": False, "reason": "network",
+            "msg": "TMDB 连接失败：网络或代理不可达%s%s；请检查 NAS 到 api.themoviedb.org 的网络，或在管理台填写 TMDB 专用代理后重试"
+            % (("（%s）" % err) if err else "", ("，" + via) if via else "")}
 
 
 def _year_of(d: dict, is_tv: bool) -> str:

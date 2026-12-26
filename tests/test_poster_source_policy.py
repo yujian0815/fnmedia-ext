@@ -76,6 +76,28 @@ class LibPosterTests(unittest.TestCase):
             path = inject._poster_for_brief(b)
         self.assertIn("src.example", _decode(path))
 
+    def test_non_lib_missing_poster_uses_cached_tmdb_without_prefetch(self):
+        """源站无图时可复用已缓存的 TMDB 海报，但不为独立库新发 TMDB 预取。"""
+        b = {"guid": "g2b", "title": "某网剧", "year": "2025",
+             "catalog_scope": "standalone:custom", "poster": ""}
+        with mock.patch("douban.lookup", return_value=None), \
+                mock.patch("douban.prefetch"), \
+                mock.patch("tmdb.enabled", return_value=True), \
+                mock.patch("tmdb.cached_poster", return_value="https://image.tmdb.org/t/p/w500/t.jpg"), \
+                mock.patch("tmdb.prefetch_brief", side_effect=AssertionError("不应新预取")):
+            path = inject._poster_for_brief(b)
+        self.assertIn("image.tmdb.org", _decode(path))
+
+    def test_missing_poster_without_tmdb_cache_keeps_title_fallback(self):
+        b = {"guid": "g2c", "title": "某网剧", "year": "2025",
+             "catalog_scope": "standalone:custom", "poster": ""}
+        with mock.patch("douban.lookup", return_value=None), \
+                mock.patch("douban.prefetch"), \
+                mock.patch("tmdb.enabled", return_value=True), \
+                mock.patch("tmdb.cached_poster", return_value=""):
+            path = inject._poster_for_brief(b)
+        self.assertTrue(path.startswith("/v/api/ext/poster/title"))
+
     def test_dead_host_falls_back_to_title_poster(self):
         b = _lib_brief(poster="http://dead.example/x.jpg")
         inject.set_host_dead_provider(lambda h: h == "dead.example")

@@ -148,14 +148,20 @@ if ! "${FNPACK_BIN}" --help 2>&1 | grep -qE '^[[:space:]]+cert[[:space:]]'; then
   exit 1
 fi
 SIGN_ARGS=()
-# fnpack cert status 未配置证书时退出码仍为 0，必须解析输出判定，
-# 否则无证书机器会误判已签名并在签名校验处失败。
+ # fnpack cert status 未配置证书时退出码仍为 0；证书目录权限过宽等异常时
+ # 退出码非 0。必须按输出显式分流：ready → 签名；not configured → --nosign；
+ # 其它任何状态都中止，避免“以为已签名，实际产出未签名包”。
 CERT_STATUS="$("${FNPACK_BIN}" cert status 2>&1 || true)"
-if ! printf '%s' "${CERT_STATUS}" | grep -qiE 'not configured|missing'; then
+ if printf '%s' "${CERT_STATUS}" | grep -qF 'Developer certificate is ready'; then
   echo "[fpk] 检测到已导入开发者证书，将签名安装包"
-else
+ elif printf '%s' "${CERT_STATUS}" | grep -qiE 'not configured|missing'; then
   echo "[fpk] 未导入可用开发者证书，产出未签名包（仅本地调试）" >&2
   SIGN_ARGS+=(--nosign)
+ else
+   echo "ERROR: 无法确认开发者证书状态，拒绝继续（fnpack cert status 异常）" >&2
+   printf '%s\n' "${CERT_STATUS}" | head -8 >&2
+   echo "提示：~/.config/fnpack/certificates 目录应为 0700、文件 0600；可重新 fnpack cert import" >&2
+   exit 1
 fi
 WORK_TMP="${FNM_TMPDIR:-${REPO_ROOT}/.work/tmp}"
 mkdir -p "${WORK_TMP}"
@@ -173,6 +179,17 @@ if [ "${#SIGN_ARGS[@]}" -eq 0 ]; then
       exit 1
     fi
   done
+  VERIFIER="${FPK_DIR}/verify-signature.py"
+  if [ ! -f "${VERIFIER}" ]; then
+    echo "ERROR: 缺少签名验证器 ${VERIFIER}，拒绝产出未验证的签名包" >&2
+    rm -f "${BUILT}"
+    exit 1
+  fi
+  if ! "${PYTHON:-python3}" "${VERIFIER}" "${BUILT}"; then
+    echo "ERROR: 开发者证书签名验证失败，拒绝产出" >&2
+    rm -f "${BUILT}"
+    exit 1
+  fi
   echo "[fpk] 开发者证书签名校验通过"
 fi
 mkdir -p "${OUT_DIR}"

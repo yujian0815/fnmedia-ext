@@ -20,6 +20,8 @@ import time
 import uuid
 from pathlib import Path
 
+import child_env
+
 _LOCK = threading.RLock()
 _CACHE: dict[str, tuple[float, str]] = {}
 _CACHE_TTL = float(os.environ.get("FNM_JS_CACHE_TTL", "300") or 300)
@@ -319,13 +321,13 @@ def render(url: str, *, wait_ms: int | None = None, timeout: float | None = None
         # 一旦是非 HTTP 代理或带非法端口，chrome 直接 ERR_INVALID_AUTH_CREDENTIALS，
         # 渲染结果永远是空串。这里默认把代理变量从子进程环境里摘掉、让 chrome 直连，
         # 用户确实要为渲染走代理时用 FNM_JS_PROXY 显式指定。
-        env = {k: v for k, v in os.environ.items()
-               if k.upper() not in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")}
-        env["FNM_JS_CHROME"] = chrome
         # 每次渲染独占一个 profile 根：超时后可按该唯一路径精确清掉逃逸的
         # chromium 进程树，不影响其它并发渲染。
         run_root = profile_root() / ("run-" + uuid.uuid4().hex[:8])
-        env["FNM_JS_PROFILE_ROOT"] = str(run_root)
+        env = child_env.scrubbed_env(extra={
+            "FNM_JS_CHROME": chrome,
+            "FNM_JS_PROFILE_ROOT": str(run_root),
+        }, drop_proxy=True)
         # start_new_session=True：node + chromium 进独立进程组，超时按组回收，
         # 不会再出现「只杀 node、chromium 子进程变孤儿」的内存泄漏。
         proc = subprocess.Popen(

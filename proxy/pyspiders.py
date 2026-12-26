@@ -31,6 +31,8 @@ import threading
 import time
 from pathlib import Path
 
+import child_env
+
 try:  # 跨进程串行化注册表写入
     import fcntl
 except ImportError:  # pragma: no cover - 非 POSIX
@@ -339,9 +341,10 @@ class _Worker:
     def _start(self):
         if self._proc and self._proc.poll() is None:
             return
-        env = dict(os.environ)
-        env["PYTHONIOENCODING"] = "utf-8"
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env = child_env.minimal_env(extra={
+            "PYTHONIOENCODING": "utf-8",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        })
         self._proc = subprocess.Popen(
             [_python(), "-u", _WORKER],
             cwd=_PY_DIR, stdin=subprocess.PIPE, stdout=subprocess.PIPE,

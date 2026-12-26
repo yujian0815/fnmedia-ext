@@ -464,7 +464,17 @@ def _tv_compat_date(v) -> str:
 
 def _client_of(request: Request) -> clientmod.Client:
     """从请求 UA 解析客户端画像（TV/iOS/Android/Web）。"""
-    return clientmod.parse_user_agent(request.headers.get("user-agent", ""))
+    ua = request.headers.get("user-agent", "")
+    profile = clientmod.parse_user_agent(ua)
+    if profile.kind == clientmod.UNKNOWN:
+        # 个别 TV 固件/网关会丢失 User-Agent，但会带 fnOS 端标识头；
+        # 仅在 UA 未识别时用该头补判，避免覆盖正常 UA（Web/手机端）。
+        hints = " ".join((request.headers.get("x-trim-client", ""),
+                          request.headers.get("x-access-source", ""))).lower()
+        if "tv" in hints or "fntv" in hints or "tvos" in hints:
+            return clientmod.Client(kind=clientmod.TV, ua=ua or hints.strip(),
+                                    is_tv=True, strict_card=True)
+    return profile
 
 
 def _tv_compat_card(row: dict) -> dict:
@@ -3831,16 +3841,28 @@ def _live_record(request: Request, status: int, path: str) -> None:
         ip = request.headers.get("x-real-ip") or \
             request.headers.get("x-forwarded-for", "").split(",")[0].strip() or \
             (request.client.host if request.client else "")
-        note = ""
+        # 路由可提前写入 live_note，供成功响应也带出 relay 任务元数据；
+        # 错误状态在既有错误简述后追加，避免 copyDiagnosis 只有状态码。
+        note = str(getattr(request.state, "live_note", "") or "")[:160]
         if status >= 400:
-            note = {403: "源站鉴权拒绝", 404: "无此片源/线路",
-                    500: "服务端错误", 502: "上游抓取失败",
-                    503: "暂无可播片源", 504: "上游超时"}.get(status, "请求失败")
+            err_note = {403: "源站鉴权拒绝", 404: "无此片源/线路",
+                        500: "服务端错误", 502: "上游抓取失败",
+                        503: "暂无可播片源", 504: "上游超时"}.get(status, "请求失败")
+            note = (err_note + (" · " + note if note else ""))[:160]
         livemod.record(request.headers.get("user-agent", ""), ip,
                        request.method, path, _diagnostic_query(request), status,
                        origin, title=title, stage=stage, note=note, line=line)
     except Exception:
         pass  # 诊断本身绝不影响正常请求
+
+
+def _set_live_note(request: Request, text: str) -> None:
+    """给实时播放诊断补充当前请求的非敏感元数据；绝不影响播放链路。"""
+    try:
+        if request is not None:
+            request.state.live_note = str(text or "")[:200]
+    except Exception:
+        pass
 
 
 def up_client(req: Request) -> httpx.AsyncClient:
@@ -5384,7 +5406,8 @@ def _briefs_from_titles(titles: list, keyword: str, maxn: int | None,
 
 
 async def online_search(keyword: str, client: httpx.AsyncClient,
-                        fast_only: bool = False) -> SearchResult:
+                        fast_only: bool = False,
+                        native_cards: bool = False) -> SearchResult:
     """Return cards plus explicit partial/final state without owning the producer.
 
     Search, chart and folder callers all join the same producer; ``fast_only``
@@ -5400,7 +5423,7 @@ async def online_search(keyword: str, client: httpx.AsyncClient,
     except Exception:  # noqa: BLE001
         _wall_form = True
     cache_key = (aggregate_key[0], aggregate_key[1], aggregate_key[2],
-                 fast_only, _wall_form)
+                 fast_only, _wall_form, bool(native_cards))
     now = time.time()
     cached = _search_cache.get(cache_key)
     if cached:
@@ -5408,10 +5431,13 @@ async def online_search(keyword: str, client: httpx.AsyncClient,
         _ttl = CACHE_TTL if cached[1].get("complete") else _SEARCH_PARTIAL_CACHE_TTL
         if _age < _ttl:
             # partial 缓存期间 producer 若已收口，改走新快照而不是把
-            # 旧首屏钉满 TTL；producer 仍在跑则直接回缓存（重复搜索
-            # 稳定且快，不再重复扇出/等慢源）。
+            # 旧首屏钉满 TTL；producer 仍在跑时，非空 partial 直接回缓存
+            # （重复搜索稳定且快），但空 partial 不能钉住用户：慢源已到达
+            # 的新结果在 producer final 前会被空缓存遮住，重试只会一直接空。
             _prog = _AGG_PROGRESS.get(aggregate_key)
-            if cached[1].get("complete") or not (_prog and _prog.get("final")):
+            if cached[1].get("complete") or not _prog:
+                return cached[1]
+            if not _prog.get("final") and cached[1].get("items"):
                 return cached[1]
     raw_result = await _aggregate_briefs(
         keyword, fast_only=fast_only, soft_timeout=_SEARCH_FIRST_SCREEN_WAIT,
@@ -5439,7 +5465,8 @@ async def online_search(keyword: str, client: httpx.AsyncClient,
         _maxn = 12
     briefs = briefs[:_maxn]
     items = [_get_t4_browser().media_card(b)
-             if b.get("locator", {}).get("kind") == "t4" else _search_result_card(b)
+             if b.get("locator", {}).get("kind") == "t4"
+             else _search_result_card(b, native=bool(native_cards))
              for b in briefs]
     # No poster/playback prewarm here: search only returns this query's cards.
     payload = SearchResult(dict(result))
@@ -5706,7 +5733,8 @@ def _tv_initial_keyword(q: str, client) -> str:
     return raw.lower()
 
 
-def _tv_initial_search_cards(q: str, request: Request) -> list:
+def _tv_initial_search_cards(q: str, request: Request,
+                            native_cards: bool = True) -> list:
     """TV 首字母搜索：从在线片库缓存按片名首字母匹配并转搜索卡。"""
     key = _tv_initial_keyword(q, _client_of(request))
     if not key:
@@ -5722,7 +5750,7 @@ def _tv_initial_search_cards(q: str, request: Request) -> list:
     cards = []
     for brief in briefs:
         try:
-            cards.append(_search_result_card(brief))
+            cards.append(_search_result_card(brief, native=native_cards))
         except Exception:
             continue
     return cards
@@ -6811,7 +6839,7 @@ def _vod_directory_card(row: dict) -> dict:
     return row
 
 
-def _search_result_card(brief: dict) -> dict:
+def _search_result_card(brief: dict, native: bool = False) -> dict:
     """搜索结果一级卡：与媒体库一致的「文件夹 → 二级线路墙」形态。
 
     1.4.78 起默认开启：可播卡转成 Directory，点击进入该片的二级目录，
@@ -6822,6 +6850,19 @@ def _search_result_card(brief: dict) -> dict:
     """
     row = inj.search_item(brief)
     try:
+        # TV 搜索页只按原生 Movie/TV 卡渲染；Directory 会让搜索在线结果
+        # 被整段忽略，只剩官方本地库结果（#187）。TV 搜索固定回原生
+        # 可播卡（字段仍经 client.normalize_cards 做 TV 严格规整），
+        # Web/iOS/Android 继续按 search_line_wall 走线路墙。
+        if native:
+            row = dict(row)
+            # search_item 是列表展示形状，未带可播身份；TV 严格模型会把
+            # 缺 can_play/play_item_guid 的卡当不可播，搜索页同样不展示。
+            if row.get("guid"):
+                row.setdefault("can_play", 1)
+                row.setdefault("play_item_guid", row["guid"])
+            row.setdefault("play_error", "")
+            return row
         if not config.peek().get("search_line_wall", True):
             return row
         if not brief.get("guid") or not brief.get("lines"):
@@ -9809,20 +9850,26 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
     return JSONResponse(_payload)
 
 
-async def _search_online_fast(q: str, request: Request):
+async def _search_online_fast(q: str, request: Request,
+                              native_cards: bool = False):
     """在线搜索（总窗 6s 封顶：首试 5s + 超时重试 1s）。
 
     producer 是独立后台任务、超时后仍在跑，重试只是重新 join 同一
     producer 拿已补全的首屏；旧实现 6s+4s 把不存在词叠满 10s，
     现总等待封顶 6s，正常首屏（约 2–4s）不受影响。"""
+    # 仅在 TV 原生卡形态下追加 native_cards 关键字，兼容既有测试/扩展对
+    # online_search 的三参 monkeypatch（非 TV 请求行为完全不变）。
+    _online_kwargs = {"fast_only": True}
+    if native_cards:
+        _online_kwargs["native_cards"] = True
     try:
         return await asyncio.wait_for(
-            online_search(q, src_client(request), fast_only=True), timeout=5.0)
+            online_search(q, src_client(request), **_online_kwargs), timeout=5.0)
     except (asyncio.TimeoutError, TimeoutError):
         _log.info("online search timeout, retry within budget: %s", q)
         try:
             return await asyncio.wait_for(
-                online_search(q, src_client(request), fast_only=True),
+                online_search(q, src_client(request), **_online_kwargs),
                 timeout=1.0)
         except Exception:
             return []
@@ -9847,9 +9894,12 @@ async def search_list(request: Request):
     # 重叠执行。旧实现串行等待，最坏 6s + 4s 全部叠加在首屏搜索上。
     q = re.sub(r"\s+", " ", request.query_params.get("q", "")).strip()
     _viewer = fnusers.resolve(request)
+    _client = _client_of(request)
+    _native_search = bool(getattr(_client, "is_tv", False))
     online_task = None
     if q and _should_online(q) and vlibs.account_online_allowed(_viewer):
-        online_task = asyncio.create_task(_search_online_fast(q, request))
+        online_task = asyncio.create_task(
+            _search_online_fast(q, request, native_cards=_native_search))
     try:
         local = await forward_upstream(request)
     except BaseException:
@@ -9882,9 +9932,9 @@ async def search_list(request: Request):
         # Compatibility for extensions/tests which still provide a plain list.
         online = list(online_result or [])
     # 在线片库更齐全，默认把在线结果排到前面；可在管理页关闭
-    _client = _client_of(request)
     if not online:
-        online = _tv_initial_search_cards(q, request)
+        online = _tv_initial_search_cards(q, request,
+                                           native_cards=_native_search)
     if online:
         online = clientmod.normalize_cards(online, _client)
     # 官方库转发失败时（例如客户端清理缓存后签名失效，上游回 code=5000
@@ -13171,6 +13221,11 @@ def _relay_drop(key: str):
         # "随机新代际 → 410"，正是 D 要堵的窗口。
         for _identity in ident:
             _relay_dead_note(_identity, dying[0], dying[1], dying[2])
+            if _identity:
+                # 与重放命中侧（iOS relay dead generation replay ident=…）同构：
+                # 写入成功就记一行，脱离单测也能按 ident= 前缀两侧对账。
+                _log.info("iOS relay dead generation recorded ident=%s generation=%s reason=%s",
+                          str(_identity)[:16], dying[0], dying[1])
     j = _RELAY_JOBS.pop(key, None)
     _relay_unbind_key(key)
     if not j:
@@ -14774,6 +14829,7 @@ async def ios_relay(mg: str, request: Request):
         # 行级 guid 不单独识别（不给 _pick_episode 加行级分支），统一按未就绪。
         _relay_link_resolve_miss("line_not_ready")
         _log.info("ios relay link resolve miss mg=%s", str(mg)[:18])
+        _set_live_note(request, "relay line_not_ready")
         return JSONResponse({"code": 404, "error_code": _play_link_error("line_not_ready"),
                              "msg": "线路未就绪，请重新打开线路列表"},
                             status_code=404,
@@ -14811,20 +14867,27 @@ async def ios_relay(mg: str, request: Request):
             _relay_resolve_manual(mg, target), timeout=_relay_input_wait())
         j = await _ensure_relay_job(target, request)
     except (asyncio.TimeoutError, TimeoutError):
+        _set_live_note(request, "relay input pending (timeout)")
         return _relay_manual_pending_response(
             _RelayManualPending("manual", "pending"), _input_line,
             int((time.time() - _input_started) * 1000))
     except _RelayManualPending as pend:
+        _set_live_note(request, "relay input pending (%s)" % (pend.kind,))
         return _relay_manual_pending_response(
             pend, _input_line, int((time.time() - _input_started) * 1000))
     except Exception as exc:  # noqa: BLE001
         _log.warning("ios relay spawn failed: %r", exc)
+        _set_live_note(request, "relay spawn failed")
         return Response("relay 不可用", status_code=502)
     j.setdefault("key", _relay_key(dict(target or {},
                                        _relay_start=int(j.get("start") or 0))))
     j["mg"] = str(mg)  # 服务端权威归属：会话坐标解析不得跨媒体串用代际。
     _relay_publish_total(j)
     path = j["path"]
+    _set_live_note(request, "relay start=%ss end=%.1fs size=%s cues=%s gen=%s" % (
+        int(j.get("start") or 0), float(j.get("media_end") or 0),
+        int(j.get("published_total") or j.get("size_est") or 0),
+        len(j.get("cues") or []), str(j.get("generation") or "")[:10]))
 
     def _stale_job() -> bool:
         key = j.get("key")
@@ -14832,6 +14895,7 @@ async def ios_relay(mg: str, request: Request):
                     and _RELAY_JOBS.get(key) is not j)
 
     def _stale_response():
+        _set_live_note(request, "relay stale job")
         return Response("媒体任务已更新，请重试", status_code=503,
                         headers={"Cache-Control": "no-store", "Retry-After": "1"})
 
@@ -14889,12 +14953,16 @@ async def ios_relay(mg: str, request: Request):
             }, ensure_ascii=False)[:600]
             _log.info("iOS relay dead generation file=%s reason=%s",
                       os.path.basename(path), _tomb.get("reason"))
+            _set_live_note(request, "relay dead reason=%s gen=%s" % (
+                str(_tomb.get("reason") or "remux_failed"),
+                str(_tomb.get("generation") or "")[:10]))
             return Response(_dead_body, status_code=502, media_type="application/json",
                             headers={"Cache-Control": "no-store",
                                      "x-fnmedia-relay-dead": "1",
                                      "X-Fnmedia-Relay-Produced": str(_dead_produced)})
         # 旧fncache的高Range不得落到重建后的新资源；新播放链接会携带新代际。
         _log.info("iOS relay stale generation file=%s", os.path.basename(path))
+        _set_live_note(request, "relay stale generation")
         return Response("媒体资源已更新，请重新进入播放", status_code=410,
                         headers={"Cache-Control": "no-store"})
     if j["proc"].returncode == 0:
@@ -24659,16 +24727,15 @@ async def ext_update_channel(request: Request):
 
 @app.get("/v/api/ext/tmdb/test")
 async def ext_tmdb_test(request: Request):
-    """测试 TMDB 连接与 key 有效性（官方 API 搜索一部已知影片）。"""
+    """测试 TMDB 连接与 key 有效性（官方 API 搜索一部已知影片）。
+
+    返回脱敏后的失败原因（无 Key / Key 无权限 / 限流 / 网络代理不可达），
+    不返回 Key 或代理地址。
+    """
     import tmdb
-    if not tmdb._key():
-        return {"code": 1, "msg": "未配置 TMDB API Key"}
-    res = await asyncio.to_thread(tmdb._get, "/search/movie",
-                                  {"query": "Inception"})
-    if res and res.get("results"):
-        return {"code": 0, "msg": "TMDB 连接正常",
-                "enabled": tmdb.enabled()}
-    return {"code": 1, "msg": "TMDB 连接失败或 Key 无效"}
+    info = await asyncio.to_thread(tmdb.probe)
+    return {**info, "code": 0 if info.get("ok") else 1,
+            "enabled": tmdb.enabled()}
 
 
 @app.get("/v/api/ext/douban/test")

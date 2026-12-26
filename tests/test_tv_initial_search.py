@@ -116,7 +116,15 @@ class TvInitialSearchEndpointTests(unittest.IsolatedAsyncioTestCase):
         titles = [row.get("title") for row in payload["data"]]
         self.assertEqual(len(titles), 3)
         self.assertTrue(any("复仇者联盟5" in t for t in titles))
-        self.assertTrue(all(row.get("guid", "").startswith("fnmedia-line-folder:")
+        # TV 搜索必须回原生可播卡，不能转 Directory（#187：TV 搜索页
+        # 会忽略 Directory，只剩本地结果）。
+        self.assertTrue(all(row.get("type") in ("Movie", "TV")
+                            for row in payload["data"]))
+        self.assertFalse(any(str(row.get("guid", "")).startswith(
+            "fnmedia-line-folder:") for row in payload["data"]))
+        self.assertTrue(all(row.get("can_play") == 1
+                            for row in payload["data"]))
+        self.assertTrue(all(row.get("play_item_guid") == row.get("guid")
                             for row in payload["data"]))
         self.assertTrue(all(row.get("status") == "1" for row in payload["data"]))
 

@@ -10,18 +10,22 @@
   ②journal 出现 `iOS relay dead generation replay ident=url:<32hex>`（该行只在命中同一身份键时打印）；
   ③`relay_dead_tombstones` 从 0 变 ≥1。**不声称"写入行本身带 ident 日志"**。
 
-## 发布后待办（按此顺序做，均不改已签收行为）
+## 发布后待办（均已收口；#1–#3 于 2026-12-26 完成，#4 已随墙提速批落地，均不改已签收行为）
 
 1. **墓碑写入行补 `ident=` 日志**：`_relay_drop` 写墓碑成功后打一行
    `iOS relay dead generation recorded ident=%s generation=%s reason=%s`，
    让"写入"与"重放命中"两侧日志同构，可脱离单测直接对账（当前只有重放侧 `:10727` 有 `ident=`，
    写入侧 `:10998-11007` 无日志）。属日志文案补强，不改判据、不改响应。
+   **完成（2026-12-26）**：`_relay_drop` 写墓碑后打 `iOS relay dead generation recorded ident=<前16位> generation=… reason=…`，与重放侧同构；回归见 `tests/test_relay_dead_tombstone_qa.py`。
 2. `deploy-verify.json` 补 `already_current` / `files_copied` / `source_change_set` 三个字段
    （本次部署只能从 `files_count` 与 digest 反推是否 already-current）。
+   **完成（2026-12-26）**：`tools/verify-deploy.py` 输出三字段（有前置清单时 bool/list，无前置清单为 null）；`VERIFY_DEPLOY_SHA` 同步；回归 `tests/test_release_tooling_evidence.py`。
 3. `tools/` 侧加固：冻结保留 N 代（`prune-freezes.py` 待进 `attested_external[]` 并加内联锚）、
    `.release/test-venv` 解释器候选隔离（跑门禁会把 portability 变 15 红）。
+   **完成（2026-12-26）**：新增 `tools/prune-freezes.py`（默认预演、`--apply` 才删、公告 frozen_dir 与最新 `--keep` 代保护、拒绝符号链接/越界），登记 `make_freeze.py` 的 `attested_external[]`，`publish-public.sh` 内联 `PRUNE_FREEZES_SHA` 校验后调用；`run-gate.sh` 解释器候选不含 `.release/test-venv`（已锁定回归）。
 4. 冷启墙催生项（随墙提速批）：`state/folders.json` 片名兜底 +
    `_FOLDER_BIND_WAIT`/`_FOLDER_FULL_WAIT` 4.0→2.0 + 增量投影 + `_LINE_FILL_SEM` 2→8（全局在途 24）。
+   **已落地（随墙提速批 2026-12）**：当前 `_FOLDER_BIND_WAIT=1.6`、`_LINE_FILL_SEM=8`，`state/folders.json` 片名兜底与增量投影在墙路由生效。
 ## M5：撤除 store 侧 `disabled` 相位门槛 → 契约前半支必红（2026-11-27 18:25–18:33）
 
 **混合态定义（不是旧树）**：`proxy/app.py=2d271f94e43a5ae8…`（新）+ `proxy/store.py=e04ff2e052e48d16…`（旧，= `frozen-74c1a615` 的 store）。此态**不可**填入对照矩阵"旧树"列，单列一行。
