@@ -3452,6 +3452,9 @@ async def lifespan(app: FastAPI):
     app.state.hot_task = asyncio.create_task(_hot_worker(app))
     # 重启后后台预热热门四库首屏（纯 CMS 冠军线），消除冷启动首批片慢/无线路
     app.state.startup_warm = asyncio.create_task(startup_prewarm_hot())
+    # /play/list 的本地在线历史折叠要遍历全部历史并做 TMDB/豆瓣富化；
+    # 启动后先按账号预热缓存，用户打开媒体库时直接命中（见文件末尾 _play_cards_*）。
+    app.state.play_cards_warm = asyncio.create_task(_play_cards_prewarm())
 
     # 运行期也会留下 *.tmp 快照孤儿（启动清扫只能覆盖上一次运行留下的）：
     # 首次 5 分钟后扫一遍，之后每 30 分钟一次，只删 10 分钟以上没动的文件。
@@ -5334,13 +5337,6 @@ def _briefs_from_titles(titles: list, keyword: str, maxn: int | None,
     for g in groups.values():
         brief = inj.brief_of(g["rep"])
         brief["lines"] = g["lines"]
-        # 预算海报角标：网盘资源名 + 最优线路健康等级（搜索/媒体库海报通用）
-        try:
-            _pl, _hg, _ = _brief_line_flags(brief)
-            brief["_pan"] = _pl
-            brief["_health"] = _hg
-        except Exception:  # noqa: BLE001
-            pass
         ranked.append((_relevance(brief.get("title", ""),
                                   _title_known_year(brief.get("title", ""),
                                                     brief.get("year", ""))),
@@ -5369,6 +5365,18 @@ def _briefs_from_titles(titles: list, keyword: str, maxn: int | None,
         merged.append(entry[3])
         if len(merged) >= maxn:
             break
+    # 只为最终入选的卡片计算网盘角标与健康等级。此前在排序前对全部候选组
+    # 逐集扫描播放地址，379 个源时一次快照要扫描数十万条 URL，会把事件循环
+    # 卡住数秒，媒体库/列表请求随之超时。角标与选片结果无关，延后输出等价。
+    for _brief in merged:
+        if (_brief.get("locator") or {}).get("kind") == "t4":
+            continue
+        try:
+            _pl, _hg, _ = _brief_line_flags(_brief)
+            _brief["_pan"] = _pl
+            _brief["_health"] = _hg
+        except Exception:  # noqa: BLE001
+            pass
     # Partial snapshots are deliberately read-only.  The independent producer
     # commits once, only after every source has a successful final status.
     return (store.remember_merged(merged, preserve_lines=True)
@@ -5736,16 +5744,22 @@ def _brief_line_flags(brief: dict) -> tuple[str, int | None, set]:
             g = sourcehealth.display_grade(src_key)
             if g is not None:
                 grades.append(g)
-        for e in eps:
-            url = str(e.get("url") or "")
-            pv = _pan_match(url) if url else None
-            if pv is not None:
-                nm = pv.get("name", "")
-                tag = nm.replace("网盘", "")
-                if tag and tag not in pan_names:
-                    pan_names.append(tag)
-                if src_key:
-                    pan_keys.add(src_key)
+        if eps:
+            # 网盘分享 URL 必然包含这些域名标记。先用一次 C 层子串扫描整条
+            # 线路的所有地址，普通 m3u8 线路直接跳过，不再逐集做 8 次正则。
+            # 命中后再按集回退原 _pan_match，保持“任一集命中/多盘顺序”语义。
+            joined = "\n".join(str(e.get("url") or "") for e in eps).lower()
+            if any(_tok in joined for _tok in _PAN_DOMAIN_TOKENS):
+                for e in eps:
+                    url = str(e.get("url") or "")
+                    pv = _pan_match(url) if url else None
+                    if pv is not None:
+                        nm = pv.get("name", "")
+                        tag = nm.replace("网盘", "")
+                        if tag and tag not in pan_names:
+                            pan_names.append(tag)
+                        if src_key:
+                            pan_keys.add(src_key)
     pan_label = "/".join(pan_names[:3])
     # 只在有真实探测样本时显示健康点；全死(3)且无更优时显示红点
     live = [g for g in grades if g != 3] or grades
@@ -6376,6 +6390,9 @@ async def mediadb_list(request: Request):
                 _mob_client, d.get("category"))
             key = guid2key.get(d["guid"], "")
             d["_vkey"] = key
+            # 官方 media library 列表模型必备 access_error；虚拟库此前未带，
+            # 新版 iOS/Android 严格解析可能整页“网络异常”。
+            d.setdefault("access_error", False)
             if key and not vlibs.account_can_see(viewer, key):
                 continue
             visible.append(d)
@@ -6483,7 +6500,8 @@ async def mdb_detail(guid: str, request: Request):
             "name": chartmod.chart_cat_title(cat),
             "category": clientmod.mobile_lib_category(
                 _mob_client, chartmod.chart_cat_mdb(cat)),
-            "dir_list": [], "lan": "zh-CN", "auto_scrap_subtitle": 0,
+            "access_error": False, "path_status": [], "dir_list": [],
+            "lan": "zh-CN", "auto_scrap_subtitle": 0,
             "include_adult": False, "subtitle_lan": "zh-CN",
             "poster": posters[0] if posters else "",
             "poster_type": 0, "posters": posters,
@@ -6507,7 +6525,8 @@ async def mdb_detail(guid: str, request: Request):
             "name": catalogmod.catalog_title(cat),
             "category": clientmod.mobile_lib_category(
                 _mob_client, catalogmod.catalog_mdb(cat)),
-            "dir_list": [], "lan": "zh-CN", "auto_scrap_subtitle": 0,
+            "access_error": False, "path_status": [], "dir_list": [],
+            "lan": "zh-CN", "auto_scrap_subtitle": 0,
             "include_adult": False, "subtitle_lan": "zh-CN",
             "poster": posters[0] if posters else "",
             "poster_type": 0, "posters": posters,
@@ -6537,7 +6556,8 @@ async def mdb_detail(guid: str, request: Request):
         payload = {
             "guid": guid, "name": standalone_lib_name(src),
             "category": "Mix",
-            "dir_list": [], "lan": "zh-CN", "auto_scrap_subtitle": 0,
+            "access_error": False, "path_status": [], "dir_list": [],
+            "lan": "zh-CN", "auto_scrap_subtitle": 0,
             "include_adult": False, "subtitle_lan": "zh-CN",
             "poster": posters[0] if posters else "",
             "poster_type": 0, "posters": posters,
@@ -6558,7 +6578,8 @@ async def mdb_detail(guid: str, request: Request):
             "guid": guid, "name": chartmod.chart_cat_title(cat),
             "category": clientmod.mobile_lib_category(
                 _mob_client, chartmod.chart_cat_mdb(cat)),
-            "dir_list": [], "lan": "zh-CN", "auto_scrap_subtitle": 0,
+            "access_error": False, "path_status": [], "dir_list": [],
+            "lan": "zh-CN", "auto_scrap_subtitle": 0,
             "include_adult": False, "subtitle_lan": "zh-CN",
             "poster": "", "poster_type": 0, "posters": [],
             "view_type": 0, "last_update_time": 0, "sort_num": 0,
@@ -9587,7 +9608,8 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
             # 独立库首屏只预绑前 2 部（原先 8 部）：8 路全源聚合并发会把事件
             # 循环占满，反而拖慢首屏与用户最先点的那张卡（实测预绑定补轮被
             # 推迟 1.4s）。单飞复用保证点进只 join 同一任务。
-            _wall_warm_enqueue(briefs, 2)
+            if _wall_warm_allowed():
+                _wall_warm_enqueue(briefs, 2)
         return JSONResponse({"code": 0, "msg": "", "data": {
             "mdb_name": lib_name, "mdb_category": "Mix", "top_dir": "",
             "dir": "", "total": total, "list": rows, "jump_list": clientmod.jump_list_for(client)}})
@@ -9703,7 +9725,8 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
 
         # 翻页即预热：任何一页都预绑定本页前几张线路卡（深翻也能秒开墙）。
         # 队列串行 + 负缓存，避免快速连翻时把聚合线程占满。
-        _wall_warm_enqueue(briefs, _WALL_WARM_PER_PAGE)
+        if _wall_warm_allowed():
+            _wall_warm_enqueue(briefs, _WALL_WARM_PER_PAGE)
         if offset == 0:
             _bg_task(warm_catalog_briefs_bg(briefs[:18]))
             # 下一页在首屏渲染后延迟单页预热：滚到第二屏不再等一整轮跨源翻页。
@@ -10356,6 +10379,15 @@ async def episode_list_route(guid: str, request: Request):
                     break
             if fixed_line:
                 break
+    if not fixed_line:
+        # 服务重启/首次从「继续观看」进入时，进程内 _FIXED_LINE_CTX 可能还没有
+        # 这部剧；但历史快照记着上次实际播放的线路。继续观看卡用的是基础季
+        # guid，若不锁回该线路，选集会回落到基础集列表，原生端按 line-item 当前
+        # guid 找不到对应项，自动下一集就会退化成播放继续观看列表里的下一张卡。
+        _hs = _history_fixed_line_for_season_guid(guid)
+        if _hs:
+            guid, fixed_line, fixed_season = _hs
+            _force_bound = True
     parsed_fixed_season = (parsed_item[3] if parsed_item and parsed_item[3]
                            else parsed_season[2] if parsed_season else None)
     if parsed_fixed_season is not None:
@@ -11675,10 +11707,11 @@ def _vod_play_info(guid: str, client, request: Request = None) -> JSONResponse |
     rec = history.get(base_guid)
     if rec:
         info["ts"] = rec.get("ts", 0)
-    # 净盘剧 brief 无 runtime 时 item.duration=0，_ensure_resume_duration 会把它
-    # 抬到 ts+60，导致播到真实片尾仍「差 60 秒」→App 判定未播完→不自动下一集。
-    # 用 relay 任务实测全片时长回填真实 duration（播放中/播完时任务必在）。
-    if is_tv and is_xiaoya:
+    # 固定线路 brief 的 duration 常是源站给的近似值（红果常见 60s 兜底，实测
+    # 媒体 65.6s）；App 自动连播按 duration 的 95% 判定片尾，近似值会让它提前
+    # 跳下一集（#143：进度条 00:57/01:05 就切集）。用 relay 任务的 ffprobe 实测
+    # 全片时长回填真实 duration（播放中/播完时任务必在）；找不到时再退回缓存清单。
+    if is_tv and not is_pansou:
         try:
             _rj, _rs, _rk = _ios_relay_job_for(target, request)
             _rd = float((_rj or {}).get("duration") or 0)
@@ -11697,7 +11730,10 @@ def _vod_play_info(guid: str, client, request: Request = None) -> JSONResponse |
                 # 起播瞬间 MKV 仍在增长（ffprobe 无时长）：读绑定/优选阶段已完成
                 # 的源探测缓存，保证首帧 item.duration 就是真实片长。
                 try:
-                    _rd = _xiaoya_cached_duration(target)
+                    if is_xiaoya:
+                        _rd = _xiaoya_cached_duration(target)
+                    else:
+                        _rd = float(_relay_duration_fallback(target) or 0)
                 except Exception:
                     pass
             if _rd > 0:
@@ -11719,9 +11755,157 @@ def _vod_play_info(guid: str, client, request: Request = None) -> JSONResponse |
     if request is not None:
         _ios_zero_timeline_play_info(info, target, request)
         # 社区新版：播放页一打开就启动当前线单飞；函数自身限制为 iOS/HLS。
-        _ios_prepare_playlist(ep_media_guid(eg, line), target, request)
+        if _ios_prepare_playlist(ep_media_guid(eg, line), target, request):
+            # 明确告知 play/info 外层：这条线路确实启动了清单预热。首次请求
+            # 据此只等同一单飞任务，不靠扫描 _PLAYLIST_FUT 猜登记时机。
+            try:
+                request.state.fixed_play_cache_key = _playlist_cache_key(target)
+            except Exception:  # noqa: BLE001
+                pass
     return JSONResponse({"code": 0, "msg": "", "data":
                          clientmod.normalize_detail(info, client)})
+
+
+async def _fixed_play_info_wait_duration(guid: str, client, request: Request,
+                                         response) -> JSONResponse:
+    """固定线路首次 play/info 有界等待后台清单预热，补齐真实片长。
+
+    清单预热由 _vod_play_info 末尾启动（单飞，不新增候选/不竞速）。这里只等
+    同一任务完成并复用其 EXTINF 总长，避免 item.duration 停留在 60s 近似值
+    导致 App 按 95% 提前跳集；超时或非 HLS 时原样返回，不改变起播链路。
+    """
+    try:
+        if client.kind == clientmod.WEB:
+            return response
+        parts = _parse_line_item_parts(guid)
+        if not parts:
+            return response
+        og, line, index, _season = parts
+        if (_is_pansou_line_name(line) or _is_xiaoya_line_name(line)
+                or dm_burn.is_line(line)):
+            return response
+        cache_key = getattr(request.state, "fixed_play_cache_key", None)
+        if not cache_key:
+            # _vod_play_info 未启动清单预热（非 HLS/T4/网盘等），无需白等。
+            return response
+        if _playlist_key_duration(cache_key) > 0:
+            newer = _vod_play_info(guid, client, request)
+            return newer if newer is not None else response
+        started = time.monotonic()
+        # 服务刚启动时首页预热会占住事件循环，清单就绪可能延后到 ~1s；
+        # 仅此窗口放宽等待，稳定运行后普通线路最多 0.6s 即回退。
+        _wait = 0.6
+        try:
+            _sw = getattr(app.state, "startup_warm", None)
+            if _sw is not None and not _sw.done():
+                _wait = 1.5
+        except Exception:  # noqa: BLE001
+            pass
+        deadline = started + _wait
+        fut = None
+        while time.monotonic() < deadline:
+            if _playlist_key_duration(cache_key) > 0:
+                newer = _vod_play_info(guid, client, request)
+                return newer if newer is not None else response
+            fut = _PLAYLIST_FUT.get(cache_key)
+            if fut is not None:
+                break
+            await asyncio.sleep(0.01)
+        if fut is not None:
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(fut),
+                    timeout=max(0.01, deadline - time.monotonic()))
+            except Exception:  # noqa: BLE001
+                pass
+        deadline = time.monotonic() + 0.05
+        while (_playlist_key_duration(cache_key) <= 0
+               and time.monotonic() < deadline):
+            await asyncio.sleep(0.01)
+        if _playlist_key_duration(cache_key) > 0:
+            newer = _vod_play_info(guid, client, request)
+            if newer is not None:
+                _waited = time.monotonic() - started
+                if _waited > 0.05:
+                    _log.info("fixed play/info duration wait key=%s waited=%.3fs",
+                              cache_key, _waited)
+                return newer
+        _log.info("fixed play/info duration wait timeout key=%s waited=%.3fs",
+                  cache_key, time.monotonic() - started)
+    except Exception:  # noqa: BLE001
+        _log.debug("fixed play/info duration wait failed", exc_info=True)
+    return response
+
+
+def _history_fixed_line_for_season_guid(guid: str) -> tuple[str, str, int] | None:
+    """基础季 guid → (影片 guid, 历史快照里实际播放的线路, 季号)。
+
+    只用于进程内固定线路上下文缺失时的选集兜底；历史快照没有明确线路
+    （普通自动选线）时返回 None，不改变原有选线行为。
+    """
+    try:
+        recs = history.all()
+    except Exception:  # noqa: BLE001
+        return None
+    seen: set[str] = set()
+    for rec in recs:
+        snap = (rec or {}).get("snapshot")
+        if not isinstance(snap, dict) or snap.get("_ep_index") is None:
+            continue
+        og = str(snap.get("guid") or "")
+        line = str(snap.get("_line") or "")
+        if not og or not line or og in seen:
+            continue
+        seen.add(og)
+        for sn in range(1, 13):
+            if season_guid(og, sn) != guid:
+                continue
+            brief = store.get_title_by_guid(og) or _play_brief(og) or None
+            if brief and line in (brief.get("lines") or {}):
+                return og, line, sn
+            break
+    return None
+
+
+def _fixed_line_item_from_history_episode(guid: str) -> str:
+    """继续观看的基础集 guid → 该集上次实际线路的 line-item guid。
+
+    原生端点继续观看卡会先拿基础集 guid 请求 play/info；若不处理，会透传官方
+    得到 invalid sign（日志里表现为无线路的 200 失败），随后客户端只能退回用
+    继续观看列表当播放队列。这里按历史快照的 _line 恢复固定线路，返回与
+    episode/list 行、play/info 外层完全一致的 line-item 身份。
+    """
+    try:
+        rec = history.get(guid)
+        snap = (rec or {}).get("snapshot")
+        if not isinstance(snap, dict) or snap.get("_ep_index") is None:
+            return ""
+        line = str(snap.get("_line") or "")
+        og = str(snap.get("guid") or "")
+        if not line or not og:
+            return ""
+        # 已有 store 集/影片的官方条目保持原路径，只接住在线固定线路的
+        # 历史集卡（这些集是 brief.lines 合成，不在 store.episodes 中）。
+        if store.get_episode(guid) or store.get_title_by_guid(guid):
+            return ""
+        brief = store.get_title_by_guid(og) or _play_brief(og) or None
+        if not brief or not inj.is_tv(brief):
+            return ""
+        if line not in (brief.get("lines") or {}) \
+                and _FIXED_LINE_CTX.get(og) != line:
+            return ""
+        idx = int(snap.get("_ep_index"))
+        is_xiaoya = _is_xiaoya_line_name(line)
+        season = None
+        if is_xiaoya:
+            _hb, _he = _history_from_snapshot(rec)
+            season = int((_he or {}).get("season") or 1)
+        return _line_item_guid(og, line, idx,
+                               season if is_xiaoya else None,
+                               episode=True)
+    except Exception:  # noqa: BLE001
+        _log.debug("resolve history episode fixed line failed", exc_info=True)
+        return ""
 
 
 @app.post("/v/api/v1/play/info")
@@ -11751,7 +11935,14 @@ async def play_info(request: Request):
     if _parse_line_item_guid(guid):
         fixed_info = _vod_play_info(guid, client, request)
         if fixed_info is not None:
-            return fixed_info
+            return await _fixed_play_info_wait_duration(
+                guid, client, request, fixed_info)
+    _hist_li = _fixed_line_item_from_history_episode(str(guid or ""))
+    if _hist_li:
+        fixed_info = _vod_play_info(_hist_li, client, request)
+        if fixed_info is not None:
+            return await _fixed_play_info_wait_duration(
+                _hist_li, client, request, fixed_info)
     error = await _load_t4_detail(guid, request)
     if error is not None:
         return error
@@ -14998,6 +15189,8 @@ async def ios_relay(mg: str, request: Request):
                     "end=%s", os.path.basename(path), rng, produced, total, final_end)
                 _relay_seek_metric("relay_seek_ok")
                 _relay_dead_clear_job(j)
+                if not probe:
+                    _ios_maybe_schedule_next_preload(target, request, j)
                 from starlette.background import BackgroundTask
                 return StreamingResponse(
                     pump_range(), status_code=206,
@@ -15029,6 +15222,9 @@ async def ios_relay(mg: str, request: Request):
                 # 两种MKV共享的EBML魔数不算不兼容suffix负载。
                 j["compatible_delivered"] = j.get("compatible_delivered", 0) + len(data)
             _relay_seek_metric("relay_seek_ok")
+            if not probe and not (s == 0 and len(data) <= 4
+                    and data == b"\x1a\x45\xdf\xa3"[:len(data)]):
+                _ios_maybe_schedule_next_preload(target, request, j)
             return Response(data, status_code=206,
                             media_type="application/octet-stream",
                             headers={**_hdr(total, produced),
@@ -15158,6 +15354,7 @@ async def ios_relay(mg: str, request: Request):
         current_size = os.fstat(stream_file.fileno()).st_size
     except OSError:
         current_size = 0
+    _ios_maybe_schedule_next_preload(target, request, j)
     from starlette.background import BackgroundTask
     return StreamingResponse(pump(), media_type="application/octet-stream",
                              headers={**H, "File-Size": str(_total(current_size))},
@@ -16336,12 +16533,14 @@ async def play_record(request: Request):
         body["item_guid"] = _normalize_history_guid(ig)
         history.record(body, snapshot=_history_snapshot(ig, body["item_guid"]),
                        line=_rec_line)
+        _invalidate_play_cards(histmod.current_user())
         _dm_capture_play(body["item_guid"], body, _rec_line)
         return JSONResponse({"code": 0, "msg": "", "data": True})
     if store.get_title_by_guid(ig) or store.get_episode(ig):
         # 记录在线播放进度到本地（继续观看），不上报官方库
         history.record(body, snapshot=_history_snapshot(ig, ig, line=_rec_line),
                        line=_rec_line)
+        _invalidate_play_cards(histmod.current_user())
         _dm_capture_play(ig, body, _rec_line)
         return JSONResponse({"code": 0, "msg": "", "data": True})
     # store 缓存可能已淘汰该片，但 history 里已有该 guid（含快照）：进度仍应更新，
@@ -16349,6 +16548,7 @@ async def play_record(request: Request):
     if history.get(ig):
         prev_snap = history.get_snapshot(ig)
         history.record(body, snapshot=prev_snap, line=_rec_line)
+        _invalidate_play_cards(histmod.current_user())
         _dm_capture_play(ig, body, _rec_line)
         return JSONResponse({"code": 0, "msg": "", "data": True})
     return await forward_upstream(request)
@@ -16505,34 +16705,49 @@ async def play_record_delete(request: Request):
             shows.append(g)
     if history_ids or shows:
         history.delete(history_ids, shows=shows or None)
+        _invalidate_play_cards(histmod.current_user())
         return JSONResponse({"code": 0, "msg": "", "data": True})
     ids = [_normalize_history_guid(g) for g in raw_ids
            if (_parse_line_item_guid(g) or _parse_line_season_guid(g)
                or store.get_title_by_guid(g) or store.get_episode(g))]
     if ids:
         history.delete(ids)
+        _invalidate_play_cards(histmod.current_user())
         return JSONResponse({"code": 0, "msg": "", "data": True})
     return await forward_upstream(request)
 
 
-@app.get("/v/api/v1/play/list")
-async def play_list(request: Request):
-    upstream = await forward_upstream(request)
-    try:
-        import json
-        data = json.loads(upstream.body)
-    except Exception:
-        return upstream
-    local_items = data.get("data") if isinstance(data, dict) else None
-    if not isinstance(local_items, list):
-        local_items = []
+# ---------------------------------------------------------------- /play/list 在线历史缓存
+# 线上实测（2026-12-25）：/play/list 的官方上游仅 ~40ms；耗时 1.5~3.3s 全在
+# 本地 296 条在线历史的快照重建与逐条 TMDB/豆瓣富化。首屏请求超时后客户端整页
+# 报「网络异常」。这里只缓存“本插件折叠出的在线卡片”，官方上游仍每次透传，
+# 官方本地媒体库续播不受影响：
+#   * 启动后后台按账号预热；命中缓存时毫秒级返回；
+#   * 历史写入（history.revision 前进）后缓存失效并后台重建；
+#   * 超过 TTL 时先回旧卡、后台刷新；
+#   * 只为折叠后最终入选的剧集做 history_item 富化（原逻辑会对每条历史都做）。
+_PLAY_CARDS_CACHE: dict[tuple[int, str], tuple[float, int, list[dict], frozenset[str]]] = {}
+_PLAY_CARDS_INFLIGHT: dict[tuple[int, str], asyncio.Task] = {}
+_PLAY_CARDS_TTL = 30.0
+_PLAY_CARDS_MAX = 64
+_PLAY_CARDS_WAIT = 0.8
 
-    online_items = []
-    # 同一部剧的多集只展示最近在看的那一集（issue #20）：以剧集 online_guid 折叠，
-    # 无 ep 信息的标题按自身 guid 独立成卡。
-    best_by_show: dict[str, tuple[float, dict]] = {}
-    standalone = []
-    for rec in history.all():
+
+def _play_cards_key(user: str) -> tuple[int, str]:
+    """缓存键绑定当前 history 对象：测试/热重载替换 History 单例时不会串缓存。"""
+    return (id(history), user)
+
+
+def _build_play_online_cards(recs: list[dict]) -> tuple[list[dict], frozenset[str]]:
+    """折叠在线历史并生成公开卡片（issue #20 同一部剧只留最近在看的一集）。
+
+    先按原排序语义选出每个剧集/独立标题最终要展示的那条记录，再只为它调用
+    inj.history_item；被折叠掉的记录不再白做 TMDB/豆瓣富化。返回值第二项是与
+    官方本地续播去重用的 guid/剧集 guid 集合。
+    """
+    best: dict[str, tuple[tuple[int, float], dict, dict, dict | None]] = {}
+    standalone: list[tuple[tuple[int, float], dict, dict, dict | None]] = []
+    for rec in recs:
         ig = rec.get("item_guid", "")
         ep = store.get_episode(ig)
         brief = store.get_title_by_guid(ig)
@@ -16547,32 +16762,172 @@ async def play_list(request: Request):
             continue  # 既无缓存也无快照（旧记录），无法展示
         show = ep.get("online_guid") if ep else brief.get("guid") or ig
         up = float(rec.get("updated_at", 0) or 0)
-        card = inj.history_item(brief, rec, ep)
-        card["_show"] = show
         # 同一部剧可能同时有影片级记录和各集记录：集级（快照带 _ep_index）才是
         # 真实续播点，优先于影片级；同级再按最近交互时间。
         is_ep_rec = isinstance(rec.get("snapshot"), dict) and \
             rec["snapshot"].get("_ep_index") is not None
         rank = (1 if is_ep_rec else 0, up)
         if show:
-            prev = best_by_show.get(show)
+            prev = best.get(show)
             if prev is None or rank >= prev[0]:
-                best_by_show[show] = (rank, card)
+                best[show] = (rank, rec, brief, ep)
         else:
-            standalone.append(card)
-    online_items = [c for _, c in best_by_show.values()] + standalone
+            standalone.append((rank, rec, brief, ep))
 
-    # 在线历史按最近播放排序，置顶；按剧/标题 guid 与官方去重
-    online_items.sort(key=lambda x: x.get("_updated_at", 0), reverse=True)
-    online_guids = {x.get("guid") for x in online_items} | \
-        {x.get("_show") for x in online_items if x.get("_show")}
-    local_only = [x for x in local_items if x.get("guid") not in online_guids]
-    # 剥掉私有字段
-    for o in online_items:
+    cards: list[dict] = []
+    dedup: set[str] = set()
+    for _rank, rec, brief, ep in list(best.values()) + standalone:
+        card = inj.history_item(brief, rec, ep)
+        show = ep.get("online_guid") if ep else brief.get("guid") or \
+            rec.get("item_guid", "")
+        card["_show"] = show
+        guide = card.get("guid")
+        if guide:
+            dedup.add(str(guide))
+        if show:
+            dedup.add(str(show))
+        cards.append(card)
+    cards.sort(key=lambda x: x.get("_updated_at", 0), reverse=True)
+    for o in cards:
         o.pop("_online", None)
         o.pop("_updated_at", None)
         o.pop("_year", None)
         o.pop("_show", None)
+    return cards, frozenset(dedup)
+
+
+def _play_cards_trim() -> None:
+    if len(_PLAY_CARDS_CACHE) <= _PLAY_CARDS_MAX:
+        return
+    excess = len(_PLAY_CARDS_CACHE) - _PLAY_CARDS_MAX
+    for key in sorted(_PLAY_CARDS_CACHE,
+                      key=lambda k: _PLAY_CARDS_CACHE[k][0])[:excess]:
+        _PLAY_CARDS_CACHE.pop(key, None)
+
+
+async def _play_cards_refresh(hist_obj, user: str) -> None:
+    """后台重建某账号的在线卡片；重建期间历史又变了就丢弃本次结果。"""
+    key = (id(hist_obj), user)
+    try:
+        recs = await asyncio.to_thread(hist_obj.all, user)
+        rev = hist_obj.revision(user)
+        cards, dedup = await asyncio.to_thread(_build_play_online_cards, recs)
+        if hist_obj.revision(user) != rev:
+            return
+        _PLAY_CARDS_CACHE[key] = (time.monotonic(), rev, cards, dedup)
+        _play_cards_trim()
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        _log.debug("play cards refresh failed user=%s: %r", user[:8], exc)
+
+
+def _schedule_play_cards_refresh(user: str) -> None:
+    if not user:
+        return
+    hist_obj = history
+    key = (id(hist_obj), user)
+    old = _PLAY_CARDS_INFLIGHT.get(key)
+    if old is not None and not old.done():
+        return
+    try:
+        task = _bg_task(_play_cards_refresh(hist_obj, user))
+    except Exception:
+        return
+    _PLAY_CARDS_INFLIGHT[key] = task
+
+    def _done(_t: asyncio.Task, _k: tuple[int, str] = key) -> None:
+        if _PLAY_CARDS_INFLIGHT.get(_k) is _t:
+            _PLAY_CARDS_INFLIGHT.pop(_k, None)
+
+    task.add_done_callback(_done)
+
+
+def _invalidate_play_cards(user: str) -> None:
+    """历史写入后立即淘汰缓存，并后台重建（用户回到媒体库时已就绪）。"""
+    if not user:
+        return
+    _PLAY_CARDS_CACHE.pop(_play_cards_key(user), None)
+    _schedule_play_cards_refresh(user)
+
+
+async def _play_cards_prewarm() -> None:
+    """启动后预热各账号的 /play/list 在线卡片；失败静默，不阻塞启动。"""
+    try:
+        await asyncio.sleep(1.5)
+        sized: list[tuple[int, str]] = []
+        for user in history.user_guids():
+            try:
+                sized.append((len(history.all(user=user)), user))
+            except Exception:
+                continue
+        # 记录多的主账号优先，确保最常用的继续观看先热起来。
+        sized.sort(reverse=True)
+        for _n, user in sized:
+            key = _play_cards_key(user)
+            cached = _PLAY_CARDS_CACHE.get(key)
+            if cached is not None and cached[1] == history.revision(user):
+                continue
+            await _play_cards_refresh(history, user)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        _log.debug("play cards prewarm failed: %r", exc)
+
+
+@app.get("/v/api/v1/play/list")
+async def play_list(request: Request):
+    upstream = await forward_upstream(request)
+    try:
+        import json
+        data = json.loads(upstream.body)
+    except Exception:
+        return upstream
+    local_items = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(local_items, list):
+        local_items = []
+
+    recs = history.all()
+    user = histmod.current_user()
+    rev = history.revision(user)
+    cache_key = _play_cards_key(user) if user else None
+    online_items: list[dict] | None = None
+    online_guids: frozenset[str] = frozenset()
+    if user:
+        cached = _PLAY_CARDS_CACHE.get(cache_key)
+        if cached is not None and cached[1] == rev:
+            online_items = list(cached[2])
+            online_guids = cached[3]
+            if time.monotonic() - cached[0] > _PLAY_CARDS_TTL:
+                _schedule_play_cards_refresh(user)
+        else:
+            # 记录写入口/启动预热可能正在后台重建：短暂等它，避免重复计算；
+            # 等不到再在当前请求内联构建，绝不无限阻塞首屏。
+            task = _PLAY_CARDS_INFLIGHT.get(cache_key)
+            if task is not None and not task.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(task),
+                                           timeout=_PLAY_CARDS_WAIT)
+                except Exception:
+                    pass
+                cached = _PLAY_CARDS_CACHE.get(cache_key)
+                if cached is not None and cached[1] == rev:
+                    online_items = list(cached[2])
+                    online_guids = cached[3]
+            if online_items is None:
+                online_items, online_guids = await asyncio.to_thread(
+                    _build_play_online_cards, recs)
+                if history.revision(user) == rev:
+                    _PLAY_CARDS_CACHE[cache_key] = (
+                        time.monotonic(), rev, list(online_items), online_guids)
+                    _play_cards_trim()
+    else:
+        # 未识别账号/全局分区：不缓存，避免跨账号串用；行为与原实现一致。
+        online_items, online_guids = await asyncio.to_thread(
+            _build_play_online_cards, recs)
+
+    # 在线历史按最近播放排序，置顶；按剧/标题 guid 与官方去重
+    local_only = [x for x in local_items if x.get("guid") not in online_guids]
     online_items = clientmod.normalize_cards(online_items, _client_of(request))
     return JSONResponse({"code": 0, "msg": "", "data": online_items + local_only},
         headers={"Content-Type": "application/json; charset=utf-8"})
@@ -16934,6 +17289,12 @@ async def _resolve_xinmo(picked: dict) -> bool:
 # 分享链接常带 ?pwd= 提取码；正则必须把 query 一起收进 match.group(0)，
 # 否则 _resolve_guard_pan 只拿到截断到 ? 前的 URL，提取码会丢。
 _PAN_URL_TAIL = r"(?:\?[^\s\"'<>]*)?"
+# 覆盖所有 _PAN_PROVIDERS 的域名标记（大小写不敏感），用于整条线路的快速预筛；
+# 新增网盘规则时需同步补充。
+_PAN_DOMAIN_TOKENS = (
+    "quark.cn", "uc.cn", "alipan.com", "aliyundrive.com", "baidu.com",
+    "xunlei.com", "115.com", "189.cn", "139.com",
+)
 _PAN_PROVIDERS = [
     {"key": "quark", "name": "夸克网盘", "playable": True,
      "patterns": [r"pan\.quark\.cn/s/[A-Za-z0-9]+" + _PAN_URL_TAIL,
@@ -17671,10 +18032,30 @@ def _next_episode_cand(picked: dict) -> dict | None:
         return None
     try:
         idx = int(picked.get("index", 0) or 0)
-        brief = store.get_title_by_guid(og)
+        # 红果等只在 catalog/线路快照里的 brief 可能不在 store.titles；与 fixed
+        # play/info 同源兜底，避免 iOS/固定线路的下一集预取直接判空。
+        brief = store.get_title_by_guid(og) or _play_brief(og) or None
         if not brief or not inj.is_tv(brief):
             return None
         nxt = store.resolve_episode(og, line, idx + 1)
+        if not nxt:
+            # brief.lines 的合成集不在 store.episodes（红果 resolver 等）；按与
+            # episode/list、_vod_play_info 相同的线路集顺序恢复下一集目标。
+            eps = _brief_line_episodes(brief, line)
+            if 0 <= idx + 1 < len(eps):
+                row = dict(eps[idx + 1] or {})
+                row_url = str(row.get("url") or "")
+                if row_url:
+                    row.update({
+                        "url": row_url,
+                        "headers": row.get("headers") or {},
+                        "line": line, "index": idx + 1, "total": len(eps),
+                        "ep_title": row.get("title") or row.get("ep_title")
+                        or f"第{idx + 2}集",
+                        "m3u8": bool(row.get("m3u8")) or bool(
+                            re.search(r"\.m3u8(\?|$)", row_url, re.I)),
+                    })
+                    nxt = row
     except Exception:  # noqa: BLE001
         return None
     if not nxt or not nxt.get("url"):
@@ -17761,6 +18142,193 @@ def _schedule_next_episode_prewarm(picked: dict, request: Request) -> None:
     except Exception:  # noqa: BLE001
         pass
 
+
+# ===== iOS 下一集预加载（#143 后续体验优化；默认关闭，独立于 Web 首片预取）=====
+# 约束：只在 iOS relay 当前集实际出流后触发；当前集转封装完成（CPU/带宽回落）
+# 且片长 >60s 才启动；只准备同剧同线的下一集且全局最多 1 个预加载任务；失败静默，
+# 不改变当前播放、选线、清单/分片策略与进度记录；关闭开关即完全回原行为。
+_IOS_NEXT_PRELOAD_DELAY = 20.0
+_IOS_NEXT_PRELOAD_STABLE_WAIT = 180.0
+_IOS_NEXT_PRELOAD_POLL = 2.0
+_IOS_NEXT_PRELOAD_MIN_DURATION = 60
+_IOS_NEXT_PREFETCH_RETRY = 120.0
+_IOS_NEXT_PREFETCH_STATE: dict = {"task": None, "current": "", "active": False}
+_IOS_NEXT_PREFETCH_LAST: dict[str, float] = {}
+
+
+def _ios_next_preload_enabled() -> bool:
+    try:
+        return bool(config.get().get("ios_next_preload_enabled", False))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _ios_preload_duration(job: dict, target: dict) -> int:
+    try:
+        dur = float((job or {}).get("duration") or 0)
+        if dur > 0:
+            return int(round(dur))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        dur = float(_relay_duration_fallback(target) or 0)
+        if dur > 0:
+            return int(round(dur))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        og = str((target or {}).get("online_guid") or "")
+        brief = ((store.get_title_by_guid(og) if og else None)
+                 or (_play_brief(og) if og else {}) or {})
+        runtime = float(brief.get("runtime") or 0)
+        return int(round(runtime * 60)) if runtime > 0 else 0
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _ios_preload_ready(job: dict, target: dict) -> bool:
+    if not isinstance(job, dict):
+        return False
+    if getattr(job.get("proc"), "returncode", None) != 0:
+        return False
+    return _ios_preload_duration(job, target) > _IOS_NEXT_PRELOAD_MIN_DURATION
+
+
+def _ios_next_preload_request(request: Request, cand: dict) -> Request:
+    """给下一集预加载构造独立只读请求：显式 start=0，绝不能继承当前集续播点。"""
+    scope = dict(request.scope)
+    scope["query_string"] = urllib.parse.urlencode({
+        "line": str(cand.get("line") or ""),
+        "index": int(cand.get("index", 0) or 0),
+        "start": 0,
+    }).encode()
+    scope["method"] = "GET"
+    scope["path"] = f"{ONLINE_PREFIX}/relay"
+    scope.pop("body", None)
+    return Request(scope)
+
+
+async def _ios_next_preload_task(target: dict, request: Request, job: dict,
+                                 cur_key: str) -> None:
+    try:
+        delay = max(0.0, float(_IOS_NEXT_PRELOAD_DELAY or 0))
+        if delay:
+            await asyncio.sleep(delay)
+        if not _ios_next_preload_enabled():
+            return
+        deadline = time.monotonic() + max(0.0, float(
+            _IOS_NEXT_PRELOAD_STABLE_WAIT or 0))
+        while True:
+            if not _ios_next_preload_enabled():
+                return
+            if job.get("error"):
+                return
+            jkey = str(job.get("key") or "")
+            if jkey and _RELAY_JOBS.get(jkey) is not job:
+                return
+            rc = getattr(job.get("proc"), "returncode", None)
+            if rc == 0:
+                break
+            if rc is not None:
+                return
+            if time.monotonic() >= deadline:
+                _log.info("iOS next preload skipped: current relay not stable "
+                          "within %.0fs", _IOS_NEXT_PRELOAD_STABLE_WAIT)
+                return
+            await asyncio.sleep(max(0.01, min(
+                float(_IOS_NEXT_PRELOAD_POLL or 2.0), 10.0)))
+        if not _ios_preload_ready(job, target):
+            return
+        if _IOS_NEXT_PREFETCH_STATE.get("active"):
+            return
+        if not _ios_next_preload_enabled():
+            return
+        try:
+            cand = _next_episode_cand(target)
+        except Exception:  # noqa: BLE001
+            cand = None
+        if not cand:
+            return
+        if (str(cand.get("line") or "") != str(target.get("line") or "")
+                or int(cand.get("index", -1) or -1)
+                != int(target.get("index", 0) or 0) + 1):
+            return
+        if (cand.get("t4") or _is_pansou_line_name(cand.get("line", ""))
+                or _is_xiaoya_line_name(cand.get("line", ""))):
+            return
+        prefetch_req = _ios_next_preload_request(request, cand)
+        try:
+            await _apply_hongguo_wrapper(cand, prefetch_req)
+        except Exception:  # noqa: BLE001
+            pass
+        if not _guess_wrapper(cand)[1]:
+            return
+        og = str(cand.get("online_guid") or target.get("online_guid") or "")
+        if not og:
+            return
+        cand = dict(cand, _relay_start=0, online_guid=og)
+        _IOS_NEXT_PREFETCH_STATE["active"] = True
+        try:
+            _log.info("iOS next preload start title=%s line=%s index=%s key=%s",
+                      str(cand.get("title") or target.get("title") or "")[:30],
+                      str(cand.get("line") or ""), cand.get("index"),
+                      str(cur_key)[:12])
+            await _ensure_relay_job(cand, prefetch_req)
+        finally:
+            _IOS_NEXT_PREFETCH_STATE["active"] = False
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001
+        _log.debug("iOS next episode preload failed", exc_info=True)
+    finally:
+        try:
+            if _IOS_NEXT_PREFETCH_STATE.get("task") is asyncio.current_task():
+                _IOS_NEXT_PREFETCH_STATE["task"] = None
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _ios_maybe_schedule_next_preload(target: dict, request: Request,
+                                     job: dict) -> None:
+    """iOS relay 当前集实际出流后：有界后台准备同剧同线下一集（默认关闭）。"""
+    try:
+        if _client_of(request).kind != clientmod.IOS:
+            return
+        if not _ios_next_preload_enabled():
+            return
+        if not isinstance(target, dict) or not isinstance(job, dict):
+            return
+        if job.get("error"):
+            return
+        if not str(target.get("online_guid") or "") \
+                or not str(target.get("line") or ""):
+            return
+        cur_key = str(job.get("key") or _relay_key(dict(
+            target, _relay_start=int(job.get("start") or 0))))
+        if not cur_key:
+            return
+        now = time.time()
+        last = _IOS_NEXT_PREFETCH_LAST.get(cur_key)
+        if last is not None and now - float(last) < _IOS_NEXT_PREFETCH_RETRY:
+            return
+        task = _IOS_NEXT_PREFETCH_STATE.get("task")
+        if task is not None and not task.done():
+            if _IOS_NEXT_PREFETCH_STATE.get("current") == cur_key:
+                return
+            # 已在真正起下一集任务时，不为新当前集强杀（避免取消到一半的 spawn）；
+            # 等它收尾后，新当前集的下一次 Range 请求会再调度。
+            if _IOS_NEXT_PREFETCH_STATE.get("active"):
+                return
+            task.cancel()
+        _IOS_NEXT_PREFETCH_LAST[cur_key] = now
+        if len(_IOS_NEXT_PREFETCH_LAST) > 200:
+            for k in list(_IOS_NEXT_PREFETCH_LAST)[:100]:
+                _IOS_NEXT_PREFETCH_LAST.pop(k, None)
+        _IOS_NEXT_PREFETCH_STATE["current"] = cur_key
+        _IOS_NEXT_PREFETCH_STATE["task"] = _bg_task(
+            _ios_next_preload_task(target, request, job, cur_key))
+    except Exception:  # noqa: BLE001
+        pass
 
 
 async def _probe_latency_raw(cand: dict, request: Request,
@@ -18641,10 +19209,22 @@ _WALL_WARM_NEG_TTL = 900.0
 _WALL_WARM_SEEN: dict[str, float] = {}
 _WALL_WARM_SEEN_MAX = 300
 _WALL_WARM_PER_PAGE = 4
+# 源规模阈值：源很多时，列表页预绑定会同时启动数百路上游搜索，拖慢媒体库
+# 首屏与列表请求。超过阈值只关闭“列表页预绑定”，点进后的按需绑定不受影响。
+_WALL_WARM_MAX_SOURCES = 200
 _WALL_WARM_QUEUE: list[str] = []
 _WALL_WARM_MAXQ = 24
 _WALL_WARM_TASK = None
 _WALL_WARM_WAIT = 6.0
+
+
+def _wall_warm_allowed() -> bool:
+    """列表页线路墙预绑定是否允许：源规模过大时跳过，优先保证媒体库响应。"""
+    try:
+        enabled = config.enabled_sources()
+        return len(enabled or []) <= int(_WALL_WARM_MAX_SOURCES)
+    except Exception:  # noqa: BLE001
+        return True
 
 
 def _wall_warm_enqueue(briefs, limit: int = _WALL_WARM_PER_PAGE) -> int:
@@ -19416,11 +19996,9 @@ def _playlist_cache_key(picked: dict) -> str:
     return f'{picked.get("online_guid","")}|{picked.get("line","")}|{int(picked.get("index",0) or 0)}'
 
 
-def _cached_playlist_duration(og: str, line: str, index: int) -> float:
-    """已缓存清单的 EXTINF 总和=真实片长。在线片 brief 无 runtime 时，
-    _ensure_resume_duration 会把 duration 抬到 ts+60（恒>ts）→ Web 判「未播完」
-    →不自动下一集。用真实片长覆盖该兜底，恢复连播判定。仅读缓存，不抓上游。"""
-    hit = _PLAYLIST_CACHE.get(f"{og}|{line}|{int(index or 0)}")
+def _playlist_key_duration(key: str) -> float:
+    """按缓存键读已缓存清单的 EXTINF 总和；只读，不抓上游。"""
+    hit = _PLAYLIST_CACHE.get(str(key or ""))
     if not hit or not hit[1]:
         return 0.0
     total = 0.0
@@ -19429,8 +20007,15 @@ def _cached_playlist_duration(og: str, line: str, index: int) -> float:
             try:
                 total += float(ln.split(":", 1)[1].split(",", 1)[0])
             except (ValueError, IndexError):
-                pass
+                    pass
     return total
+
+
+def _cached_playlist_duration(og: str, line: str, index: int) -> float:
+    """已缓存清单的 EXTINF 总和=真实片长。在线片 brief 无 runtime 时，
+    _ensure_resume_duration 会把 duration 抬到 ts+60（恒>ts）→ Web 判「未播完」
+    →不自动下一集。用真实片长覆盖该兜底，恢复连播判定。仅读缓存，不抓上游。"""
+    return _playlist_key_duration(f"{og}|{line}|{int(index or 0)}")
 
 
 def _custom_hls_skip_ranges(picked: dict) -> list[tuple[float, float]] | None:
@@ -24388,6 +24973,7 @@ async def ext_set_config(request: Request):
         "wall_cache_write_delay_sec", "wall_cache_write_max_delay_sec",
         "wall_cache_compress_enabled",
         "direct_play_enabled", "direct_play_probe",
+        "ios_next_preload_enabled",
         "pan_cache_cleanup_enabled", "pan_cache_ttl_hours",
         "pan_cache_cleanup_interval_hours",
         "update_proxy", "update_channel",
@@ -24436,7 +25022,8 @@ async def ext_set_config(request: Request):
     if "search_client_pool_enabled" in patch:
         patch["search_client_pool_enabled"] = bool(
             patch["search_client_pool_enabled"])
-    for _bk in ("t4_wall_placeholder_enabled", "wall_cache_compress_enabled"):
+    for _bk in ("t4_wall_placeholder_enabled", "wall_cache_compress_enabled",
+                "ios_next_preload_enabled"):
         if _bk in patch:
             patch[_bk] = bool(patch[_bk])
     for _wk, _lo, _hi in (("wall_cache_write_delay_sec", 0.1, 30.0),

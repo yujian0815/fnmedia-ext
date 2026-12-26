@@ -106,11 +106,12 @@ class T4Browser:
             play_item_guid="", play_error="", logic_type=0)
 
     def library(self, *, detail=False):
-        row = {"guid": LIB_GUID, "title": LIB_TITLE, "category": "Mix",
+        row = {"access_error": False, "guid": LIB_GUID, "title": LIB_TITLE,
+               "category": "Mix",
                "poster": "", "posters": [], "view_type": 0,
                "poster_type": 0, "refresh_disabled": True}
         if detail:
-            row.update(name=LIB_TITLE, dir_list=[], lan="zh-CN",
+            row.update(name=LIB_TITLE, path_status=[], dir_list=[], lan="zh-CN",
                        auto_scrap_subtitle=0, include_adult=False, subtitle_lan="zh-CN",
                        last_update_time=0, sort_num=0, auto_progress_thumb=0,
                        skip_filesize=0, prefer_local_nfo=0)

@@ -164,6 +164,9 @@ class History:
         self._adopted: set[str] = set()
         self._last_flush = 0.0
         self._dirty = False
+        # 每个账号的变更代数：/play/list 在线卡片缓存据此判断是否需要重建。
+        # 按账号计数，别的账号写历史不会让当前账号的缓存平白失效。
+        self._revisions: dict[str, int] = {}
         self._load()
 
     def _load(self):
@@ -185,6 +188,21 @@ class History:
     def _bucket(self, user: str | None = None) -> dict[str, dict]:
         u = current_user() if user is None else str(user or "")
         return self._users.setdefault(u, {})
+
+    def revision(self, user: str | None = None) -> int:
+        """某账号（或全部账号合计）的历史变更代数（线程安全；只读）。"""
+        with _LOCK:
+            if user is None:
+                return sum(self._revisions.values())
+            return self._revisions.get(str(user or ""), 0)
+
+    def _bump_revision_locked(self, user: str) -> None:
+        self._revisions[user] = self._revisions.get(user, 0) + 1
+
+    def user_guids(self) -> list[str]:
+        """有历史记录的账号列表（不含未识别身份的空分区）。"""
+        with _LOCK:
+            return [u for u, recs in self._users.items() if u and recs]
 
     def _flush_locked(self, force: bool = False):
         now = time.time()
@@ -229,6 +247,7 @@ class History:
                 bucket.update(json.loads(json.dumps(g)))
                 self._adopted.add(u)
                 self._dirty = True
+                self._bump_revision_locked(u)
 
     def record(self, body: dict, user: str | None = None,
                snapshot: dict | None = None, line: str = "") -> bool:
@@ -287,6 +306,7 @@ class History:
                 rec["ts"] = ts
             bucket[ig] = rec
             self._dirty = True
+            self._bump_revision_locked(u)
             self._flush_locked()
         return True
 
@@ -358,7 +378,8 @@ class History:
     def set_position(self, item_guid: str, ts: int, duration: int = 0,
                      user: str | None = None):
         with _LOCK:
-            bucket = self._bucket(user)
+            u = current_user() if user is None else str(user or "")
+            bucket = self._bucket(u)
             prev = bucket.get(item_guid, {})
             prev.update({"item_guid": item_guid, "ts": int(ts),
                          "updated_at": time.time()})
@@ -366,6 +387,7 @@ class History:
                 prev["duration"] = int(duration)
             bucket[item_guid] = prev
             self._dirty = True
+            self._bump_revision_locked(u)
             self._flush_locked(force=True)
 
     def get(self, item_guid: str, user: str | None = None) -> dict | None:
@@ -501,6 +523,7 @@ class History:
                         n += 1
             if n:
                 self._dirty = True
+                self._bump_revision_locked(u)
                 self._flush_locked(force=True)
         return n
 

@@ -688,7 +688,7 @@ def _base_item(**kw):
         "guid": "", "lan": "zh-CN", "imdb_id": "", "trim_id": "", "tv_title": "",
         "parent_guid": "", "parent_title": "", "title": "", "type": "Episode",
         "poster": "", "poster_width": 0, "poster_height": 0, "is_favorite": 0,
-        "watched": 0, "watched_ts": 0, "vote_average": 0.0,
+        "watched": 0, "is_watched": 0, "watched_ts": 0, "vote_average": 0.0,
         "media_stream": {"resolutions": None, "audio_type": None, "color_range_type": None},
         "release_date": "", "season_number": 1, "episode_number": 0, "air_date": "",
         "number_of_seasons": 0, "number_of_episodes": 0,
@@ -698,6 +698,10 @@ def _base_item(**kw):
         "single_child_guid": "", "file_name": "", "overview": "", "genres": [],
     }
     d.update(kw)
+    # 官方库根 MediaDB 详情 season_number=0；_base_item 默认 1 会让严格端
+    # 把库根当成剧集条目，虚拟库根统一与官方对齐。
+    if d.get("type") == "MediaDB" and "season_number" not in kw:
+        d["season_number"] = 0
     return d
 
 

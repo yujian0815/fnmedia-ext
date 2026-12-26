@@ -4,6 +4,7 @@ from __future__ import annotations
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
@@ -47,6 +48,33 @@ class PanUrlMatchTests(unittest.TestCase):
         key, got = self._match(text)
         self.assertEqual(key, "xunlei")
         self.assertEqual(got, "pan.xunlei.com/s/VPabc?pwd=zz")
+
+
+class BriefPanFlagTests(unittest.TestCase):
+    def test_pan_link_found_in_later_episode(self):
+        brief = {"lines": {"src::线路A": [
+            {"url": "https://media.invalid/1.m3u8"},
+            {"url": "https://pan.quark.cn/s/abc123?pwd=1234"},
+        ]}}
+        label, _grade, _keys = appmod._brief_line_flags(brief)
+        self.assertEqual(label, "夸克")
+
+    def test_upper_case_pan_domain_still_detected(self):
+        brief = {"lines": {"src::线路A": [
+            {"url": "HTTPS://PAN.QUARK.CN/s/abc123?pwd=1234"},
+        ]}}
+        label, _grade, _keys = appmod._brief_line_flags(brief)
+        self.assertEqual(label, "夸克")
+
+    def test_plain_media_line_skips_per_episode_pan_scan(self):
+        brief = {"lines": {"src::线路A": [
+            {"url": "https://media.invalid/1.m3u8"},
+            {"url": "https://media.invalid/2.m3u8"},
+        ]}}
+        with patch.object(appmod, "_pan_match") as pan:
+            label, _grade, _keys = appmod._brief_line_flags(brief)
+        self.assertEqual(label, "")
+        pan.assert_not_called()
 
 
 if __name__ == "__main__":

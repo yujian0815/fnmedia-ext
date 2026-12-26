@@ -2039,6 +2039,8 @@ html.ui-smooth{scroll-behavior:auto}
           <span>线路墙预解析<span class="sub">出墙后对墙前最多 2 张非直放卡后台预解析，点开即播；网盘线永不预解析/不预转存</span></span></label>
         <label class="switch-row"><input type="checkbox" id="linepredict"/>
           <span>本片线路预测<span class="sub">浏览海报时轻量探活预测本片最快线，点播放零竞速；关闭只影响预热，不改选线</span></span></label>
+        <label class="switch-row"><input type="checkbox" id="iosNextPreload"/>
+          <span>iOS 下一集预加载<span class="sub">当前集播放稳定（转封装完成、CPU 回落）后，后台准备同剧同线下一集，最多 1 集、仅片长 >1 分钟；默认关闭，失败不影响当前播放，关闭即回原行为</span></span></label>
         <label class="switch-row"><input type="checkbox" id="directPlay"/>
           <span>混合直连（视频分片不经 NAS 中转）<span class="sub">仅对验证可裸连的普通 HLS 直放线生效，播放端直连源站分片以省 NAS 带宽/负载；加密、去广告、解析线、网盘等自动回退中转。默认关闭。</span></span></label>
         <div class="btn-row"><button class="primary small" onclick="saveLines()">保存播放设置</button></div>
@@ -2884,6 +2886,7 @@ function diagnoseDevice(dv){
     fix="资源站临时抖动，通常会自动重试；若反复出现请切换线路/源。";
   }else if(st===503){cause="暂无可播片源";fix="该条目暂未匹配到可播资源，稍后再试或搜索同名。";}
   else if(st===500){cause="服务端处理错误（500）";fix="请连同下方诊断信息反馈，多为某个异常响应头/数据形态，会持续完善兼容。";severity="err";}
+  else if(st===499){cause="客户端主动取消请求（499），不是源站或插件报错",fix="常见于切集/退出播放/自动连播时旧请求被取消，可忽略；若同时出现真实播放失败，请重试并查看是否有 5xx 或 302/206 之外的错误。";}
   else if(origin==="upstream"&&st>=400){cause=`飞牛官方后端返回 ${st}`;fix="非插件注入路径，检查官方服务/网络。";}
   else{cause=`请求失败（HTTP ${st}，环节：${STAGE_NAME[stage]||stage}）`;fix="重试；如反复出现请复制诊断信息反馈。";}
   return {dv,cause,fix,severity,st,stage:STAGE_NAME[stage]||stage,
@@ -4599,6 +4602,7 @@ async function saveLines(){
     line_autofail:$("lineAutofail").checked,
     wall_preresolve_enabled:$("wallPreresolve").checked,
     linepredict_enabled:$("linepredict").checked,
+    ios_next_preload_enabled:$("iosNextPreload").checked,
     direct_play_enabled:$("directPlay").checked};
   const r=await jpost("/v/api/ext/config",body);
   if(r.code===0){toast("已保存");Object.assign(CFG,body);}else toast("保存失败 "+r.msg,"fail");
@@ -5115,6 +5119,7 @@ async function init(){
     if($("directPlay"))$("directPlay").checked=CFG.direct_play_enabled===true;
     if($("wallPreresolve"))$("wallPreresolve").checked=CFG.wall_preresolve_enabled!==false;
     if($("linepredict"))$("linepredict").checked=CFG.linepredict_enabled!==false;
+    if($("iosNextPreload"))$("iosNextPreload").checked=CFG.ios_next_preload_enabled===true;
     $("fastestMax").value=CFG.line_fastest_max||6;
     $("fastestTimeout").value=CFG.line_fastest_timeout||4;
     renderKw();

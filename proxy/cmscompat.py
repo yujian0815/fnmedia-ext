@@ -152,6 +152,37 @@ def _int(v) -> int:
         return 0
 
 
+_TVBOX_MARKER_KEYS = ("spider", "wallpaper", "parses", "rules", "doh", "ads",
+                     "ijk", "flags", "hosts", "proxy")
+
+
+def looks_like_tvbox_config(payload) -> bool:
+    """识别 TVBox / FongMi 订阅配置，避免把 sites/lives 当成影片列表。
+
+    订阅配置顶层通常是 ``sites``（站点，含 key/name/type/api）或 ``lives``
+    （直播源），并伴随 spider/parses/rules 等配置键；它没有苹果 CMS 的
+    list/class 结构。宽松的 norm_payload 会从任意层级找 dict 列表，如果不先
+    排除，就会把整份订阅的站点数当成“影片条数”返回（issue #185）。
+    """
+    if not isinstance(payload, dict):
+        return False
+    # 顶层已经是标准/常见 CMS 结构时优先按 CMS 处理，避免误伤碰巧含 sites 的源。
+    if any(isinstance(payload.get(k), list) for k in _LIST_KEYS) \
+            or isinstance(payload.get("class"), list):
+        return False
+    sites = payload.get("sites")
+    lives = payload.get("lives")
+    site_rows = [x for x in sites if isinstance(x, dict)] if isinstance(sites, list) else []
+    live_rows = [x for x in lives if isinstance(x, dict)] if isinstance(lives, list) else []
+    # 订阅站点行的稳定特征：api + key/type；普通 CMS 影片项不会有这两者组合。
+    if any("api" in x and ("key" in x or "type" in x) for x in site_rows):
+        return True
+    marker = any(k in payload for k in _TVBOX_MARKER_KEYS)
+    if live_rows and any("url" in x for x in live_rows) and marker:
+        return True
+    return False
+
+
 def norm_payload(payload) -> dict | None:
     """任意采集响应 → {code:1, page, pagecount, total, list:[vod_*]}。
 
@@ -166,6 +197,9 @@ def norm_payload(payload) -> dict | None:
         if isinstance(payload, list):
             return {"code": 1, "page": 1, "pagecount": 1, "total": len(payload),
                     "list": [norm_record(x) for x in payload if isinstance(x, dict)]}
+        return None
+
+    if looks_like_tvbox_config(payload):
         return None
 
     code = payload.get("code", payload.get("retcode", payload.get("errno", 1)))
@@ -338,4 +372,3 @@ def normalize_text(text: str) -> dict | None:
         except Exception:
             return None
     return norm_payload(payload)
-

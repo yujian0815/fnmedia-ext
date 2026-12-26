@@ -778,6 +778,39 @@ def _probe_fail_hint(sn: dict, api: str) -> str:
     return f"接口返回的内容不是 JSON/XML 采集结构（HTTP 200，{ct or '未知类型'}）"
 
 
+async def _tvbox_config_info(api: str, timeout: float = 8.0) -> dict:
+    """探活失败时补一次 raw 读取，识别 TVBox/FongMi 订阅配置。"""
+    try:
+        async with netutil.async_client(timeout=timeout) as client:
+            # 订阅地址按原样返回配置；不能传 params（否则会丢掉 text.php?hash=
+            # 这类原有查询串），也不追加 ac=list，避免被站点路由拒绝。
+            r = await client.get(api, headers={"User-Agent": "Mozilla/5.0"},
+                                 timeout=timeout, follow_redirects=True)
+            if getattr(r, "status_code", 0) != 200:
+                return {}
+            raw = r.json()
+    except Exception:
+        return {}
+    if not cmscompat.looks_like_tvbox_config(raw):
+        return {}
+    sites = raw.get("sites") if isinstance(raw.get("sites"), list) else []
+    lives = raw.get("lives") if isinstance(raw.get("lives"), list) else []
+    return {"tvbox": True,
+            "sites": sum(1 for x in sites if isinstance(x, dict)),
+            "lives": sum(1 for x in lives if isinstance(x, dict))}
+
+
+def _tvbox_config_error(info: dict) -> str:
+    parts = []
+    if info.get("sites"):
+        parts.append(f"{info['sites']}个站点")
+    if info.get("lives"):
+        parts.append(f"{info['lives']}个直播")
+    suffix = f"（{'/'.join(parts)}）" if parts else ""
+    return (f"这是 TVBox 订阅配置{suffix}，不是苹果CMS采集接口；"
+            "请到「引擎管理→订阅导入」导入，或改填其中的 CMS 接口（api.php/provide/vod）")
+
+
 async def probe_source(api: str, keyword: str = "庆余年",
                        timeout: float = 8.0, source: dict | None = None) -> dict:
     """探测一个采集资源站是否可用。
@@ -803,10 +836,20 @@ async def probe_source(api: str, keyword: str = "庆余年",
                 "count": 0, "sample": "", "error": f"HTTP {status}" if status else type(exc).__name__}
     # 判定只看「有没有列表结构」：海洋CMS/自研站常见 {code:200,list:[...]}。
     if not isinstance(j, dict):
+        info = await _tvbox_config_info(api, timeout)
+        if info.get("tvbox"):
+            return {"ok": False, "status": 200,
+                    "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                    "count": 0, "sample": "", "error": _tvbox_config_error(info)}
         return {"ok": False, "status": 200, "elapsed_ms": ms, "count": 0,
                 "sample": "", "error": "无法识别的采集接口（无 list 结构）"}
     lst = j.get("list")
     if not isinstance(lst, list):
+        info = await _tvbox_config_info(api, timeout)
+        if info.get("tvbox"):
+            return {"ok": False, "status": 200,
+                    "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                    "count": 0, "sample": "", "error": _tvbox_config_error(info)}
         code = j.get("code", j.get("retcode", j.get("errno")))
         hint = f"（接口返回 code={code!r}）" if code is not None else ""
         return {"ok": False, "status": 200, "elapsed_ms": ms, "count": 0,

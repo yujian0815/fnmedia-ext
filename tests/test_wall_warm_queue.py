@@ -69,6 +69,17 @@ class EnqueueTests(unittest.TestCase):
             appmod._WALL_WARM_MAXQ = old
 
 
+class SourceScaleTests(unittest.TestCase):
+    def test_prewarm_disabled_when_source_count_over_limit(self):
+        limit = appmod._WALL_WARM_MAX_SOURCES
+        with patch.object(appmod.config, "enabled_sources",
+                          return_value=[{}] * (limit + 1)):
+            self.assertFalse(appmod._wall_warm_allowed())
+        with patch.object(appmod.config, "enabled_sources",
+                          return_value=[{}] * limit):
+            self.assertTrue(appmod._wall_warm_allowed())
+
+
 class WorkerTests(unittest.TestCase):
     def setUp(self):
         _reset()

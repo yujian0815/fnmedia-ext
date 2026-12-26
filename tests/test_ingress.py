@@ -61,11 +61,16 @@ class IngressTests(unittest.IsolatedAsyncioTestCase):
                 payload = response.json()
                 self.assertEqual(payload["code"], 0)
                 self.assertEqual({row["guid"] for row in payload["data"]}, expected)
+                for row in payload["data"]:
+                    # 官方媒体库条目必带 access_error；虚拟库缺键会让手机严格模型报网络异常
+                    self.assertIs(row["access_error"], False)
                 for guid in expected:
                     detail = await self.client.get("/v/api/v1/mdb/" + guid,
                                                    headers={"User-Agent": ua})
                     self.assertEqual(detail.json()["code"], 0)
                     self.assertEqual(detail.json()["data"]["guid"], guid)
+                    self.assertIs(detail.json()["data"]["access_error"], False)
+                    self.assertEqual(detail.json()["data"]["path_status"], [])
 
     async def test_mediadb_survives_official_invalid_sign(self):
         # 官方鉴权失败时，媒体库列表与计数都必须由插件兜底返回 code=0，

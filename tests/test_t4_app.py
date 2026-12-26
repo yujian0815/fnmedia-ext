@@ -332,6 +332,114 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.history.get(orphan, user="alice"))
         self.assertIsNotNone(self.history.get(orphan, user="bob"))
 
+    async def test_play_list_cache_reuses_and_follows_history_revision(self):
+        """继续观看卡片应缓存；历史变更（revision 前进）后必须重建，不能吐旧进度。"""
+        orphan = "c" * 32
+        snapshot = {"guid": orphan, "title": "缓存验证片", "year": "2024",
+                    "type_name": "电影", "poster": "", "lines": {}}
+        self.history.record({"item_guid": orphan, "ts": 30, "duration": 3600},
+                            user="alice", snapshot=snapshot)
+        headers = {"Authorization": "alice-token",
+                   "User-Agent": "1.12.2 (com.trim.media.ios; build:1122011; iOS 27.2)"}
+
+        def resolve_user(_request):
+            return {"known": True, "guid": "alice", "name": "Alice", "is_admin": False}
+
+        with patch.object(appmod.fnusers, "resolve", side_effect=resolve_user), \
+                patch.object(appmod, "_build_play_online_cards",
+                             wraps=appmod._build_play_online_cards) as build:
+            first = (await self.client.get("/v/api/v1/play/list",
+                                           headers=headers)).json()["data"]
+            second = (await self.client.get("/v/api/v1/play/list",
+                                            headers=headers)).json()["data"]
+            self.assertEqual(first[0]["ts"], 30)
+            self.assertEqual(second[0]["ts"], 30)
+            self.assertEqual(build.call_count, 1)
+
+            # 不经过 /play/record 直接写 history（如 iOS relay / 历史继承）也必须失效。
+            self.history.record({"item_guid": orphan, "ts": 90,
+                                 "duration": 3600}, user="alice", snapshot=snapshot)
+            third = (await self.client.get("/v/api/v1/play/list",
+                                           headers=headers)).json()["data"]
+            self.assertEqual(third[0]["ts"], 90)
+            self.assertEqual(build.call_count, 2)
+
+            # 别的账号写历史不应让当前账号的缓存失效（revision 按账号隔离）。
+            self.history.record({"item_guid": orphan, "ts": 45,
+                                 "duration": 3600}, user="bob", snapshot=snapshot)
+            fourth = (await self.client.get("/v/api/v1/play/list",
+                                            headers=headers)).json()["data"]
+            self.assertEqual(fourth[0]["ts"], 90)
+            self.assertEqual(build.call_count, 2)
+
+            # iOS relay 等走 set_position 的写入同样必须让缓存失效并重建。
+            self.history.set_position(orphan, 120, 3600, user="alice")
+            fifth = (await self.client.get("/v/api/v1/play/list",
+                                           headers=headers)).json()["data"]
+            self.assertEqual(fifth[0]["ts"], 120)
+            self.assertEqual(build.call_count, 3)
+
+    async def test_play_record_invalidates_cache_and_refreshes_in_background(self):
+        orphan = "d" * 32
+        snapshot = {"guid": orphan, "title": "记录刷新片", "year": "2024",
+                    "type_name": "电影", "poster": "", "lines": {}}
+        self.history.record({"item_guid": orphan, "ts": 10, "duration": 3600},
+                            user="alice", snapshot=snapshot)
+        headers = {"Authorization": "alice-token"}
+
+        def resolve_user(_request):
+            return {"known": True, "guid": "alice", "name": "Alice", "is_admin": False}
+
+        with patch.object(appmod.fnusers, "resolve", side_effect=resolve_user), \
+                patch.object(appmod, "_schedule_play_cards_refresh",
+                             wraps=appmod._schedule_play_cards_refresh) as schedule:
+            listed = (await self.client.get("/v/api/v1/play/list",
+                                            headers=headers)).json()["data"]
+            self.assertEqual(listed[0]["ts"], 10)
+            key = (id(self.history), "alice")
+            self.assertIn(key, appmod._PLAY_CARDS_CACHE)
+
+            recorded = await self.client.post(
+                "/v/api/v1/play/record",
+                json={"item_guid": orphan, "ts": 60, "duration": 3600},
+                headers=headers)
+            self.assertEqual(recorded.status_code, 200)
+            # 写入口必须淘汰旧缓存并后台重建；等重建完成后再读应拿到新进度。
+            schedule.assert_called_once_with("alice")
+            task = appmod._PLAY_CARDS_INFLIGHT.get(key)
+            if task is not None:
+                await task
+            listed = (await self.client.get("/v/api/v1/play/list",
+                                            headers=headers)).json()["data"]
+            self.assertEqual(listed[0]["ts"], 60)
+
+    async def test_play_list_cache_normalizes_per_client_without_leaking_types(self):
+        orphan = "e" * 32
+        snapshot = {"guid": orphan, "title": "评分缓存片", "year": "2024",
+                    "type_name": "电影", "score": "8.5", "poster": "", "lines": {}}
+        self.history.record({"item_guid": orphan, "ts": 20, "duration": 3600},
+                            user="alice", snapshot=snapshot)
+
+        def resolve_user(_request):
+            return {"known": True, "guid": "alice", "name": "Alice", "is_admin": False}
+
+        ios_headers = {"Authorization": "alice-token",
+                       "User-Agent": "1.12.2 (com.trim.media.ios; build:1122011; iOS 27.2)"}
+        web_headers = {"Authorization": "alice-token", "User-Agent": "trimemedia-web"}
+        with patch.object(appmod.fnusers, "resolve", side_effect=resolve_user), \
+                patch.object(appmod, "_build_play_online_cards",
+                             wraps=appmod._build_play_online_cards) as build:
+            ios_rows = (await self.client.get("/v/api/v1/play/list",
+                                              headers=ios_headers)).json()["data"]
+            web_rows = (await self.client.get("/v/api/v1/play/list",
+                                              headers=web_headers)).json()["data"]
+            self.assertEqual(ios_rows[0]["guid"], orphan)
+            self.assertEqual(web_rows[0]["guid"], orphan)
+            self.assertIsInstance(ios_rows[0]["vote_average"], str)
+            self.assertNotIsInstance(web_rows[0]["vote_average"], str)
+            # 缓存存的是规整前卡片，跨端复用不应重复构建或把 iOS 的字符串评分泄给 Web。
+            self.assertEqual(build.call_count, 1)
+
     async def test_app_range_header_and_first_middle_last(self):
         self.protected = True
         _, eg = await self.load_episode()

@@ -192,25 +192,22 @@ grep -n "browsePage\|rankPage\|searchPage\|getEpisodes\b" /tmp/up/server/src/ser
 `core/package.json` 改回去重装；上游如果停更，`core/` 里的签名/解密实现仍可继续用，
 失效点通常是 `service/app-source.js` 的取址域名与 `core/pure-sign.js` 的签名算法。
 
-### 管理页「检查内核更新」（2026-12-09 起）
+### 管理页「检查内核状态」（2026-12-25 起）
 
-红果页只有一个入口：**检查内核更新**（`GET /v/api/ext/hongguo/kernel?refresh=1`）——点一次
-显示本地内核、上游最新 tag 与发布时间，结论一行（已是最新 / 有新版 / 查询失败）。结果缓存
-10 分钟（GitHub 未鉴权 60 次/小时），失败不缓存、可立刻重试；直连 `api.github.com` 失败时
-依次尝试 `gh-proxy.com`、`ghfast.top` 前缀。
+红果页只有一个内核入口：**检查内核状态**（`GET /v/api/ext/hongguo/kernel?refresh=1`）——
+纯本地比对，**不访问 GitHub、不查询/显示上游最新版本**，不做后台轮询。页面只显示本地
+内核与插件内置兼容内核（`RUNTIME_VERSION`），结论两类：
 
-页面上**不放外链、不显示 release 更新内容**：需要看全文自己去 release 页，
-`kernel_status()` 的 `notes` 字段仍然返回，只是界面不渲染。
-
-设计上只读：不下载、不替换、不重启，升级仍走「一键修复 / 一键部署」；也不做后台轮询，
-无请求时零网络开销。
+- 一致：已是最新兼容内核；内核更新随插件版本发布。
+- 不一致（本地过旧、同基础版本但缺少 `+fnmedia` 兼容后缀、或本地高于内置）：提示点
+  「一键修复」对齐插件内置版本；不要手动替换插件文件（上游发行包不含
+  `compat.js`/`compat-tc.js`，替换会导致 `preflight` 报「内核不完整」且一键修复被拦截）。
 
 「本地内核」读取实际安装的 `state/hongguo-native/app/package.json`（读不到时回退插件内置
-`RUNTIME_VERSION`），因此手动替换过 app 目录时显示的是实际版本而不是内置常量；
-响应同时返回 `bundled`（插件内置版本）。提示文案不再引导用户按 §8 手动改文件：
-插件内置已包含上游版本时请点「一键修复」，上游领先插件时等插件升级，切勿手动替换
-`proxy/assets/hongguo-web/core`（上游发行包不含 `compat.js`/`compat-tc.js`，替换会导致
-`preflight` 报「内核不完整」且一键修复被拦截）。
+`RUNTIME_VERSION`），因此手动替换过 app 目录时显示的是实际版本而不是内置常量。
+`refresh=1` 与 `force` 仅为兼容旧入口保留，本地比对无缓存、无网络；`latest`、`notes` 等
+上游发行版字段已从响应移除。上游版本只由维护者自行跟进，不再展示给用户，避免误以为
+可以跟随上游升级。
 
 「一键修复」在 `app/` 缺失、缺少 `compat.js` 或实际安装版本与插件内置版本不一致时，会按内置
 `CORE` 重装（保留 `server/config/apikeys.json`）；只有版本与文件都一致时才仅重启服务。

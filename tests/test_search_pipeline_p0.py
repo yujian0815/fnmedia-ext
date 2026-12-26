@@ -409,6 +409,20 @@ class ProviderIsolationTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RelevanceTests(unittest.IsolatedAsyncioTestCase):
+    def test_badges_only_computed_for_returned_cards(self):
+        low, high = _source("low"), _source("high")
+        keep = _title(low, "keep", name="Keep", year="2024")
+        drop = _title(high, "drop", name="Drop", year="2024")
+        with patch.object(appmod.config, "get", return_value={
+                "prefer_quality_source": False, "auto_best_source": False,
+                "source_priority": {}, "max_per_keyword": 1}), \
+                patch.object(appmod, "_brief_line_flags",
+                             return_value=("", None, set())) as flags:
+            out = appmod._briefs_from_titles([keep, drop], "Keep", 1,
+                                             [low, high], persist=False)
+        self.assertEqual([item["title"] for item in out], ["Keep"])
+        self.assertEqual(flags.call_count, 1)
+
     async def test_exact_year_then_exact_title_then_fuzzy_precedes_quality_and_maxn(self):
         low, high = _source("low"), _source("high")
         exact_year = _title(low, "exact-year", name="Target", year="2024", episodes=1)

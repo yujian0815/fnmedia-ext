@@ -504,19 +504,10 @@ def stop() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 上游跟进（hongguo-web 一旦改签名/接口，内核就得跟着升）
+# 内核兼容状态（内核跟随插件版本发布）
 #
-# 只做「查最新发行版 + 和本地比较」这一件事：不自动下载、不自动替换。真正升级
-# 仍然走管理页「一键修复 / 一键部署」（install_runtime 会把 core/ 重新同步）。
-# 结果缓存 10 分钟，避免管理页反复点击把 GitHub 未鉴权的 60 次/小时打满。
-KERNEL_REPO = "sunnysky123/hongguo-web"
-KERNEL_RELEASES_URL = "https://github.com/%s/releases" % KERNEL_REPO
-KERNEL_ATOM_URL = "https://github.com/%s/releases.atom" % KERNEL_REPO
-KERNEL_API = "https://api.github.com/repos/%s/releases/latest" % KERNEL_REPO
-# 国内直连 api.github.com 时常超时；实测 gh-proxy 能代理 API 路径。
-KERNEL_MIRRORS = ("https://gh-proxy.com/", "https://ghfast.top/")
-KERNEL_CHECK_TTL = 600.0
-_kernel_cache = {"ts": 0.0, "data": None}
+# 只做「本地安装版本 vs 插件内置兼容版本」比对：不查询上游、不下载、不替换。
+# 真正升级/对齐仍走管理页「一键修复 / 一键部署」（install_runtime 会重新同步 core/）。
 
 
 def _version_tuple(text: str) -> tuple:
@@ -526,27 +517,6 @@ def _version_tuple(text: str) -> tuple:
         return tuple(int(p) for p in parts)
     except ValueError:
         return ()
-
-
-def _fetch_latest_release(timeout: float = 6.0) -> tuple:
-    """返回 (payload, endpoint, error)。payload 为 GitHub release JSON。"""
-    last = ""
-    for prefix in ("",) + KERNEL_MIRRORS:
-        url = prefix + KERNEL_API
-        try:
-            resp = httpx.get(url, timeout=timeout, follow_redirects=True,
-                             headers={"User-Agent": "fnmedia-ext/kernel-check",
-                                      "Accept": "application/vnd.github+json"})
-            if resp.status_code != 200:
-                last = "HTTP %s" % resp.status_code
-                continue
-            data = resp.json()
-            if isinstance(data, dict) and data.get("tag_name"):
-                return data, (prefix or "direct"), ""
-            last = "响应缺少 tag_name"
-        except Exception as exc:  # 网络/JSON/证书
-            last = "%s: %s" % (type(exc).__name__, exc)
-    return None, "", last or "无法访问 GitHub"
 
 
 def installed_version() -> str:
@@ -562,68 +532,40 @@ def installed_version() -> str:
 
 
 def kernel_status(force: bool = False) -> dict:
-    """查询上游最新内核版本并与本地比对（纯读取，不落地、不安装）。"""
-    now = time.time()
-    data = _kernel_cache.get("data")
-    if data and not force and now - float(_kernel_cache.get("ts") or 0.0) < KERNEL_CHECK_TTL:
-        return dict(data, cached=True)
+    """检查本地安装的内核是否与插件内置兼容版一致（纯读取，不联网）。
 
-    payload, endpoint, error = _fetch_latest_release()
+    内核只随插件版本发布，不再查询/提示上游版本；用户只需要知道本地是否
+    需要「一键修复」对齐插件内置的兼容版本。force 参数仅为兼容旧调用保留。
+    """
+    del force  # 本地检查无缓存、无网络
     local_version = installed_version()
+    bundled_version = RUNTIME_VERSION
+    local_t, bundled_t = _version_tuple(local_version), _version_tuple(bundled_version)
     out = {
-        "local": local_version,
-        "bundled": RUNTIME_VERSION,
-        "latest": "",
-        "published_at": "",
-        "html_url": KERNEL_RELEASES_URL,
-        "notes": "",
-        "endpoint": endpoint,
-        "cached": False,
-        "checked_at": int(now),
-        "repo": KERNEL_REPO,
-    }
-    if payload is None:
-        out.update({"ok": False, "status": "unknown", "update_available": False,
-                    "message": "查询上游失败（%s）；可直接打开发行页确认。" % error})
-        # 失败不写缓存：下次点击立即重试
-        return out
-
-    tag = str(payload.get("tag_name") or "").strip()
-    latest = tag[1:] if tag[:1] in ("v", "V") else tag
-    body = str(payload.get("body") or "").strip()
-    out.update({
         "ok": True,
-        "latest": latest,
-        "published_at": str(payload.get("published_at") or "")[:19].replace("T", " "),
-        "html_url": str(payload.get("html_url") or KERNEL_RELEASES_URL),
-        "notes": body[:600],
-        "atom": KERNEL_ATOM_URL,
-    })
-    local_t, latest_t = _version_tuple(local_version), _version_tuple(latest)
-    bundled_t = _version_tuple(RUNTIME_VERSION)
-    if not latest_t:
-        out.update({"status": "unknown", "update_available": False,
-                    "message": "上游返回的版本号无法解析（%s）。" % tag})
-    elif latest_t > local_t:
-        if bundled_t >= latest_t and bundled_t > local_t:
-            message = ("插件内置内核 v%s 已包含上游 v%s（本地 v%s）；"
-                       "请点「一键修复」安装，不要手动替换插件文件。"
-                       % (RUNTIME_VERSION, latest, local_version))
-        else:
-            message = ("上游有新版 v%s（本地 v%s，插件内置 v%s）；"
-                       "当前插件尚未集成该版本，请等待插件发布新版后再点「一键修复」；"
-                       "手动替换会被一键修复覆盖，且上游包缺少兼容补丁，不要手动替换插件文件。"
-                       % (latest, local_version, RUNTIME_VERSION))
-        out.update({"status": "new", "update_available": True,
-                    "message": message})
-    elif latest_t < local_t:
-        out.update({"status": "ahead", "update_available": False,
-                    "message": "本地 v%s 比上游 v%s 还新（可能是自编译版本）。"
-                               % (local_version, latest)})
+        "local": local_version,
+        "bundled": bundled_version,
+        "checked_at": int(time.time()),
+    }
+    if local_version == bundled_version:
+        out.update({
+            "status": "same",
+            "update_available": False,
+            "message": "已是最新兼容内核（v%s）；内核更新随插件版本发布。" % bundled_version,
+        })
+        return out
+    if local_t and bundled_t and local_t < bundled_t:
+        status = "update"
+        message = ("本地内核 v%s 低于插件内置兼容内核 v%s；请点「一键修复」安装，"
+                   "不要手动替换插件文件。" % (local_version, bundled_version))
+    elif local_t and bundled_t and local_t > bundled_t:
+        status = "ahead"
+        message = ("本地内核 v%s 高于插件内置兼容内核 v%s；如非另行安装的兼容构建，"
+                   "请点「一键修复」恢复插件内置版本。" % (local_version, bundled_version))
     else:
-        suffix = ("" if bundled_t <= local_t else
-                  "插件内置 v%s，可用「一键修复」对齐。" % RUNTIME_VERSION)
-        out.update({"status": "same", "update_available": False,
-                    "message": "已是最新（v%s）。%s" % (local_version, suffix)})
-    _kernel_cache.update({"ts": now, "data": out})
+        status = "mismatch"
+        message = ("本地内核 v%s 与插件内置兼容内核 v%s 不一致（可能缺少本地兼容补丁）；"
+                   "请点「一键修复」对齐，不要手动替换插件文件。"
+                   % (local_version, bundled_version))
+    out.update({"status": status, "update_available": True, "message": message})
     return out

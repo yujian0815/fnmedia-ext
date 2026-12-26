@@ -211,5 +211,45 @@ class VirtualLibraryCategoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(data["jump_list"])
 
 
+class VirtualLibraryOfficialSchemaTests(unittest.IsolatedAsyncioTestCase):
+    """进入虚拟库时 item/mdb 缺官方必备字段会被手机严格模型整页判网络异常。
+
+    2026-12-25 用真实签名直连官方上游对比：官方 mdb 带 access_error/path_status，
+    官方 item 根节点带 is_watched；虚拟库此前均缺。补上后与官方形状对齐。
+    """
+
+    async def _get(self, path, ua=IOS_UAS[0]):
+        with patch.object(appmod.chart_cache, "items", lambda cat: []):
+            async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=appmod.app),
+                    base_url="http://test") as client:
+                return await client.get(path, headers={"user-agent": ua})
+
+    async def test_hot_library_mdb_has_access_error_and_path_status(self):
+        resp = await self._get("/v/api/v1/mdb/" + HOT_MOVIE_GUID)
+        self.assertEqual(resp.status_code, 200)
+        payload = resp.json()
+        self.assertEqual(payload["code"], 0)
+        data = payload["data"]
+        self.assertIs(data["access_error"], False)
+        self.assertEqual(data["path_status"], [])
+
+    async def test_hot_library_item_root_has_is_watched(self):
+        resp = await self._get("/v/api/v1/item/" + HOT_MOVIE_GUID +
+                               "?guid=" + HOT_MOVIE_GUID + "&lan=zh-CN")
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()["data"]
+        self.assertEqual(data["type"], "MediaDB")
+        self.assertEqual(data["is_watched"], 0)
+        self.assertEqual(data["is_favorite"], 0)
+        self.assertEqual(data["watched"], 0)
+        self.assertEqual(data["season_number"], 0)
+
+    async def test_base_item_detail_carries_is_watched(self):
+        from inject import _base_item
+        item = _base_item(guid="g", type="MediaDB", title="t", can_play=1)
+        self.assertEqual(item["is_watched"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()
