@@ -21,6 +21,7 @@ from starlette.requests import Request
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
 import app as appmod  # noqa: E402
+import inject  # noqa: E402
 
 
 FQ_HEIC = ("https://p3-reading-sign.fqnovelpic.com/novel-pic/"
@@ -31,7 +32,8 @@ BYTEIMG = ("https://p6-novel.byteimg.com/novel-pic/"
 
 
 def _tok(url: str) -> str:
-    return base64.urlsafe_b64encode(url.encode()).decode().rstrip("=")
+    # 签名 token（去掉 .jpg 后缀）；_serve_online_poster 兼容带/不带 .jpg。
+    return inject._poster(url)[len(inject._IMG_BASE):-4]
 
 
 def _request() -> Request:

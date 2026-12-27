@@ -28,6 +28,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 
+import netutil
+
 
 # 优先用内联在 proxy/_vendor 的 segno（fpk 现场无需联网安装），回退系统包
 _VENDOR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_vendor")
@@ -199,7 +201,7 @@ def _client(cookie: str = "") -> _SharedClient:
             if cookie:
                 h["Cookie"] = cookie
             cli = httpx.Client(
-                verify=False, trust_env=False, timeout=30,
+                verify=netutil.tls_verify(), trust_env=False, timeout=30,
                 follow_redirects=True, headers=h,
                 limits=httpx.Limits(max_connections=8,
                                     max_keepalive_connections=8))
@@ -780,7 +782,7 @@ def _download_url(pickcode: str) -> str:
     h = {"User-Agent": _UA_DL, "Cookie": cookie, "Referer": "https://115.com/",
          "Origin": "https://115.com", "Accept": "application/json, text/plain, */*",
          "Content-Type": "application/json"}
-    with httpx.Client(verify=False, trust_env=False, timeout=30,
+    with httpx.Client(verify=netutil.tls_verify(), trust_env=False, timeout=30,
                       follow_redirects=True, headers=h) as c:
         r = c.post(f"https://proapi.115.com/app/chrome/downurl?t={ts}",
                    json={"data": payload})

@@ -27,6 +27,16 @@ class ClassifyTests(unittest.TestCase):
         self.assertEqual(ext_auth.classify("POST", "/v/api/ext/pan/cookie"), "admin")
         self.assertEqual(ext_auth.classify("GET", "/v/api/ext/status"), "admin")
         self.assertEqual(ext_auth.classify("GET", "/v/api/ext/catvod/credentials"), "admin")
+        for path in ("/v/api/ext/catvod/home", "/v/api/ext/catvod/search",
+                     "/v/api/ext/drpy/detail", "/v/api/ext/drpy/play",
+                     "/v/api/ext/guard/home", "/v/api/ext/guard-native/search"):
+            self.assertEqual(ext_auth.classify("GET", path), "admin", path)
+        self.assertFalse(ext_auth.authorize(
+            "GET", "/v/api/ext/catvod/search", GW, KNOWN)[0])
+        self.assertEqual(
+            ext_auth.classify("GET", "/v/ext/catvod/redirect"), "open")
+        self.assertEqual(ext_auth.classify(
+            "GET", "/v/api/ext/guard-native/dash/k/index.m3u8"), "open")
         self.assertEqual(ext_auth.classify("GET", "/v/api/ext/skip-marks"), "known")
         self.assertEqual(ext_auth.classify("DELETE", "/v/api/ext/skip-marks"), "known")
         self.assertEqual(ext_auth.classify("POST", "/v/api/ext/danmaku/comments"), "known")
@@ -51,17 +61,50 @@ class AuthorizeTests(unittest.TestCase):
         self.assertTrue(ext_auth.authorize("POST", "/v/api/ext/config", GW, ADMIN)[0])
 
     def test_local_direct_allowed(self):
+        tok = "local-token-test-" + "x" * 32
+        ext_auth.set_local_token(tok)
+        self.addCleanup(ext_auth.set_local_token, "")
         for h in ({"host": "x"}, {"host": "localhost"},
                   {"host": "fnmedia.self"}, {}):
-            self.assertTrue(ext_auth.authorize(
+            # 仅 Host 不再放行（防反代伪造 Host 绕过）。
+            self.assertFalse(ext_auth.authorize(
                 "POST", "/v/api/ext/cache/clear", h, ANON)[0], h)
+            self.assertTrue(ext_auth.authorize(
+                "POST", "/v/api/ext/cache/clear",
+                dict(h, **{"x-fnmedia-local": tok}), ANON)[0], h)
+        for h in ({"host": "x"}, {"host": "localhost"},
+                  {"host": "fnmedia.self"}, {}):
+            self.assertTrue(ext_auth.is_local_direct(h, "127.0.0.1"))
+            self.assertTrue(ext_auth.is_local_direct(h, "testclient"))
+        self.assertTrue(ext_auth.is_local_direct(
+            {"host": "x", "x-fnmedia-local": tok}))
+        self.assertFalse(ext_auth.is_local_direct(
+            {"host": "x", "x-fnmedia-local": "wrong"}))
 
     def test_gateway_not_local(self):
         self.assertFalse(ext_auth.is_local_direct(GW))
+        self.assertFalse(ext_auth.is_local_direct({"host": "localhost"}))
         self.assertFalse(ext_auth.is_local_direct(
             {"host": "localhost", "x-fnmedia-via": "webui-gateway"}))
         self.assertFalse(ext_auth.is_local_direct(
             {"host": "localhost", "origin": "http://localhost:6688"}))
+
+    def test_local_token_file_private_and_stable(self):
+        old = ext_auth.local_token()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                tok = ext_auth.ensure_local_token(td)
+                self.assertGreaterEqual(len(tok), 32)
+                path = Path(td) / "local-admin-token"
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                self.assertEqual(ext_auth.ensure_local_token(td), tok)
+                self.assertTrue(ext_auth.is_local_direct(
+                    {"host": "localhost", "x-fnmedia-local": tok}))
+                self.assertFalse(ext_auth.is_local_direct(
+                    {"host": "localhost", "x-fnmedia-local": "wrong"}))
+                self.assertFalse(ext_auth.is_local_direct({"host": "localhost"}))
+        finally:
+            ext_auth.set_local_token(old)
 
     def test_csrf_blocked(self):
         evil = dict(GW, origin="http://evil.example")

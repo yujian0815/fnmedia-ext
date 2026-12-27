@@ -46,7 +46,18 @@ class FakeResponse:
 
 def _req(src=SRC_A, extra=None, headers=None, method="GET"):
     from urllib.parse import urlencode
-    qs = urlencode(extra or {"u": appmod.b64e(src)})
+    params = dict(extra or {"u": appmod.b64e(src)})
+    real_src = src
+    if "u" in params:
+        try:
+            real_src = appmod.b64d(params["u"])
+        except Exception:
+            pass
+    qs_extra = urlencode({k: v for k, v in params.items()
+                          if k not in ("u", "s")})
+    if "u" in params and "s" not in params:
+        params["s"] = appmod._seg_sig("mg", real_src, qs_extra)
+    qs = urlencode(params)
     return Request({"type": "http", "method": method, "path": "/seg",
                     "headers": headers or [], "query_string": qs.encode()})
 

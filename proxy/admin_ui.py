@@ -2444,7 +2444,7 @@ const FEAT_DDUO=false,FEAT_ADULT=false;
 
 function toast(m,kind){const t=$("toast");t.textContent=m;t.className="show "+(kind==="fail"?"fail":"ok");
   clearTimeout(window._tt);window._tt=setTimeout(()=>t.className="",2200);}
-function esc(s){return String(s==null?"":s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));}
+function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 async function _jsonBody(r,p){
   let txt="";
   try{txt=await r.text();}catch(e){throw new Error("读取服务器响应失败，请稍后重试");}
@@ -3013,14 +3013,15 @@ function libGroupOf(L){
   return "";
 }
 function libCardHtml(L,ic){
-  return `<div class="lib" data-g="${L.guid}"><div class="ic">${icon(ic)}</div>
+  return `<div class="lib" data-g="${esc(L.guid)}"><div class="ic">${icon(ic)}</div>
     <div style="flex:1;min-width:0"><div class="t">${esc(L.title)}</div>
       <div class="c">${libGroupOf(L)==="hot"?(L.count+" 条"):(L.count?("路由 "+L.count):"建库中…")}</div></div>
     <label class="pin" title="在飞牛影视媒体库列表中置顶">
-      <input type="checkbox" ${L.pinned?"checked":""} onchange="togglePin('${L.guid}',this)"/>置顶</label>
+      <input type="checkbox" ${L.pinned?"checked":""} onchange="togglePin(this)" data-guid="${esc(L.guid)}"/>置顶</label>
   </div>`;
 }
-async function togglePin(guid,el){
+async function togglePin(el){
+  const guid=(el&&el.dataset&&el.dataset.guid)||"";
   try{
     const r=await jpost("/v/api/ext/lib/pin",{guid,pinned:el.checked});
     if(r.code===0){toast(el.checked?"已置顶":"已取消置顶");LIBS.forEach(x=>{if(x.guid===guid)x.pinned=el.checked;});}
@@ -3040,13 +3041,14 @@ function renderLibManage(){
     <div style="display:flex;align-items:center;gap:8px;padding:6px 8px;border:1px solid var(--line);border-radius:8px">
       <span class="ic">${icon(kindIcon(L))}</span>
       <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(L.title)}</span>
-      <button class="small" style="padding:2px 8px" ${i===0?"disabled":""} onclick="moveLib('${L.key}',-1)">上移</button>
-      <button class="small" style="padding:2px 8px" ${i===arr.length-1?"disabled":""} onclick="moveLib('${L.key}',1)">下移</button>
+      <button class="small" style="padding:2px 8px" ${i===0?"disabled":""} onclick="moveLib(this,-1)" data-key="${esc(L.key)}">上移</button>
+      <button class="small" style="padding:2px 8px" ${i===arr.length-1?"disabled":""} onclick="moveLib(this,1)" data-key="${esc(L.key)}">下移</button>
       <label style="margin:0;font-size:12px;display:inline-flex;align-items:center;gap:4px" title="在飞牛影视中显示">
-        <input type="checkbox" ${!L.hidden?"checked":""} onchange="toggleLibVisible('${L.key}',this)"/>显示</label>
+        <input type="checkbox" ${!L.hidden?"checked":""} onchange="toggleLibVisible(this)" data-key="${esc(L.key)}"/>显示</label>
     </div>`).join("");
 }
-async function moveLib(key,dir){
+async function moveLib(el,dir){
+  const key=(el&&el.dataset&&el.dataset.key)||"";
   const arr=orderedManageLibs(),keys=arr.map(L=>L.key);
   const i=keys.indexOf(key),j=i+dir;
   if(i<0||j<0||j>=keys.length)return;
@@ -3055,7 +3057,8 @@ async function moveLib(key,dir){
   const r=await jpost("/v/api/ext/lib/order",{order:keys,placement:LIBMETA.placement});
   if(r.code===0){await loadLibs();renderLibrary();toast("顺序已保存");}else toast(r.msg||"排序保存失败","fail");
 }
-async function toggleLibVisible(key,el){
+async function toggleLibVisible(el){
+  const key=(el&&el.dataset&&el.dataset.key)||"";
   try{
     const r=await jpost("/v/api/ext/lib/visibility",{key,hidden:!el.checked});
     if(r.code===0){const L=LIBS.find(x=>x.key===key);if(L)L.hidden=!el.checked;
@@ -3103,31 +3106,37 @@ function renderAcl(){
     const checks=libs.map(L=>{
       const on=allow?allow.has(L.key):true,dis=allow?"":"disabled";
       return `<label style="display:inline-flex;align-items:center;gap:4px;margin:2px 10px 2px 0;font-size:12px">
-        <input type="checkbox" data-k="${L.key}" ${on?"checked":""} ${dis}/>${esc(L.title)}</label>`;
+        <input type="checkbox" data-k="${esc(L.key)}" ${on?"checked":""} ${dis}/>${esc(L.title)}</label>`;
     }).join("");
     const onlineOn=allow?allow.has("__online__"):true;
     return `<div style="border:1px solid var(--line);border-radius:9px;padding:9px;margin:8px 0">
       <div style="display:flex;align-items:center;gap:10px;margin-bottom:4px;flex-wrap:wrap">
         <b>${esc(u.name)}${u.is_admin?' <span class="sub">（管理员始终全部可见）</span>':''}</b>
-        <label style="margin-left:auto;font-size:12px"><input type="checkbox" ${configured?"checked":""} onchange="toggleAclMode('${u.guid}',this)"/> 单独授权</label>
+        <label style="margin-left:auto;font-size:12px"><input type="checkbox" ${configured?"checked":""} onchange="toggleAclMode(this)" data-guid="${esc(u.guid)}"/> 单独授权</label>
       </div>
-      <div data-acl-libs="${u.guid}" ${configured?"":"style='opacity:.5'"}>
+      <div data-acl-libs="${esc(u.guid)}" ${configured?"":"style='opacity:.5'"}>
         <label style="display:inline-flex;align-items:center;gap:4px;margin:2px 10px 2px 0;font-size:12px">
           <input type="checkbox" data-k="__online__" ${onlineOn?"checked":""} ${configured?"":"disabled"}/>在线搜索/片源</label>
         ${checks}
       </div>
       <div class="btn-row" style="margin-top:6px">
-        <button class="primary small" onclick="saveAcl('${u.guid}')">保存该账号</button></div></div>`;
+        <button class="primary small" onclick="saveAcl(this)" data-guid="${esc(u.guid)}">保存该账号</button></div></div>`;
   }).join("") || '<div class="hint">未发现飞牛影视账号（在飞牛系统“用户管理”创建并用该账号登录影视后出现）。</div>';
 }
-function toggleAclMode(guid,el){
-  const area=document.querySelector(`[data-acl-libs="${guid}"]`);
+function aclArea(guid){
+  return Array.from(document.querySelectorAll("[data-acl-libs]"))
+    .find(x=>x.getAttribute("data-acl-libs")===guid)||null;
+}
+function toggleAclMode(el){
+  const guid=(el&&el.dataset&&el.dataset.guid)||"";
+  const area=aclArea(guid);if(!area)return;
   area.querySelectorAll("input").forEach(cb=>{cb.disabled=!el.checked;});
   area.style.opacity=el.checked?"1":".5";
   if(!el.checked){saveAclRaw(guid,null);}
 }
-async function saveAcl(guid){
-  const area=document.querySelector(`[data-acl-libs="${guid}"]`);
+async function saveAcl(el){
+  const guid=(el&&el.dataset&&el.dataset.guid)||"";
+  const area=aclArea(guid);if(!area)return;
   const allow=Array.from(area.querySelectorAll("input:checked")).map(cb=>cb.getAttribute("data-k"));
   await saveAclRaw(guid,allow);
 }
@@ -4572,10 +4581,11 @@ async function loadCacheStatus(){
     ];
     box.innerHTML=items.map(([k,label,val,note])=>`<div class="cache-item">
       <div class="cn">${label}</div><div class="cv">${val||"-"}<br><span style="opacity:.7">${note}</span></div>
-      <button class="small danger" style="width:100%" onclick="clearCaches(['${k}'])">清除</button></div>`).join("");
+      <button class="small danger" style="width:100%" onclick="clearCaches(this)" data-key="${esc(k)}">清除</button></div>`).join("");
   }catch(e){box.innerHTML='<div class="muted sm">读取失败</div>';}
 }
 async function clearCaches(targets){
+  if(targets&&targets.dataset)targets=[targets.dataset.key];
   const labels={titles:"在线资源缓存（会重启服务）",charts:"热门榜单",catalog:"海量库",search:"搜索缓存",health:"源健康画像"};
   const names=targets.map(t=>labels[t]||t).join("、");
   if(!await uiConfirm({title:"确认清空",body:"确定清除："+names+" ？",danger:true}))return;

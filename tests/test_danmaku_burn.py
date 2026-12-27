@@ -121,9 +121,10 @@ class BurnPlaybackTests(unittest.TestCase):
         self.assertEqual(len(lines), 2)
         for line, name in zip(lines, ("seg0000.ts", "seg0001.ts")):
             self.assertIn("/v/media/online/mg-1/seg?u=", line)
-            raw = line.split("u=", 1)[1]
+            raw = line.split("u=", 1)[1].split("&", 1)[0]
             decoded = base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)).decode()
             self.assertTrue(decoded.endswith(f"/v/danmaku/burn/{skey}/0/{name}"))
+            self.assertIn("&s=", line)
 
     def test_burn_local_path_only_accepts_burn_prefix(self):
         self.assertTrue(appmod._burn_local_path(
@@ -243,8 +244,8 @@ class BurnRouteTests(unittest.IsolatedAsyncioTestCase):
         (d / "seg0000.ts").write_bytes(b"\x47" * 376)
         label = ("http://media.example.com"
                  f"/v/danmaku/burn/{self.skey}/0/seg0000.ts")
-        u = base64.urlsafe_b64encode(label.encode()).decode().rstrip("=")
-        r = await self.client.get(f"/v/media/online/mg-1/seg?u={u}")
+        query = appmod._seg_url("mg-1", label).split("?", 1)[1]
+        r = await self.client.get(f"/v/media/online/mg-1/seg?{query}")
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.content, b"\x47" * 376)
         self.assertIn("mp2t", r.headers.get("content-type", ""))

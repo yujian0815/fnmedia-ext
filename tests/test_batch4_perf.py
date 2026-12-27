@@ -10,7 +10,7 @@ import app as appmod
 import inject as inj
 
 def _tok(url):
-    return base64.urlsafe_b64encode(url.encode()).decode().rstrip("=")
+    return inj._poster(url)[len(inj._IMG_BASE):-4]
 def _req(path="/online/x.jpg", qs=b"", headers=None):
     return Request({"type": "http", "method": "GET", "path": path,
                     "query_string": qs, "headers": headers or []})
@@ -83,7 +83,7 @@ class M3u8EtagTests(unittest.TestCase):
 class SegOkCacheTests(unittest.TestCase):
     def test_prefetch_ready_records_seg_ok(self):
         import segprefetch
-        body = "#EXTM3U\n/v/media/online/mg/seg?u=" + _tok("https://cdn.example/1.ts") + "\n#EXT-X-ENDLIST\n"
+        body = "#EXTM3U\n/v/media/online/mg/seg?u=" + appmod.b64e("https://cdn.example/1.ts") + "\n#EXT-X-ENDLIST\n"
         appmod._SEG_OK_CACHE.pop("https://cdn.example/1.ts", None)
         with patch.object(segprefetch, "ready", return_value=True):
             ok = asyncio.run(appmod._verify_rewritten_first_seg(body, _req(), {"line": "l"}))

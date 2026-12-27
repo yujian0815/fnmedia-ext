@@ -43,8 +43,7 @@ class FakeResponse:
 
 
 def _request(src="https://cdn.example.com/a.ts", extra=""):
-    from urllib.parse import urlencode
-    qs = urlencode({"u": appmod.b64e(src)}) + extra
+    qs = appmod._seg_url("mg", src, extra.lstrip("&")).split("?", 1)[1]
     return Request({"type": "http", "method": "GET", "path": "/seg",
                     "headers": [], "query_string": qs.encode()})
 

@@ -281,7 +281,7 @@ class _PanHarness(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fetched["headers"].get("User-Agent"), "XL-ANDROID")
 
     # ---- /seg 白名单 ---------------------------------------------------
-    async def _seg(self, mg, url, cookie="ck=1", fetch=None):
+    async def _seg(self, mg, url, cookie="ck=1", fetch=None, signed=False):
         fetched = {}
 
         async def _fake(request, url_, headers, **kw):
@@ -301,8 +301,13 @@ class _PanHarness(unittest.IsolatedAsyncioTestCase):
                                             raise_app_exceptions=False)
             async with _REAL_ASYNC_CLIENT(transport=transport,
                                           base_url="http://t") as c:
-                r = await c.get(
-                    f"{appmod.ONLINE_PREFIX}/{mg}/seg?u={_b64(url)}")
+                if signed:
+                    query = appmod._seg_url(mg, url).split("?", 1)[1]
+                    r = await c.get(
+                        f"{appmod.ONLINE_PREFIX}/{mg}/seg?{query}")
+                else:
+                    r = await c.get(
+                        f"{appmod.ONLINE_PREFIX}/{mg}/seg?u={_b64(url)}")
         return r, fetched
 
     async def test_pan_seg_quark_allowed_and_injects_cookie(self):
@@ -548,16 +553,21 @@ class _PanHarness(unittest.IsolatedAsyncioTestCase):
                          f"尾点 host 规范化后应放行 got={r.status_code}")
         self.assertEqual(fetched.get("headers", {}).get("Cookie"), "ck=1")
 
-    async def test_non_pan_mg_seg_unchanged(self):
-        """非 pan- 前缀的 mg 一行不动：不被白名单拦，走原路径。"""
+    async def test_non_pan_mg_seg_requires_signed_url(self):
+        """非 pan- 分片必须带服务器签名；签名合法时仍走原路径、不加 Relay 头。"""
         with mock.patch.object(appmod, "_await_pending_chart",
                                new=mock.AsyncMock(return_value="")), \
                 mock.patch.object(appmod, "_pick_episode",
                                   return_value=None):
+            r_unsigned, fetched_unsigned = await self._seg(
+                "mgXYZ", "https://cdn.example.com/x.ts")
+            self.assertEqual(r_unsigned.status_code, 403,
+                             "未签名的非 pan- 分片必须被拒")
+            self.assertNotIn("url", fetched_unsigned,
+                             "未签名请求不得回源")
             r, fetched = await self._seg("mgXYZ",
-                                         "https://cdn.example.com/x.ts")
-        self.assertNotEqual(r.status_code, 403,
-                            "非 pan- 前缀不得被 pan 白名单拦")
+                                         "https://cdn.example.com/x.ts",
+                                         signed=True)
         self.assertEqual(r.status_code, 206)
         self.assertIn("url", fetched)
         self.assertNotIn("X-Fnmedia-Relay", r.headers,

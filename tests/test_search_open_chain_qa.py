@@ -678,7 +678,8 @@ class MediaByteChainTests(unittest.IsolatedAsyncioTestCase):
             response = await appmod.hls_seg(
                 "mg-qa", _requests(
                     "/v/media/online/mg-qa/seg",
-                    query=("u=" + appmod.b64e(src)).encode() + b"&index=0",
+                    query=appmod._seg_url(
+                        "mg-qa", src, "index=0").split("?", 1)[1].encode(),
                     headers=[(b"range", b"bytes=0-1023")]))
         body = await _read_stream(response)
         self.assertEqual(body, payload)

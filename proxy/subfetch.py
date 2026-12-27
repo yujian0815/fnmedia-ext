@@ -16,6 +16,8 @@ from urllib.parse import urlparse
 
 import httpx
 
+import netutil
+
 # 抓取订阅资源用的超时（多订阅与脚本下载可能较慢，给宽一些）
 SUB_TIMEOUT = httpx.Timeout(25.0, connect=10.0)
 _UA = "Mozilla/5.0 (Linux; Android 11) AppleWebKit/537.36"
@@ -53,13 +55,15 @@ def _proxy_kwargs(px: str) -> dict:
 def sub_client() -> httpx.Client:
     """同步客户端：仅用于拉取订阅资源。trust_env=False（不读系统代理），
     但显式应用用户配置的订阅代理。"""
-    return httpx.Client(trust_env=False, verify=False, follow_redirects=True,
+    return httpx.Client(trust_env=False, verify=netutil.tls_verify(),
+                        follow_redirects=True,
                         timeout=SUB_TIMEOUT, **_proxy_kwargs(subscription_proxy()))
 
 
 def async_sub_client() -> httpx.AsyncClient:
     px = subscription_proxy()
-    return httpx.AsyncClient(trust_env=False, verify=False, follow_redirects=True,
+    return httpx.AsyncClient(trust_env=False, verify=netutil.tls_verify(),
+                             follow_redirects=True,
                              timeout=SUB_TIMEOUT, **_proxy_kwargs(px))
 
 
@@ -160,8 +164,8 @@ def fetch_first(urls, *, want_zip: bool = False, timeout: float | None = None,
             kw = ({} if timeout is None
                   else {"timeout": httpx.Timeout(timeout, connect=min(connect, timeout))})
             kw.update(_proxy_kwargs(subscription_proxy()))
-            with httpx.Client(trust_env=False, verify=False, follow_redirects=True,
-                              **kw) as cli:
+            with httpx.Client(trust_env=False, verify=netutil.tls_verify(),
+                              follow_redirects=True, **kw) as cli:
                 r = cli.get(u, headers={"User-Agent": _UA})
                 r.raise_for_status()
                 blob = r.content

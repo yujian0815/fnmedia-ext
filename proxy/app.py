@@ -21,7 +21,10 @@ import contextlib
 from contextvars import ContextVar
 import gzip
 import hashlib
+import hmac
 import importlib
+import inspect
+import ipaddress
 import json
 import math
 import os
@@ -3279,14 +3282,21 @@ async def _pan_cache_cleanup_once() -> dict:
 async def lifespan(app: FastAPI):
     # 秘密文件权限收紧（P0-2）：state 目录 700、config/titles 等 600，
     # 每次启动执行，防升级还原/备份恢复后权限回退到宽松值。
+    _state_dir = Path(os.environ.get("FNM_STATE_DIR")
+                      or os.environ.get("FNM_DATA_DIR")
+                      or (Path(__file__).resolve().parent.parent / "state"))
     try:
-        _state_dir = Path(os.environ.get("FNM_STATE_DIR")
-                          or os.environ.get("FNM_DATA_DIR")
-                          or (Path(__file__).resolve().parent.parent / "state"))
         _log.info("state permissions tightened: %s",
                   ext_auth.tighten_state_permissions(_state_dir))
     except Exception as exc:  # noqa: BLE001
         _log.warning("state permission tightening failed: %r", exc)
+    # 本地直连令牌：UDS 请求不再仅凭 Host 放行（防反代伪造 Host 绕过鉴权），
+    # 本机自调用/运维脚本须带 X-Fnmedia-Local；令牌值不进日志。
+    try:
+        ext_auth.ensure_local_token(_state_dir)
+        _log.info("local admin token ready (state/local-admin-token)")
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("local admin token init failed: %r", exc)
     # 启动清扫写盘中断留下的 state/*.tmp 孤儿（发布/重启打断 dense 快照落盘），
     # 只删 10 分钟前的临时文件，正在写的新 tmp 不受影响。
     try:
@@ -3455,7 +3465,7 @@ async def lifespan(app: FastAPI):
     # 纯透传，不做任何服务端缓存。
     app.state.poster_http = httpx.AsyncClient(
         timeout=httpx.Timeout(connect=8.0, read=15.0, write=10.0, pool=5.0),
-        trust_env=False, follow_redirects=True,
+        trust_env=False, follow_redirects=False,
         limits=httpx.Limits(max_connections=32, max_keepalive_connections=32,
                             keepalive_expiry=300.0))
     app.state.stop_hot = asyncio.Event()
@@ -3885,9 +3895,17 @@ def self_client(req: Request | None = None) -> httpx.AsyncClient:
         return cli
     if not os.path.exists(SELF_SOCK):
         return st.ext
+    _hdrs = {}
+    try:
+        _lt = ext_auth.local_token()
+        if _lt:
+            _hdrs["X-Fnmedia-Local"] = _lt
+    except Exception:  # noqa: BLE001
+        pass
     cli = httpx.AsyncClient(
         transport=httpx.AsyncHTTPTransport(uds=SELF_SOCK),
-        timeout=httpx.Timeout(30), trust_env=False, follow_redirects=True)
+        timeout=httpx.Timeout(30), trust_env=False, follow_redirects=True,
+        headers=_hdrs or None)
     st.self_cli = cli
     return cli
 
@@ -10492,7 +10510,9 @@ async def episode_list_route(guid: str, request: Request):
                 audio_guid="", subtitle_guid=""))
             rows[-1]["_fnm_ep_idx"] = i
     if fixed_line:
+        import skip_marks as _sm
         line_season = _line_season_guid(tv, fixed_line, season_number or 1)
+        mark_guid = season_guid(tv, int(season_number or 1))
         for _i, row in enumerate(rows):
             ep_g = row.get("guid")
             if ep_g:
@@ -10520,6 +10540,10 @@ async def episode_list_route(guid: str, request: Request):
                     _register_line_media(row["video_guid"], tv, fixed_line,
                                          ep_index, int(season_number or 1))
                 row["parent_guid"] = line_season
+                _sm.register_episode(ep_g, mark_guid)
+                _sm.register_episode(row["guid"], mark_guid)
+                row["play_config"] = dict(
+                    _sm.play_config(mark_guid), guid=line_season)
                 # 集卡季号与季卡（season_number or 1）对齐，避免播放页
                 # 「第 N 季」显示成「特别内容」。
                 row["season_number"] = int(season_number or 1)
@@ -12089,22 +12113,70 @@ async def play_set_config_by_item(request: Request):
     """飞牛原生跳片头/片尾配置；同时接受通用 opening/middle/ending 标记。
 
     body 直接是配置对象（不是 {data:{...}} 包装），与官方 Web 调用一致。
-    线路季 guid 先归一化为基础季身份，保证换线后仍共享同一份标记。
+    实体库透传官方数据库；虚拟库按基础季保存，保证同季下一集共享配置。
     """
     try:
         body = await request.json()
     except Exception:
         body = {}
-    guid = _normalize_history_guid(str(body.get("guid") or body.get("parent_guid") or ""))
+    if not isinstance(body, dict):
+        body = {}
+    import skip_marks as _sm
+    # iOS 实体库把秒数与季身份放在嵌套 play_config 中；顶层 guid 是媒体身份。
+    payload = dict(body)
+    nested = body.get("play_config")
+    if isinstance(nested, dict):
+        payload.update(nested)
+    else:
+        nested = {}
+    raw_guid = str(body.get("guid") or body.get("parent_guid") or "")
+    raw_parent = str(body.get("parent_guid") or "")
+    play_item_guid = str(body.get("play_item_guid") or "")
+    config_guid = str(nested.get("guid") or "")
+    storage_guid = config_guid or play_item_guid or raw_guid
+    line_item = _parse_line_item_parts(storage_guid)
+    known_virtual = bool(raw_parent or line_item
+                         or _sm.canonical_guid(storage_guid) != storage_guid)
+    if not known_virtual:
+        try:
+            known_virtual = bool(store.get_title_by_guid(storage_guid)
+                                 or store.get_season(storage_guid)
+                                 or store.get_episode_target(storage_guid))
+        except Exception:
+            pass
+    # 实体库配置由官方数据库保存并在下一集读取；扩展私有存储只服务虚拟库。
+    if (not known_virtual and re.fullmatch(r"[0-9a-fA-F]{32}", storage_guid)):
+        _log.info("skip config upstream item=%s storage=%s fields=%s",
+                  raw_guid, storage_guid, ",".join(sorted(body)))
+        return await forward_upstream(request)
+    if not config_guid and not play_item_guid and raw_parent and raw_parent != raw_guid:
+        # 兼容旧原生单集请求：parent_guid 才是片头片尾的整季作用域。
+        guid = _normalize_history_guid(raw_parent)
+    elif line_item and _line_item_is_episode(storage_guid):
+        guid = season_guid(line_item[0], int(line_item[3] or 1))
+    else:
+        # 只有基础集 guid 时，用此前 play/info 或 episode/list 注册的集→季别名。
+        guid = _normalize_history_guid(_sm.canonical_guid(storage_guid))
     if not guid:
         return JSONResponse({"code": 400, "msg": "缺少 guid", "data": None},
                             status_code=400)
-    import skip_marks as _sm
     try:
-        _sm.set_mark(guid, body)
+        mark = _sm.set_mark(guid, payload)
+        _log.info("skip config set item=%s parent=%s play_item=%s config_guid=%s "
+                  "storage=%s opening=%s ending=%s fields=%s",
+                  raw_guid, raw_parent, play_item_guid, config_guid, guid,
+                  mark["skip_opening"], mark["skip_ending"], ",".join(sorted(body)))
     except ValueError as exc:
         return JSONResponse({"code": 400, "msg": str(exc), "data": None},
                             status_code=400)
+    # Apple TV 与 iOS 原生客户端都要求空 data；配置对象会被误判为设置失败。
+    _kind = ""
+    try:
+        _kind = getattr(_client_of(request), "kind", "")
+    except Exception:
+        _kind = ""
+    if _kind in (clientmod.TV, clientmod.IOS):
+        return JSONResponse({"code": 0, "msg": "", "data": None})
     return JSONResponse({"code": 0, "msg": "", "data": {
         "guid": guid, "play_config": _sm.play_config(guid)}})
 
@@ -17226,9 +17298,47 @@ def _rewrite_burn_playlist(text: str, mg: str, skey: str, index: int,
     return "\n".join(out) + ("\n" if text.endswith("\n") else "")
 
 
+_SEG_SECRET: bytes | None = None
+
+
+def _seg_secret() -> bytes:
+    """进程内随机分片签名密钥（不落盘、不进日志）；重启后旧清单需重取。"""
+    global _SEG_SECRET
+    if _SEG_SECRET is None:
+        _SEG_SECRET = os.urandom(32)
+    return _SEG_SECRET
+
+
+def _seg_qs_clean(qs: str) -> str:
+    return "&".join(p for p in str(qs or "").split("&")
+                    if p and not p.startswith("s="))
+
+
+def _seg_sig(mg: str, absolute: str, qs: str = "") -> str:
+    """绑定 mg、真实分片地址与附加查询，防止把它当作任意 URL 代理。"""
+    raw = f"seg-v1\0{mg}\0{absolute}\0{_seg_qs_clean(qs)}".encode("utf-8")
+    return hmac.new(_seg_secret(), raw, hashlib.sha256).hexdigest()[:32]
+
+
+def _seg_extra_qs(request: Request) -> str:
+    raw = request.scope.get("query_string", b"")
+    if isinstance(raw, bytes):
+        raw = raw.decode("latin-1")
+    parts = []
+    for part in str(raw or "").split("&"):
+        if not part:
+            continue
+        if part.split("=", 1)[0] in ("u", "s"):
+            continue
+        parts.append(part)
+    return "&".join(parts)
+
+
 def _seg_url(mg: str, absolute: str, qs: str = "") -> str:
+    qs = _seg_qs_clean(qs)
     suffix = f"&{qs}" if qs else ""
-    return f"{ONLINE_PREFIX}/{mg}/seg?u={b64e(absolute)}{suffix}"
+    sig = _seg_sig(mg, absolute, qs)
+    return f"{ONLINE_PREFIX}/{mg}/seg?u={b64e(absolute)}{suffix}&s={sig}"
 
 
 # 混合直连：按源站 host 记忆“裸连（不带 Referer/UA）是否可播”，避免每条线重复探测。
@@ -22524,6 +22634,12 @@ async def hls_seg(mg: str, request: Request):
     #（分片 URL 会进上游请求），不能先出站再失败。
     if any((c in "\r\n\t ") or (not c.isprintable()) for c in src_url):
         return Response("bad u", status_code=400)
+    _is_pan_seg = mg.startswith("pan-")
+    if not _is_pan_seg:
+        _got_sig = request.query_params.get("s", "")
+        _want_sig = _seg_sig(mg, src_url, _seg_extra_qs(request))
+        if not _got_sig or not hmac.compare_digest(_got_sig, _want_sig):
+            return Response("bad sig", status_code=403)
     _blp = _burn_local_path(src_url)
     if _blp:
         try:
@@ -22546,7 +22662,7 @@ async def hls_seg(mg: str, request: Request):
         return Response("bad u", status_code=400)
     # pan 播放占位 mg（pan-{provider}-{fid}）不是真媒体：chart 等待与分集解析对它
     # 毫无意义，且属于不可控外部查询 ⇒ 直接跳过，picked=None，Cookie 靠 host 注入。
-    _is_pan_seg = mg.startswith("pan-")
+    # （_is_pan_seg 已在入口处计算，供签名校验与预取开关共用。）
     # 预取命中：直接应答，不回源。只覆盖普通 GET 分片；Range / AES 解密 / 网盘线已排除。
     _want_prefetch = bool(
         segprefetch.ENABLED and not _is_pan_seg
@@ -23037,9 +23153,8 @@ def _decode_tok(tok: str) -> str:
 def _decode_poster_tok(tok: str) -> tuple[str, str, int | None, int | None]:
     """解码海报 token，返回 (图床URL, 网盘名, 健康等级, 速度档)。
 
-    兼容旧版纯 URL token 与 JSON{u,p,h,s} token。横幅裁切不走 token，
-    由海报路径的 ?crop=16x9 查询参数在 _serve_online_poster 处理，保持
-    图片路径仍是客户端可直接加载的普通 base64 token。"""
+    兼容旧版纯 URL token 与 JSON{u,p,h,s,c} token。横幅裁切优先读 token 内
+    c=16x9（iOS 可能丢查询串），并兼容旧路径的 ?crop=16x9 查询参数。"""
     raw = _decode_tok(tok)
     pan_label, grade, speed = "", None, None
     url = raw
@@ -23144,6 +23259,46 @@ def _poster_url_unusable(url: str, depth: int = 0) -> bool:
     return False
 
 
+def _poster_url_http(url: str) -> bool:
+    """仅要求 http(s) + 主机存在（签名 token 允许局域网图床代理，如旧版红果 hghub）。"""
+    try:
+        parts = urllib.parse.urlsplit(str(url or ""))
+    except Exception:
+        return False
+    return (parts.scheme.lower() in ("http", "https")
+            and bool((parts.hostname or "").strip()))
+
+
+def _poster_url_safe(url: str) -> bool:
+    """海报回源目标安全校验：仅公网 http(s)，拒绝本机/内网/保留地址与单标签主机。
+
+    token 已签名（只在服务器生成），这里再做一层目的地址防线，覆盖旧 token、
+    源站封面指向内网以及重定向到内网的情况。
+    """
+    try:
+        parts = urllib.parse.urlsplit(str(url or ""))
+    except Exception:
+        return False
+    if parts.scheme.lower() not in ("http", "https"):
+        return False
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    if host in ("localhost",) or host.endswith((".localhost", ".local",
+                                               ".internal", ".lan")):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+        if (ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_multicast or ip.is_reserved or ip.is_unspecified):
+            return False
+        return True
+    except ValueError:
+        pass
+    # 单标签主机名（如 http://redis/、http://metadata/）通常是内网服务名。
+    return "." in host
+
+
 def _poster_tok_alt(tok: str) -> str:
     try:
         raw = _decode_tok(tok)
@@ -23152,6 +23307,19 @@ def _poster_tok_alt(tok: str) -> str:
             if isinstance(j, dict):
                 return str(j.get("a") or "")
     except Exception:
+        pass
+    return ""
+
+
+def _poster_tok_crop(tok: str) -> str:
+    """从 JSON 海报 token 里取裁切标记（横幅 token 为 c=16x9）。"""
+    try:
+        raw = _decode_tok(tok)
+        if raw[:1] == "{":
+            j = json.loads(raw)
+            if isinstance(j, dict):
+                return str(j.get("c") or "")
+    except Exception:  # noqa: BLE001
         pass
     return ""
 
@@ -23313,14 +23481,65 @@ def _poster_slow_ok(host: str) -> None:
         _POSTER_SLOW_FAIL.pop(host, None)
 
 
+_POSTER_MAX_REDIRECTS = 4
+
+
+async def _poster_get_safe(client, url: str, headers: dict, *,
+                           timeout=None, host: str = ""):
+    """海报 GET + 手工安全重定向：跨主机跳转绝不自动跟随到内网地址。"""
+    current = url
+    r = None
+    root_host = (urllib.parse.urlsplit(url).hostname or "").strip().lower()
+    for hop in range(_POSTER_MAX_REDIRECTS + 1):
+        if not _poster_url_http(current):
+            raise ValueError("unsafe poster url")
+        if hop > 0:
+            h = (urllib.parse.urlsplit(current).hostname or "").strip().lower()
+            if h != root_host and not _poster_url_safe(current):
+                raise ValueError("unsafe poster redirect")
+        kw = {"headers": headers}
+        if timeout is not None:
+            kw["timeout"] = timeout
+        try:
+            sig = inspect.signature(client.get)
+            accepts = ("follow_redirects" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in sig.parameters.values()))
+        except (TypeError, ValueError):
+            accepts = True
+        if accepts:
+            kw["follow_redirects"] = False
+        r = await client.get(current, **kw)
+        if getattr(r, "status_code", 0) not in (301, 302, 303, 307, 308):
+            return r
+        try:
+            loc = (r.headers.get("location") or "").strip()
+        except Exception:
+            loc = ""
+        if not loc:
+            return r
+        try:
+            await r.aclose()
+        except Exception:
+            pass
+        nxt = urllib.parse.urljoin(current, loc)
+        nh = (urllib.parse.urlsplit(nxt).hostname or "").strip().lower()
+        if nh != root_host and not _poster_url_safe(nxt):
+            raise ValueError("unsafe poster redirect")
+        current = nxt
+    raise ValueError("too many poster redirects")
+
+
 async def _poster_fetch(request: Request, url: str, headers: dict,
                         host: str):
     """海报回源带一次短重试：直连出现连接级异常时，用全新短生命周期客户端再取一次，
     避免偶发 ConnectTimeout/ReadError 直接把整面海报墙变成占位图。正常 HTTP 错误不重试。"""
+    if not _poster_url_http(url):
+        raise ValueError("unsafe poster url")
     r = None
     try:
-        r = await _poster_http(request).get(url, headers=headers,
-                                            timeout=_POSTER_TIMEOUT)
+        r = await _poster_get_safe(_poster_http(request), url, headers,
+                                   timeout=_POSTER_TIMEOUT, host=host)
         if r.status_code == 200:
             return r
         if host != "image.tmdb.org":
@@ -23334,7 +23553,7 @@ async def _poster_fetch(request: Request, url: str, headers: dict,
             # netutil 复用既有“直连失败按主机自动切代理”能力；未配置代理时
             # 也相当于一条全新直连，能避开失效连接/连接池中的异常连接。
             async with netutil.async_client(timeout=_POSTER_RETRY_TIMEOUT) as cli:
-                r = await cli.get(url, headers=headers)
+                r = await _poster_get_safe(cli, url, headers, host=host)
                 if r.status_code == 200 or host != "image.tmdb.org":
                     return r
         except Exception:
@@ -23350,7 +23569,7 @@ async def _poster_fetch(request: Request, url: str, headers: dict,
             if px:
                 async with httpx.AsyncClient(proxy=px, trust_env=False,
                                              timeout=_POSTER_RETRY_TIMEOUT) as cli:
-                    return await cli.get(url, headers=headers)
+                    return await _poster_get_safe(cli, url, headers, host=host)
         except Exception:
             pass
     # 非 TMDB 图床保持原回退语义；TMDB 所有通道失败时让调用方回占位。
@@ -23646,13 +23865,17 @@ def _poster_warm_one(raw: str) -> None:
         if marker not in path:
             return
         tok_path = path.split(marker, 1)[1].lstrip("/")
+        if not inj.poster_token_valid(tok_path):
+            return
         u, pan_label, health_grade, _speed_grade = _decode_poster_tok(tok_path)
         if not u or not u.startswith("http"):
             return
         fallback_url = _normalize_poster_url(u)
         u = _normalize_poster_url(u, hd=hd)
-        if _poster_url_unusable(u):
+        if _poster_url_unusable(u) or not _poster_url_http(u):
             return
+        if fallback_url and not _poster_url_http(fallback_url):
+            fallback_url = ""
         want_landscape = crop in ("16x9", "1", "landscape")
         want_badge = bool(pan_label) or health_grade is not None
         host = urllib.parse.urlsplit(u).netloc.lower()
@@ -23736,16 +23959,23 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
     # 机制对齐 v0.2.42：纯透传 + 浏览器 max-age 强缓存，服务端不做任何内存/磁盘缓存，
     # 事件循环零额外缓存逻辑，海报墙瞬载。
     tok_path = tok_path.lstrip("/")
-    meta_title, meta_year = _poster_tok_meta(tok_path)
     marker = "online/"
     if marker in tok_path:
         tok_path = tok_path.split(marker, 1)[1]
+    if not inj.poster_token_valid(tok_path):
+        return _poster_fallback()
+    meta_title, meta_year = _poster_tok_meta(tok_path)
     try:
         u, pan_label, health_grade, _speed_grade = _decode_poster_tok(tok_path)
     except Exception:
         return _poster_fallback(meta_title, meta_year)
-    # 播放历史横幅：?crop=16x9 时中心裁切成 16:9（在线源只有竖幅封面）。
-    want_landscape = request.query_params.get("crop", "") in ("16x9", "1", "landscape")
+    # 播放历史横幅：查询串或 token 内任一标记为 16x9 即中心裁切（在线源只有
+    # 竖幅封面）。iOS 加载图片时可能丢掉 ?crop=16x9，token 内 c=16x9 兜底。
+    _land = ("16x9", "1", "landscape")
+    want_landscape = (
+        request.query_params.get("crop", "") in _land
+        or _poster_tok_crop(tok_path) in _land
+    )
     if not u.startswith("http"):
         return _poster_fallback(meta_title, meta_year)
     # 签名 HEIC 封面（红果 human/comic/ai）→ 无签名 byteimg JPEG，Web 可渲染且不过期。
@@ -23754,8 +23984,10 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
     fallback_url = _normalize_poster_url(_alt) if _alt else _normalize_poster_url(u)
     u = _normalize_poster_url(u, hd=hd)
     # 已过期的签名地址 / 只剩域名根的占位封面：立即占位，不等回源超时。
-    if _poster_url_unusable(u):
+    if _poster_url_unusable(u) or not _poster_url_http(u):
         return _poster_fallback(meta_title, meta_year)
+    if fallback_url and not _poster_url_http(fallback_url):
+        fallback_url = ""
     want_badge = bool(pan_label) or health_grade is not None
     headers = {"User-Agent": "Mozilla/5.0"}
     host = urllib.parse.urlsplit(u).netloc.lower()
@@ -25345,7 +25577,7 @@ async def ext_set_subscription_proxy(request: Request):
     if px:
         try:
             import httpx as _httpx
-            with _httpx.Client(trust_env=False, verify=False, timeout=12,
+            with _httpx.Client(trust_env=False, verify=netutil.tls_verify(), timeout=12,
                                **subfetch._proxy_kwargs(px)) as cli:
                 rr = cli.get("https://www.gstatic.com/generate_204")
                 test_ok = rr.status_code in (200, 204)

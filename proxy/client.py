@@ -161,6 +161,8 @@ TV_CARD_KEEP = (
     "media_guid", "audio_guid", "subtitle_guid", "is_watched", "logos",
     # 可播放判定必需：缺失会导致 TV/盒子把二级线路卡当不可播、整页“加载失败”
     "can_play", "play_item_guid", "play_error",
+    # 季级片头/片尾配置（虚拟库集卡与 play/info 保持同一份标记）
+    "play_config",
 )
 
 
@@ -286,6 +288,15 @@ def normalize_detail(obj, client: Client):
     """
     if not isinstance(obj, dict):
         return obj
+    # 固定线路的标记按基础季 guid 持久化、换线共享；下发时则必须使用该播放项
+    # 实际暴露的 line-season guid。否则当前集能按数值跳过，但客户端连播/重进时
+    # 会按 parent_guid 查找，因 play_config.guid 不一致而显示为未设置。
+    parent_guid = obj.get("parent_guid")
+    play_config = obj.get("play_config")
+    if parent_guid and isinstance(play_config, dict) \
+            and play_config.get("guid") != parent_guid:
+        obj = dict(obj)
+        obj["play_config"] = dict(play_config, guid=parent_guid)
     if getattr(client, "is_mobile", False):
         # 1.4.88：手机端详情同列表卡回退 1.4.74 形态——不规整日期/
         # status/genres，仅 vote_average 回字符串（递归内嵌对象）。

@@ -77,6 +77,30 @@ def _clean_segment(raw: dict) -> dict | None:
     return {"type": typ, "start": start, "end": end}
 
 
+# play/info 与 episode/list 已解析出的“单集 → 季存储键”别名。仅供原生端
+# 只提交单集 guid 时找回整季作用域；有界内存映射，不改变历史记录身份。
+_EPISODE_SEASON: dict[str, str] = {}
+
+
+def register_episode(guid: str, season: str) -> None:
+    """记录已解析单集的季存储键，供原生 setConfigByItem 反查。"""
+    key, season_key = str(guid or ""), str(season or "")
+    if not key or not season_key or key == season_key:
+        return
+    with _LOCK:
+        if key in _EPISODE_SEASON:
+            del _EPISODE_SEASON[key]
+        _EPISODE_SEASON[key] = season_key
+        while len(_EPISODE_SEASON) > 2048:
+            del _EPISODE_SEASON[next(iter(_EPISODE_SEASON))]
+
+
+def canonical_guid(guid: str) -> str:
+    key = str(guid or "")
+    with _LOCK:
+        return _EPISODE_SEASON.get(key, key)
+
+
 def get(guid: str) -> dict:
     key = str(guid or "")
     with _LOCK:

@@ -5,11 +5,12 @@
 webui_gateway）转发进来，与本机进程直连 socket 在传输层不可区分。
 因此判定分三层：
 
-1. 本地直连放行：无转发头（X-Forwarded-*/X-Real-IP）、无 Origin/Referer、
-   Host 为本地占位名（x/localhost/127.0.0.1/fnmedia.self 等），且未经
-   webui_gateway 注入标记。健康检查、自更新、自调用（fnmedia.self）与
-   本机运维 curl 走这条路；浏览器/网关转发必然带真实 Host 或
-   Origin/Referer/转发头，不会被误判为本地。
+1. 本地直连放行：无转发头（X-Forwarded-*/X-Real-IP）、无 Origin/Referer；
+   本地回环/TestClient 客户端，或携带 state/local-admin-token 的
+   X-Fnmedia-Local 请求头（令牌文件 600，自调用客户端自动附带）。
+   仅凭 Host（如 Host: localhost）不再放行——外部经反代伪造 Host 不能绕过。
+   健康检查、自更新、自调用（fnmedia.self）与本机运维 curl 走这条路；
+   浏览器/网关转发必然带真实 Host 或 Origin/Referer/转发头。
 2. 已登录用户（known）：飞牛影视登录 token 能在官方账号库映射到用户
    （fnusers.resolve）。读接口至少 known；用户侧写接口（跳过标记删除、
    弹幕匹配/取词、反馈提交）known 即可。
@@ -31,8 +32,10 @@ CSRF 影响，放行到鉴权层。
 """
 from __future__ import annotations
 
+import hmac
 import os
 import re
+import secrets
 import urllib.parse
 from pathlib import Path
 
@@ -91,6 +94,11 @@ _ADMIN_GET_PREFIX = (
     "/v/api/ext/subscriptions/probe-status",
     "/v/api/ext/subscriptions/refresh-status",
     "/v/api/ext/driver/site/auto/status",
+    # 引擎调试/浏览接口（管理页专用）：不能以「已登录非管理员」读源内容或触发探活；
+    # 播放器真正需要的小雅跳转 (/v/ext/catvod/redirect, /v/ext/xlib/play) 与
+    # guard-native DASH 仍由上方 open 规则先行放行。
+    "/v/api/ext/catvod/", "/v/api/ext/drpy/",
+    "/v/api/ext/guard/", "/v/api/ext/guard-native/",
 )
 
 
@@ -115,8 +123,9 @@ def classify(method: str, path: str) -> str | None:
 
 # ---------------------------------------------------------------- 本地判定
 
-_LOCAL_HOSTS = {"", "x", "localhost", "127.0.0.1", "::1", "[::1]",
-                "fnmedia.self", "testserver"}
+_LOCAL_TOKEN = ""
+_LOCAL_TOKEN_FILE = "local-admin-token"
+_LOCAL_TOKEN_HEADER = "x-fnmedia-local"
 _FORWARD_HEADERS = ("x-forwarded-for", "x-real-ip", "x-forwarded-host",
                     "x-fnmedia-via")
 
@@ -131,12 +140,59 @@ def _host_only(value: str) -> str:
 _LOCAL_CLIENTS = {"127.0.0.1", "::1", "testclient"}
 
 
+def local_token() -> str:
+    """当前进程持有的本地直连令牌（启动时由 ensure_local_token 装载）。"""
+    return _LOCAL_TOKEN
+
+
+def set_local_token(token: str) -> None:
+    global _LOCAL_TOKEN
+    _LOCAL_TOKEN = str(token or "")
+
+
+def ensure_local_token(state_dir) -> str:
+    """读取/生成 state/local-admin-token（600），供本机运维与自调用使用。"""
+    global _LOCAL_TOKEN
+    root = Path(state_dir)
+    path = root / _LOCAL_TOKEN_FILE
+    tok = ""
+    try:
+        tok = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        tok = ""
+    if len(tok) < 32:
+        tok = secrets.token_urlsafe(32)
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            tmp = root / ("." + _LOCAL_TOKEN_FILE + ".%d.tmp" % os.getpid())
+            tmp.write_text(tok, encoding="utf-8")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+            os.chmod(path, 0o600)
+        except OSError:
+            # 无法落盘时仍保留进程内令牌，服务重启前的本机自调用可继续。
+            pass
+    _LOCAL_TOKEN = tok
+    return tok
+
+
+def local_token_ok(headers) -> bool:
+    try:
+        got = (headers.get(_LOCAL_TOKEN_HEADER) or "").strip()
+    except Exception:
+        return False
+    return bool(_LOCAL_TOKEN) and bool(got) and \
+        hmac.compare_digest(got, _LOCAL_TOKEN)
+
+
 def is_local_direct(headers, client: str | None = None) -> bool:
     """本机进程直连的特征判定（见模块 docstring 第 1 层）。
 
-    生产形态只监听 UDS，uvicorn 给出的 scope client 为 None，靠头特征
-    判定；ASGI client 为回环/testclient 只出现在本机 TCP 调试与测试
-    传输层，同样是本地进程。网关转发请求带转发头/via 标记，永不本地。
+    生产形态只监听 UDS，uvicorn 给出的 scope client 为 None，无法靠
+    来源地址区分本机/反代；因此 UDS 请求必须携带启动时生成的
+    X-Fnmedia-Local 令牌。ASGI client 为回环/testclient 只出现在本机
+    TCP 调试与测试传输层，同样视为本地。网关转发请求带转发头/via 标记，
+    永不本地；Host 头不再作为本地信任依据。
     """
     try:
         get = headers.get
@@ -148,7 +204,7 @@ def is_local_direct(headers, client: str | None = None) -> bool:
         return True
     if (get("origin") or "").strip() or (get("referer") or "").strip():
         return False
-    return _host_only(get("host") or "") in _LOCAL_HOSTS
+    return local_token_ok(headers)
 
 
 def csrf_ok(headers) -> bool:
@@ -244,7 +300,7 @@ SECRET_STATE_FILES = (
     "config.json", "titles.json", "subscriptions.json", "folders.json",
     "source_health.json", "history.json", "marks.json", "skip_marks.json",
     "pansou_media.json", "pan_guangya.json", "github_feedback_token",
-    "engine-auth.json", "catvod.local.json",
+    "engine-auth.json", "catvod.local.json", "local-admin-token",
 )
 _SECRET_NAME_RE = re.compile(
     r"(cookie|token|secret|credential|passwd|password|\.key$|\.pem$)",

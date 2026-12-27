@@ -17,13 +17,14 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "proxy"))
 
 import app as appmod  # noqa: E402
+import inject  # noqa: E402
 import posterstore  # noqa: E402
 
 JPEG = b"\xff\xd8\xff\xe0" + b"\x01" * 128
 
 
 def _tok(url: str) -> str:
-    return base64.urlsafe_b64encode(url.encode()).decode().rstrip("=")
+    return inject._poster(url)[len(inject._IMG_BASE):-4]
 
 
 def _request(headers=()) -> Request:
@@ -151,6 +152,22 @@ class PosterRouteCacheTests(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.body, JPEG)
         fetch.assert_awaited_once()
+
+    def test_token_crop_marks_landscape_even_without_query(self):
+        # iOS 加载海报可能丢掉 ?crop=16x9：token 内的 c=16x9 仍要触发横幅裁切。
+        path = inject._backdrop("https://img.example/portrait.jpg", "测试剧", "2025")
+        self.assertTrue(path.endswith("?crop=16x9"), path)
+        no_query = path.split("?", 1)[0]
+        crossed = {}
+
+        async def fake_build(*a, **kw):
+            crossed["landscape"] = a[7]
+            return "image/jpeg", JPEG, posterstore._etag(JPEG)
+
+        with patch.object(appmod, "_poster_build", side_effect=fake_build):
+            r = asyncio.run(appmod._serve_online_poster(no_query, _request()))
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(crossed.get("landscape"))
 
 
 class PosterWarmTests(unittest.TestCase):

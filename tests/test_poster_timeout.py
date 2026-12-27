@@ -29,7 +29,7 @@ class FakeClient:
         self.exc = exc
         self.calls = []
 
-    async def get(self, url, headers=None, timeout=None):
+    async def get(self, url, headers=None, timeout=None, **kw):
         self.calls.append(timeout)
         if self.exc:
             raise self.exc
@@ -91,7 +91,7 @@ class TestPosterBudget:
         async def slow_fetch(*a, **k):
             await __import__("asyncio").sleep(10)
             raise AssertionError("should be cancelled")
-        tok = appmod.b64e("https://img.test/slow.jpg")
+        tok = appmod.inj._poster("https://img.test/slow.jpg")[len(appmod.inj._IMG_BASE):-4]
         start = time.monotonic()
         with mock.patch.object(appmod, "_poster_host_dead", return_value=False), \
                 mock.patch.object(appmod, "_poster_slow_dead", return_value=False), \

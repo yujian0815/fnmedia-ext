@@ -29,6 +29,8 @@ import sys
 import time
 from pathlib import Path
 
+import sockperm
+
 TARGET = Path("/var/run/trim_media.sock")
 UPSTREAM = Path("/var/run/trim_media_upstream.sock")
 STATE_DIR = Path("/run/fnmedia-tap")
@@ -361,7 +363,7 @@ async def amain() -> None:
     server = await asyncio.start_unix_server(
         lambda r, w: handle(r, w, counter), path=str(staged),
         backlog=LISTEN_BACKLOG)
-    os.chmod(staged, 0o666)
+    sockperm.secure_socket_perms(staged, UPSTREAM)
     move_no_replace(staged, TARGET)
     log(f"抓包代理已上线：{TARGET} -> {UPSTREAM}")
     log(f"报文落盘目录：{LOG_DIR}")

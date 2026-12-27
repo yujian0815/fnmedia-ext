@@ -18,7 +18,7 @@ def _decode(path: str) -> str:
     glass = path
     if glass.startswith(PREFIX):
         glass = glass[len(PREFIX):]
-    glass = glass.rsplit(".", 1)[0]
+    glass = glass.split(".", 1)[0]
     glass += "=" * (-len(glass) % 4)
     return base64.urlsafe_b64decode(glass.encode()).decode()
 

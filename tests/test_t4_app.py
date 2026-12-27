@@ -27,6 +27,7 @@ import providers
 import store as storemod
 import t4_media
 import t4_service
+import tmdb as tmdbmod
 
 _HAS_GUARD = guard_native_engine is not None and guard_native_installer is not None
 
@@ -68,6 +69,8 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             (appmod, "t4_service", t4_service.T4Service(self.store, self.config)),
             (appmod, "t4_media", t4_media.T4Media()),
             (appmod, "_schedule_routes_refresh", lambda: None),
+            # 历史卡会强制富化 TMDB/豆瓣；单测关闭，避免真实网络与写安装位缓存。
+            (tmdbmod, "enabled", lambda: False),
         ]:
             item = patch.object(module, name, value)
             item.start()

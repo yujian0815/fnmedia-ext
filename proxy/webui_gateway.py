@@ -18,6 +18,8 @@ import sys
 import threading
 from pathlib import Path
 
+import sockperm
+
 APP_PREFIX = "/app/fnmedia-ext"
 SOCK_NAME = "fnmedia-ext.sock"
 MAX_HEADER = 1 << 20
@@ -157,7 +159,7 @@ def serve(gateway_sock: Path, upstream_sock: Path) -> None:
         pass
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     server.bind(str(gateway_sock))
-    os.chmod(gateway_sock, 0o666)
+    sockperm.secure_socket_perms(gateway_sock, upstream_sock)
     server.listen(64)
     print(f"[fnmedia-gateway] {gateway_sock} -> {upstream_sock}", flush=True)
     while True:

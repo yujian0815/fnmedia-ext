@@ -22,6 +22,8 @@ import subprocess
 import sys
 import time
 
+import sockperm
+
 TARGET = Path("/var/run/trim_media.sock")
 UPSTREAM = Path("/var/run/trim_media_upstream.sock")
 STATE = Path("/run/fnmedia-ext")
@@ -168,9 +170,13 @@ def main():
             log("接管前 target 身份变化，放弃")
             child.terminate()
             return 1
+        try:
+            _orig_st = os.stat(TARGET)
+        except OSError:
+            _orig_st = None
         move(TARGET, UPSTREAM)
         moved = True
-        os.chmod(staged, 0o666)
+        sockperm.secure_socket_perms(staged, _orig_st)
         move(staged, TARGET)
         log(f"接管成功：{TARGET} -> 本代理；官方位于 {UPSTREAM}")
 

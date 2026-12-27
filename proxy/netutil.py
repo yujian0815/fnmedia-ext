@@ -29,6 +29,17 @@ from concurrent.futures import ThreadPoolExecutor
 import httpx
 
 
+def tls_verify(default: bool = True) -> bool:
+    """TLS 证书校验策略：默认校验；仅显式 FNM_TLS_INSECURE=1 时关闭。
+
+    FNM_TLS_INSECURE 只作为坏证书/自签环境下的显式逃生阀，默认不得关闭。
+    """
+    raw = os.environ.get("FNM_TLS_INSECURE")
+    if raw is not None and str(raw).strip() != "":
+        return str(raw).strip().lower() not in ("1", "true", "yes", "on")
+    return bool(default)
+
+
 # 阻塞式源适配器（例如需要同步 HTTP/RPC 的源）不能占用 asyncio 默认线程池：
 # 默认池还负责 httpx 的 DNS/连接等异步底层工作，一旦被慢源排队占满，海报、
 # 搜索和播放都会表现为 ConnectTimeout。独立小池把慢源等待隔离在自身内部。

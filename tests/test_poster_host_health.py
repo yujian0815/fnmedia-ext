@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 os.environ.setdefault("FNM_STATE_DIR", "/tmp/fnm-test-state-poster-health")
 
 import app as appmod  # noqa: E402
+import inject  # noqa: E402
 
 
 POSTER_URL = "https://img3.doubanio.com/view/photo/s_ratio_poster/public/p1.jpg"
@@ -36,7 +37,7 @@ def _request():
 
 
 def _token(url=POSTER_URL):
-    return appmod.b64e(url)
+    return inject._poster(url)[len(inject._IMG_BASE):-4]
 
 
 def _serve(fetch, token=None):

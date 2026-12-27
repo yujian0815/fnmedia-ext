@@ -58,9 +58,12 @@ class IsTvClassificationTests(unittest.TestCase):
 
     def test_history_movie_card_uses_backdrop_and_movie_type(self):
         from urllib.parse import urlsplit, parse_qs
+        from unittest.mock import patch
         brief = _brief("动画片", 1)
-        card = inject.history_item(brief, {"ts": 100, "duration": 1000,
-                                           "updated_at": 1.0})
+        # 单测不走真实 TMDB/豆瓣请求（富化只读缓存 + 后台补齐）。
+        with patch("tmdb.enabled", return_value=False):
+            card = inject.history_item(brief, {"ts": 100, "duration": 1000,
+                                               "updated_at": 1.0})
         self.assertEqual(card["type"], "Movie")
         self.assertTrue(card["backdrops"])
         # backdrops 在普通海报 token 上带 crop 查询参数

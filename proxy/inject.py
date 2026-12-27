@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import base64 as _b64
+import hashlib as _hashlib
+import hmac as _hmac
+import os as _os
 import re as _re
 import urllib.parse
 
@@ -18,18 +21,50 @@ from store import (make_guid, media_guid, video_guid,
 # 影视 Web 自己的 nginx 接管并返回 404（实测公网入口 404/4775B HTML），
 # 卡片于是退化成「在线影视 fnmedia-ext」占位图。管理页早已改用同一前缀。
 _IMG_BASE = "/v/api/v1/sys/img/online/"
+_POSTER_SIGN_KEY = _os.urandom(32)
+
+
+def _poster_token(payload) -> str:
+    """base64 载荷 + HMAC 签名（<tok>.<sig>）；防止 /online/<tok>.jpg 被当作任意 URL 代理。"""
+    if isinstance(payload, str):
+        raw = payload
+    else:
+        import json as _json
+        raw = _json.dumps(payload, ensure_ascii=False)
+    tok = _b64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
+    sig = _hmac.new(_POSTER_SIGN_KEY, tok.encode("ascii"),
+                    _hashlib.sha256).hexdigest()[:24]
+    return f"{tok}.{sig}"
+
+
+def _poster_path(payload) -> str:
+    return f"{_IMG_BASE}{_poster_token(payload)}.jpg"
+
+
+def poster_token_valid(tok_path: str) -> bool:
+    p = str(tok_path or "").lstrip("/")
+    if p.lower().endswith(".jpg"):
+        p = p[:-4]
+    if "." not in p:
+        return False
+    tok, sig = p.split(".", 1)
+    if not tok or not sig:
+        return False
+    want = _hmac.new(_POSTER_SIGN_KEY, tok.encode("ascii", "ignore"),
+                     _hashlib.sha256).hexdigest()[:24]
+    return _hmac.compare_digest(sig.lower(), want)
 
 
 def _poster(url: str) -> str:
     if not url:
         return ""
     if url.startswith("http"):
-        tok = _b64.urlsafe_b64encode(url.encode()).decode().rstrip("=")
-        return f"{_IMG_BASE}{tok}.jpg"
+        return _poster_path(url)
     return url
 
 
-def _poster_titled(url: str, title: str = "", year: str = "", alt: str = "") -> str:
+def _poster_titled(url: str, title: str = "", year: str = "",
+                   alt: str = "", crop: str = "") -> str:
     """普通海报 token，但把片名/年份一起编进去：图床拉不到时可回退成
     本地渲染的片名海报，而不是「在线影视」万用占位图（海报墙不再整片空卡）。
 
@@ -41,16 +76,16 @@ def _poster_titled(url: str, title: str = "", year: str = "", alt: str = "") -> 
         return url
     if not url and not title:
         return ""
-    if not title:
+    if not title and not crop:
         return _poster(url)
-    import json as _json
     payload = {"u": url, "t": title, "y": str(year or "")[:4]}
     if alt and alt != url and str(alt).startswith("http"):
         payload["a"] = str(alt)  # 批4：高清图拉不到时回退源站封面
-    tok = _b64.urlsafe_b64encode(
-        _json.dumps(payload, ensure_ascii=False).encode()
-    ).decode().rstrip("=")
-    return f"{_IMG_BASE}{tok}.jpg"
+    if crop:
+        # 横幅裁切写进 token：部分原生端（iOS）加载图片时会丢掉 URL 查询串，
+        # 只靠 ?crop=16x9 会退化成原竖幅 poster。
+        payload["c"] = str(crop)
+    return _poster_path(payload)
 
 
 def _hd_poster(path: str) -> str:
@@ -60,13 +95,14 @@ def _hd_poster(path: str) -> str:
 
 
 def _backdrop(url: str, title: str = "", year: str = "") -> str:
-    """播放历史/继续观看用的横幅图：复用海报 token（可带片名兜底），仅追加裁切查询参数。
+    """播放历史/继续观看用的横幅图：复用海报 token（可带片名兜底）+ 裁切参数。
 
     在线资源只有竖幅封面，飞牛历史按横幅 backdrop 排版，直接用竖图会显示成
-    竖幅。这里保持与 _poster 完全相同的 base64 图片路径（客户端可正常加载），
-    只在末尾加 ?crop=16x9，由海报代理中心裁成 16:9；竖幅 poster 仍走 _poster。
+    竖幅。裁切同时写进 token（c=16x9）和查询串（?crop=16x9）：查询串供旧版
+    海报代理/网页用，token 内标记保证 iOS 丢查询串时仍由代理中心裁成 16:9；
+    竖幅 poster 仍走 _poster。
     """
-    path = _poster_titled(url, title, year)
+    path = _poster_titled(url, title, year, crop="16x9")
     if not path or not path.startswith(_IMG_BASE):
         return path
     return f"{path}?crop=16x9"
@@ -97,10 +133,7 @@ def _poster_badged(url: str, pan_label: str = "",
         payload["h"] = int(health_grade)
     if speed_grade is not None:
         payload["s"] = int(speed_grade)
-    tok = _b64.urlsafe_b64encode(
-        _json.dumps(payload, ensure_ascii=False).encode()
-    ).decode().rstrip("=")
-    return f"{_IMG_BASE}{tok}.jpg"
+    return _poster_path(payload)
 
 
 # 单集作为 Movie 点开即播；多集作为 TV，配合 season/list、episode/list
@@ -823,19 +856,23 @@ def episode_list(b: dict, season: int | None = None,
                 ep_no = i + 1
             if ep_no <= 0:
                 ep_no = i + 1
-        out.append(_base_item(
+        mark_guid = season_guid(guid, sn)
+        _skip_marks.register_episode(eg, mark_guid)
+        row = _base_item(
             guid=eg, type="Episode",
             title=e.get("ep_title") or e.get("title") or f"第{i+1}集",
-            parent_guid=season_guid(guid, sn), parent_title=season_title(sn),
+            parent_guid=mark_guid, parent_title=season_title(sn),
             tv_title=_f(b, "title"), season_number=sn,
             episode_number=ep_no,
             number_of_seasons=season_count, can_play=1,
             poster=_poster_titled(_cover(b, _f(b, "poster")),
                                   _f(b, "title"), _f(b, "year")),
             media_guid=ep_media_guid(eg), video_guid=ep_video_guid(eg),
-            audio_guid="", subtitle_guid=""))
+            audio_guid="", subtitle_guid="",
+            play_config=_skip_marks.play_config(mark_guid))
         if metadata is not None:
-            out[-1].update(metadata)
+            row.update(metadata)
+        out.append(row)
     return out
 
 
@@ -861,11 +898,17 @@ def play_info(b: dict) -> dict:
 def episode_play_info(ep: dict) -> dict:
     """对伪造 Episode 的 play/info：media/video guid 与该集绑定。"""
     eg = ep["ep_guid"]
+    # 标记始终按基础季读取。部分固定线分支的 ep.season_guid 是线路季，
+    # 不能直接拿它查存储，否则 setConfigByItem 已归一到基础季的配置会读成 0。
+    mark_guid = ep.get("season_guid") or eg
+    if mark_guid.startswith("fnmedia-line-season:") and ep.get("online_guid"):
+        mark_guid = season_guid(ep["online_guid"], ep.get("season", 1))
+    _skip_marks.register_episode(eg, mark_guid)
     return {
         "grand_guid": "",
         "guid": eg,
         "parent_guid": ep.get("season_guid", ""),
-        "play_config": _skip_marks.play_config(ep.get("season_guid") or eg),
+        "play_config": _skip_marks.play_config(mark_guid),
         "ts": 0,
         "type": "Episode",
         "video_guid": ep_video_guid(eg),
@@ -973,16 +1016,21 @@ def history_item(brief: dict, rec: dict, ep: dict | None = None) -> dict:
     # 飞牛「继续观看/播放历史」按横幅排版，实际取图字段在不同端不一致，
     # 三个图片字段统一指向 16:9 横图，保证无论客户端读 poster/posters/backdrops
     # 都拿到横幅；竖幅封面仍保留在详情/海报墙。
-    # 优先 TMDB 真实 16:9 backdrop（官方图床，快且清晰）；无则源海报中心裁切。
+    # 历史播放不受「热门/海量四库」白名单限制：用户从网盘/订阅源/独立库看过的
+    # 片也要拉 TMDB/豆瓣图（force），否则只有源站竖图。只读缓存 + 后台补齐，
+    # 不在请求线程发网络请求。
+    # 优先 TMDB/豆瓣真实 16:9 backdrop；无 backdrop 用 TMDB/豆瓣正式海报裁切；
+    # 都没有才回源站海报裁切。
     try:
         import tmdb
-        _tm = tmdb.enrich(brief) if tmdb.enabled() else None
+        _tm = tmdb.enrich(brief, force=True) if tmdb.enabled() else None
     except Exception:
         _tm = None
     if _tm and _tm.get("backdrop"):
         landscape = _poster_titled(_tm["backdrop"], title, year)
     else:
-        landscape = _backdrop(_f(brief, "poster"), title, year)
+        _cover = (_tm or {}).get("poster") or _f(brief, "poster")
+        landscape = _backdrop(_cover, title, year)
     return {
         "guid": item_guid,
         "lan": "zh-CN", "imdb_id": "",

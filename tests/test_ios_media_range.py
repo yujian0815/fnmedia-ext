@@ -392,7 +392,8 @@ class IosMediaRangeTests(unittest.IsolatedAsyncioTestCase):
         token = base64.urlsafe_b64encode(b"https://cdn.test/a.ts").decode().rstrip("=")
         request = _playlist_request(IOS_UA)
         request.scope["path"] = "/v/media/online/mg/seg"
-        request.scope["query_string"] = f"u={token}".encode()
+        request.scope["query_string"] = appmod._seg_url(
+            "mg", "https://cdn.test/a.ts").split("?", 1)[1].encode()
         request.scope["headers"].extend([
             (b"range", b"bytes=0-1"), (b"if-range", b'"abc"'),
             (b"if-none-match", b'"old"')])
@@ -438,9 +439,8 @@ class IosMediaRangeTests(unittest.IsolatedAsyncioTestCase):
                          "etag": '"abc"'}, aread=AsyncMock(), aclose=AsyncMock())
 
         request = _playlist_request(IOS_UA)
-        request.scope["query_string"] = (
-            "u=" + __import__("base64").urlsafe_b64encode(
-                b"https://cdn.test/a.ts").decode().rstrip("=")).encode()
+        request.scope["query_string"] = appmod._seg_url(
+            "mg", "https://cdn.test/a.ts").split("?", 1)[1].encode()
         for chunks, transformed in (([b"T", b"S"], False),
                                     ([b"\x89PNG\r\n\x1a\npayload", b"tail"], True)):
             with self.subTest(transformed=transformed):
@@ -469,10 +469,12 @@ class IosMediaRangeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_ios_decrypted_segment_drops_upstream_etag(self):
         import base64
-        query = urllib.parse.urlencode({
-            "u": base64.urlsafe_b64encode(b"https://cdn.test/a.ts").decode().rstrip("="),
-            "dec": "1", "k": base64.urlsafe_b64encode(b"00" * 16).decode().rstrip("="),
+        extra = urllib.parse.urlencode({
+            "dec": "1",
+            "k": base64.urlsafe_b64encode(b"00" * 16).decode().rstrip("="),
             "iv": base64.urlsafe_b64encode(b"01" * 16).decode().rstrip("=")})
+        query = appmod._seg_url(
+            "mg", "https://cdn.test/a.ts", extra).split("?", 1)[1]
         request = _playlist_request(IOS_UA)
         request.scope["query_string"] = query.encode()
         upstream = types.SimpleNamespace(
