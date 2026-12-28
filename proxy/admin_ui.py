@@ -6249,11 +6249,21 @@ else boot();
     }catch(e){rows.innerHTML='<tr><td colspan="4" class="muted">读取失败</td></tr>';}
   }
   window.v146PyProbe=async function(id){
-    const msg=$("v146PyMsg");msg.textContent="测试中…";
-    try{const r=await jpost(API+"pysource/probe",{id});const d=r.data||{};
-      msg.textContent=r.code===0?("可用："+(d.home??d.classes??"ok")+"；搜索 "+(d.search??"ok")):("失败："+(r.msg||""));
-      toast(r.code===0?"源可用":"源不可用",r.code===0?"ok":"fail");
-    }catch(e){msg.textContent="失败："+(e&&e.message||e);}
+    const el=$("v146PyMsg");el.textContent="测试中…";
+    const kw=(($("v146PyKeyword")&&$("v146PyKeyword").value)||"").trim()||"庆余年";
+    try{const r=await jpost(API+"pysource/probe",{id,keyword:kw});const d=r.data||{};
+      const homeOk=r.code===0&&d.ok!==false;
+      const k=d.keyword||kw;
+      let text;
+      if(r.code!==0)text="失败："+(r.msg||"");
+      else if(!homeOk)text="首页失败："+(d.error||"无内容");
+      else if(d.search_ok===false)text="首页可用；搜索“"+k+"”失败："+(d.search_error||d.error||"未知错误");
+      else if(d.search_ok===true)text="首页可用"+(d.classes?("（"+d.classes+" 个分类）"):"")+"；搜索“"+k+"” "+(d.search||0)+" 条";
+      else text="首页可用；搜索未测试";
+      el.textContent=text;
+      const ok=homeOk&&d.search_ok!==false;
+      toast(ok?(d.search_ok===true&&!(d.search>0)?"源可用（该关键词无结果）":"源可用"):"源不可用",ok?"ok":"fail");
+    }catch(e){el.textContent="失败："+(e&&e.message||e);}
   };
   window.v146PyDel=async function(id){
     if(!await uiConfirm({title:"确认删除",body:"删除该 Python 源记录？脚本文件保留（可在 state/pyspider/scripts/ 找到）。",danger:true}))return;

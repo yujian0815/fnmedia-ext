@@ -26178,10 +26178,12 @@ async def _probe_engine_source(src: dict, keyword: str = "庆余年",
                 rows = (result or {}).get("list") if isinstance(result, dict) else result
                 rows = rows if isinstance(rows, list) else []
             except Exception as exc:  # noqa: BLE001
-                return pack(False, 0, f"{type(exc).__name__}: {exc}")
+                return pack(False, 0, f"{type(exc).__name__}: {exc}",
+                            keyword=keyword)
             if rows:
-                return pack(True, len(rows), source="search")
-            return pack(False, 0, home_error or "引擎已响应，但首页与关键词均无结果")
+                return pack(True, len(rows), source="search", keyword=keyword)
+            return pack(False, 0, home_error or "引擎已响应，但首页与关键词均无结果",
+                        keyword=keyword)
         if src.get("drpy"):
             import drpy as _drpy
             api = str(src.get("api") or "")
@@ -26192,11 +26194,19 @@ async def _probe_engine_source(src: dict, keyword: str = "庆余年",
             one = rows[0] if rows else {}
             count = int(one.get("search_count") or one.get("home_classes") or 0)
             return pack(bool(one.get("alive")), count,
-                        one.get("error") or "Node 实测首页/搜索均无内容")
+                        one.get("error") or "Node 实测首页/搜索均无内容",
+                        keyword=keyword)
         if src.get("pyspider"):
-            rows = await providers.pyspider_search_source(None, src, keyword)
+            try:
+                rows = await providers.pyspider_search_source(
+                    None, src, keyword, _raise=True)
+            except Exception as exc:  # noqa: BLE001
+                return pack(False, 0,
+                            f"搜索“{keyword}”失败：{type(exc).__name__}: {exc}",
+                            keyword=keyword)
             return pack(bool(rows), len(rows or []),
-                        "" if rows else "Python 蜘蛛未返回结果")
+                        "" if rows else f"搜索“{keyword}”无结果",
+                        keyword=keyword)
         if src.get("xinmo"):
             import xinmo as _xmod
             cfg = providers._xinmo_cfg(src)
@@ -26208,13 +26218,14 @@ async def _probe_engine_source(src: dict, keyword: str = "庆余年",
                 except Exception:  # noqa: BLE001
                     rows = []
             return pack(bool(rows), len(rows or []),
-                        "" if rows else "心魔配置解析无搜索结果")
+                        "" if rows else "心魔配置解析无搜索结果",
+                        keyword=keyword)
         if src.get("kind") == "t4" or src.get("t4"):
             r = await providers.probe_source(
                 str(src.get("api") or ""), keyword=keyword, timeout=timeout,
                 source=src)
             return pack(bool(r.get("ok")), int(r.get("count") or 0),
-                        r.get("error") or "")
+                        r.get("error") or "", keyword=keyword)
         return pack(False, 0, "该类型暂不支持一键测活", skipped=True)
     except Exception as exc:  # noqa: BLE001
         return pack(False, 0, f"{type(exc).__name__}: {exc}")
@@ -28661,7 +28672,8 @@ async def pysource_list():
                      "key": str(s.get("api") or "")[len("py://"):],
                      "enabled": bool(s.get("enabled"))}
                     for s in config.all_sources()
-                    if s.get("pyspider") and not s.get("indie_lib")]}})
+                    if s.get("pyspider") and not s.get("indie_lib")
+                    and str(s.get("api") or "").startswith("py://")]}})
 
 @app.post("/v/api/ext/pysource/import")
 async def pysource_import(request: Request):
@@ -28761,14 +28773,21 @@ async def pysource_probe(request: Request):
     if not key and sid:
         src = next((s for s in config.all_sources()
                     if s.get("id") == sid and s.get("pyspider")), None)
-        key = str(src.get("api") or "")[len("py://"):] if src else ""
+        api = str(src.get("api") or "") if src else ""
+        if api.startswith("pyspider://"):
+            return JSONResponse(
+                {"code": 400,
+                 "msg": "该 Python 订阅源请在「引擎管理」中测活",
+                 "data": None}, status_code=400)
+        key = api[len("py://"):] if api.startswith("py://") else ""
     spath = _pyspider.script_path(key)
     if not spath or not os.path.isfile(spath):
         return JSONResponse({"code": 404, "msg": "脚本不存在", "data": None},
                             status_code=404)
+    keyword = str(body.get("keyword") or "庆余年").strip()[:40]
     try:
         res = await asyncio.to_thread(_pyspider.probe, spath,
-                                      str(body.get("keyword") or ""))
+                                      keyword)
     except Exception as exc:  # noqa: BLE001
         return JSONResponse({"code": 500, "msg": str(exc)[:200], "data": None})
     return JSONResponse({"code": 0, "msg": "", "data": res})

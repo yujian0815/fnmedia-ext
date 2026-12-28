@@ -516,7 +516,9 @@ def play(script: str, flag: str, vid, timeout: float = DEFAULT_TIMEOUT) -> dict:
 
 def probe(script: str, keyword: str = "", timeout: float = DEFAULT_TIMEOUT) -> dict:
     """探活：优先跑 home，拿到分类数；再试一次搜索。返回给管理页用。"""
-    out = {"ok": False, "classes": 0, "search": 0, "error": ""}
+    keyword = str(keyword or "").strip()
+    out = {"ok": False, "classes": 0, "search": 0, "error": "",
+           "keyword": keyword, "search_ok": None}
     try:
         h = home(script, timeout)
         cls = h.get("class") or []
@@ -530,8 +532,11 @@ def probe(script: str, keyword: str = "", timeout: float = DEFAULT_TIMEOUT) -> d
     if keyword:
         try:
             out["search"] = len(search(script, keyword, False, 1, timeout))
+            out["search_ok"] = True
         except Exception as exc:  # noqa: BLE001
-            out["error"] = str(exc)[:200]
+            out["search_ok"] = False
+            out["search_error"] = str(exc)[:200]
+            out["error"] = out["search_error"]
     return out
 
 

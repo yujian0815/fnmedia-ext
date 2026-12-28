@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import html
 import json
+import logging
 import os as _os
 from pathlib import Path
 import re
@@ -25,6 +26,8 @@ import cmscompat
 import features
 import netutil
 import panauth
+
+_log = logging.getLogger("fnmedia")
 
 # 2026-10-17 国内直连实测（搜索+m3u8 直链可达性）。403/404 多为走 Clash 代理所致。
 DEFAULT_SOURCES: list[dict] = []
