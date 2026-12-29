@@ -1954,7 +1954,7 @@ html.ui-smooth{scroll-behavior:auto}
     <!-- ============ 懂片帝（独立模块：官方账号 / AI 找片 / 独立媒体库） ============ -->
     <section class="page" id="page-dongpian">
       <h2 class="page-title">懂片帝</h2>
-      <p class="page-desc">懂片帝独立模块：单独列出官方账号与额度、AI 找片入口，并可生成一线下独立媒体库。片名搜索仍会进入飞牛原生搜索；独立库则可在飞牛影视媒体库中直接浏览懂片帝片库。</p>
+      <p class="page-desc">懂片帝独立模块：单独列出官方账号与额度、AI 找片入口，并可生成独立媒体库。片名搜索仍会进入飞牛原生搜索；独立库则可在飞牛影视媒体库中直接浏览懂片帝片库。</p>
 
       <div class="card" id="dpAccountCard">
         <div class="card-title">官方账号与额度 <span class="pill off" id="dpAuthPill">读取中</span></div>
@@ -4350,7 +4350,7 @@ async function dpAiSearch(){
     const r=await jget("/v/api/ext/dongpian/ai?q="+encodeURIComponent(q));
     if(!r||r.code!==0){if(msg)msg.textContent=(r&&r.msg)||"AI 找片失败";if(pill){pill.textContent="失败";pill.className="pill off";}toast((r&&r.msg)||"AI 找片失败","fail");return;}
     const d=r.data||{}, cards=Array.isArray(d.cards)?d.cards:[];
-    if(msg)msg.textContent=(d.fallback?"AI 暂不可用，已切换目录快搜；":"")+(cards.length?("找到 "+cards.length+" 部，可复制片名去飞牛搜索，或在懂片帝独立库中观看。"):"本次未返回片库卡片。");
+    if(msg)msg.textContent=(d.fallback?"AI 未返回片库卡，已切换目录快搜；":"")+(cards.length?("找到 "+cards.length+" 部，可复制片名去飞牛搜索，或在懂片帝独立库中观看。"):"本次未返回片库卡片。");
     if(ans&&d.answer){ans.style.display="";ans.textContent=d.answer;}
     if(box){
       box.innerHTML=cards.map(function(c){
