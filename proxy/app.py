@@ -26521,6 +26521,64 @@ async def ext_dongpian_logout(request: Request):
     return {"code": 0, "msg": "已退出官方账号", "data": data}
 
 
+def _dongpian_line_key(brief, source):
+    sid = str(source.get("id") or "")
+    for line in (brief.get("lines") or {}):
+        if str(line).split("::", 1)[0] == sid:
+            return str(line)
+    return ""
+
+
+async def _dongpian_find_line(title: str):
+    src = _dongpian_source()
+    if src is None:
+        raise RuntimeError("未找到懂片帝源，请先在驱动页启用")
+    norm = _norm_title(title)
+    for brief in list(store._titles.values()):
+        if _norm_title(str(brief.get("title") or "")) != norm:
+            continue
+        line = _dongpian_line_key(brief, src)
+        if line:
+            return brief, line
+    async with netutil.pooled_async_client() as client:
+        rows = await providers.search_source(client, src, title)
+    briefs = _briefs_from_titles(rows, title, 12, [src], persist=True)
+    for brief in briefs:
+        if _norm_title(str(brief.get("title") or "")) != norm:
+            continue
+        line = _dongpian_line_key(brief, src)
+        if line:
+            return brief, line
+    for brief in briefs:
+        line = _dongpian_line_key(brief, src)
+        if line:
+            return brief, line
+    raise RuntimeError("懂片帝没有找到该片的可播线路")
+
+
+@app.post("/v/api/ext/dongpian/play")
+async def ext_dongpian_play(request: Request):
+    body = await _driver_body(request)
+    title = str(body.get("title") or "").strip()
+    if not title:
+        return JSONResponse({"code": 400, "msg": "缺少片名"}, status_code=400)
+    try:
+        brief, line = await _dongpian_find_line(title)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"code": 404, "msg": str(exc)[:200]},
+                            status_code=404)
+    og = str(brief.get("guid") or "")
+    if not og:
+        return JSONResponse({"code": 404, "msg": "懂片帝线路缺少媒体标识"},
+                            status_code=404)
+    item_guid = _line_item_guid(og, line, 0)
+    url = "/v/danmaku/play?guid=" + urllib.parse.quote(item_guid, safe="")
+    return {"code": 0, "msg": "", "data": {
+        "url": url, "title": brief.get("title"), "line": line,
+        "item_guid": item_guid,
+    }}
+
+
 @app.get("/v/api/ext/dongpian/ai")
 async def ext_dongpian_ai(q: str = ""):
     prompt = str(q or "").strip()
