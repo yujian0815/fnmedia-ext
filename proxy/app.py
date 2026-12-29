@@ -26875,13 +26875,38 @@ async def ext_source_delete_dead(request: Request):
         "skipped": skipped}}
 
 
+def _subscription_owned_source_ids() -> set[str]:
+    """源 id 集合：这些源由订阅管理，不在管理页「CMS 源」列表中重复展示。"""
+    out: set[str] = set()
+    try:
+        import subscriptions as _subs
+        srcs = config.all_sources()
+        for rec in _subs.list_subscriptions():
+            for line in rec.get("lines") or []:
+                if not isinstance(line, dict):
+                    continue
+                src = _sub_line_source(line, srcs)
+                if src is not None and src.get("id"):
+                    out.add(str(src["id"]))
+    except Exception:
+        pass
+    return out
+
+
 @app.get("/v/api/ext/source/export")
-async def ext_source_export():
+async def ext_source_export(request: Request = None):
     """导出纯 CMS 源为可移植 JSON（只含名称/接口/启用/独立库/非过滤等通用字段，
-    不含 id/内置标记，便于跨设备导入；jar/加固/小雅等不属本页范围）。"""
+    不含 id/内置标记，便于跨设备导入；jar/加固/小雅等不属本页范围）。
+
+    与「CMS 源」列表保持一致：订阅管理的源由订阅页维护，不重复导出。
+    `?download=1` 直接带 Content-Disposition 返回文件，避免移动端 WebView
+    在异步 blob 下载时弹出「下载失败」。"""
+    owned = _subscription_owned_source_ids()
     out = []
     for s in config.all_sources():
         if not _is_pure_cms(s):
+            continue
+        if str(s.get("id") or "") in owned:
             continue
         out.append({
             "name": s.get("name", ""),
@@ -26890,7 +26915,17 @@ async def ext_source_export():
             "standalone": bool(s.get("standalone", False)),
             "loose_filter": bool(s.get("loose_filter", False)),
         })
-    return {"code": 0, "msg": "", "data": {"version": 1, "sources": out}}
+    payload = {"version": 1, "sources": out}
+    query = getattr(request, "query_params", None) or {}
+    download = str(query.get("download", "")).lower() in ("1", "true", "yes")
+    if download:
+        body = json.dumps(payload, ensure_ascii=False, indent=2)
+        return Response(body, media_type="application/json; charset=utf-8",
+                        headers={
+                            "Content-Disposition":
+                                'attachment; filename="fnmedia-cms-sources.json"',
+                            "Cache-Control": "no-store"})
+    return {"code": 0, "msg": "", "data": payload}
 
 
 @app.post("/v/api/ext/source/import-file")

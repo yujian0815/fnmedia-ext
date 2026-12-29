@@ -3577,7 +3577,11 @@ async function bulkEnable(on){
   else toast(r.msg||"批量操作失败","fail");
 }
 async function refreshSources(){
-  await loadStatus();renderSources();renderQuality();
+  await loadStatus();
+  // 订阅管理的源不在 CMS 源列表重复显示；先拿到归属再渲染，避免首次进入
+  // 列表显示全部源、访问引擎页后又因 _SUB_OWNED 被填充而突然变少（#194）。
+  try{await refreshSubOwned();}catch(e){}
+  renderSources();renderQuality();
   try{renderEngineSources();renderEngineStatus();renderT4Hint();}catch(e){}
 }
 function toggleBox(id,bar){const el=$(id);if(!el)return;el.classList.toggle("collapsed");if(bar)bar.classList.toggle("collapsed");}
@@ -4571,16 +4575,22 @@ async function loadSubPanState(){
       : "网盘统一登录态：均未登录。TVBox/Guard 网盘源会复用「网盘管理」的登录信息；请先在「网盘管理」登录对应网盘，再导入/启用这些源。";
   }catch(e){el.textContent="网盘登录态读取失败（不影响其它源导入）";}
 }
-async function loadSubMgmt(){
-  const box=$("subMgmt");if(!box)return;
-  loadSubPanState();
+async function refreshSubOwned(){
   try{
     const r=await jget("/v/api/ext/subscriptions");
-    if(r.code!==0){box.innerHTML='<div class="hint">加载失败：'+esc(r.msg||"")+'</div>';return;}
+    if(r.code!==0)return "加载失败："+esc(r.msg||"");
     _SUBS=(r.data||[]).slice().sort((a,b)=>String(a.name||a.url).localeCompare(String(b.name||b.url)));
     _SUB_OWNED=subOwnedIds();
-    renderSubMgmt();
-  }catch(e){box.innerHTML='<div class="hint" style="color:var(--danger)">加载出错：'+esc(String(e))+'</div>';}
+    return "";
+  }catch(e){return "加载出错："+esc(String(e));}
+}
+async function loadSubMgmt(){
+  const box=$("subMgmt");
+  loadSubPanState();
+  const err=await refreshSubOwned();
+  if(!box)return;
+  if(err){box.innerHTML='<div class="hint" style="color:var(--danger)">'+err+'</div>';return;}
+  renderSubMgmt();
 }
 function subMgFilters(){
   return {q:($("subMgFilter")?.value||"").trim().toLowerCase(),
@@ -4895,15 +4905,17 @@ async function restoreBuiltin(){
 }
 
 /* ---------- CMS 源导入 / 导出 ---------- */
-async function exportCmsSources(){
+function exportCmsSources(){
   try{
-    const r=await jget("/v/api/ext/source/export"),list=(r.data&&r.data.sources)||[];
-    if(!list.length){toast("当前没有可导出的 CMS 源","fail");return;}
-    const blob=new Blob([JSON.stringify(r.data,null,2)],{type:"application/json"});
-    const a=document.createElement("a");a.href=URL.createObjectURL(blob);
-    a.download="fnmedia-cms-sources.json";document.body.appendChild(a);a.click();
-    setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove();},1000);
-    toast("已导出 "+list.length+" 个 CMS 源");
+    // Keep the click inside the user gesture and let the browser handle the
+    // attachment URL directly. An async fetch + blob download is rejected by
+    // mobile WebViews (issue #194 "下载失败").
+    const a=document.createElement("a");
+    a.href="/v/api/ext/source/export?download=1";
+    a.download="fnmedia-cms-sources.json";
+    document.body.appendChild(a);a.click();
+    setTimeout(()=>a.remove(),1000);
+    toast("已开始下载 CMS 源（仅含当前列表可见的手动 CMS 源）");
   }catch(e){toast("导出失败："+e.message,"fail");}
 }
 async function importCmsFile(input){
