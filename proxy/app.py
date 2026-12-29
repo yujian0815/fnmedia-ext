@@ -26325,6 +26325,106 @@ async def ext_driver_site_auto_status(request: Request):
     return {"code": 0, "msg": msg, "data": data}
 
 
+# ===== 懂片帝独立模块：官方账号 / 额度 / AI 找片 =====
+def _dongpian_source():
+    try:
+        for row in config.all_sources():
+            if providers.is_semantic_source(row):
+                return row
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+async def _dongpian_engine(path: str, payload: dict | None = None,
+                            timeout: float = 25.0):
+    import driver_admin as _drv
+    state = _drv._read()
+    return await netutil.run_blocking_source(
+        lambda: _drv._engine_json(state, path, payload, timeout=timeout))
+
+
+def _dongpian_error(exc) -> JSONResponse:
+    status = int(getattr(exc, "status", 502) or 502)
+    if status in (301, 302, 303, 307, 308):
+        status = 502
+    return JSONResponse({"code": status, "msg": str(exc)}, status_code=status)
+
+
+@app.get("/v/api/ext/dongpian/status")
+async def ext_dongpian_status(request: Request):
+    src = _dongpian_source()
+    data = {
+        "source": None if src is None else {
+            "id": src.get("id"), "name": src.get("name"),
+            "enabled": bool(src.get("enabled")),
+            "standalone": bool(src.get("standalone")),
+        },
+        "engine_ok": False, "engine_error": "", "auth": None,
+    }
+    try:
+        data["auth"] = await _dongpian_engine(
+            "/s/dongpian/auth/status", timeout=25.0)
+        data["engine_ok"] = True
+    except Exception as exc:  # noqa: BLE001
+        data["engine_error"] = str(exc)[:200]
+    return {"code": 0, "msg": "", "data": data}
+
+
+@app.post("/v/api/ext/dongpian/login")
+async def ext_dongpian_login(request: Request):
+    body = await _driver_body(request)
+    try:
+        data = await _dongpian_engine(
+            "/s/dongpian/auth/login", {
+                "account": str(body.get("account") or "").strip(),
+                "password": str(body.get("password") or ""),
+            }, timeout=35.0)
+    except Exception as exc:  # noqa: BLE001
+        return _dongpian_error(exc)
+    return {"code": 0, "msg": "已登录官方账号", "data": data}
+
+
+@app.post("/v/api/ext/dongpian/cookie")
+async def ext_dongpian_cookie(request: Request):
+    body = await _driver_body(request)
+    try:
+        data = await _dongpian_engine(
+            "/s/dongpian/auth/cookie",
+            {"cookie": str(body.get("cookie") or "")}, timeout=25.0)
+    except Exception as exc:  # noqa: BLE001
+        return _dongpian_error(exc)
+    return {"code": 0, "msg": "官方 Cookie 已导入", "data": data}
+
+
+@app.post("/v/api/ext/dongpian/logout")
+async def ext_dongpian_logout(request: Request):
+    try:
+        data = await _dongpian_engine(
+            "/s/dongpian/auth/logout", {}, timeout=25.0)
+    except Exception as exc:  # noqa: BLE001
+        return _dongpian_error(exc)
+    return {"code": 0, "msg": "已退出官方账号", "data": data}
+
+
+@app.get("/v/api/ext/dongpian/ai")
+async def ext_dongpian_ai(q: str = ""):
+    prompt = str(q or "").strip()
+    if not prompt:
+        return JSONResponse({"code": 400, "msg": "请输入找片描述"},
+                            status_code=400)
+    try:
+        data = await _dongpian_engine(
+            "/s/dongpian/ai?q=" + urllib.parse.quote(prompt, safe=""),
+            timeout=90.0)
+    except Exception as exc:  # noqa: BLE001
+        return _dongpian_error(exc)
+    if not isinstance(data, dict) or not data.get("ok"):
+        msg = (data.get("error") if isinstance(data, dict) else "") or "AI 找片失败"
+        return JSONResponse({"code": 502, "msg": str(msg)[:200]}, status_code=502)
+    return {"code": 0, "msg": "", "data": data}
+
+
 
 
 

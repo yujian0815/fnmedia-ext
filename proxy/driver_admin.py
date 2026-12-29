@@ -626,6 +626,21 @@ def _set_enabled(store, ids, enabled: bool) -> int:
     return changed
 
 
+def _set_standalone(store, ids, standalone: bool = True) -> int:
+    wanted = {x for x in ids if x}
+    if not wanted:
+        return 0
+    changed = 0
+    cfg = store.get()
+    for row in cfg.get("sources", []):
+        if row.get("id") in wanted and bool(row.get("standalone")) != bool(standalone):
+            row["standalone"] = bool(standalone)
+            changed += 1
+    if changed:
+        store.save({"sources": cfg.get("sources", [])})
+    return changed
+
+
 def _reconcile(state: dict, engine: str, bundle_url: str,
                 store=None, fetcher=None) -> dict:
     """按引擎配置包对齐 fnmedia 源：新增/恢复启用、停用已关闭、删除已移除。"""
@@ -640,7 +655,8 @@ def _reconcile(state: dict, engine: str, bundle_url: str,
         api = site["api"] or "%s/s/%s/provide/vod/at/json" % (
             engine.rstrip("/"), site["id"])
         ok, info = store.add_source(site["name"] or site["id"], api,
-                                    enabled=True, standalone=False,
+                                    enabled=True,
+                                    standalone=(site["id"] == "dongpian"),
                                     cms_style="auto")
         sid = info if ok else _find_source_id(store, api)
         if not sid:
@@ -648,6 +664,8 @@ def _reconcile(state: dict, engine: str, bundle_url: str,
             continue
         if not ok:
             _set_enabled(store, [sid], True)
+        if site["id"] == "dongpian":
+            _set_standalone(store, [sid], True)
         mapping[site["id"]] = sid
         registered.append(sid)
     present = {site["id"] for site in sites}

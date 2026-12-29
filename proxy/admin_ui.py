@@ -1422,6 +1422,7 @@ html.ui-smooth{scroll-behavior:auto}
       <div class="nav-group-label">片源与解析</div>
       <button class="nav-item" data-page="sources"><svg class="icon" viewBox="0 0 24 24"><path d="M4 18a8 8 0 0 1 16 0M7 18a5 5 0 0 1 10 0M10 18a2 2 0 0 1 4 0M12 18v3"/></svg>CMS 源列表</button>
       <button class="nav-item" data-page="driver"><svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M4.2 7.2l2.1 2.1M17.7 14.7l2.1 2.1M3 12h3M18 12h3M4.2 16.8l2.1-2.1M17.7 9.3l2.1-2.1"/></svg>驱动</button>
+      <button class="nav-item" data-page="dongpian"><svg class="icon" viewBox="0 0 24 24"><path d="m12 3 1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><path d="m19 16 .8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z"/></svg>懂片帝</button>
       <div class="nav-group-label">播放与搜索</div>
       <button class="nav-item" data-page="playback"><svg class="icon" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="m10 9 5 3-5 3zM8 22h8"/></svg>播放设置</button>
       <button class="nav-item" data-page="search"><svg class="icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>搜索设置</button>
@@ -1950,6 +1951,70 @@ html.ui-smooth{scroll-behavior:auto}
 
     </section>
 
+    <!-- ============ 懂片帝（独立模块：官方账号 / AI 找片 / 独立媒体库） ============ -->
+    <section class="page" id="page-dongpian">
+      <h2 class="page-title">懂片帝</h2>
+      <p class="page-desc">懂片帝独立模块：单独列出官方账号与额度、AI 找片入口，并可生成一线下独立媒体库。片名搜索仍会进入飞牛原生搜索；独立库则可在飞牛影视媒体库中直接浏览懂片帝片库。</p>
+
+      <div class="card" id="dpAccountCard">
+        <div class="card-title">官方账号与额度 <span class="pill off" id="dpAuthPill">读取中</span></div>
+        <p class="card-sub">匿名访客每天有免费词元额度；官方注册账号登录后使用账号额度（以官方接口实际显示为准）。密码只用于本次登录，不保存；本机只保存官方会话 Cookie。</p>
+        <div class="subgrp">
+          <div class="subrow"><span>当前身份</span><span id="dpIdentity">—</span></div>
+          <div class="subrow"><span>今日词元</span><span id="dpQuota">—</span></div>
+          <div class="subrow"><span>估算 AI 找片</span><span id="dpEstimate">—</span></div>
+          <div class="subrow"><span>额度重置</span><span id="dpReset">—</span></div>
+        </div>
+        <div class="hint" id="dpAuthMsg">正在读取懂片帝账号状态…</div>
+        <div id="dpLoginBox">
+          <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px">
+            <input type="text" id="dpAccount" placeholder="官方账号（手机号 / 邮箱 / 用户名）" autocomplete="username" style="flex:1;min-width:220px"/>
+            <input type="password" id="dpPassword" placeholder="官方密码" autocomplete="current-password" style="flex:1;min-width:180px"/>
+            <button class="primary small" id="dpLoginBtn" onclick="dpLogin()">登录官方账号</button>
+          </div>
+          <div class="hint sm">还没有账号？<a href="https://www.dongpian.ai/" target="_blank" rel="noopener">到官方站点注册</a>。注册/登录后的官方额度（如 1000 次元）会在上方按官方接口显示。</div>
+          <details style="margin-top:8px">
+            <summary class="hint sm" style="cursor:pointer">登录不上？用官方 Cookie 导入</summary>
+            <textarea id="dpCookie" rows="3" spellcheck="false" placeholder="ai_movie_session=..." style="width:100%;margin-top:6px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px"></textarea>
+            <div class="row" style="margin-top:6px"><button class="small ghost" onclick="dpImportCookie()">导入 Cookie</button><span class="hint sm">从已登录官方站点的浏览器复制，只保存会话值。</span></div>
+          </details>
+        </div>
+        <div class="row" id="dpLogoutRow" style="display:none;margin-top:8px">
+          <button class="small ghost" onclick="dpLogout()">退出官方账号</button>
+        </div>
+      </div>
+
+      <div class="card" id="dpLibCard">
+        <div class="card-title">独立媒体库 <span class="pill" id="dpLibPill">—</span></div>
+        <p class="card-sub">把懂片帝单独列成飞牛影视媒体库里的一张库卡（不是泛搜里的一条线路）。库内片库浏览、片名搜索不消耗 AI 词元。</p>
+        <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center">
+          <button class="small" id="dpLibBtn" onclick="dpToggleLibrary()">在飞牛影视显示懂片帝独立库</button>
+          <span class="hint" id="dpLibMsg">—</span>
+        </div>
+      </div>
+
+      <div class="card" id="dpAiCard">
+        <div class="card-title">AI 找片 <span class="pill off" id="dpAiPill">空闲</span></div>
+        <p class="card-sub">输入剧情或偏好，调用官方 AI 找片。AI 找片会消耗上方词元（实测一次最低约 1 万词元）；普通片名请用飞牛原生搜索或独立库，不扣 AI 词元。</p>
+        <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center">
+          <input type="text" id="dpPrompt" placeholder="例如：找一部高智商悬疑反转电影" style="flex:1;min-width:260px" onkeydown="if(event.key==='Enter')dpAiSearch()"/>
+          <button class="primary small" id="dpAiBtn" onclick="dpAiSearch()">AI 找片</button>
+        </div>
+        <div class="hint" id="dpAiMsg">—</div>
+        <div id="dpAiAnswer" class="hint" style="display:none;white-space:pre-wrap;line-height:1.6"></div>
+        <div id="dpAiCards" class="dp-cards" style="margin-top:10px"></div>
+      </div>
+
+      <style>
+        .dp-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
+        .dp-card{border:1px solid var(--line);border-radius:10px;overflow:hidden;background:rgba(127,127,127,.05);display:flex;flex-direction:column}
+        .dp-card img{width:100%;aspect-ratio:2/3;object-fit:cover;background:rgba(127,127,127,.12);display:block}
+        .dp-card .dp-t{padding:8px 9px 2px;font-size:12px;font-weight:600;line-height:1.35;word-break:break-word}
+        .dp-card .dp-m{padding:0 9px 6px;font-size:11px;opacity:.65;word-break:break-word}
+        .dp-card .dp-b{margin:auto 9px 9px;padding-top:4px}
+      </style>
+    </section>
+
 
     <!-- ============ 播放设置 ============ -->
     <section class="page" id="page-playback">
@@ -2332,6 +2397,7 @@ html.ui-smooth{scroll-behavior:auto}
 
 <div class="more-menu" id="moreNav">
   <button class="nav-item" data-page="driver"><svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M4.2 7.2l2.1 2.1M17.7 14.7l2.1 2.1M3 12h3M18 12h3M4.2 16.8l2.1-2.1M17.7 9.3l2.1-2.1"/></svg>驱动</button>
+      <button class="nav-item" data-page="dongpian"><svg class="icon" viewBox="0 0 24 24"><path d="m12 3 1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><path d="m19 16 .8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z"/></svg>懂片帝</button>
   <button class="nav-item" data-page="search"><svg class="icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>搜索设置</button>
   <button class="nav-item" data-page="resource"><svg class="icon" viewBox="0 0 24 24"><path d="M4 18V9M9 18V5M14 18v-7M19 18V3"/></svg>资源管理</button>
   <button class="nav-item" data-page="network"><svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/></svg>网络与代理</button>
@@ -2597,13 +2663,14 @@ async function switchPage(page){
   if(page==="access"){try{await loadAccounts();}catch(e){}}
   if(page==="sources"){try{await refreshSources();}catch(e){}try{loadHealth();}catch(e){}try{renderQuality();}catch(e){}}
   if(page==="driver"){try{await loadDriverPage();}catch(e){}}
+  if(page==="dongpian"){try{await loadDongpianPage();}catch(e){}}
   if(page==="data"){try{loadCacheStatus();}catch(e){}try{loadOnline();}catch(e){}}
   if(page==="network"){try{if(typeof initSubProxy==="function")initSubProxy();}catch(e){}try{initSrcProxy();}catch(e){}renderUpdateProxyState(CFG||{});}
   if(page==="playback"){try{loadAdfilter();}catch(e){}}
   if(page==="about"){loadUpdate(false);}
   const more=$("moreNav"),moreBtn=$("moreNavBtn");
   if(more)more.classList.remove("show");
-  if(moreBtn){moreBtn.classList.toggle("active",["engine","hongguo","pan","search","resource","network","access","data","about"].includes(page));moreBtn.setAttribute("aria-expanded","false");}
+  if(moreBtn){moreBtn.classList.toggle("active",["engine","hongguo","pan","search","resource","network","access","data","about","dongpian"].includes(page));moreBtn.setAttribute("aria-expanded","false");}
 }
 function toggleMoreNav(){const m=$("moreNav");if(!m)return;const show=m.classList.toggle("show");const b=$("moreNavBtn");if(b)b.setAttribute("aria-expanded",show?"true":"false");}
 $$("[data-page]").forEach(b=>b.addEventListener("click",()=>switchPage(b.dataset.page)));
@@ -4143,6 +4210,165 @@ async function driverSiteRemove(id){
     await _drvAfterSiteChange("站点已删除，对应片源已移除");
   }catch(e){toast(e.message,"fail");}
 }
+
+/* ============ 懂片帝独立模块 ============ */
+let DP_STATUS = null;
+function _dpFmt(n){return Number(n||0).toLocaleString();}
+function _dpQuotaText(q){
+  const remain=Number(q.remaining_tokens||0), limit=Number(q.limit_tokens||0);
+  const used=Number(q.used_tokens||0), reserved=Number(q.reserved_tokens||0);
+  return _dpFmt(remain)+" / "+_dpFmt(limit)+" 剩余（已用 "+_dpFmt(used)+(reserved?("，预留 "+_dpFmt(reserved)):"")+"）";
+}
+function _dpTimeText(value){
+  if(!value)return "—";
+  const d=new Date(value);
+  return isNaN(d.getTime())?String(value):d.toLocaleString();
+}
+function dpRender(){
+  const d=DP_STATUS||{}, src=d.source||{}, auth=d.auth||{}, q=auth.quota||{};
+  const srcPill=$("dpLibPill"), libBtn=$("dpLibBtn"), libMsg=$("dpLibMsg");
+  src.standalone = !!src.standalone;
+  if(srcPill){
+    srcPill.textContent=src.standalone?"已显示":"未显示";
+    srcPill.className="pill "+(src.standalone?"on":"off");
+  }
+  if(libBtn){
+    libBtn.textContent=src.standalone?"从飞牛影视移除独立库":"在飞牛影视显示懂片帝独立库";
+    libBtn.disabled=!src.id;
+  }
+  if(libMsg){
+    libMsg.textContent=src.id?(src.enabled?"源 "+src.name+" 已启用":"源 "+src.name+" 已停用"):"未找到懂片帝源；请先在「驱动」页拉取并启用";
+  }
+  const pill=$("dpAuthPill"), identity=$("dpIdentity"), quota=$("dpQuota");
+  const estimate=$("dpEstimate"), reset=$("dpReset"), authMsg=$("dpAuthMsg");
+  const loginBox=$("dpLoginBox"), logoutRow=$("dpLogoutRow");
+  const engineOk=!!d.engine_ok, authOk=!!(auth&&auth.ok);
+  if(!engineOk){
+    if(pill){pill.textContent="引擎未连接";pill.className="pill off";}
+    if(identity)identity.textContent="—";
+    if(quota)quota.textContent="—";
+    if(estimate)estimate.textContent="—";
+    if(reset)reset.textContent="—";
+    if(authMsg)authMsg.textContent="懂片帝引擎不可用："+(d.engine_error||"请检查引擎服务");
+    if(loginBox)loginBox.style.display="";
+    if(logoutRow)logoutRow.style.display="none";
+    return;
+  }
+  const signed=authOk&&auth.authenticated;
+  const guest=authOk&&auth.guest;
+  if(pill){
+    pill.textContent=signed?"官方账号":(guest?"访客免费额度":"未登录");
+    pill.className="pill "+(signed?"on":"off");
+  }
+  const who=signed?(auth.display_name||"官方账号")+" · "+(auth.level_title||"账号")
+          :(guest?(auth.display_name||"访客")+" · 访客（免费额度）":"未登录");
+  if(identity)identity.textContent=who;
+  if(quota)quota.textContent=_dpQuotaText(q);
+  const remain=Number(q.remaining_tokens||0);
+  if(estimate)estimate.textContent=Math.floor(remain/10000)+" 次（按每次 1 万词元估算；实际按官方计费）";
+  if(reset)reset.textContent=_dpTimeText(q.reset_at);
+  if(authMsg)authMsg.textContent=signed?"已登录官方账号，AI 找片使用账号额度。":(guest?"当前使用官方匿名访客会话；登录官方账号后切换为账号额度。":"尚未建立会话。");
+  if(loginBox)loginBox.style.display=signed?"none":"";
+  if(logoutRow)logoutRow.style.display=signed?"":"none";
+}
+async function loadDongpianPage(){
+  try{
+    const r=await jget("/v/api/ext/dongpian/status");
+    if(!r||r.code!==0){toast((r&&r.msg)||"读取懂片帝状态失败","fail");return;}
+    DP_STATUS=r.data||{};
+    dpRender();
+  }catch(e){
+    const msg=$("dpAuthMsg");if(msg)msg.textContent="读取懂片帝状态失败："+(e.message||e);
+  }
+}
+async function dpLogin(){
+  const acc=(($("dpAccount")||{}).value||"").trim();
+  const pw=(($("dpPassword")||{}).value||"");
+  if(!acc||!pw){toast("请输入官方账号和密码","fail");return;}
+  const btn=$("dpLoginBtn"); if(btn)btn.disabled=true;
+  const msg=$("dpAuthMsg"); if(msg)msg.textContent="正在登录官方账号…";
+  try{
+    const r=await jpost("/v/api/ext/dongpian/login",{account:acc,password:pw});
+    if(!r||r.code!==0){if(msg)msg.textContent=(r&&r.msg)||"登录失败";toast((r&&r.msg)||"登录失败","fail");return;}
+    DP_STATUS=DP_STATUS||{}; DP_STATUS.engine_ok=true; DP_STATUS.engine_error=""; DP_STATUS.auth=r.data||{};
+    if($("dpPassword"))$("dpPassword").value="";
+    dpRender(); toast("已登录官方账号");
+  }catch(e){if(msg)msg.textContent="登录失败："+(e.message||e);toast("登录失败","fail");}
+  finally{if(btn)btn.disabled=false;}
+}
+async function dpImportCookie(){
+  const raw=(($("dpCookie")||{}).value||"").trim();
+  if(!raw){toast("请粘贴官方 Cookie 或 ai_movie_session 值","fail");return;}
+  const msg=$("dpAuthMsg"); if(msg)msg.textContent="正在验证官方会话…";
+  try{
+    const r=await jpost("/v/api/ext/dongpian/cookie",{cookie:raw});
+    if(!r||r.code!==0){if(msg)msg.textContent=(r&&r.msg)||"Cookie 导入失败";toast((r&&r.msg)||"Cookie 导入失败","fail");return;}
+    DP_STATUS=DP_STATUS||{}; DP_STATUS.engine_ok=true; DP_STATUS.engine_error=""; DP_STATUS.auth=r.data||{};
+    if($("dpCookie"))$("dpCookie").value="";
+    dpRender(); toast("官方 Cookie 已导入");
+  }catch(e){if(msg)msg.textContent="Cookie 导入失败："+(e.message||e);toast("Cookie 导入失败","fail");}
+}
+async function dpLogout(){
+  if(!await uiConfirm({title:"退出官方账号",body:"退出后回到匿名访客会话，AI 找片将使用访客免费额度。继续？"}))return;
+  const msg=$("dpAuthMsg"); if(msg)msg.textContent="正在退出…";
+  try{
+    const r=await jpost("/v/api/ext/dongpian/logout",{});
+    if(!r||r.code!==0){if(msg)msg.textContent=(r&&r.msg)||"退出失败";toast((r&&r.msg)||"退出失败","fail");return;}
+    DP_STATUS=DP_STATUS||{}; DP_STATUS.engine_ok=true; DP_STATUS.engine_error=""; DP_STATUS.auth=r.data||{};
+    dpRender(); toast("已退出官方账号");
+  }catch(e){if(msg)msg.textContent="退出失败："+(e.message||e);toast("退出失败","fail");}
+}
+async function dpToggleLibrary(){
+  const src=(DP_STATUS||{}).source||{};
+  if(!src.id){toast("未找到懂片帝源","fail");return;}
+  const on=!src.standalone;
+  const msg=$("dpLibMsg"); if(msg)msg.textContent=on?"正在生成独立媒体库…":"正在移除独立媒体库…";
+  try{
+    const r=await jpost("/v/api/ext/source/standalone",{id:src.id,standalone:on});
+    if(!r||r.code!==0){if(msg)msg.textContent=(r&&r.msg)||"操作失败";toast((r&&r.msg)||"操作失败","fail");return;}
+    await loadDongpianPage(); toast(on?"已开启懂片帝独立库":"已移除懂片帝独立库");
+  }catch(e){if(msg)msg.textContent="操作失败："+(e.message||e);toast("操作失败","fail");}
+}
+function dpCopyTitle(btn){
+  const title=(btn&&btn.dataset&&btn.dataset.title)||"";
+  if(!title)return;
+  const done=()=>toast("已复制片名，可去飞牛搜索");
+  if(navigator.clipboard&&navigator.clipboard.writeText){
+    navigator.clipboard.writeText(title).then(done).catch(()=>toast("复制失败","fail"));
+  }else{toast("当前浏览器不支持剪贴板","fail");}
+}
+async function dpAiSearch(){
+  const q=(($("dpPrompt")||{}).value||"").trim();
+  if(!q){toast("请输入找片描述","fail");return;}
+  const btn=$("dpAiBtn"), pill=$("dpAiPill"), msg=$("dpAiMsg");
+  const box=$("dpAiCards"), ans=$("dpAiAnswer");
+  if(btn)btn.disabled=true; if(pill){pill.textContent="找片中…";pill.className="pill wait";}
+  if(msg)msg.textContent="正在调用懂片帝 AI 找片（可能需要几秒）…";
+  if(ans){ans.style.display="none";ans.textContent="";}
+  if(box)box.innerHTML="";
+  try{
+    const r=await jget("/v/api/ext/dongpian/ai?q="+encodeURIComponent(q));
+    if(!r||r.code!==0){if(msg)msg.textContent=(r&&r.msg)||"AI 找片失败";if(pill){pill.textContent="失败";pill.className="pill off";}toast((r&&r.msg)||"AI 找片失败","fail");return;}
+    const d=r.data||{}, cards=Array.isArray(d.cards)?d.cards:[];
+    if(msg)msg.textContent=(d.fallback?"AI 暂不可用，已切换目录快搜；":"")+(cards.length?("找到 "+cards.length+" 部，可复制片名去飞牛搜索，或在懂片帝独立库中观看。"):"本次未返回片库卡片。");
+    if(ans&&d.answer){ans.style.display="";ans.textContent=d.answer;}
+    if(box){
+      box.innerHTML=cards.map(function(c){
+        const title=esc(c.title||"");
+        const poster=esc(c.poster||"");
+        const meta=[c.type_name,c.year,c.remarks].filter(Boolean).map(esc).join(" · ");
+        return '<div class="dp-card">'+(poster?'<img loading="lazy" src="'+poster+'" alt="" onerror="this.style.display=\'none\'">':'')+'<div class="dp-t">'+title+'</div>'+(meta?'<div class="dp-m">'+meta+'</div>':'')+'<div class="dp-b"><button class="small ghost" data-title="'+title+'" onclick="dpCopyTitle(this)">复制片名</button></div></div>';
+      }).join("") || '<div class="hint">没有匹配的片库卡片。</div>';
+    }
+    if(pill){pill.textContent=d.fallback?"已回退":"完成";pill.className="pill "+(d.fallback?"off":"on");}
+    loadDongpianPage().catch(function(){});
+  }catch(e){
+    if(msg)msg.textContent="AI 找片失败："+(e.message||e);
+    if(pill){pill.textContent="失败";pill.className="pill off";}
+    toast("AI 找片失败","fail");
+  }finally{if(btn)btn.disabled=false;}
+}
+
 
 async function loadHealth(){
   const box=$("healthRows");if(!box)return;box.innerHTML='<tr><td colspan="6" class="muted">加载中…</td></tr>';
