@@ -72,11 +72,13 @@ class T4Media:
         headers = httpx.Headers(playback.headers)
         if playback.wrapper != "HLS":
             headers["Range"] = "bytes=0-4095"
+        page_like = False
         try:
             async with client.stream("GET", playback.url, headers=headers,
                                      timeout=10, follow_redirects=True) as response:
                 response.raise_for_status()
                 prefix = await anext(response.aiter_bytes(chunk_size=4096), b"")
+                ctype = str(response.headers.get("content-type") or "").lower()
                 wrapper = ""
                 if prefix.lstrip(b"\xef\xbb\xbf \r\n\t").startswith(b"#EXTM3U"):
                     wrapper = "HLS"
@@ -84,6 +86,7 @@ class T4Media:
                     wrapper = "MP4"
                 elif prefix.startswith(b"\x1a\x45\xdf\xa3") and b"matroska" in prefix:
                     wrapper = "MKV"
+                page_like = not wrapper and "html" in ctype
                 if wrapper:
                     if wrapper in ("MP4", "MKV"):
                         span = re.fullmatch(
@@ -105,6 +108,35 @@ class T4Media:
             status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else 0
             _log.info("T4 media identify method=GET http=%s error=%s",
                       status, type(exc).__name__)
+        if page_like:
+            # Some T4 sources return a share/play page (e.g. dytt) for a
+            # line whose play result has no URL wrapper. Resolve it with the
+            # same webpage parser used by DRPY jx rules instead of failing
+            # with a 502 "无法识别 T4 媒体格式" (#195 comment / #192 source).
+            try:
+                import webparse
+                resolved = await webparse.resolve(
+                    client, playback.url, headers=dict(playback.headers))
+            except Exception:
+                resolved = None
+            if resolved:
+                media_url, media_headers = resolved
+                path = str(media_url).split("?", 1)[0].lower()
+                if path.endswith(".m3u8"):
+                    playback.wrapper = "HLS"
+                elif path.endswith(".mp4"):
+                    playback.wrapper = "MP4"
+                elif path.endswith(".mkv"):
+                    playback.wrapper = "MKV"
+                else:
+                    playback.wrapper = playback.wrapper or "HLS"
+                playback.url = str(media_url)
+                playback.headers = {**playback.headers,
+                                    **(media_headers or {})}
+                playback.identified = True
+                _log.info("T4 media webpage resolved wrapper=%s",
+                          playback.wrapper)
+                return playback
         raise t4.T4Error("无法识别 T4 媒体格式，请检查媒体 GET 响应或服务端 type")
 
     def _rewrite_manifest(self, text: str, base: str,
