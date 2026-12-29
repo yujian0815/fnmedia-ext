@@ -276,7 +276,9 @@ class StartupPair(unittest.IsolatedAsyncioTestCase):
         async def fetch(req, url, headers, *a, **kw):
             self.assertEqual(url, other["url"])
             return None, url
-        async with httpx.AsyncClient() as cli:
+        # 不读取 shell 代理/NO_PROXY：畸形 no_proxy（如带 "[::1]"）会让
+        # httpx 在构造阶段抛 InvalidURL，和本用例要验证的竞速语义无关。
+        async with httpx.AsyncClient(trust_env=False) as cli:
             with (patch.dict(app._WALL_VOD, clear=True),
                   patch.dict(app._PLAYLIST_CACHE, clear=True),
                   patch.object(app, "_race_candidates", return_value=[self.c, other]),
