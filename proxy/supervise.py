@@ -23,6 +23,7 @@ import sys
 import time
 
 import sockperm
+import trimid
 
 TARGET = Path("/var/run/trim_media.sock")
 UPSTREAM = Path("/var/run/trim_media_upstream.sock")
@@ -53,7 +54,7 @@ def peer(path):
 def is_official(path):
     try:
         pid, exe = peer(path)
-        return Path(exe).name == OFFICIAL, pid, exe
+        return trimid.official_media(pid, exe), pid, exe
     except Exception:
         return False, None, None
 
@@ -111,7 +112,7 @@ def main():
         if UPSTREAM.exists():
             log("target 非官方且 upstream 存在，疑似已接管，退出")
             return 2
-        log(f"target 不是已验证的 trim-media: {pid} {exe}")
+        log(f"target 不是已验证的 trim-media: {trimid.describe(pid, exe)}")
         return 2
     if UPSTREAM.exists():
         try:

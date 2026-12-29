@@ -30,6 +30,7 @@ import time
 from pathlib import Path
 
 import sockperm
+import trimid
 
 TARGET = Path("/var/run/trim_media.sock")
 UPSTREAM = Path("/var/run/trim_media_upstream.sock")
@@ -76,7 +77,7 @@ def snap(path: Path, timeout: float = 0.6) -> dict:
         if exc.errno == errno.ECONNREFUSED:
             return {"kind": "stale", "inode": ino}
         return {"kind": "unknown", "reason": str(exc), "inode": ino}
-    kind = "official" if Path(exe).name == OFFICIAL_EXE else "unknown"
+    kind = "official" if trimid.official_media(pid, exe) else "unknown"
     return {"kind": kind, "pid": pid, "exe": exe, "inode": ino}
 
 
