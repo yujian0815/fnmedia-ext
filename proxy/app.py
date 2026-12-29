@@ -10109,6 +10109,16 @@ async def t4_range(mg: str, request: Request):
             raise t4.T4Error("当前飞牛适配尚未验证 DASH/双轨播放")
     except t4.T4Error as exc:
         return Response(str(exc), status_code=502)
+    if result.wrapper == "HLS" and request.url.path.startswith(
+            "/v/api/v1/media/range/"):
+        # Legacy App media/range entry: mirror normal CMS HLS behavior by
+        # redirecting to a .m3u8 URL. The App's native player treats a 200
+        # manifest from /media/range as a raw file and repeatedly re-requests
+        # it (issue #192); an actual .m3u8 URL switches it to HLS mode.
+        session = _get_t4_service().create_session(mg, target)
+        return RedirectResponse(
+            _t4_media_url(request, mg, hls=True, session=session),
+            status_code=302, headers={"Cache-Control": "no-store"})
     response = await _get_t4_media().deliver(ext_client(request), result.url, result, request)
     if response.status_code >= 400:
         _get_t4_service().invalidate_playback(target)

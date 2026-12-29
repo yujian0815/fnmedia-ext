@@ -998,7 +998,8 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(media.url.path, f"/{expected}.m3u8")
         self.calls.clear()
         response = await self.client.get(f"/v/api/v1/media/range/{mg}",
-                                         headers={"Play-Link": first})
+                                         headers={"Play-Link": first},
+                                         follow_redirects=True)
         self.assertEqual(response.status_code, 200)
         self.assertEqual([r for r in self.calls if r.url.host == "media.test"][-1].url.path,
                          "/b2.m3u8")
@@ -1088,7 +1089,10 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 info = (await self.client.post("/v/api/v1/play/info", json={
                     "item_guid": eg})).json()["data"]
                 self.assertEqual(info["media_guid"], mg)
-                head = await self.client.head(f"/v/api/v1/media/range/{mg}")
+                # media/range now redirects T4 HLS to a real .m3u8 URL
+                # (like normal CMS HLS), so follow the redirect here.
+                head = await self.client.head(f"/v/api/v1/media/range/{mg}",
+                                              follow_redirects=True)
                 self.assertEqual(head.status_code, 200)
                 self.assertEqual(head.headers["content-type"], "application/vnd.apple.mpegurl")
                 self.assertNotIn("content-length", head.headers)
