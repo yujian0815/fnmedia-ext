@@ -110,15 +110,17 @@ class ChainTableTests(unittest.TestCase):
         self.assertIsNone(segprefetch.take(SRC_B))
 
     def test_cache_respects_count_and_byte_caps(self):
-        for i in range(segprefetch.CACHE_MAX + 3):
-            segprefetch.put("u%d" % i, 200, {}, b"x")
-        self.assertLessEqual(len(segprefetch._cache), segprefetch.CACHE_MAX)
-        self.assertIsNone(segprefetch.take("u0"))
-        segprefetch.clear()
-        big = b"x" * (segprefetch.CACHE_BYTES_MAX - 4)
-        segprefetch.put("big", 200, {}, big)
-        segprefetch.put("more", 200, {}, b"y" * 8)
-        self.assertNotIn("big", segprefetch._cache)
+        # 用小上限验证淘汰逻辑，避免单测按默认 128MB 池真实分配大字符串。
+        with patch.object(segprefetch, "CACHE_MAX", 5), \
+                patch.object(segprefetch, "CACHE_BYTES_MAX", 1024):
+            for i in range(8):
+                segprefetch.put("u%d" % i, 200, {}, b"x")
+            self.assertLessEqual(len(segprefetch._cache), 5)
+            self.assertIsNone(segprefetch.take("u0"))
+            segprefetch.clear()
+            segprefetch.put("big", 200, {}, b"x" * 1020)
+            segprefetch.put("more", 200, {}, b"y" * 8)
+            self.assertNotIn("big", segprefetch._cache)
 
     def test_inflight_guard_blocks_duplicates(self):
         self.assertTrue(segprefetch.try_begin(SRC_A))

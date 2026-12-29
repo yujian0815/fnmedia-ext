@@ -300,6 +300,15 @@ DEFAULTS = {
     "direct_play_probe": True,
     # 直连资格探测结果的内存记忆时长（秒）；失败域名在此时长内直接回退中转。
     "direct_play_probe_ttl": 30 * 60,
+    # 分片并行预拉取 + 内存缓存池（2026-12-29 用户授权）：播放器请求当前分片时，
+    # 后台按清单顺序并行预取后续最多 seg_prefetch_ahead 片进内存池，播放器随后
+    # 请求命中即直接返回；不落盘、不预取完整清单、失败静默。缓存池有字节/条数/
+    # TTL 上限并注册 memguard 压力裁剪；环境变量 FNM_SEG_PREFETCH=0 可紧急关闭。
+    "seg_prefetch_enabled": True,
+    "seg_prefetch_ahead": 3,
+    "seg_prefetch_concurrency": 2,
+    "seg_prefetch_cache_mb": 128,
+    "seg_prefetch_cache_ttl_sec": 120,
     # iOS 下一集预加载（体验优化，默认关闭）：仅在 iOS relay 路径、当前集转封装
     # 完成（CPU/带宽回落）且片长 >60s 后，准备同剧同线下一集的最多 1 集；
     # 失败静默，不影响当前播放、选线与记录；关闭即完全保持原行为。

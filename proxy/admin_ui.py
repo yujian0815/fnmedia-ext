@@ -2075,6 +2075,16 @@ html.ui-smooth{scroll-behavior:auto}
           <span>本片线路预测<span class="sub">浏览海报时轻量探活预测本片最快线，点播放零竞速；关闭只影响预热，不改选线</span></span></label>
         <label class="switch-row"><input type="checkbox" id="iosNextPreload"/>
           <span>iOS 下一集预加载<span class="sub">当前集播放稳定（转封装完成、CPU 回落）后，后台准备同剧同线下一集，最多 1 集、仅片长 >1 分钟；默认关闭，失败不影响当前播放，关闭即回原行为。低配 NAS 开启后可能增加 CPU/带宽占用，短剧/低配设备收益有限，建议按需开启。</span></span></label>
+        <label class="switch-row"><input type="checkbox" id="segPrefetch"/>
+          <span>分片并行预拉取（内存缓存池）<span class="sub">播放 HLS 分片时，后台按清单顺序并行预取后续分片进内存缓存池，播放器随后请求时直接命中；只预取有限窗口、不落盘、不预取完整清单，网盘线不参与，失败不影响当前分片。低配/带宽紧张可减少预取片数或关闭。</span></span></label>
+        <label class="field" style="max-width:260px"><span>预取后续分片数（1-8）</span>
+          <input type="number" id="segPrefetchAhead" min="1" max="8" style="width:100%"/></label>
+        <label class="field" style="max-width:260px"><span>预取并发（1-8）</span>
+          <input type="number" id="segPrefetchConcurrency" min="1" max="8" style="width:100%"/></label>
+        <label class="field" style="max-width:260px"><span>缓存池上限（MB，8-1024）</span>
+          <input type="number" id="segPrefetchCacheMb" min="8" max="1024" style="width:100%"/></label>
+        <label class="field" style="max-width:260px"><span>缓存有效期（秒，10-600）</span>
+          <input type="number" id="segPrefetchTtl" min="10" max="600" style="width:100%"/></label>
         <label class="switch-row"><input type="checkbox" id="directPlay"/>
           <span>混合直连（视频分片不经 NAS 中转）<span class="sub">仅对验证可裸连的普通 HLS 直放线生效，播放端直连源站分片以省 NAS 带宽/负载；加密、去广告、解析线、网盘等自动回退中转。默认关闭。</span></span></label>
         <div class="btn-row"><button class="primary small" onclick="saveLines()">保存播放设置</button></div>
@@ -4721,6 +4731,11 @@ async function saveLines(){
     wall_preresolve_enabled:$("wallPreresolve").checked,
     linepredict_enabled:$("linepredict").checked,
     ios_next_preload_enabled:$("iosNextPreload").checked,
+    seg_prefetch_enabled:$("segPrefetch").checked,
+    seg_prefetch_ahead:Math.max(1,Math.min(8,parseInt($("segPrefetchAhead").value)||3)),
+    seg_prefetch_concurrency:Math.max(1,Math.min(8,parseInt($("segPrefetchConcurrency").value)||2)),
+    seg_prefetch_cache_mb:Math.max(8,Math.min(1024,parseInt($("segPrefetchCacheMb").value)||128)),
+    seg_prefetch_cache_ttl_sec:Math.max(10,Math.min(600,parseFloat($("segPrefetchTtl").value)||120)),
     direct_play_enabled:$("directPlay").checked};
   const r=await jpost("/v/api/ext/config",body);
   if(r.code===0){toast("已保存");Object.assign(CFG,body);}else toast("保存失败 "+r.msg,"fail");
@@ -5238,6 +5253,11 @@ async function init(){
     if($("wallPreresolve"))$("wallPreresolve").checked=CFG.wall_preresolve_enabled!==false;
     if($("linepredict"))$("linepredict").checked=CFG.linepredict_enabled!==false;
     if($("iosNextPreload"))$("iosNextPreload").checked=CFG.ios_next_preload_enabled===true;
+    if($("segPrefetch"))$("segPrefetch").checked=CFG.seg_prefetch_enabled!==false;
+    if($("segPrefetchAhead"))$("segPrefetchAhead").value=CFG.seg_prefetch_ahead||3;
+    if($("segPrefetchConcurrency"))$("segPrefetchConcurrency").value=CFG.seg_prefetch_concurrency||2;
+    if($("segPrefetchCacheMb"))$("segPrefetchCacheMb").value=CFG.seg_prefetch_cache_mb||128;
+    if($("segPrefetchTtl"))$("segPrefetchTtl").value=CFG.seg_prefetch_cache_ttl_sec||120;
     $("fastestMax").value=CFG.line_fastest_max||6;
     $("fastestTimeout").value=CFG.line_fastest_timeout||4;
     renderKw();

@@ -647,6 +647,27 @@ def _apply_wall_budget() -> dict:
     return {"preset": str(cfg.get("wall_budget_preset", "tuned")), **vals}
 
 
+def _apply_seg_prefetch() -> dict:
+    """注入分片并行预拉取/缓存池配置（2026-12-29 用户授权）。
+
+    只改预取窗口、并发与内存缓存池参数，不改当前分片回源/解密/网盘路径。
+    """
+    cfg = config.get()
+    try:
+        info = segprefetch.configure(
+            enabled=bool(cfg.get("seg_prefetch_enabled", True)),
+            lookahead=cfg.get("seg_prefetch_ahead", 3),
+            concurrency=cfg.get("seg_prefetch_concurrency", 2),
+            cache_ttl=cfg.get("seg_prefetch_cache_ttl_sec", 120),
+            cache_mb=cfg.get("seg_prefetch_cache_mb", 128))
+    except Exception:  # noqa: BLE001
+        return {}
+    # 并发数变了：换新信号量（在途任务继续用旧闸门收尾）。
+    global _SEG_PREFETCH_SEM
+    _SEG_PREFETCH_SEM = None
+    return info
+
+
 def _persist_chart_binding(guid: str, bound: dict) -> None:
     """方案B：把榜单绑定结果落盘（仅持久化模式）。失败静默，不影响播放。"""
     try:
@@ -3318,6 +3339,10 @@ async def lifespan(app: FastAPI):
             _mg.register("titleposter", _tp.trim)
         except Exception:  # noqa: BLE001
             pass
+        try:
+            _mg.register("segprefetch", segprefetch.trim)
+        except Exception:  # noqa: BLE001
+            pass
         _mg.start_watchdog()
         _log.info("memory guard ready: %s", _mg.describe())
     except Exception as exc:  # noqa: BLE001
@@ -3382,6 +3407,11 @@ async def lifespan(app: FastAPI):
     # 冷墙预算注入（config wall_*，preset=legacy 回滚旧值）
     try:
         _apply_wall_budget()
+    except Exception:  # noqa: BLE001
+        pass
+    # 分片并行预拉取/缓存池参数注入（config seg_prefetch_*）
+    try:
+        _apply_seg_prefetch()
     except Exception:  # noqa: BLE001
         pass
     # 网盘转存缓存定时清理（默认保留 6h，每小时检查；配置关闭则不跑）。
@@ -22328,14 +22358,14 @@ _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 
 def _seg_prefetch_slots() -> asyncio.Semaphore:
-    """预取并发上限（默认 2，可用 FNM_SEG_PREFETCH_CONCURRENCY 调，夹在 1..4）。"""
+    """预取并发上限（config seg_prefetch_concurrency，默认 2，夹在 1..8）。"""
     global _SEG_PREFETCH_SEM
     if _SEG_PREFETCH_SEM is None:
         try:
-            _n = int(os.environ.get("FNM_SEG_PREFETCH_CONCURRENCY", "2") or 2)
+            _n = int(getattr(segprefetch, "CONCURRENCY", 2) or 2)
         except Exception:
             _n = 2
-        _SEG_PREFETCH_SEM = asyncio.Semaphore(max(1, min(4, _n)))
+        _SEG_PREFETCH_SEM = asyncio.Semaphore(max(1, min(8, _n)))
     return _SEG_PREFETCH_SEM
 
 
@@ -22535,7 +22565,7 @@ async def _seg_prefetch_task(request: Request, url: str, headers: dict,
 def _seg_kick_prefetch(request: Request, url: str, headers: dict,
                        dec: dict | None = None) -> None:
     """登记并启动一次预取；同一分片同时只允许一次在飞。"""
-    if not url or not segprefetch.try_begin(url):
+    if not segprefetch.ENABLED or not url or not segprefetch.try_begin(url):
         return
     try:
         task = _bg_task(_seg_prefetch_task(request, url, headers, dec))
@@ -22550,6 +22580,27 @@ def _seg_kick_prefetch(request: Request, url: str, headers: dict,
         segprefetch.end(url)
 
 
+def _seg_kick_window(request: Request, src_url: str, headers: dict,
+                     count: int | None = None) -> None:
+    """从当前分片起按清单顺序并行预取后续窗口（默认 LOOKAHEAD 片）。"""
+    if not segprefetch.ENABLED or not src_url:
+        return
+    try:
+        urls = segprefetch.window_of(src_url, count)
+    except Exception:  # noqa: BLE001
+        urls = []
+    if not urls:
+        return
+    base = {k: v for k, v in (headers or {}).items()
+            if str(k).lower() != "range"}
+    for nxt in urls:
+        try:
+            # 加密参数按「下一片自己的 URL」取：k/iv 每片不同，复用当前片的会解错。
+            _seg_kick_prefetch(request, nxt, base, segprefetch.dec_of(nxt))
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _seg_cancel_prefetch(url: str) -> None:
     """播放器已亲自来取该片：取消后台整段预取，释放带宽给当前流。"""
     task = _SEG_PREFETCH_TASKS.get(url)
@@ -22558,16 +22609,13 @@ def _seg_cancel_prefetch(url: str) -> None:
 
 
 def _seg_relay_next(mg: str, request: Request, src_url: str) -> None:
-    """命中预取后继续接力预取下一片，避免「命中/回源」交替。"""
+    """命中预取后继续接力预取后续窗口，避免「命中/回源」交替。"""
     try:
         _pn = None if mg.startswith("pan-") else _pick_episode(mg, request)
         _hn = dict((_pn or {}).get("headers") or {})
         for _k in ("Range", "range"):
             _hn.pop(_k, None)
-        _nxt = segprefetch.next_of(src_url)
-        if _nxt:
-            # 加密参数按「下一片自己的 URL」取：k/iv 每片不同，复用当前片的会解错。
-            _seg_kick_prefetch(request, _nxt, _hn, segprefetch.dec_of(_nxt))
+        _seg_kick_window(request, src_url, _hn)
     except Exception:
         pass
 
@@ -22788,16 +22836,13 @@ async def hls_seg(mg: str, request: Request):
                      urllib.parse.urlsplit(src_url).netloc)
         return Response(f"seg fail {type(exc).__name__}", status_code=502)
 
-    # 只预取紧跟当前播放位置的下一片，且放在当前分片回源成功之后：
+    # 当前分片回源成功后再并行预取后续窗口（默认 3 片、并发 2）：
     # 起播首个字节的关键路径上绝不与预取抢连接（v0.2.42 秒播底线）。
     if _want_prefetch and r is not None and r.status_code in (200, 206):
         try:
-            _nxt = segprefetch.next_of(src_url)
-            if _nxt:
-                _fwd_next = {k: v for k, v in fwd.items()
-                             if str(k).lower() != "range"}
-                _seg_kick_prefetch(request, _nxt, _fwd_next,
-                                   segprefetch.dec_of(_nxt))
+            _fwd_next = {k: v for k, v in fwd.items()
+                         if str(k).lower() != "range"}
+            _seg_kick_window(request, src_url, _fwd_next)
         except Exception:
             pass
 
@@ -25288,6 +25333,9 @@ async def ext_set_config(request: Request):
         "wall_cache_write_delay_sec", "wall_cache_write_max_delay_sec",
         "wall_cache_compress_enabled",
         "direct_play_enabled", "direct_play_probe",
+        "seg_prefetch_enabled", "seg_prefetch_ahead",
+        "seg_prefetch_concurrency", "seg_prefetch_cache_mb",
+        "seg_prefetch_cache_ttl_sec",
         "ios_next_preload_enabled",
         "pan_cache_cleanup_enabled", "pan_cache_ttl_hours",
         "pan_cache_cleanup_interval_hours",
@@ -25338,7 +25386,7 @@ async def ext_set_config(request: Request):
         patch["search_client_pool_enabled"] = bool(
             patch["search_client_pool_enabled"])
     for _bk in ("t4_wall_placeholder_enabled", "wall_cache_compress_enabled",
-                "ios_next_preload_enabled"):
+                "ios_next_preload_enabled", "seg_prefetch_enabled"):
         if _bk in patch:
             patch[_bk] = bool(patch[_bk])
     for _wk, _lo, _hi in (("wall_cache_write_delay_sec", 0.1, 30.0),
@@ -25363,6 +25411,17 @@ async def ext_set_config(request: Request):
                 patch[_wk] = max(_lo, min(_hi, _cast(float(patch[_wk]))))
             except (TypeError, ValueError):
                 patch.pop(_wk, None)
+    # 分片并行预拉取/缓存池钳制（与管理台/segprefetch.configure 同界）
+    for _sk, _slo, _shi, _scast in (
+            ("seg_prefetch_ahead", 1, 8, int),
+            ("seg_prefetch_concurrency", 1, 8, int),
+            ("seg_prefetch_cache_mb", 8, 1024, int),
+            ("seg_prefetch_cache_ttl_sec", 10, 600, float)):
+        if _sk in patch:
+            try:
+                patch[_sk] = max(_slo, min(_shi, _scast(float(patch[_sk]))))
+            except (TypeError, ValueError):
+                patch.pop(_sk, None)
     # 排序阈值钳制（与 sourcehealth/linepredict.configure 同界，非法忽略）
     for _hk, _lo, _hi, _cast in (
             ("health_dead_fails", 2, 10, int),
@@ -25556,6 +25615,15 @@ async def ext_set_config(request: Request):
             "line_fill_concurrency")):
         try:
             _apply_wall_budget()
+        except Exception:
+            pass
+    # 分片预拉取参数切换：即时注入 segprefetch（并发信号量换新）
+    if any(k in patch for k in (
+            "seg_prefetch_enabled", "seg_prefetch_ahead",
+            "seg_prefetch_concurrency", "seg_prefetch_cache_mb",
+            "seg_prefetch_cache_ttl_sec")):
+        try:
+            _apply_seg_prefetch()
         except Exception:
             pass
     if sources_changed or "catalog_ethics_enabled" in patch:
