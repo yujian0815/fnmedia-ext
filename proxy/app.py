@@ -7926,6 +7926,54 @@ def _t4_wall_placeholder_card(brief: dict, source: dict,
     return _apply_marks(row)
 
 
+def _t4_wall_line_info(og: str, line: str) -> dict | None:
+    """Resolve a ``builtin-t4::<source>`` pseudo-line back to its wall match."""
+    try:
+        if not str(line or "").startswith(str(t4_wall._LINE_PREFIX)):
+            return None
+        for info in t4_wall.matches(str(og or "")):
+            name = str(info.get("source_name") or info.get("source_id") or "T4")
+            if t4_wall.line_name(str(info.get("source_id") or ""), name) == str(line):
+                return info
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _t4_wall_line_target(og: str, line: str, index: int) -> dict | None:
+    """Build the real T4 episode target for a wall-card pseudo line."""
+    info = _t4_wall_line_info(og, line)
+    if not info:
+        return None
+    t4_og = str(info.get("guid") or "")
+    if not t4_og:
+        return None
+    try:
+        tb = store.get_title_by_guid(t4_og)
+        if not tb:
+            return None
+        eps = store.tv_episode_guids(t4_og, regular_only=True) \
+            if inj.is_tv(tb) else []
+        idx = max(0, int(index or 0))
+        if eps:
+            idx = min(idx, len(eps) - 1)
+        eg = store.episode_guid_at(t4_og, idx) or store.episode_guid_at(t4_og, 0)
+        if not eg:
+            return None
+        target = (store.get_episode_target(eg)
+                  or store.resolve_media_guid(ep_media_guid(eg, "")))
+        if not target:
+            return None
+        target = dict(target)
+        target.update({
+            "online_guid": t4_og, "ep_guid": eg, "index": idx,
+            "_fixed_line": True, "_t4_wall": True, "t4": True,
+        })
+        return target
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _t4_wall_tail_rows(brief: dict, index: int, parent: str) -> list[dict]:
     """T4 墙尾行：排后台探测 + 已命中真卡 + 未出结论源的占位卡。
 
@@ -8441,6 +8489,8 @@ def _fixed_media_target(mg: str, request: Request | None = None,
                     "season", fixed_season) or fixed_season))
             except (TypeError, ValueError):
                 pass
+    if _t4_wall_line_info(og, line) is not None:
+        return _t4_wall_line_target(og, line, index)
     brief = store.get_title_by_guid(og) or catalog.find_brief_by_guid(og)
     if not brief:
         # 小雅/PanSou 是独立持久化身份的虚拟手动线；store 短暂未回填时仍允许
@@ -8711,8 +8761,14 @@ def _vod_line_detail(guid: str, client) -> JSONResponse | None:
         if row is None:
             return None
     else:
-        source = _provider_display(line.split("::", 1)[0])
-        row = _vod_line_card(brief, line, index, og)
+        info = _t4_wall_line_info(og, line)
+        if info is not None:
+            row = _t4_wall_card(brief, info, index, og)
+            if row is None:
+                return None
+        else:
+            source = _provider_display(line.split("::", 1)[0])
+            row = _vod_line_card(brief, line, index, og)
     return JSONResponse({"code": 0, "msg": "", "data":
                          clientmod.normalize_detail(row, client)})
 
@@ -11719,6 +11775,19 @@ def _vod_play_info(guid: str, client, request: Request = None) -> JSONResponse |
     if not parts:
         return None
     og, line, index, fixed_season = parts
+    if _t4_wall_line_info(og, line) is not None:
+        # T4 wall cards are pseudo lines (builtin-t4::<source>) that point to a
+        # T4 episode. Return the real T4 episode play/info so the App can
+        # continue with T4's own stream/list and media_guid identity (#192).
+        target = _t4_wall_line_target(og, line, index)
+        eg = str((target or {}).get("ep_guid") or "")
+        ep = store.get_episode(eg) if eg else None
+        if ep is None:
+            return _fixed_line_error_response(line)
+        info = inj.episode_play_info(ep)
+        _ensure_resume_duration(info)
+        return JSONResponse({"code": 0, "msg": "",
+                             "data": clientmod.normalize_detail(info, client)})
     _FIXED_LINE_CTX[og] = line
     # store.titles 可能滞后/被裁剪（红果 resolver 的 brief 只在 catalog 内存）：
     # 与 episode_list 同源兜底，否则固定线路 play/info 落快照→未播集 None→透传官方。
@@ -26875,38 +26944,16 @@ async def ext_source_delete_dead(request: Request):
         "skipped": skipped}}
 
 
-def _subscription_owned_source_ids() -> set[str]:
-    """源 id 集合：这些源由订阅管理，不在管理页「CMS 源」列表中重复展示。"""
-    out: set[str] = set()
-    try:
-        import subscriptions as _subs
-        srcs = config.all_sources()
-        for rec in _subs.list_subscriptions():
-            for line in rec.get("lines") or []:
-                if not isinstance(line, dict):
-                    continue
-                src = _sub_line_source(line, srcs)
-                if src is not None and src.get("id"):
-                    out.add(str(src["id"]))
-    except Exception:
-        pass
-    return out
-
-
 @app.get("/v/api/ext/source/export")
 async def ext_source_export(request: Request = None):
     """导出纯 CMS 源为可移植 JSON（只含名称/接口/启用/独立库/非过滤等通用字段，
     不含 id/内置标记，便于跨设备导入；jar/加固/小雅等不属本页范围）。
 
-    与「CMS 源」列表保持一致：订阅管理的源由订阅页维护，不重复导出。
     `?download=1` 直接带 Content-Disposition 返回文件，避免移动端 WebView
     在异步 blob 下载时弹出「下载失败」。"""
-    owned = _subscription_owned_source_ids()
     out = []
     for s in config.all_sources():
         if not _is_pure_cms(s):
-            continue
-        if str(s.get("id") or "") in owned:
             continue
         out.append({
             "name": s.get("name", ""),

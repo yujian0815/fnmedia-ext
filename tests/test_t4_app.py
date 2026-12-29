@@ -29,6 +29,7 @@ import providers
 import store as storemod
 import t4_media
 import t4_service
+import t4_wall
 import tmdb as tmdbmod
 
 _HAS_GUARD = guard_native_engine is not None and guard_native_installer is not None
@@ -265,6 +266,35 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["can_play"], 0)
         self.assertEqual(data["play_item_guid"], "")
         self.assertIn("探测中", data["title"])
+
+    async def test_t4_wall_line_item_resolves_t4_episode(self):
+        t4_guid = await self.search()
+        detail = await self.client.get(f"/v/api/v1/item/{t4_guid}")
+        self.assertEqual(detail.status_code, 200)
+        source = next(s for s in self.config.enabled_sources()
+                      if s.get("kind") == "t4")
+        info = {"guid": t4_guid, "source_id": source["id"],
+                "source_name": source.get("name") or "云霄T4"}
+        t4_wall._remember("cms-1", source["id"], info)
+        line = t4_wall.line_name(source["id"], info["source_name"])
+        guid = appmod._line_item_guid("cms-1", line, 0)
+        try:
+            response = await self.client.post("/v/api/v1/play/info",
+                                              json={"item_guid": guid})
+            self.assertEqual(response.status_code, 200)
+            data = response.json()["data"]
+            self.assertEqual(data["type"], "Episode")
+            mg = data["media_guid"]
+            self.assertTrue(mg)
+            stream = await self.client.get(f"/v/api/v1/stream/list/{guid}")
+            self.assertEqual(stream.status_code, 200)
+            self.assertIn("video_streams", stream.json()["data"])
+            played = await self.client.post("/v/api/v1/play/play",
+                                            json={"media_guid": mg})
+            self.assertEqual(played.status_code, 200)
+            self.assertIn("play_link", played.json()["data"])
+        finally:
+            t4_wall.reset()
 
     async def test_history_isolated_per_fnos_login_account(self):
         """同一在线集在两个飞牛账号下进度与继续观看列表必须完全隔离。"""

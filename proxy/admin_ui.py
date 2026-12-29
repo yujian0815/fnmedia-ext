@@ -3489,7 +3489,7 @@ function srcOrigin(src){
 const CMS_KINDS=["cms","standalone"];
 function isCmsSource(s){return CMS_KINDS.indexOf(srcKindOf(s))>=0;}
 function srcFiltered(){
-  const all=(CFG.sources||[]).filter(isCmsSource).filter(s=>!isSubOwned(s.id));
+  const all=(CFG.sources||[]).filter(isCmsSource);
   const q=($("srcFilter")?.value||"").trim().toLowerCase();
   const st=$("srcStatus")?.value||"all";
   const kind=$("srcKind")?.value||"all";
@@ -3511,7 +3511,7 @@ function srcPageRows(){
 }
 function renderSources(){
   if(!CFG)return;
-  const all=(CFG.sources||[]).filter(isCmsSource).filter(s=>!isSubOwned(s.id));
+  const all=(CFG.sources||[]).filter(isCmsSource);
   const {filtered,size,pages,view}=srcPageRows();
   $("srcCount").textContent=all.filter(x=>x.enabled).length+"/"+all.length+" 启用";
   const fc=$("srcFiltered");if(fc)fc.textContent=filtered.length===all.length?("共 "+all.length+" 个"):("筛选命中 "+filtered.length+" / "+all.length+" 个");
@@ -3578,9 +3578,6 @@ async function bulkEnable(on){
 }
 async function refreshSources(){
   await loadStatus();
-  // 订阅管理的源不在 CMS 源列表重复显示；先拿到归属再渲染，避免首次进入
-  // 列表显示全部源、访问引擎页后又因 _SUB_OWNED 被填充而突然变少（#194）。
-  try{await refreshSubOwned();}catch(e){}
   renderSources();renderQuality();
   try{renderEngineSources();renderEngineStatus();renderT4Hint();}catch(e){}
 }
@@ -4575,22 +4572,16 @@ async function loadSubPanState(){
       : "网盘统一登录态：均未登录。TVBox/Guard 网盘源会复用「网盘管理」的登录信息；请先在「网盘管理」登录对应网盘，再导入/启用这些源。";
   }catch(e){el.textContent="网盘登录态读取失败（不影响其它源导入）";}
 }
-async function refreshSubOwned(){
+async function loadSubMgmt(){
+  const box=$("subMgmt");if(!box)return;
+  loadSubPanState();
   try{
     const r=await jget("/v/api/ext/subscriptions");
-    if(r.code!==0)return "加载失败："+esc(r.msg||"");
+    if(r.code!==0){box.innerHTML='<div class="hint">加载失败：'+esc(r.msg||"")+'</div>';return;}
     _SUBS=(r.data||[]).slice().sort((a,b)=>String(a.name||a.url).localeCompare(String(b.name||b.url)));
     _SUB_OWNED=subOwnedIds();
-    return "";
-  }catch(e){return "加载出错："+esc(String(e));}
-}
-async function loadSubMgmt(){
-  const box=$("subMgmt");
-  loadSubPanState();
-  const err=await refreshSubOwned();
-  if(!box)return;
-  if(err){box.innerHTML='<div class="hint" style="color:var(--danger)">'+err+'</div>';return;}
-  renderSubMgmt();
+    renderSubMgmt();
+  }catch(e){box.innerHTML='<div class="hint" style="color:var(--danger)">加载出错：'+esc(String(e))+'</div>';}
 }
 function subMgFilters(){
   return {q:($("subMgFilter")?.value||"").trim().toLowerCase(),

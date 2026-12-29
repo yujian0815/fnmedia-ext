@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CMS source export: hide subscription-owned sources and support file download."""
+"""CMS source export: include URL-subscription CMS sources and support file download."""
 from __future__ import annotations
 
 import json
@@ -44,13 +44,13 @@ class CmsExportTests(unittest.IsolatedAsyncioTestCase):
             {"id": "guard-x", "name": "G", "api": "guard://X", "guard": True},
         ]
 
-    async def test_export_skips_subscription_owned_sources(self):
+    async def test_export_includes_subscription_cms_sources(self):
         with patch.object(appmod, "config", _FakeConfig(self.sources)):
             out = await appmod.ext_source_export(
                 SimpleNamespace(query_params={}))
         self.assertEqual(out["code"], 0)
         names = [s["name"] for s in out["data"]["sources"]]
-        self.assertEqual(names, ["B"])
+        self.assertEqual(names, ["A", "B"])
 
     async def test_export_download_is_attachment(self):
         with patch.object(appmod, "config", _FakeConfig(self.sources)):
@@ -61,7 +61,7 @@ class CmsExportTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("fnmedia-cms-sources.json",
                       response.headers["content-disposition"])
         body = json.loads(response.body)
-        self.assertEqual([s["name"] for s in body["sources"]], ["B"])
+        self.assertEqual([s["name"] for s in body["sources"]], ["A", "B"])
 
 
 if __name__ == "__main__":
