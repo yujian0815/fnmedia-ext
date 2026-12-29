@@ -128,3 +128,12 @@ class SearchStableTests(SearchRelTests):
         for i in range(appmod._SEARCH_STABLE_MAX + 10):
             appmod._search_stable_briefs((f"q{i}", 1), f"q{i}", [])
         self.assertLessEqual(len(appmod._SEARCH_STABLE), appmod._SEARCH_STABLE_MAX)
+
+class SemanticPromptTests(unittest.TestCase):
+    def test_prompt_queries_are_detected(self):
+        self.assertTrue(appmod._looks_like_prompt("找一部高智商悬疑反转电影"))
+        self.assertTrue(appmod._looks_like_prompt("有没有好看的悬疑反转电影"))
+        self.assertTrue(appmod._looks_like_prompt("主角穿越或重生逆袭的爽感短剧"))
+        self.assertFalse(appmod._looks_like_prompt("新聊斋"))
+        self.assertFalse(appmod._looks_like_prompt("爱情公寓"))
+

@@ -134,3 +134,35 @@ def list_users() -> list[dict]:
                  "is_admin": bool(r["is_admin"]), "status": r["status"]} for r in rows]
     except Exception:
         return []
+
+
+def play_times(user_guid: str) -> dict[str, float]:
+    """官方本地媒体的最近播放时间（epoch 秒，按 item_guid）。
+
+    只读 trimmedia.db.item_user_play，供 /play/list 把插件注入的在线历史与
+    官方本地媒体历史按最近播放时间合并，避免本地记录被全部在线卡片压到底部。
+    库不可用/无记录时返回空字典，调用方保持旧的在线在前顺序回退。
+    """
+    if not user_guid:
+        return {}
+    d = _db_dir()
+    if not d:
+        return {}
+    try:
+        with _ro_connect(os.path.join(d, "trimmedia.db")) as c:
+            rows = c.execute(
+                "SELECT item_guid, update_time FROM item_user_play "
+                "WHERE user_guid=?", (str(user_guid),)).fetchall()
+    except Exception:
+        return {}
+    out: dict[str, float] = {}
+    for row in rows:
+        try:
+            raw = float(row["update_time"] or 0)
+        except (TypeError, ValueError):
+            continue
+        if raw <= 0:
+            continue
+        # 官方库存毫秒时间戳；兼容异常/测试中的秒级值。
+        out[str(row["item_guid"])] = raw / 1000.0 if raw > 1e11 else raw
+    return out

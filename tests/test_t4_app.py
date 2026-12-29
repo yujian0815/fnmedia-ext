@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import json
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -23,6 +24,7 @@ except ModuleNotFoundError:
     guard_native_engine = None
     guard_native_installer = None
 import history as histmod
+import fnusers
 import providers
 import store as storemod
 import t4_media
@@ -59,6 +61,7 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.store.close)
         self.history = histmod.History()
         self.calls = []
+        self.local_play_items = []
         self.protected = False
         self.changed = False
         self.parse = 0
@@ -117,6 +120,10 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
     def handle(self, request):
         self.calls.append(request)
         if request.url.host == "localhost":
+            if (request.method == "GET"
+                    and request.url.path == "/v/api/v1/play/list"):
+                return httpx.Response(200, json={
+                    "code": 0, "data": list(self.local_play_items)})
             return httpx.Response(200, json={"code": 0, "data": []})
         if request.url.host == "media.test":
             if self.protected:
@@ -455,6 +462,67 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIsInstance(web_rows[0]["vote_average"], str)
             # 缓存存的是规整前卡片，跨端复用不应重复构建或把 iOS 的字符串评分泄给 Web。
             self.assertEqual(build.call_count, 1)
+
+    async def test_play_list_merges_official_local_items_by_recent_play(self):
+        """本地媒体历史不能全部排到在线卡片后面（刚看的本地片要能被看到）。"""
+        online = "f" * 32
+        snapshot = {"guid": online, "title": "在线历史片", "year": "2024",
+                    "type_name": "电影", "poster": "", "lines": {}}
+        self.history.record({"item_guid": online, "ts": 30,
+                             "duration": 3600}, user="alice",
+                            snapshot=snapshot)
+        self.history._users["alice"][online]["updated_at"] = 1000.0
+        self.local_play_items = [
+            {"guid": "local-new", "title": "本地新片", "type": "Movie",
+             "ts": 30, "duration": 3600},
+            {"guid": online, "title": "重复在线片", "type": "Movie",
+             "ts": 40, "duration": 3600},
+            {"guid": "local-old", "title": "本地旧片", "type": "Movie",
+             "ts": 40, "duration": 3600},
+        ]
+
+        def resolve_user(_request):
+            return {"known": True, "guid": "alice", "name": "Alice",
+                    "is_admin": False}
+
+        with patch.object(appmod.fnusers, "resolve", side_effect=resolve_user), \
+                patch.object(appmod.fnusers, "play_times",
+                             return_value={"local-new": 2000.0,
+                                           "local-old": 500.0}) as times:
+            rows = (await self.client.get(
+                "/v/api/v1/play/list",
+                headers={"Authorization": "alice-token"})).json()["data"]
+        self.assertEqual([r["guid"] for r in rows],
+                         ["local-new", online, "local-old"])
+        self.assertNotIn("_updated_at", rows[1])
+        times.assert_called_once_with("alice")
+
+    async def test_play_list_keeps_legacy_order_when_local_times_unavailable(self):
+        online = "1" * 32
+        snapshot = {"guid": online, "title": "在线回退片", "year": "2024",
+                    "type_name": "电影", "poster": "", "lines": {}}
+        self.history.record({"item_guid": online, "ts": 30,
+                             "duration": 3600}, user="alice",
+                            snapshot=snapshot)
+        self.local_play_items = [
+            {"guid": "local-a", "title": "本地 A", "type": "Movie",
+             "ts": 10, "duration": 100},
+            {"guid": "local-b", "title": "本地 B", "type": "Movie",
+             "ts": 20, "duration": 100},
+        ]
+
+        def resolve_user(_request):
+            return {"known": True, "guid": "alice", "name": "Alice",
+                    "is_admin": False}
+
+        with patch.object(appmod.fnusers, "resolve", side_effect=resolve_user), \
+                patch.object(appmod.fnusers, "play_times", return_value={}):
+            rows = (await self.client.get(
+                "/v/api/v1/play/list",
+                headers={"Authorization": "alice-token"})).json()["data"]
+        self.assertEqual([r["guid"] for r in rows],
+                         [online, "local-a", "local-b"])
+        self.assertNotIn("_updated_at", rows[0])
 
     async def test_app_range_header_and_first_middle_last(self):
         self.protected = True
@@ -1227,6 +1295,28 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         r = await self.client.post("/v/api/ext/source/restore")
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(r.json()["code"], 0)
+
+
+class PlayTimesDbTests(unittest.TestCase):
+    def test_play_times_reads_official_update_time(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = Path(d) / "trimmedia.db"
+            c = sqlite3.connect(db)
+            c.execute("CREATE TABLE item_user_play "
+                      "(item_guid TEXT, user_guid TEXT, update_time INTEGER)")
+            c.executemany("INSERT INTO item_user_play VALUES (?,?,?)", [
+                ("g1", "alice", 1700000000123),
+                ("g2", "alice", 0),
+                ("g3", "bob", 1700000000999),
+            ])
+            c.commit()
+            c.close()
+            with patch.object(fnusers, "_db_dir", return_value=d):
+                self.assertEqual(fnusers.play_times("alice"),
+                                 {"g1": 1700000000.123})
+                self.assertEqual(fnusers.play_times("bob"),
+                                 {"g3": 1700000000.999})
+                self.assertEqual(fnusers.play_times(""), {})
 
 
 if __name__ == "__main__":

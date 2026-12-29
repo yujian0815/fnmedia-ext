@@ -605,6 +605,11 @@ def _is_semantic_source(source: dict) -> bool:
     return "懂片帝" in str(source.get("name") or "")
 
 
+def is_semantic_source(source: dict) -> bool:
+    """公开判断：该源是否按描述语义召回（供搜索快路径筛选）。"""
+    return _is_semantic_source(source)
+
+
 async def search_source(client: httpx.AsyncClient, source: dict,
                         keyword: str, *, _raise: bool = False) -> list[OnlineTitle]:
     if source.get("kind") == "t4":

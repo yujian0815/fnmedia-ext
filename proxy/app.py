@@ -4720,6 +4720,69 @@ def _aggregate_sources(fast_only: bool = False) -> list[dict]:
     return out
 
 
+async def _online_semantic_search(keyword: str, client):
+    """整句找片快路径：只问懂片帝等语义源，避免被大量片名源拖到超时。"""
+    if client is None:
+        return None
+    try:
+        sources = [s for s in config.enabled_sources()
+                   if providers.is_semantic_source(s) and s.get("enabled")]
+    except Exception:  # noqa: BLE001
+        return None
+    if not sources:
+        return None
+
+    async def one(source):
+        try:
+            return await providers.search_source(client, source, keyword)
+        except Exception:  # noqa: BLE001
+            return None
+
+    gathered = await asyncio.gather(*(one(source) for source in sources))
+    titles: list = []
+    status: dict = {}
+    failed: dict = {}
+    for source, rows in zip(sources, gathered):
+        sid = str(source.get("id") or "")
+        if isinstance(rows, list):
+            titles.extend(rows)
+            status[sid] = (storemod.STATUS_SUCCESS_ROWS if rows
+                           else storemod.STATUS_SUCCESS_EMPTY)
+        else:
+            status[sid] = storemod.STATUS_ERROR
+            failed[sid] = "error"
+    if not titles:
+        return None
+    try:
+        maxn = max(1, int(config.peek().get("max_per_keyword", 12)))
+    except Exception:  # noqa: BLE001
+        maxn = 12
+    try:
+        items = _briefs_from_titles(titles, keyword, maxn, sources, persist=True)
+        items = _search_order(items, keyword)
+    except Exception:  # noqa: BLE001
+        return None
+    if not items:
+        return None
+    return SearchResult({
+        "items": items,
+        "complete": True,
+        "partial": False,
+        "final": True,
+        "completed_sources": [s.get("id") for s in sources
+                              if s.get("id") not in failed],
+        "pending_sources": [],
+        "pending_count": 0,
+        "failed_sources": failed,
+        "source_status": status,
+        "source_epoch": _AGG_SOURCE_EPOCH,
+        "search_id": hashlib.sha256(
+            f"{keyword}\0{time.time_ns()}".encode()).hexdigest()[:16],
+        "cache_control": "public, max-age=120",
+        "refetch": False,
+    })
+
+
 def _fast_source(source: dict) -> bool:
     return not providers._is_heavy_search_source(source) and bool(source.get("api")) \
         and source.get("id") not in ("dduo", "xiaoya")
@@ -5473,6 +5536,10 @@ async def online_search(keyword: str, client: httpx.AsyncClient,
     only bounds the first-screen wait, so heavy/T4 results already present are
     never hidden and 20 concurrent identical queries still share one fan-out.
     """
+    if _looks_like_prompt(keyword) and client is not None:
+        semantic = await _online_semantic_search(keyword, client)
+        if semantic is not None:
+            return semantic
     del client  # provider fan-out owns its bounded clients; no request client is captured.
     aggregate_key = _aggregate_key(keyword, "fast" if fast_only else "full")
     # 结果级缓存键含 search_line_wall 形态：管理台切换开关立即生效，
@@ -5789,6 +5856,22 @@ def _should_online(q: str) -> bool:
         return True
     # 纯单词：拼音音节最长 6（zhuang），用 7 作为英文词门槛
     return len(q) >= 7
+
+
+_SEMANTIC_PROMPT_CUES = (
+    "找", "推荐", "类似", "想看", "有没有", "适合", "求", "一部",
+    "主角", "剧情", "穿越", "重生", "高分", "好看", "爽", "治愈",
+    "悬疑", "反转", "电影", "电视剧", "短剧", "动漫", "综艺", "纪录片",
+    "韩剧", "美剧", "日剧", "犯罪", "刑侦", "科幻", "恐怖", "古装", "奇幻",
+)
+
+
+def _looks_like_prompt(q: str) -> bool:
+    """整句描述/剧情找片（交给懂片帝等语义源），而不是片名搜索。"""
+    clean = re.sub(r"\s+", " ", (q or "").strip())
+    if not clean:
+        return False
+    return any(cue in clean for cue in _SEMANTIC_PROMPT_CUES)
 
 
 _TV_INITIAL_RE = re.compile(r"^[A-Za-z]{2,12}$")
@@ -16991,10 +17074,37 @@ def _build_play_online_cards(recs: list[dict]) -> tuple[list[dict], frozenset[st
     cards.sort(key=lambda x: x.get("_updated_at", 0), reverse=True)
     for o in cards:
         o.pop("_online", None)
-        o.pop("_updated_at", None)
         o.pop("_year", None)
         o.pop("_show", None)
     return cards, frozenset(dedup)
+
+
+def _play_public_card(card: dict) -> dict:
+    """去掉仅用于跨来源排序的内部字段，不修改缓存里的原卡片。"""
+    if "_updated_at" not in card:
+        return card
+    return {k: v for k, v in card.items() if k != "_updated_at"}
+
+
+def _merge_play_history(online_items: list[dict], local_only: list[dict],
+                        local_times: dict[str, float]):
+    """把在线历史与官方本地历史按最近播放时间合并。
+
+    在线卡片保留构建期的 ``_updated_at``；官方本地卡片没有时间字段，使用
+    ``fnusers.play_times`` 从 item_user_play.update_time 取得的时间。没有可用
+    本地时间（数据库不可读/未识别账号）时保持旧顺序：在线卡片在前、本地在后。
+    """
+    entries: list[tuple[float, int, int, bool, dict]] = []
+    for idx, card in enumerate(online_items):
+        entries.append((float(card.get("_updated_at") or 0),
+                        0, idx, True, card))
+    for idx, card in enumerate(local_only):
+        ts = float((local_times or {}).get(str(card.get("guid") or "")) or 0)
+        entries.append((ts, 1, idx, False, card))
+    if local_times:
+        entries.sort(key=lambda e: (0 if e[0] > 0 else 1,
+                                    -e[0], e[1], e[2]))
+    return entries
 
 
 def _play_cards_trim() -> None:
@@ -17127,10 +17237,22 @@ async def play_list(request: Request):
         online_items, online_guids = await asyncio.to_thread(
             _build_play_online_cards, recs)
 
-    # 在线历史按最近播放排序，置顶；按剧/标题 guid 与官方去重
+    # 在线历史与官方本地历史按最近播放时间统一排序；按剧/标题 guid 与官方去重
     local_only = [x for x in local_items if x.get("guid") not in online_guids]
-    online_items = clientmod.normalize_cards(online_items, _client_of(request))
-    return JSONResponse({"code": 0, "msg": "", "data": online_items + local_only},
+    local_times: dict[str, float] = {}
+    if online_items and local_only and user:
+        try:
+            local_times = fnusers.play_times(user)
+        except Exception:  # noqa: BLE001  时间读取失败只回退旧排序，不影响历史列表
+            local_times = {}
+    entries = _merge_play_history(online_items, local_only, local_times)
+    online_public = [_play_public_card(card) for _ts, _order, _idx, is_online, card
+                     in entries if is_online]
+    online_norm = clientmod.normalize_cards(online_public, _client_of(request))
+    online_iter = iter(online_norm)
+    merged = [next(online_iter) if is_online else card
+              for _ts, _order, _idx, is_online, card in entries]
+    return JSONResponse({"code": 0, "msg": "", "data": merged},
         headers={"Content-Type": "application/json; charset=utf-8"})
 
 
