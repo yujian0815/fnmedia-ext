@@ -524,6 +524,52 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                          [online, "local-a", "local-b"])
         self.assertNotIn("_updated_at", rows[0])
 
+    async def test_play_list_sorts_folded_show_by_latest_history_record(self):
+        """同一部剧有旧集记录和更新的影片级记录时，按最新交互时间排序。"""
+        show = "a" * 32
+        episode = "b" * 32
+        middle = "c" * 32
+        ep_snapshot = {
+            "guid": show, "title": "折叠时间片", "year": "2024",
+            "type_name": "电视剧", "poster": "",
+            "lines": {"line-a": [{"title": "第1集", "url": "x"}]},
+            "_ep_index": 0, "_ep_guid": episode,
+        }
+        show_snapshot = {
+            "guid": show, "title": "折叠时间片", "year": "2024",
+            "type_name": "电视剧", "poster": "",
+            "lines": {"line-a": [{"title": "第1集", "url": "x"}]},
+        }
+        middle_snapshot = {
+            "guid": middle, "title": "中间时间片", "year": "2024",
+            "type_name": "电影", "poster": "", "lines": {},
+        }
+        self.history.record({"item_guid": episode, "ts": 20, "duration": 100},
+                            user="alice", snapshot=ep_snapshot)
+        self.history.record({"item_guid": show, "ts": 50, "duration": 100},
+                            user="alice", snapshot=show_snapshot)
+        self.history.record({"item_guid": middle, "ts": 30, "duration": 100},
+                            user="alice", snapshot=middle_snapshot)
+        self.history._users["alice"][episode]["updated_at"] = 1000.0
+        self.history._users["alice"][show]["updated_at"] = 3000.0
+        self.history._users["alice"][middle]["updated_at"] = 2000.0
+
+        def resolve_user(_request):
+            return {"known": True, "guid": "alice", "name": "Alice",
+                    "is_admin": False}
+
+        with patch.object(appmod.fnusers, "resolve", side_effect=resolve_user), \
+                patch.object(appmod.fnusers, "play_times", return_value={}):
+            response = await self.client.get(
+                "/v/api/v1/play/list",
+                headers={"Authorization": "alice-token"})
+        self.assertEqual(response.headers.get("cache-control"), "no-store")
+        rows = response.json()["data"]
+        # 展示的仍是集级续播点，但排序取该剧最新记录的时间，应在中间时间片前。
+        self.assertEqual([r["guid"] for r in rows], [episode, middle])
+        self.assertEqual(rows[0]["ts"], 20)
+        self.assertEqual(rows[0]["type"], "Episode")
+
     async def test_app_range_header_and_first_middle_last(self):
         self.protected = True
         _, eg = await self.load_episode()

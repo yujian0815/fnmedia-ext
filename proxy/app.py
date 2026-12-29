@@ -17035,6 +17035,11 @@ def _build_play_online_cards(recs: list[dict]) -> tuple[list[dict], frozenset[st
     """
     best: dict[str, tuple[tuple[int, float], dict, dict, dict | None]] = {}
     standalone: list[tuple[tuple[int, float], dict, dict, dict | None]] = []
+    # 同一部剧可能同时存在集级记录和影片级记录（例如手动线路/线路墙写入
+    # 的是基础影片 guid）。卡片展示仍选集级续播点，但“播放历史”排序必须用
+    # 该剧所有记录里最近的一次交互，否则旧集记录会把刚看过的影片级记录压到
+    # 旧日期位置，列表看起来就不是按时间排序。
+    latest_by_show: dict[str, float] = {}
     for rec in recs:
         ig = rec.get("item_guid", "")
         ep = store.get_episode(ig)
@@ -17056,6 +17061,8 @@ def _build_play_online_cards(recs: list[dict]) -> tuple[list[dict], frozenset[st
             rec["snapshot"].get("_ep_index") is not None
         rank = (1 if is_ep_rec else 0, up)
         if show:
+            if up > latest_by_show.get(show, 0):
+                latest_by_show[show] = up
             prev = best.get(show)
             if prev is None or rank >= prev[0]:
                 best[show] = (rank, rec, brief, ep)
@@ -17068,6 +17075,10 @@ def _build_play_online_cards(recs: list[dict]) -> tuple[list[dict], frozenset[st
         card = inj.history_item(brief, rec, ep)
         show = ep.get("online_guid") if ep else brief.get("guid") or \
             rec.get("item_guid", "")
+        if show and show in latest_by_show:
+            # 排序键跟随该剧最新交互；展示的 ts/集信息仍来自上面选出的续播记录。
+            card["_updated_at"] = max(
+                float(card.get("_updated_at") or 0), latest_by_show[show])
         card["_show"] = show
         guide = card.get("guid")
         if guide:
@@ -17257,7 +17268,9 @@ async def play_list(request: Request):
     merged = [next(online_iter) if is_online else card
               for _ts, _order, _idx, is_online, card in entries]
     return JSONResponse({"code": 0, "msg": "", "data": merged},
-        headers={"Content-Type": "application/json; charset=utf-8"})
+        headers={"Content-Type": "application/json; charset=utf-8",
+                 # 播放历史随时会因新播放/删除而变；禁止浏览器或中间代理复用旧顺序。
+                 "Cache-Control": "no-store"})
 
 
 # 在线 RPC 不交给官方文件任务；T4 HLS 切线更新独立播放会话。
