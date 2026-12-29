@@ -567,6 +567,8 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["video_stream"]["wrapper"], "HLS")
         self.assertIsNone(data["cloud_storage_info"])
         self.assertNotIn("direct_link_qualities", data)
+        self.assertIn(f"/v/media/online/{storemod.ep_media_guid(eg)}/t4.m3u8?session=",
+                      data["play_link"])
 
     async def test_single_line_stream_is_ready_for_every_client_and_container(self):
         self.protected = True

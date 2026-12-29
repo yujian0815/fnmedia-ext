@@ -45,8 +45,11 @@ class T4Media:
         target = playback
         if playback.inline and url != playback.url:
             target = replace(playback, inline="")
-        self._resources[token] = now + 6 * 3600, url, target, manifest
-        return f"{PREFIX}/{token}"
+        # Give playlist resources a playlist extension: native players decide
+        # HLS vs raw media from the URL suffix before reading Content-Type.
+        key = token + (".m3u8" if manifest else "")
+        self._resources[key] = now + 6 * 3600, url, target, manifest
+        return f"{PREFIX}/{key}"
 
     async def resource_response(self, client, token: str, request):
         hit = self._resources.get(token)

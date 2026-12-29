@@ -10044,15 +10044,17 @@ async def _load_t4_detail(guid: str, request: Request):
     return None
 
 
-def _t4_media_url(request: Request, mg: str, **params) -> str:
+def _t4_media_url(request: Request, mg: str, *, hls: bool = False,
+                  **params) -> str:
     # Native STRM players consume this URL without the browser's origin resolution.
     scheme = request.headers.get("x-forwarded-proto", "").split(",")[0].strip()
     if scheme not in ("http", "https"):
         scheme = request.url.scheme
     host = request.headers.get("x-forwarded-host", "").split(",")[0].strip()
     host = host or request.url.netloc
+    route = f"{ONLINE_PREFIX}/{mg}/t4" + (".m3u8" if hls else "")
     return urllib.parse.urlunsplit((
-        scheme, host, f"{ONLINE_PREFIX}/{mg}/t4",
+        scheme, host, route,
         urllib.parse.urlencode(params), ""))
 
 
@@ -10069,7 +10071,7 @@ async def _t4_play_response(mg: str, target: dict, body: dict, request: Request)
     # Headers stay server-side; unsigned public results need no extra media hop.
     if result.wrapper == "HLS":
         session = _get_t4_service().create_session(mg, target)
-        link = _t4_media_url(request, mg, session=session)
+        link = _t4_media_url(request, mg, hls=True, session=session)
     else:
         link = _t4_media_url(request, mg, line=target["line"]) \
             if result.needs_proxy else result.url
@@ -10086,6 +10088,7 @@ async def _t4_play_response(mg: str, target: dict, body: dict, request: Request)
         "not_supported_resolution": "", "supported_highest_resolution": ""}})
 
 
+@app.api_route(f"{ONLINE_PREFIX}/{{mg}}/t4.m3u8", methods=["GET", "HEAD"])
 @app.api_route(f"{ONLINE_PREFIX}/{{mg}}/t4", methods=["GET", "HEAD"])
 async def t4_range(mg: str, request: Request):
     target = store.resolve_media_guid(mg)
@@ -12471,7 +12474,8 @@ def _t4_selected_target(mg: str, target: dict, selection, request: Request) -> d
         except ValueError:
             raise t4.T4Error("播放地址格式无效，请重新播放") from None
         # Read only our own media selector, never fetch a client-supplied URL.
-        if parsed.path == f"{ONLINE_PREFIX}/{mg}/t4":
+        if parsed.path in (f"{ONLINE_PREFIX}/{mg}/t4",
+                           f"{ONLINE_PREFIX}/{mg}/t4.m3u8"):
             params = urllib.parse.parse_qs(parsed.query)
             line = params.get("line", [None])[0]
             session = params.get("session", [""])[0]
@@ -12572,6 +12576,10 @@ async def stream_post(request: Request):
             } for choice, quality in zip(choices, qualities)]
             data.update(cloud_storage_info={"cloud_storage_type": 9001},
                         direct_link_qualities=raw)
+        else:
+            session = _get_t4_service().create_session(mg, target)
+            data["play_link"] = _t4_media_url(
+                request, mg, hls=True, session=session)
         _log.info("T4 stream media=%s client=%s wrapper=%s delivery=%s lines=%d "
                   "qualities=%d audio=%d elapsed_ms=%d",
                   mg, _client_of(request).label, playback.wrapper,
@@ -17121,7 +17129,7 @@ async def media_p(request: Request):
     if online:
         parts = parsed.path.removeprefix(ONLINE_PREFIX + "/").split("/")
         session = urllib.parse.parse_qs(parsed.query).get("session", [""])[0]
-        if len(parts) == 2 and parts[1] == "t4" and session:
+        if len(parts) == 2 and parts[1] in ("t4", "t4.m3u8") and session:
             mg = parts[0]
             target = _get_t4_service().session_target(mg, session)
             if target is None:

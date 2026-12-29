@@ -221,6 +221,7 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             response = await media.deliver(client, playback.url, playback, request)
             token = response.body.decode().strip().split("/")[-1]
+            self.assertTrue(token.endswith(".m3u8"))
             response = await media.resource_response(client, token, request)
         text = response.body.decode()
         self.assertIn("METHOD=AES-128", text)
@@ -265,6 +266,7 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("/v/media/t4-resource/", audio.body.decode())
             child_response = await media.resource_response(client, child_token, request)
             segment_token = child_response.body.decode().strip().splitlines()[-1].rsplit("/", 1)[-1]
+            self.assertFalse(segment_token.endswith(".m3u8"))
             segment = await media.resource_response(client, segment_token, request)
             self.assertEqual(b"".join([part async for part in segment.body_iterator]),
                              b"synthetic-media")
