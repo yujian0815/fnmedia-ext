@@ -66,7 +66,7 @@ _USER_WRITE = {
 # 敏感读接口：GET 也要求管理员（回显配置/订阅/凭证状态/运行态）。
 _ADMIN_GET_PREFIX = (
     "/v/api/ext/status", "/v/api/ext/stats", "/v/api/ext/logs",
-    "/v/api/ext/live", "/v/api/ext/titles-cache",
+    "/v/api/ext/live", "/v/api/ext/resources", "/v/api/ext/titles-cache",
     "/v/api/ext/cache", "/v/api/ext/update/", "/v/api/ext/tmdb/test",
     "/v/api/ext/douban/test", "/v/api/ext/libs", "/v/api/ext/local-libs",
     "/v/api/ext/accounts", "/v/api/ext/online", "/v/api/ext/driver/",

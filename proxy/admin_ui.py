@@ -253,6 +253,18 @@ details[open]>summary .sub-chev{transform:rotate(45deg)}
 .stat-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}.stat{padding:20px 24px;min-height:128px;margin-bottom:0}
 .stat-label{color:var(--muted);font-size:13px}.stat .n{margin-top:12px;font-size:32px;line-height:1;font-weight:500;font-variant-numeric:tabular-nums;letter-spacing:-.02em}
 .stat-meta{margin-top:12px;color:var(--muted);font-size:12px;line-height:1.5;min-height:18px}.stats-note{grid-column:1/-1;margin:0}
+.resource-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;margin-top:20px}
+#resourceCard{margin-bottom:0}
+.resource-item{padding:16px 18px;border:1px solid var(--line);border-radius:12px;background:var(--raised);min-width:0}
+.resource-item .n{margin-top:10px;font-size:28px;line-height:1.1;font-weight:500;font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+.resource-item .stat-meta{margin-top:8px;min-height:0}
+.resource-procs{margin-top:16px;font-size:12px;color:var(--muted)}
+.resource-procs summary{cursor:pointer;color:var(--secondary);padding:4px 0;outline:none}
+.resource-proc-list{display:grid;gap:6px;margin-top:8px}
+.resource-proc-row{display:grid;grid-template-columns:minmax(0,1.4fr) 80px minmax(80px,.8fr);gap:10px;align-items:center;padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:var(--card)}
+.resource-proc-row strong{font-weight:500;color:var(--secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}
+.resource-proc-row .pid{font-variant-numeric:tabular-nums;color:var(--muted)}
+.resource-proc-row .rss{text-align:right;font-variant-numeric:tabular-nums;color:var(--secondary)}
 
 /* 原有实时诊断与表格 */
 .live-dev{border:1px solid var(--line);border-radius:10px;padding:12px;margin:12px 0;background:var(--raised)}
@@ -313,6 +325,7 @@ pre.log{max-height:240px;overflow:auto;background:#211f1b;color:#e9e4dc;border-r
   .activity-table th:nth-child(2),.activity-table td:nth-child(2){display:none}.activity-table .content-cell{max-width:128px}
   .diagnostic-foot{display:block}.diagnostic-foot span{display:block;margin-top:4px}
   .stat-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.stat{padding:16px;min-height:116px}.stat .n{font-size:28px}.stat-meta{font-size:11px}
+  .resource-grid{grid-template-columns:1fr;gap:12px}.resource-proc-row{grid-template-columns:minmax(0,1fr) 60px 76px}
   .lib-grid{grid-template-columns:1fr}.cache-grid{grid-template-columns:1fr}
   input[type=text],input[type=number],input[type=password],textarea,select{font-size:16px}input[type=text],input[type=password],textarea,select{min-height:44px}input[type=number]{min-height:40px}
   main button:not(.small){min-height:42px}main button.small{min-height:36px}.btn-row{gap:8px}
@@ -1572,6 +1585,27 @@ html.ui-smooth{scroll-behavior:auto}
       </div>
 
       <div class="stat-grid">
+        <div class="card" id="resourceCard" style="grid-column:1/-1">
+          <div class="card-head">
+            <div>
+              <div class="card-title">资源监控<span class="live-label"><span class="dot ok" id="resPulse"></span><span id="resState">实时</span></span></div>
+              <p class="card-sub">插件服务进程组（接管守护、主应用、桌面网关及随附子进程）· 每 5 秒采样</p>
+            </div>
+            <div class="card-actions">
+              <a href="#" id="resRefresh" class="icon-action">刷新</a>
+            </div>
+          </div>
+          <div class="resource-grid">
+            <div class="resource-item"><div class="stat-label">CPU 占用</div><div class="n" id="resCpu">—</div><div class="stat-meta" id="resCpuMeta">正在采样…</div></div>
+            <div class="resource-item"><div class="stat-label">内存占用</div><div class="n" id="resMem">—</div><div class="stat-meta" id="resMemMeta">正在采样…</div></div>
+            <div class="resource-item"><div class="stat-label">运行进程</div><div class="n" id="resProcs">—</div><div class="stat-meta" id="resProcMeta">正在采样…</div></div>
+          </div>
+          <details class="resource-procs" id="resProcBox" hidden>
+            <summary>进程明细</summary>
+            <div class="resource-proc-list" id="resProcList"></div>
+          </details>
+          <div class="diagnostic-foot"><span id="resSource">采样范围：插件服务进程组</span><span id="resUpdated">等待首次采样</span></div>
+        </div>
         <div class="card stat"><div class="stat-label">启用资源站</div><div class="n" id="ovSrcN">-</div><div class="stat-meta" id="ovSrcMeta">正在读取配置</div></div>
         <div class="card stat"><div class="stat-label">已缓存在线条目</div><div class="n" id="ovCacheN">-</div><div class="stat-meta">本地在线内容索引</div></div>
         <div class="card stat"><div class="stat-label">热门榜单条目</div><div class="n" id="ovHotN">-</div><div class="stat-meta" id="ovHotBreakdown">电影 · 剧集 · 动漫 · 综艺</div></div>
@@ -2964,11 +2998,11 @@ async function copyDiagnosis(){
 }
 function startLivePoll(){
   if(LIVE_TIMER)return;
-  LIVE_TIMER=setInterval(()=>loadLive(false),5000);loadLive(false);
+  LIVE_TIMER=setInterval(()=>{loadLive(false);loadResources(false);},5000);loadLive(false);loadResources(true);
   if(!startLivePoll._vis){
     startLivePoll._vis=true;
     document.addEventListener("visibilitychange",()=>{
-      if(document.visibilityState==="visible")loadLive(true);
+      if(document.visibilityState==="visible"){loadLive(true);loadResources(true);}
     });
   }
 }
@@ -2988,6 +3022,58 @@ function renderOverview(){
   $("ovHotMeta").textContent=(STATUS.charts&&STATUS.charts.refreshing?"正在刷新榜单":"榜单最近刷新："+fmtTs(STATUS.charts&&STATUS.charts.updated_at))
     +` · 数据源 ${(STATUS.charts&&STATUS.charts.provider_ok)||0}/${(STATUS.charts&&STATUS.charts.provider_total)||0}`
     +(STATUS.charts&&STATUS.charts.last_error?(" · "+STATUS.charts.last_error):"");
+}
+
+/* ---------- 插件资源监控 ---------- */
+function fmtResBytes(n){
+  n=Number(n)||0;
+  if(n>=1073741824)return (n/1073741824).toFixed(2)+" GB";
+  if(n>=1048576)return (n/1048576).toFixed(1)+" MB";
+  if(n>=1024)return (n/1024).toFixed(0)+" KB";
+  return Math.round(n)+" B";
+}
+function fmtResPct(n){
+  n=Number(n);
+  if(!isFinite(n))return "—";
+  if(n>0&&n<0.01)return "<0.01%";
+  if(n<1)return n.toFixed(2)+"%";
+  return n.toFixed(1)+"%";
+}
+function resSourceLabel(s){return s==="cgroup"?"cgroup 进程组":"进程树";}
+async function loadResources(force){
+  if(!$("resCpu"))return;
+  if(!force&&document.visibilityState==="hidden")return;
+  try{
+    const r=await jget("/v/api/ext/resources");
+    if(!r||r.code!==0||!r.data)throw new Error((r&&r.msg)||"资源接口无数据");
+    const d=r.data,cpu=d.cpu||{},mem=d.memory||{},host=d.host||{};
+    $("resState").textContent="实时";$("resPulse").className="dot ok";
+    const cores=Number(cpu.cores||0),hcores=Number(cpu.host_cores||host.cores||0);
+    $("resCpu").textContent=fmtResPct(cpu.percent);
+    $("resCpuMeta").textContent="≈"+(cores>0&&cores<0.01?"<0.01":cores.toFixed(2))+" 核 · "+(hcores||"?")+" 核主机"+(d.sample_seconds?(" · 采样窗口 "+Number(d.sample_seconds).toFixed(1)+"s"):"");
+    $("resMem").textContent=fmtResBytes(mem.rss_bytes||0);
+    let memMeta="RSS 合计 · 占主机 "+fmtResPct(mem.percent);
+    if(mem.cgroup_current_bytes!=null){
+      memMeta+=" · cgroup 计费 "+fmtResBytes(mem.cgroup_current_bytes);
+      if(mem.cgroup_max_bytes)memMeta+=" / 上限 "+fmtResBytes(mem.cgroup_max_bytes);
+    }
+    $("resMemMeta").textContent=memMeta;
+    $("resProcs").textContent=String(d.process_count||0);
+    const roles={};(d.processes||[]).forEach(p=>{const k=p.role||"插件进程";roles[k]=(roles[k]||0)+1;});
+    $("resProcMeta").textContent=resSourceLabel(d.source)+" · "+(Object.keys(roles).map(k=>k+(roles[k]>1?("×"+roles[k]):"")).join(" · ")||"—");
+    $("resSource").textContent="采样范围："+resSourceLabel(d.source);
+    $("resUpdated").textContent="更新于 "+new Date((d.sampled_at||Date.now()/1000)*1000).toLocaleTimeString("zh-CN",{hour12:false});
+    const procs=(d.processes||[]).slice().sort((a,b)=>(b.rss_bytes||0)-(a.rss_bytes||0));
+    const box=$("resProcBox"),list=$("resProcList");
+    if(box&&list){
+      box.hidden=!procs.length;
+      list.innerHTML=procs.map(p=>`<div class="resource-proc-row"><strong>${esc(p.role||"插件进程")}<span class="muted sm"> ${esc(p.name||"")}</span></strong><span class="pid">PID ${esc(String(p.pid||""))}</span><span class="rss">${esc(fmtResBytes(p.rss_bytes||0))}</span></div>`).join("");
+    }
+  }catch(e){
+    $("resState").textContent="不可用";$("resPulse").className="dot bad";
+    $("resCpuMeta").textContent="采样失败："+String(e&&e.message||e);
+    $("resUpdated").textContent="更新失败";
+  }
 }
 
 /* ---------- 虚拟媒体库 ---------- */
@@ -5172,6 +5258,8 @@ async function init(){
 $("liveClear").addEventListener("click",async e=>{e.preventDefault();
   try{await fetch("/v/api/ext/live/clear",{method:"POST"});await loadLive(true);toast("已清空实时记录");}catch(_){}});
 $("liveCopy").addEventListener("click",e=>{e.preventDefault();copyDiagnosis();});
+const _resRefresh=$("resRefresh");
+if(_resRefresh)_resRefresh.addEventListener("click",e=>{e.preventDefault();loadResources(true);});
 $("kwAdd").addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();addKw();}});
 $("kw").addEventListener("input",()=>{clearTimeout(window._t);window._t=setTimeout(loadOnline,250);});
 // [theme-js] 由 apply.py 维护，可整块替换

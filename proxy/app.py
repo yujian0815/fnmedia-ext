@@ -75,6 +75,7 @@ from t4_browser import T4Browser, LIB_GUID as T4_LIB_GUID, LIB_TITLE as T4_LIB_T
 import t4_wall  # T4 源接入二级线路墙（手动卡，探测在后台）
 import client as clientmod
 import live as livemod
+import resmon
 import danmaku  # 弹幕可选组件（未安装时所有调用静默失败）
 import danmaku_ui
 import danmakuburn as dm_burn  # 弹幕烧录（预生成 HLS，按需、单并发）
@@ -24142,6 +24143,21 @@ async def ext_live(request: Request):
 async def ext_live_clear(request: Request):
     livemod.reset()
     return {"code": 0, "msg": "", "data": True}
+
+
+@app.get("/v/api/ext/resources")
+async def ext_resources(request: Request):
+    """插件服务进程组资源占用：CPU、内存与进程明细（管理员，只读）。
+
+    优先使用 systemd 专属 cgroup 统计，无专属 cgroup 时回退当前进程树；
+    单次采样只读 /proc 与 cgroup，不启动子进程。
+    """
+    try:
+        data = await resmon.sample()
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("resource sample failed: %r", exc)
+        return {"code": 1, "msg": "资源采样失败", "data": None}
+    return {"code": 0, "msg": "", "data": data}
 
 
 @app.get("/v/api/ext/titles-cache")
