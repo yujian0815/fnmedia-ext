@@ -5317,6 +5317,8 @@ def _briefs_from_titles(titles: list, keyword: str, maxn: int | None,
         if g is None:
             g = {"rep": t, "lines": {}}
             groups[key] = g
+        if (t.locator or {}).get("semantic"):
+            g["semantic"] = True
         for lname, eps in t.sources.items():
             play = [e for e in eps if e.direct or e.resolve]
             if not play:
@@ -5359,6 +5361,8 @@ def _briefs_from_titles(titles: list, keyword: str, maxn: int | None,
                 _cur = _dst["lines"].get(_lkey)
                 if _cur is None or len(_eps) > len(_cur):
                     _dst["lines"][_lkey] = _eps
+            if _src.get("semantic"):
+                _dst["semantic"] = True
             _absorbed_groups += 1
     if _absorbed_groups:
         _log.info("briefs yearless merged=%s keyword=%s", _absorbed_groups, keyword)
@@ -5408,6 +5412,12 @@ def _briefs_from_titles(titles: list, keyword: str, maxn: int | None,
     for g in groups.values():
         brief = inj.brief_of(g["rep"])
         brief["lines"] = g["lines"]
+        if g.get("semantic"):
+            locator = brief.get("locator")
+            if not isinstance(locator, dict):
+                locator = {}
+            locator["semantic"] = True
+            brief["locator"] = locator
         ranked.append((_relevance(brief.get("title", ""),
                                   _title_known_year(brief.get("title", ""),
                                                     brief.get("year", ""))),
@@ -5644,6 +5654,14 @@ def _search_dedupe_key(brief: dict) -> tuple[str, str]:
                               str(brief.get("year") or "")))
 
 
+def _brief_is_semantic(brief: dict) -> bool:
+    """该卡来自懂片帝等语义搜索源（结果按描述召回，标题不含原查询）。"""
+    try:
+        return bool((brief.get("locator") or {}).get("semantic"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _search_rel(title: str, year: str, keyword: str) -> int:
     """0=与关键词无关；1=包含；2=同名；3=同名同年。"""
     query_title = _norm_title(keyword)
@@ -5713,6 +5731,10 @@ def _search_order(briefs: list[dict], keyword: str) -> list[dict]:
                   if row[0] >= 2 or row[1][0] == 0]
     if any(row[0] > 0 for row in ranked):
         ranked = [row for row in ranked if row[0] > 0]
+    elif any(_brief_is_semantic(row[5]) for row in ranked):
+        # 整句描述/剧情找片：标题都不含原查询，但语义源按描述召回了结果，
+        # 保留这些卡（只保留语义源，避免把无关源凑数结果混进首屏）。
+        ranked = [row for row in ranked if _brief_is_semantic(row[5])]
     elif len(_norm_title(keyword)) >= 4 and _CJK_RE.search(keyword or ""):
         # 长中文词全源无片名命中：宽松填充的无关结果直接丢弃，
         # 不存在词快速返回空而不是 12 张无关卡。

@@ -595,6 +595,16 @@ def _site_root(api: str) -> str:
     return f"{p.scheme}://{p.netloc}/"
 
 
+def _is_semantic_source(source: dict) -> bool:
+    """懂片帝等语义搜索源：结果按描述召回，标题可能不包含原查询。"""
+    if source.get("semantic") or source.get("semantic_search"):
+        return True
+    api = str(source.get("api") or "").lower()
+    if "/s/dongpian/" in api:
+        return True
+    return "懂片帝" in str(source.get("name") or "")
+
+
 async def search_source(client: httpx.AsyncClient, source: dict,
                         keyword: str, *, _raise: bool = False) -> list[OnlineTitle]:
     if source.get("kind") == "t4":
@@ -626,12 +636,15 @@ async def search_source(client: httpx.AsyncClient, source: dict,
         except Exception:
             pass
     out = []
+    semantic = _is_semantic_source(source)
     for v in j.get("list", []) or []:
         try:
             t = _map_vod(v, source)
         except Exception:
             continue
         if t and t.title:
+            if semantic:
+                t.locator["semantic"] = True
             out.append(t)
     return out
 

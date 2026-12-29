@@ -83,6 +83,21 @@ class SearchOrderTests(SearchRelTests):
                                       _brief("g2", "火旺 第二季")], "火旺")
         self.assertEqual([r["guid"] for r in rows1], [r["guid"] for r in rows2])
 
+    def test_prompt_keeps_semantic_results_without_title_match(self):
+        semantic = _brief("g1", "王牌对王牌")
+        semantic["locator"] = {"semantic": True}
+        unrelated = _brief("g2", "完全无关的片")
+        rows = appmod._search_order(
+            [semantic, unrelated], "找一部高智商悬疑反转电影")
+        self.assertEqual([r["guid"] for r in rows], ["g1"])
+
+    def test_title_search_drops_semantic_results_when_title_matches(self):
+        semantic = _brief("g1", "王牌对王牌")
+        semantic["locator"] = {"semantic": True}
+        exact = _brief("g2", "火旺")
+        rows = appmod._search_order([semantic, exact], "火旺")
+        self.assertEqual([r["guid"] for r in rows], ["g2"])
+
 
 class SearchStableTests(SearchRelTests):
     def setUp(self):
