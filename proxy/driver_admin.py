@@ -641,6 +641,18 @@ def _set_standalone(store, ids, standalone: bool = True) -> int:
     return changed
 
 
+def _ensure_dongpian_priority(store, sid: str) -> None:
+    """懂片帝模块的播放默认线：未显式设置时给懂片帝源最高优先级。"""
+    if not sid:
+        return
+    cfg = store.get()
+    pr = dict(cfg.get("source_priority") or {})
+    if sid in pr:
+        return
+    pr[sid] = 90
+    store.save({"source_priority": pr})
+
+
 def _reconcile(state: dict, engine: str, bundle_url: str,
                 store=None, fetcher=None) -> dict:
     """按引擎配置包对齐 fnmedia 源：新增/恢复启用、停用已关闭、删除已移除。"""
@@ -666,6 +678,7 @@ def _reconcile(state: dict, engine: str, bundle_url: str,
             _set_enabled(store, [sid], True)
         if site["id"] == "dongpian":
             _set_standalone(store, [sid], True)
+            _ensure_dongpian_priority(store, sid)
         mapping[site["id"]] = sid
         registered.append(sid)
     present = {site["id"] for site in sites}

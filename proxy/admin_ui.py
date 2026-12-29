@@ -4350,14 +4350,22 @@ async function dpAiSearch(){
     const r=await jget("/v/api/ext/dongpian/ai?q="+encodeURIComponent(q));
     if(!r||r.code!==0){if(msg)msg.textContent=(r&&r.msg)||"AI 找片失败";if(pill){pill.textContent="失败";pill.className="pill off";}toast((r&&r.msg)||"AI 找片失败","fail");return;}
     const d=r.data||{}, cards=Array.isArray(d.cards)?d.cards:[];
-    if(msg)msg.textContent=(d.fallback?"AI 未返回片库卡，已切换目录快搜；":"")+(cards.length?("找到 "+cards.length+" 部，可复制片名去飞牛搜索，或在懂片帝独立库中观看。"):"本次未返回片库卡片。");
+    if(msg)msg.textContent=(d.fallback?"AI 未返回片库卡，已切换目录快搜；":"")+(cards.length?("找到 "+cards.length+" 部（懂片帝线路、集数已显示），可复制片名去飞牛搜索，或在懂片帝独立库中观看。"):"本次未返回片库卡片。");
     if(ans&&d.answer){ans.style.display="";ans.textContent=d.answer;}
     if(box){
       box.innerHTML=cards.map(function(c){
         const title=esc(c.title||"");
         const poster=esc(c.poster||"");
+        const extra=c.extra||{};
+        const kind=extra.content_kind||"";
+        const kindLabel=({movie:"电影",series:"剧集",anime:"动漫",variety:"综艺",short_drama:"短剧"})[kind]||"";
+        const eps=Number(extra.total_episodes||0);
+        const lineBits=["懂片帝线路"];
+        if(kindLabel)lineBits.push(kindLabel);
+        if(eps>0)lineBits.push(kind==="movie"?"1 集":("共 "+eps+" 集"));
+        const lineText=lineBits.join(" · ");
         const meta=[c.type_name,c.year,c.remarks].filter(Boolean).map(esc).join(" · ");
-        return '<div class="dp-card">'+(poster?'<img loading="lazy" src="'+poster+'" alt="" onerror="this.style.display=\'none\'">':'')+'<div class="dp-t">'+title+'</div>'+(meta?'<div class="dp-m">'+meta+'</div>':'')+'<div class="dp-b"><button class="small ghost" data-title="'+title+'" onclick="dpCopyTitle(this)">复制片名</button></div></div>';
+        return '<div class="dp-card">'+(poster?'<img loading="lazy" src="'+poster+'" alt="" onerror="this.style.display=\'none\'">':'')+'<div class="dp-t">'+title+'</div><div class="dp-m"><b>'+esc(lineText)+'</b></div>'+(meta?'<div class="dp-m">'+meta+'</div>':'')+'<div class="dp-b"><button class="small ghost" data-title="'+title+'" onclick="dpCopyTitle(this)">复制片名</button></div></div>';
       }).join("") || '<div class="hint">没有匹配的片库卡片。</div>';
     }
     if(pill){pill.textContent=d.fallback?"已回退":"完成";pill.className="pill "+(d.fallback?"off":"on");}

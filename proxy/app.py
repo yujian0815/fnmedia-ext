@@ -26460,7 +26460,7 @@ async def ext_dongpian_ai(q: str = ""):
                             status_code=400)
     try:
         data = await _dongpian_engine(
-            "/s/dongpian/ai?q=" + urllib.parse.quote(prompt, safe=""),
+            "/s/dongpian/ai?episodes=1&q=" + urllib.parse.quote(prompt, safe=""),
             timeout=90.0)
     except Exception as exc:  # noqa: BLE001
         return _dongpian_error(exc)
