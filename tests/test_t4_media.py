@@ -222,6 +222,29 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.wrapper, "HLS")
         self.assertEqual(result.url, "https://media.test/video.m3u8")
 
+    async def test_identify_share_page_fetches_fresh_signed_url(self):
+        state = {"n": 0}
+
+        def handler(request):
+            if request.url.path == "/share/fresh":
+                state["n"] += 1
+                page = ('<html><script>var player_aaaa={"url":'
+                        f'"https://media.test/fresh-{state["n"]}.m3u8"}};'
+                        '</script></html>')
+                return httpx.Response(200, text=page,
+                                      headers={"Content-Type": "text/html"})
+            return httpx.Response(200, text="#EXTM3U\n")
+
+        async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler)) as client:
+            first = await t4_media.T4Media().identify(
+                client, t4.Playback("https://media.test/share/fresh", {}, ""))
+            second = await t4_media.T4Media().identify(
+                client, t4.Playback("https://media.test/share/fresh", {}, ""))
+        self.assertNotEqual(first.url, second.url)
+        self.assertTrue(first.url.endswith(".m3u8"))
+        self.assertTrue(second.url.endswith(".m3u8"))
+
 
     async def test_hls_nested_and_key_network_only(self):
         media = t4_media.T4Media()

@@ -184,14 +184,15 @@ async def _get(client, url: str, referer: str = "", timeout: float = 12.0):
 
 
 async def sniff(client, page_url: str, referer: str = "",
-                max_depth: int = 3) -> str | None:
+                max_depth: int = 3, *, cache: bool = True) -> str | None:
     """把播放页解析为真实媒体地址。成功返回绝对 URL，失败 None。带缓存。"""
     page_url = (page_url or "").strip()
     if not page_url:
         return None
-    hit = _cache.get(page_url)
-    if hit and time.time() - hit[0] < _CACHE_TTL:
-        return hit[1]
+    if cache:
+        hit = _cache.get(page_url)
+        if hit and time.time() - hit[0] < _CACHE_TTL:
+            return hit[1]
 
     url = page_url
     ref = referer
@@ -210,7 +211,8 @@ async def sniff(client, page_url: str, referer: str = "",
         # 直接命中媒体（部分播放接口 200 直接回流）
         if "mpegurl" in ctype or "video/" in ctype or _MEDIA_EXT.search(str(r.url)):
             found = str(r.url)
-            _cache[page_url] = (time.time(), found)
+            if cache:
+                _cache[page_url] = (time.time(), found)
             return found
         body = r.text if "text" in ctype or "javascript" in ctype or \
             "json" in ctype or not ctype else ""
@@ -228,7 +230,8 @@ async def sniff(client, page_url: str, referer: str = "",
                     cand = v.strip()
                     if _is_media(cand):
                         found = urllib.parse.urljoin(base, cand)
-                        _cache[page_url] = (time.time(), found)
+                        if cache:
+                            _cache[page_url] = (time.time(), found)
                         return found
                     # url 可能本身还是下一层播放页（相对/域名）
                     if cand.startswith(("http://", "https://", "/")) and k == "url":
@@ -244,13 +247,15 @@ async def sniff(client, page_url: str, referer: str = "",
         cand = _extract_inline(text)
         if cand:
             found = urllib.parse.urljoin(base, cand)
-            _cache[page_url] = (time.time(), found)
+            if cache:
+                _cache[page_url] = (time.time(), found)
             return found
 
         # 3) base64 混淆
         cand = _try_b64_media(text)
         if cand:
-            _cache[page_url] = (time.time(), cand)
+            if cache:
+                _cache[page_url] = (time.time(), cand)
             return cand
 
         # 4) iframe 嵌套：挑最像播放器的一个继续

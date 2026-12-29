@@ -77,7 +77,7 @@ async def _resolve_tencent(client, page_url: str, timeout: float):
 
 
 async def resolve(client, page_url: str, headers: dict | None = None,
-                  timeout: float = 15.0):
+                  timeout: float = 15.0, *, cache: bool = True):
     """Return ``(media_url, headers)`` or None. Never raises on parse failure."""
     page_url = str(page_url or "").strip()
     if not page_url:
@@ -92,15 +92,22 @@ async def resolve(client, page_url: str, headers: dict | None = None,
         if found:
             return found
         try:
+            parts = urlsplit(page_url)
+            origin = (f"{parts.scheme}://{parts.netloc}/"
+                      if parts.scheme and parts.netloc else "https://v.qq.com/")
+        except ValueError:
+            origin = "https://v.qq.com/"
+        referer = str(headers.get("Referer") or origin)
+        try:
             import sniff
             media = await sniff.sniff(
-                client, page_url,
-                str(headers.get("Referer") or "https://v.qq.com/"))
+                client, page_url, referer, cache=cache)
         except Exception:
             media = None
         if media:
             out = dict(headers)
             out.setdefault("User-Agent", _UA)
+            out.setdefault("Referer", referer)
             return media, out
         return None
     finally:

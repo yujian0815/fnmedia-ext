@@ -86,7 +86,7 @@ class T4Media:
                     wrapper = "MP4"
                 elif prefix.startswith(b"\x1a\x45\xdf\xa3") and b"matroska" in prefix:
                     wrapper = "MKV"
-                page_like = not wrapper and "html" in ctype
+                page_like = "html" in ctype
                 if wrapper:
                     if wrapper in ("MP4", "MKV"):
                         span = re.fullmatch(
@@ -116,7 +116,8 @@ class T4Media:
             try:
                 import webparse
                 resolved = await webparse.resolve(
-                    client, playback.url, headers=dict(playback.headers))
+                    client, playback.url, headers=dict(playback.headers),
+                    cache=False)
             except Exception:
                 resolved = None
             if resolved:

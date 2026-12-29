@@ -127,6 +127,13 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                     "code": 0, "data": list(self.local_play_items)})
             return httpx.Response(200, json={"code": 0, "data": []})
         if request.url.host == "media.test":
+            if request.url.path == "/share/abc":
+                return httpx.Response(
+                    200,
+                    text=('<html><script>var player_aaaa='
+                          '{"url":"https://media.test/share-media.m3u8"};'
+                          '</script></html>'),
+                    headers={"Content-Type": "text/html"})
             if self.protected:
                 self.assertEqual(request.headers["Cookie"], "fixture-secret")
             if request.url.path.endswith(".m3u8"):
@@ -168,6 +175,10 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                                  "第02集$a2-new#第01集$a1-new$$$第01集$b1-new#第02集$b2-new")
             }]})
         if "play" in params:
+            if params.get("flag") == "dytt":
+                return httpx.Response(200, json={
+                    "url": "https://media.test/share/abc",
+                    "parse": 0, "jx": 0})
             # Plain CMS-style T4 endpoints do not implement ?play= when the
             # episode URL is already a direct media URL; return an unrelated
             # list (no play payload) so the adapter falls back to the URL.
@@ -253,6 +264,30 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         # segment CDN requests go through our proxy instead of raw redirects.
         self.assertTrue(all(r.headers["user-agent"].startswith("Mozilla/5.0")
                             for r in media_calls))
+
+    async def test_t4_share_page_play_and_media_range(self):
+        self.detail_override = {
+            "vod_id": "movie-1", "vod_name": "测试剧", "type_name": "电视剧",
+            "vod_play_from": "dytt",
+            "vod_play_url": ("第01集$https://media.test/share/abc#"
+                             "第02集$https://media.test/share/abc"),
+        }
+        _, eg = await self.load_episode()
+        info = (await self.client.post("/v/api/v1/play/info",
+                                       json={"item_guid": eg})).json()["data"]
+        response = await self.client.post("/v/api/v1/play/play",
+                                          json={"media_guid": info["media_guid"]})
+        self.assertEqual(response.status_code, 200, response.text)
+        data = response.json()["data"]
+        self.assertEqual(data["wrapper"], "HLS")
+        handoff = await self.client.get(data["play_link"])
+        self.assertEqual(handoff.status_code, 200, handoff.text)
+        self.assertIn("/v/media/t4-resource/", handoff.text)
+        ranged = await self.client.get(
+            f"/v/api/v1/media/range/{info['media_guid']}",
+            headers={"Range": "bytes=0-1023"})
+        self.assertEqual(ranged.status_code, 200, ranged.text[:300])
+        self.assertIn("#EXTM3U", ranged.text)
 
     async def test_pending_t4_detail_is_answered_locally(self):
         guid = await self.search()
