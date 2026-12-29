@@ -135,8 +135,8 @@ class T4StateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls[1]["play"], "https://cdn.test/ep1.m3u8")
         self.assertEqual(result.url, "https://cdn.test/ep1.m3u8")
         self.assertEqual(result.wrapper, "HLS")
-        self.assertEqual(result.headers, {})
-        self.assertFalse(result.needs_proxy)
+        self.assertEqual(result.headers["User-Agent"], t4.DEFAULT_MEDIA_USER_AGENT)
+        self.assertTrue(result.needs_proxy)
 
     async def test_direct_media_url_play_keeps_t4_play_headers(self):
         guid = self.remember_card()

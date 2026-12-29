@@ -13,6 +13,13 @@ import httpx
 
 TIMEOUT = 30.0
 MAX_INLINE = 2 * 1024 * 1024
+# Fallback for plain AppleCMS-compatible endpoints that ignore ?play=: their
+# direct HLS URLs can still require a browser User-Agent on the segment CDN.
+# Supplying it keeps T4 media on the header-aware proxy path instead of
+# redirecting the player to raw URLs it cannot fetch (issue #192).
+DEFAULT_MEDIA_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
 
 class T4Error(Exception):
@@ -466,7 +473,9 @@ async def player(client: httpx.AsyncClient, source: dict,
             result = None
         if isinstance(result, dict) and any(k in result for k in ("url", "parse", "jx")):
             return playback(result, source["api"])
-        return playback({"url": direct}, source["api"])
+        return playback({"url": direct,
+                         "header": {"User-Agent": DEFAULT_MEDIA_USER_AGENT}},
+                        source["api"])
     result = await request(client, source, {"play": play_id, "flag": flag})
     return playback(result, source["api"])
 

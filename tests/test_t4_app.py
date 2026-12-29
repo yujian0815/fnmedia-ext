@@ -232,14 +232,19 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["wrapper"], "HLS")
         self.assertTrue(data["play_link"].startswith("http://fnmedia.test/v/media/online/"))
         # The adapter probes ?play= first but this fixture ignores it for direct
-        # URLs, so playback must still hand off the original direct URL.
+        # URLs, so playback must still fetch the original direct URL.
         self.assertTrue(any(r.url.host == "t4.test" and "play" in r.url.params
                             for r in self.calls))
         handoff = await self.client.get(data["play_link"])
-        self.assertEqual(handoff.status_code, 302)
-        self.assertEqual(handoff.headers["location"], "https://media.test/direct.m3u8")
+        self.assertEqual(handoff.status_code, 200)
+        self.assertIn("/v/media/t4-resource/", handoff.text)
         media_calls = [r for r in self.calls if r.url.host == "media.test"]
-        self.assertEqual([r.url.path for r in media_calls], ["/direct.m3u8"])
+        self.assertTrue(media_calls)
+        self.assertEqual(media_calls[-1].url.path, "/direct.m3u8")
+        # Plain AppleCMS ?play= fallback now carries a browser UA, so the
+        # segment CDN requests go through our proxy instead of raw redirects.
+        self.assertTrue(all(r.headers["user-agent"].startswith("Mozilla/5.0")
+                            for r in media_calls))
 
     async def test_history_isolated_per_fnos_login_account(self):
         """同一在线集在两个飞牛账号下进度与继续观看列表必须完全隔离。"""
