@@ -328,12 +328,49 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         playback = t4.Playback("http://media.test/v.mp4", {}, "MP4")
         with patch("t4_media.time.monotonic", return_value=0):
             first = media.resource(playback.url, playback)
-            for i in range(4100):
+            for i in range(t4_media.MAX_RESOURCES + 4):
                 media.resource(f"http://media.test/{i}.mp4", playback)
-        self.assertEqual(len(media._resources), 4096)
+        self.assertEqual(len(media._resources), t4_media.MAX_RESOURCES)
         with patch("t4_media.time.monotonic", return_value=21601):
             response = await media.resource_response(None, first.rsplit("/", 1)[-1], None)
         self.assertEqual(response.status_code, 410)
+
+    async def test_long_hls_playlist_keeps_first_segment_resource(self):
+        media = t4_media.T4Media()
+        playback = t4.Playback("https://media.test/root.m3u8",
+                               {"User-Agent": "browser"}, "HLS")
+        master = ("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\n"
+                  "child/index.m3u8\n")
+        child = ("#EXTM3U\n#EXT-X-TARGETDURATION:2\n" +
+                 "".join(f"#EXTINF:2.0,\nseg{i}.ts\n" for i in range(5000)) +
+                 "#EXT-X-ENDLIST\n")
+
+        class _Stream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b"segment-bytes"
+
+        def handler(request):
+            path = request.url.path
+            if path == "/root.m3u8":
+                return httpx.Response(200, text=master)
+            if path == "/child/index.m3u8":
+                return httpx.Response(200, text=child)
+            return httpx.Response(200, stream=_Stream())
+
+        request = SimpleNamespace(method="GET", headers={})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            root = await media.deliver(client, playback.url, playback, request)
+            variant_uri = root.body.decode().strip().splitlines()[-1]
+            variant = await media.resource_response(
+                client, variant_uri.rsplit("/", 1)[-1], request)
+            lines = [line for line in variant.body.decode().splitlines()
+                     if line and not line.startswith("#")]
+            self.assertEqual(len(lines), 5000)
+            first = await media.resource_response(
+                client, lines[0].rsplit("/", 1)[-1], request)
+            self.assertEqual(
+                b"".join([part async for part in first.body_iterator]),
+                b"segment-bytes")
 
 
     async def test_oversized_hls_rejected(self):

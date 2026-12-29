@@ -19,6 +19,11 @@ from t4_metadata import MediaProbe
 
 PREFIX = "/v/media/t4-resource"
 MAX_MANIFEST = 2 * 1024 * 1024
+# A long 2s-segment movie can exceed 4500 segments (issue #192). The old
+# 4096-entry cap evicted the first segment tokens while the rewritten manifest
+# was still being built, so players got 410 for the first fragment and retried
+# the main manifest forever. Keep enough room for several long playlists.
+MAX_RESOURCES = 65536
 _log = logging.getLogger("fnmedia.t4.media")
 
 
@@ -37,7 +42,7 @@ class T4Media:
                                digest_size=18).hexdigest()
         now = time.monotonic()
         self._resources.pop(token, None)
-        while self._resources and (len(self._resources) >= 4096 or
+        while self._resources and (len(self._resources) >= MAX_RESOURCES or
                                   next(iter(self._resources.values()))[0] <= now):
             self._resources.popitem(last=False)
         # Child resources of an inline playlist are ordinary remote URLs; the

@@ -1426,6 +1426,7 @@ html.ui-smooth{scroll-behavior:auto}
       <button class="nav-item" data-page="playback"><svg class="icon" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="m10 9 5 3-5 3zM8 22h8"/></svg>播放设置</button>
       <button class="nav-item" data-page="search"><svg class="icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>搜索设置</button>
       <div class="nav-group-label">系统</div>
+      <button class="nav-item" data-page="resource"><svg class="icon" viewBox="0 0 24 24"><path d="M4 18V9M9 18V5M14 18v-7M19 18V3"/></svg>资源管理</button>
       <button class="nav-item" data-page="network"><svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/></svg>网络与代理</button>
       <button class="nav-item" data-page="access"><svg class="icon" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3"/><path d="M3 20a6 6 0 0 1 12 0M16 5a3 3 0 0 1 0 6M18 20a5 5 0 0 0-2-4"/></svg>访问与权限</button>
       <button class="nav-item" data-page="data"><svg class="icon" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v7c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12v7c0 1.7 3.6 3 8 3s8-1.3 8-3v-7"/></svg>数据与维护</button>
@@ -1585,33 +1586,42 @@ html.ui-smooth{scroll-behavior:auto}
       </div>
 
       <div class="stat-grid">
-        <div class="card" id="resourceCard" style="grid-column:1/-1">
-          <div class="card-head">
-            <div>
-              <div class="card-title">资源监控<span class="live-label"><span class="dot ok" id="resPulse"></span><span id="resState">实时</span></span></div>
-              <p class="card-sub">插件服务进程组（接管守护、主应用、桌面网关及随附子进程）· 每 5 秒采样</p>
-            </div>
-            <div class="card-actions">
-              <a href="#" id="resRefresh" class="icon-action">刷新</a>
-            </div>
-          </div>
-          <div class="resource-grid">
-            <div class="resource-item"><div class="stat-label">CPU 占用</div><div class="n" id="resCpu">—</div><div class="stat-meta" id="resCpuMeta">正在采样…</div></div>
-            <div class="resource-item"><div class="stat-label">内存占用</div><div class="n" id="resMem">—</div><div class="stat-meta" id="resMemMeta">正在采样…</div></div>
-            <div class="resource-item"><div class="stat-label">运行进程</div><div class="n" id="resProcs">—</div><div class="stat-meta" id="resProcMeta">正在采样…</div></div>
-          </div>
-          <details class="resource-procs" id="resProcBox" hidden>
-            <summary>进程明细</summary>
-            <div class="resource-proc-list" id="resProcList"></div>
-          </details>
-          <div class="diagnostic-foot"><span id="resSource">采样范围：插件服务进程组</span><span id="resUpdated">等待首次采样</span></div>
-        </div>
         <div class="card stat"><div class="stat-label">启用资源站</div><div class="n" id="ovSrcN">-</div><div class="stat-meta" id="ovSrcMeta">正在读取配置</div></div>
         <div class="card stat"><div class="stat-label">已缓存在线条目</div><div class="n" id="ovCacheN">-</div><div class="stat-meta">本地在线内容索引</div></div>
         <div class="card stat"><div class="stat-label">热门榜单条目</div><div class="n" id="ovHotN">-</div><div class="stat-meta" id="ovHotBreakdown">电影 · 剧集 · 动漫 · 综艺</div></div>
         <div class="card stat"><div class="stat-label">海量库可用类目</div><div class="n" id="ovCatN">-</div><div class="stat-meta">电影 · 剧集 · 动漫 · 综艺</div></div>
         <div class="hint stats-note" id="ovHotMeta"></div>
       </div>
+    </section>
+
+    <!-- ============ 资源管理 ============ -->
+    <section class="page" id="page-resource">
+      <div class="page-head">
+        <div><h2 class="page-title">资源管理</h2><p class="page-desc">查看插件服务进程组的 CPU、内存与进程占用；只读采样，不参与播放、选源或后台调度。</p></div>
+        <div class="page-meta">实时采样 · 每 5 秒刷新</div>
+      </div>
+      <div class="card" id="resourceCard">
+        <div class="card-head">
+          <div>
+            <div class="card-title">资源占用<span class="live-label"><span class="dot ok" id="resPulse"></span><span id="resState">实时</span></span></div>
+            <p class="card-sub">插件服务进程组（接管守护、主应用、桌面网关及随附子进程）</p>
+          </div>
+          <div class="card-actions">
+            <a href="#" id="resRefresh" class="icon-action">刷新</a>
+          </div>
+        </div>
+        <div class="resource-grid">
+          <div class="resource-item"><div class="stat-label">CPU 占用</div><div class="n" id="resCpu">—</div><div class="stat-meta" id="resCpuMeta">正在采样…</div></div>
+          <div class="resource-item"><div class="stat-label">内存占用</div><div class="n" id="resMem">—</div><div class="stat-meta" id="resMemMeta">正在采样…</div></div>
+          <div class="resource-item"><div class="stat-label">运行进程</div><div class="n" id="resProcs">—</div><div class="stat-meta" id="resProcMeta">正在采样…</div></div>
+        </div>
+        <details class="resource-procs" id="resProcBox" hidden>
+          <summary>进程明细</summary>
+          <div class="resource-proc-list" id="resProcList"></div>
+        </details>
+        <div class="diagnostic-foot"><span id="resSource">采样范围：插件服务进程组</span><span id="resUpdated">等待首次采样</span></div>
+      </div>
+      <p class="hint">CPU 百分比按整机核心数折算，并同时显示约占用核心数；内存同时显示进程 RSS 合计与 cgroup 计费（RSS 合计会重复计算共享内存页）。采样优先读取 systemd 专属 cgroup，无法确认时回退当前进程树，只读 /proc 与 cgroup 文件，不返回命令行参数。</p>
     </section>
 
     <!-- ============ 虚拟媒体库 ============ -->
@@ -2323,6 +2333,7 @@ html.ui-smooth{scroll-behavior:auto}
 <div class="more-menu" id="moreNav">
   <button class="nav-item" data-page="driver"><svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M4.2 7.2l2.1 2.1M17.7 14.7l2.1 2.1M3 12h3M18 12h3M4.2 16.8l2.1-2.1M17.7 9.3l2.1-2.1"/></svg>驱动</button>
   <button class="nav-item" data-page="search"><svg class="icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>搜索设置</button>
+  <button class="nav-item" data-page="resource"><svg class="icon" viewBox="0 0 24 24"><path d="M4 18V9M9 18V5M14 18v-7M19 18V3"/></svg>资源管理</button>
   <button class="nav-item" data-page="network"><svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/></svg>网络与代理</button>
   <button class="nav-item" data-page="access"><svg class="icon" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3"/><path d="M3 20a6 6 0 0 1 12 0M16 5a3 3 0 0 1 0 6M18 20a5 5 0 0 0-2-4"/></svg>访问与权限</button>
   <button class="nav-item" data-page="data"><svg class="icon" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v7c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12v7c0 1.7 3.6 3 8 3s8-1.3 8-3v-7"/></svg>数据与维护</button>
@@ -2570,7 +2581,9 @@ async function switchPage(page){
   if(navItem&&$("currentPageName"))$("currentPageName").textContent=navItem.textContent.trim();
   window.scrollTo(0,0);
   if(page!=="overview"){stopLivePoll();stopFeedbackPoll();}
+  if(page!=="resource"){stopResourcePoll();}
   if(page==="overview"){renderOverview();startLivePoll();startFeedbackPoll();}
+  if(page==="resource"){startResourcePoll();}
   if(page==="library"){
     loadLibs().then(()=>{
       renderLibrary();renderLibManage();
@@ -2590,7 +2603,7 @@ async function switchPage(page){
   if(page==="about"){loadUpdate(false);}
   const more=$("moreNav"),moreBtn=$("moreNavBtn");
   if(more)more.classList.remove("show");
-  if(moreBtn){moreBtn.classList.toggle("active",["engine","hongguo","pan","search","network","access","data","about"].includes(page));moreBtn.setAttribute("aria-expanded","false");}
+  if(moreBtn){moreBtn.classList.toggle("active",["engine","hongguo","pan","search","resource","network","access","data","about"].includes(page));moreBtn.setAttribute("aria-expanded","false");}
 }
 function toggleMoreNav(){const m=$("moreNav");if(!m)return;const show=m.classList.toggle("show");const b=$("moreNavBtn");if(b)b.setAttribute("aria-expanded",show?"true":"false");}
 $$("[data-page]").forEach(b=>b.addEventListener("click",()=>switchPage(b.dataset.page)));
@@ -3008,11 +3021,11 @@ async function copyDiagnosis(){
 }
 function startLivePoll(){
   if(LIVE_TIMER)return;
-  LIVE_TIMER=setInterval(()=>{loadLive(false);loadResources(false);},5000);loadLive(false);loadResources(true);
+  LIVE_TIMER=setInterval(()=>loadLive(false),5000);loadLive(false);
   if(!startLivePoll._vis){
     startLivePoll._vis=true;
     document.addEventListener("visibilitychange",()=>{
-      if(document.visibilityState==="visible"){loadLive(true);loadResources(true);}
+      if(document.visibilityState==="visible")loadLive(true);
     });
   }
 }
@@ -3050,6 +3063,18 @@ function fmtResPct(n){
   return n.toFixed(1)+"%";
 }
 function resSourceLabel(s){return s==="cgroup"?"cgroup 进程组":"进程树";}
+let RES_TIMER=null;
+function startResourcePoll(){
+  if(RES_TIMER)return;
+  RES_TIMER=setInterval(()=>loadResources(false),5000);loadResources(true);
+  if(!startResourcePoll._vis){
+    startResourcePoll._vis=true;
+    document.addEventListener("visibilitychange",()=>{
+      if(document.visibilityState==="visible"&&document.querySelector("#page-resource.active"))loadResources(true);
+    });
+  }
+}
+function stopResourcePoll(){if(RES_TIMER){clearInterval(RES_TIMER);RES_TIMER=null;}}
 async function loadResources(force){
   if(!$("resCpu"))return;
   if(!force&&document.visibilityState==="hidden")return;
