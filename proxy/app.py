@@ -7837,6 +7837,47 @@ def _is_t4_placeholder(row) -> bool:
         row.get("guid") or "").startswith(_T4_PENDING_PREFIX)
 
 
+def _t4_pending_guid_parts(guid: str) -> tuple[str, str] | None:
+    if not str(guid or "").startswith(_T4_PENDING_PREFIX):
+        return None
+    rest = str(guid)[len(_T4_PENDING_PREFIX):]
+    cms, sep, source_id = rest.rpartition(":")
+    if not sep or not cms or not source_id:
+        return None
+    return cms, source_id
+
+
+def _t4_pending_detail(guid: str, request: Request):
+    """Answer a clicked T4 pending placeholder locally.
+
+    The placeholder guid is a transient wall row, not an upstream library id.
+    Forwarding it to the official backend made the App show “该影片已被移除”
+    (issue #192). Return the same unplayable placeholder detail with a clear
+    probing notice instead; the wall replaces it with a real card once the
+    background probe concludes.
+    """
+    parts = _t4_pending_guid_parts(guid)
+    if parts is None:
+        return None
+    cms, source_id = parts
+    brief = (store.get_title_by_guid(cms) or _play_brief(cms)
+             or catalog.find_brief_by_guid(cms))
+    if not brief:
+        return JSONResponse({
+            "code": -1, "msg": "T4 源正在后台确认该影片，请稍后刷新线路",
+            "data": None})
+    source = next((s for s in _t4_sources()
+                   if str(s.get("id") or "") == source_id),
+                  {"id": source_id, "name": source_id})
+    row = _t4_wall_placeholder_card(brief, source, cms)
+    row["overview"] = (f"来源：{source.get('name') or source_id}（T4 源）\n"
+                       "正在后台确认该源是否有这部片；稍后刷新线路，"
+                       "或在其他线路中选择可播版本。")
+    return JSONResponse({
+        "code": 0, "msg": "",
+        "data": clientmod.normalize_detail(row, _client_of(request))})
+
+
 def _t4_wall_placeholder_card(brief: dict, source: dict,
                               parent: str) -> dict:
     """T4 探测未出结论时的占位卡（2026-12-22 首墙，第十四节）。
@@ -10234,6 +10275,10 @@ async def t4_resource(token: str, request: Request):
 
 @app.get("/v/api/v1/item/{guid}")
 async def item_detail(guid: str, request: Request):
+    if _t4_pending_guid_parts(guid) is not None:
+        pending_detail = _t4_pending_detail(guid, request)
+        if pending_detail is not None:
+            return pending_detail
     if _parse_line_item_guid(guid):
         fixed_detail = _vod_line_detail(guid, _client_of(request))
         if fixed_detail is not None:

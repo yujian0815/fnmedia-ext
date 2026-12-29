@@ -14,6 +14,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "proxy"))
@@ -68,6 +69,19 @@ class T4PlaceholderTest(unittest.TestCase):
         self.assertEqual(row["media_guid"], "")
         self.assertEqual(row["play_item_guid"], "")
         self.assertIn("探测中", row["title"])
+
+    def test_pending_guid_detail_is_answered_locally(self):
+        guid = appmod._T4_PENDING_PREFIX + "og-cms-1:t4_demo"
+        with patch.object(appmod.store, "get_title_by_guid",
+                          return_value=dict(BRIEF)):
+            response = appmod._t4_pending_detail(
+                guid, SimpleNamespace(headers={}))
+        data = json.loads(response.body)["data"]
+        self.assertEqual(data["can_play"], 0)
+        self.assertEqual(data["media_guid"], "")
+        self.assertEqual(data["play_item_guid"], "")
+        self.assertIn("探测中", data["title"])
+        self.assertIn("后台确认", data["overview"])
 
     def test_placeholder_switch_off_is_legacy(self):
         self.cfg._cfg["t4_wall_placeholder_enabled"] = False

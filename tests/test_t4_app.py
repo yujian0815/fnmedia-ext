@@ -253,6 +253,19 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(r.headers["user-agent"].startswith("Mozilla/5.0")
                             for r in media_calls))
 
+    async def test_pending_t4_detail_is_answered_locally(self):
+        guid = await self.search()
+        pending = f"{appmod._T4_PENDING_PREFIX}{guid}:t4_missing"
+        with patch.object(appmod.store, "get_title_by_guid",
+                          return_value={"guid": guid, "title": "测试剧",
+                                        "type": "TV", "year": "2026"}):
+            response = await self.client.get(f"/v/api/v1/item/{pending}")
+        self.assertEqual(response.status_code, 200)
+        data = response.json()["data"]
+        self.assertEqual(data["can_play"], 0)
+        self.assertEqual(data["play_item_guid"], "")
+        self.assertIn("探测中", data["title"])
+
     async def test_history_isolated_per_fnos_login_account(self):
         """同一在线集在两个飞牛账号下进度与继续观看列表必须完全隔离。"""
         _, eg = await self.load_episode()
