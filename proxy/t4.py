@@ -330,7 +330,13 @@ async def detail(client: httpx.AsyncClient, source: dict, locator: dict,
     returned_id = str(row.get("vod_id") or "")
     stable_key = str(row.get("content_key") or "")
     if not str(vod_id).startswith("t4_") and returned_id != str(vod_id):
-        raise T4Error("T4 详情影片标识不一致")
+        # Some T4 directory APIs expose composite ids in listing rows
+        # ("151482-0") while ac=detail normalizes the returned vod_id back to
+        # the base id ("151482"). Accept only that strict base-prefix alias;
+        # unrelated returned ids still fail closed.
+        composite_alias = bool(returned_id and str(vod_id).startswith(returned_id + "-"))
+        if not composite_alias:
+            raise T4Error("T4 详情影片标识不一致")
     if stable_key and stable_key != locator["content_key"]:
         raise T4Error("T4 详情稳定标识不一致")
     title = map_title(row, source, detail=True, locator=locator)
@@ -444,12 +450,22 @@ async def player(client: httpx.AsyncClient, source: dict,
                  play_id: str, flag: str) -> Playback:
     # Some plain AppleCMS-compatible endpoints are configured as T4 sources:
     # their vod_play_url already contains the media URL and their API ignores
-    # ?play=..., returning the default list instead.  Use that direct URL
-    # instead of asking the play endpoint for a non-existent link.
+    # ?play=..., returning the default list instead. Still ask the T4 play
+    # endpoint first for a direct media URL: a real T4 service may attach
+    # required per-play headers (e.g. browser User-Agent) even when the list
+    # already exposes the final URL. Fall back to the direct URL only when
+    # the play endpoint does not return a play payload (plain CMS behavior).
     direct = str(play_id or "").strip()
     parts = urlsplit(direct)
-    if parts.scheme in ("http", "https") and parts.hostname and \
-            parts.path.lower().endswith((".m3u8", ".mp4", ".mkv", ".mpd")):
+    is_direct = bool(parts.scheme in ("http", "https") and parts.hostname and
+                     parts.path.lower().endswith((".m3u8", ".mp4", ".mkv", ".mpd")))
+    if is_direct:
+        try:
+            result = await request(client, source, {"play": play_id, "flag": flag})
+        except T4Error:
+            result = None
+        if isinstance(result, dict) and any(k in result for k in ("url", "parse", "jx")):
+            return playback(result, source["api"])
         return playback({"url": direct}, source["api"])
     result = await request(client, source, {"play": play_id, "flag": flag})
     return playback(result, source["api"])

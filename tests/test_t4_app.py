@@ -160,6 +160,11 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                                  "第02集$a2-new#第01集$a1-new$$$第01集$b1-new#第02集$b2-new")
             }]})
         if "play" in params:
+            # Plain CMS-style T4 endpoints do not implement ?play= when the
+            # episode URL is already a direct media URL; return an unrelated
+            # list (no play payload) so the adapter falls back to the URL.
+            if str(params["play"]).startswith(("http://", "https://")):
+                return httpx.Response(200, json={"list": []})
             return httpx.Response(200, json={
                 "url": f"https://media.test/{params['play']}.{self.wrapper}",
                 "parse": self.parse,
@@ -226,7 +231,10 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(data["wrapper"], "HLS")
         self.assertTrue(data["play_link"].startswith("http://fnmedia.test/v/media/online/"))
-        self.assertFalse(any("play" in r.url.params for r in self.calls))
+        # The adapter probes ?play= first but this fixture ignores it for direct
+        # URLs, so playback must still hand off the original direct URL.
+        self.assertTrue(any(r.url.host == "t4.test" and "play" in r.url.params
+                            for r in self.calls))
         handoff = await self.client.get(data["play_link"])
         self.assertEqual(handoff.status_code, 302)
         self.assertEqual(handoff.headers["location"], "https://media.test/direct.m3u8")
