@@ -137,3 +137,26 @@ class SemanticPromptTests(unittest.TestCase):
         self.assertFalse(appmod._looks_like_prompt("新聊斋"))
         self.assertFalse(appmod._looks_like_prompt("爱情公寓"))
 
+class SemanticOnlinePathTests(unittest.IsolatedAsyncioTestCase):
+    async def test_prompt_semantic_search_returns_directory_cards(self):
+        from unittest import mock
+        brief = {"guid": "g1", "title": "伪装大师2:完美骗局",
+                 "lines": {"s1::懂片帝": [{"url": "x"}]},
+                 "locator": {"semantic": True}}
+        with mock.patch.object(appmod.config, "enabled_sources",
+                               return_value=[{"id": "s1", "enabled": True}]):
+            with mock.patch.object(appmod.providers, "is_semantic_source",
+                                   return_value=True):
+                with mock.patch.object(appmod.providers, "search_source",
+                                       new=mock.AsyncMock(return_value=[object()])):
+                    with mock.patch.object(appmod, "_briefs_from_titles",
+                                           return_value=[brief]):
+                        with mock.patch.object(appmod, "_search_order",
+                                               return_value=[brief]):
+                            res = await appmod._online_semantic_search(
+                                "找一部高智商悬疑反转电影", object())
+        self.assertIsNotNone(res)
+        item = res["items"][0]
+        self.assertEqual(item["type"], "Directory")
+        self.assertTrue(item["guid"].startswith("fnmedia-line-folder:"))
+

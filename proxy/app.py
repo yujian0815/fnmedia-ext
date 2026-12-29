@@ -4720,7 +4720,8 @@ def _aggregate_sources(fast_only: bool = False) -> list[dict]:
     return out
 
 
-async def _online_semantic_search(keyword: str, client):
+async def _online_semantic_search(keyword: str, client,
+                                  native_cards: bool = False):
     """整句找片快路径：只问懂片帝等语义源，避免被大量片名源拖到超时。"""
     if client is None:
         return None
@@ -4758,8 +4759,10 @@ async def _online_semantic_search(keyword: str, client):
     except Exception:  # noqa: BLE001
         maxn = 12
     try:
-        items = _briefs_from_titles(titles, keyword, maxn, sources, persist=True)
-        items = _search_order(items, keyword)
+        briefs = _briefs_from_titles(titles, keyword, maxn, sources, persist=True)
+        briefs = _search_order(briefs, keyword)
+        items = [_search_result_card(brief, native=bool(native_cards))
+                 for brief in briefs]
     except Exception:  # noqa: BLE001
         return None
     if not items:
@@ -5537,7 +5540,8 @@ async def online_search(keyword: str, client: httpx.AsyncClient,
     never hidden and 20 concurrent identical queries still share one fan-out.
     """
     if _looks_like_prompt(keyword) and client is not None:
-        semantic = await _online_semantic_search(keyword, client)
+        semantic = await _online_semantic_search(keyword, client,
+                                                 native_cards=native_cards)
         if semantic is not None:
             return semantic
     del client  # provider fan-out owns its bounded clients; no request client is captured.
