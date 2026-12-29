@@ -26529,7 +26529,41 @@ def _dongpian_line_key(brief, source):
     return ""
 
 
-async def _dongpian_find_line(title: str):
+async def _dongpian_brief_from_detail(card_id: str, source):
+    """AI 卡片携带的 variant id 直接取官方详情，绕开标题搜索找不到的短剧。"""
+    raw_id = str(card_id or "").strip()
+    if not raw_id:
+        return None
+    try:
+        data = await _dongpian_engine(
+            "/s/dongpian/provide/vod/at/json?ac=detail&ids="
+            + urllib.parse.quote(raw_id, safe=""), timeout=30.0)
+    except Exception:  # noqa: BLE001
+        return None
+    rows = data.get("list") if isinstance(data, dict) else None
+    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+        return None
+    row = rows[0]
+    try:
+        title = providers._map_vod(row, source)
+    except Exception:  # noqa: BLE001
+        return None
+    if title is None or not getattr(title, "title", ""):
+        return None
+    try:
+        briefs = _briefs_from_titles(
+            [title], str(row.get("vod_name") or title.title), 12,
+            [source], persist=True)
+    except Exception:  # noqa: BLE001
+        return None
+    for brief in briefs:
+        line = _dongpian_line_key(brief, source)
+        if line:
+            return brief, line
+    return None
+
+
+async def _dongpian_find_line(title: str, card_id: str = ""):
     src = _dongpian_source()
     if src is None:
         raise RuntimeError("未找到懂片帝源，请先在驱动页启用")
@@ -26540,6 +26574,10 @@ async def _dongpian_find_line(title: str):
         line = _dongpian_line_key(brief, src)
         if line:
             return brief, line
+    if card_id:
+        got = await _dongpian_brief_from_detail(card_id, src)
+        if got:
+            return got
     async with netutil.pooled_async_client() as client:
         rows = await providers.search_source(client, src, title)
     briefs = _briefs_from_titles(rows, title, 12, [src], persist=True)
@@ -26560,10 +26598,11 @@ async def _dongpian_find_line(title: str):
 async def ext_dongpian_play(request: Request):
     body = await _driver_body(request)
     title = str(body.get("title") or "").strip()
-    if not title:
-        return JSONResponse({"code": 400, "msg": "缺少片名"}, status_code=400)
+    card_id = str(body.get("card_id") or body.get("id") or "").strip()
+    if not title and not card_id:
+        return JSONResponse({"code": 400, "msg": "缺少片名或卡片 ID"}, status_code=400)
     try:
-        brief, line = await _dongpian_find_line(title)
+        brief, line = await _dongpian_find_line(title, card_id)
     except Exception as exc:  # noqa: BLE001
         return JSONResponse({"code": 404, "msg": str(exc)[:200]},
                             status_code=404)

@@ -4340,11 +4340,12 @@ function dpCopyTitle(btn){
 }
 async function dpPlayLine(btn){
   const title=(btn&&btn.dataset&&btn.dataset.title)||"";
-  if(!title){toast("缺少片名","fail");return;}
+  const cardId=(btn&&btn.dataset&&btn.dataset.cardId)||"";
+  if(!title&&!cardId){toast("缺少片名","fail");return;}
   const oldText=btn.textContent;
   btn.disabled=true; btn.textContent="准备播放…";
   try{
-    const r=await jpost("/v/api/ext/dongpian/play",{title:title});
+    const r=await jpost("/v/api/ext/dongpian/play",{title:title,card_id:cardId});
     if(!r||r.code!==0){toast((r&&r.msg)||"找不到懂片帝线路","fail");return;}
     const url=(r.data||{}).url;
     if(!url){toast("没有可播放的懂片帝线路","fail");return;}
@@ -4380,7 +4381,7 @@ async function dpAiSearch(){
         if(eps>0)lineBits.push(kind==="movie"?"1 集":("共 "+eps+" 集"));
         const lineText=lineBits.join(" · ");
         const meta=[c.type_name,c.year,c.remarks].filter(Boolean).map(esc).join(" · ");
-        return '<div class="dp-card">'+(poster?'<img loading="lazy" src="'+poster+'" alt="" onerror="this.style.display=\'none\'">':'')+'<div class="dp-t">'+title+'</div><div class="dp-m"><b>'+esc(lineText)+'</b></div>'+(meta?'<div class="dp-m">'+meta+'</div>':'')+'<div class="dp-b" style="display:flex;gap:6px;flex-wrap:wrap"><button class="primary small" data-title="'+title+'" onclick="dpPlayLine(this)">播放懂片帝线路</button><button class="small ghost" data-title="'+title+'" onclick="dpCopyTitle(this)">复制片名</button></div></div>';
+        return '<div class="dp-card">'+(poster?'<img loading="lazy" src="'+poster+'" alt="" onerror="this.style.display=\'none\'">':'')+'<div class="dp-t">'+title+'</div><div class="dp-m"><b>'+esc(lineText)+'</b></div>'+(meta?'<div class="dp-m">'+meta+'</div>':'')+'<div class="dp-b" style="display:flex;gap:6px;flex-wrap:wrap"><button class="primary small" data-title="'+title+'" data-card-id="'+esc(c.id||"")+'" onclick="dpPlayLine(this)">播放懂片帝线路</button><button class="small ghost" data-title="'+title+'" onclick="dpCopyTitle(this)">复制片名</button></div></div>';
       }).join("") || '<div class="hint">没有匹配的片库卡片。</div>';
     }
     if(pill){pill.textContent=d.fallback?"已回退":"完成";pill.className="pill "+(d.fallback?"off":"on");}
