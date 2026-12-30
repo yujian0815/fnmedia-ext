@@ -269,6 +269,33 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("#EXTM3U", response.body.decode())
         self.assertIsNone(seen["range"])
 
+    async def test_ios_flattens_master_playlist(self):
+        def handler(request):
+            if request.url.path == "/master.m3u8":
+                return httpx.Response(
+                    200, text=("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n"
+                               "media.m3u8\n"),
+                    headers={"Content-Type": "application/vnd.apple.mpegurl"})
+            if request.url.path == "/media.m3u8":
+                return httpx.Response(
+                    200, text=("#EXTM3U\n#EXT-X-TARGETDURATION:6\n"
+                               "#EXTINF:6,\nseg.ts\n#EXT-X-ENDLIST\n"),
+                    headers={"Content-Type": "application/vnd.apple.mpegurl"})
+            return httpx.Response(404)
+
+        request = httpx.Request("GET", "http://player.test/media/range/x")
+        playback = t4.Playback("https://media.test/master.m3u8",
+                               {"User-Agent": "Mozilla/5.0"}, "HLS")
+        async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler)) as client:
+            response = await t4_media.T4Media().deliver(
+                client, playback.url, playback, request,
+                flatten_master=True)
+        body = response.body.decode()
+        self.assertIn("#EXTINF", body)
+        self.assertNotIn("#EXT-X-STREAM-INF", body)
+        self.assertIn("/v/media/t4-resource/", body)
+
 
     async def test_hls_nested_and_key_network_only(self):
         media = t4_media.T4Media()

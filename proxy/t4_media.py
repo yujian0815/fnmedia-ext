@@ -184,7 +184,8 @@ class T4Media:
                         headers=headers)
 
     async def deliver(self, client, url: str, playback: t4.Playback, request,
-                      *, manifest: bool | None = None):
+                      *, manifest: bool | None = None,
+                      flatten_master: bool = False):
         if playback.inline:
             return self._inline_response(playback, request)
         if not playback.needs_proxy:
@@ -228,7 +229,11 @@ class T4Media:
                 text = data.decode("utf-8-sig")
                 if not text.lstrip().startswith("#EXTM3U"):
                     raise t4.T4Error("T4 返回的不是 HLS 清单")
-                body = self._rewrite_manifest(text, str(upstream.url), playback)
+                base = str(upstream.url)
+                if flatten_master:
+                    text, base = await self._flatten_master(
+                        client, text, base, headers)
+                body = self._rewrite_manifest(text, base, playback)
                 await upstream.aclose()
                 return Response(body,
                                 media_type="application/vnd.apple.mpegurl",
@@ -275,3 +280,30 @@ class T4Media:
 
         return StreamingResponse(pump(), status_code=upstream.status_code,
                                  headers=forwarded)
+
+    async def _flatten_master(self, client, text: str, base: str,
+                              headers, depth: int = 0) -> tuple[str, str]:
+        """Follow the first HLS variant for clients that do not follow master
+        playlists (iOS 1.13). Returns media playlist text + its final URL."""
+        if depth >= 3 or "#EXT-X-STREAM-INF" not in text:
+            return text, base
+        variant = next((line.strip() for line in text.splitlines()
+                        if line.strip() and not line.lstrip().startswith("#")),
+                       "")
+        if not variant:
+            return text, base
+        child_url = urljoin(base, variant)
+        try:
+            response = await client.get(
+                child_url, headers=headers, timeout=30,
+                follow_redirects=True)
+        except httpx.HTTPError as exc:
+            raise t4.T4Error("T4 HLS 子清单请求失败") from exc
+        if response.status_code != 200:
+            raise t4.T4Error(
+                f"T4 HLS 子清单返回 HTTP {response.status_code}")
+        child = response.text or ""
+        if not child.lstrip().startswith("#EXTM3U"):
+            raise t4.T4Error("T4 HLS 子清单不是有效清单")
+        return await self._flatten_master(
+            client, child, str(response.url), headers, depth + 1)

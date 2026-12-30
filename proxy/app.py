@@ -10397,7 +10397,8 @@ async def t4_range(mg: str, request: Request):
                 continue
             return Response(str(exc), status_code=502)
         response = await _get_t4_media().deliver(
-            ext_client(request), result.url, result, request)
+            ext_client(request), result.url, result, request,
+            flatten_master=(_client_of(request).kind == clientmod.IOS))
         if response.status_code < 400:
             return response
         _get_t4_service().invalidate_playback(target)
