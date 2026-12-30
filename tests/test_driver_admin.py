@@ -283,6 +283,16 @@ class DriverAdminTests(unittest.TestCase):
                       store=FakeStore(), fetcher=fake_fetcher())
         self.assertEqual(ctx.exception.status, 403)
 
+    def test_enable_after_unlock_does_not_require_passphrase_again(self):
+        # 页面已用口令解锁并拿到会话令牌；启用时只需会话，不再重复输入口令。
+        token = self._unlock()
+        store = FakeStore()
+        result = da.enable(token, "", ENGINE, BUNDLE_URL, store=store,
+                           fetcher=fake_fetcher())
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["registered"], 2)
+        self.assertTrue(da.status(token)["enabled"])
+
     def test_enable_without_token_rejected(self):
         self._unlock()
         with self.assertRaises(da.DriverAdminError) as ctx:
@@ -396,6 +406,9 @@ class AdminPageTests(unittest.TestCase):
         self.assertIn("driverEnable()", html)
         self.assertIn('id="driverGate"', html)
         self.assertIn("授权口令", html)
+        # 解锁后的启用操作不再要求重复输入口令
+        self.assertNotIn("driverEnablePass", html)
+        self.assertNotIn("再次输入授权口令", html)
 
     def test_page_has_no_passphrase_setup_flow(self):
         import admin_ui

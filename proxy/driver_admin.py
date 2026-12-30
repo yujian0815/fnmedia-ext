@@ -9,8 +9,8 @@
 安全边界：
 - 哈希只与输入对比（hmac.compare_digest），不回显；错误按来源 IP 持久化限流；
 - 解锁后签发令牌（默认 7 天，落盘保存 token 的 sha256，刷新页面/服务重启仍有效，可主动锁定），
-  管理接口用 X-Driver-Token 校验；
-- 启用驱动必须再次校验同一口令；
+  管理接口用 X-Driver-Token 校验；解锁即代表口令已通过，启用等管理操作不再重复索取口令
+  （旧客户端仍传 pass 时继续校验，避免静默忽略错误口令）；
 - 远程配置包仅允许 http(s)、≤2MB、拒绝内嵌凭据/链路本地/跨主机内网地址
   （本机引擎地址的主机例外），重定向后的最终地址同样复查。
 """
@@ -949,11 +949,15 @@ def enable(token: str, passphrase: str, engine_url: str = "",
         raise DriverAdminError(
             "本版本未配置授权口令（proxy/driver_license.py 没有封印哈希，"
             "也没有内置授权服务），驱动安装不可用", 503)
-    _check_throttle(state, ip)
-    if not _authorize(passphrase, state):
-        _note_fail(state, ip)
-        raise DriverAdminError("授权口令不正确", 403)
-    _clear_fails(state, ip)
+    # 会话令牌（由 unlock 用口令签发）就是本页的授权凭证；页面已经解锁后再次
+    # 点「启用并拉取」不再要求重复输入口令。旧客户端若仍提交 pass，继续校验，
+    # 以免错误口令被静默接受。
+    if passphrase:
+        _check_throttle(state, ip)
+        if not _authorize(passphrase, state):
+            _note_fail(state, ip)
+            raise DriverAdminError("授权口令不正确", 403)
+        _clear_fails(state, ip)
     engine = _public_url(engine_url or state.get("engine_url") or "",
                          "引擎地址")
     bundle = str(bundle_url or state.get("bundle_url") or "").strip()

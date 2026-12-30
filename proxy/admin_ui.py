@@ -1892,7 +1892,6 @@ html.ui-smooth{scroll-behavior:auto}
           <div class="subrow"><span>最近错误</span><span id="driverError">—</span></div>
         </div>
         <div class="row" style="margin:10px 0;gap:8px;flex-wrap:wrap;align-items:center">
-          <input type="password" id="driverEnablePass" autocomplete="off" placeholder="再次输入授权口令以启用" style="flex:1;min-width:200px"/>
           <button class="primary small" id="driverEnableBtn" onclick="driverEnable()">启用并拉取</button>
           <button class="small" id="driverPullBtn" onclick="driverPull()">立即拉取</button>
           <button class="small ghost" id="driverDisableBtn" onclick="driverDisable()">停用</button>
@@ -3969,14 +3968,10 @@ async function driverCfTest(){
   }finally{if(btn)btn.disabled=false;}
 }
 async function driverEnable(){
-  const pass=($("driverEnablePass")&&$("driverEnablePass").value)||"";
-  if(!pass){toast("请输入授权口令","fail");return;}
   const btn=$("driverEnableBtn");if(btn)btn.disabled=true;
   try{
     const d=await _drvPost("/v/api/ext/driver/enable",Object.assign({
-      pass:pass,
       bundle_url:($("driverBundle")&&$("driverBundle").value.trim())||""},_drvEngineFields()));
-    if($("driverEnablePass"))$("driverEnablePass").value="";
     const warn=((d&&d.warnings)||[]).join("；");
     if($("driverMsg"))$("driverMsg").textContent="已启用："+((d&&d.sites)||[]).length+" 个站点，登记 "+(d&&d.registered||0)+" 个片源"+(warn?("；"+warn):"");
     toast("驱动已启用并拉取配置");
