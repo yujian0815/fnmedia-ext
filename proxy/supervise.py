@@ -38,6 +38,24 @@ def log(m):
     print(f"[fnmedia] {m}", flush=True)
 
 
+def record_exit(m):
+    """Also append supervisor/child exit reasons to the extension's app log.
+
+    FnOS's system event only says "异常退出" and often has no detail; the
+    systemd journal may not be reachable for GUI-only users. Keeping the
+    exit code beside app.log makes the next report diagnosable.
+    """
+    log(m)
+    try:
+        path = PROXY / "state" / "logs" / "app.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} "
+                    f"[supervise] {m}\n")
+    except Exception:
+        pass
+
+
 def peer(path):
     s = socket.socket(socket.AF_UNIX)
     s.settimeout(1)
@@ -200,10 +218,10 @@ def main():
         while not stopping["v"]:
             rc = child.poll()
             if rc is not None:
-                log(f"uvicorn 异常退出 rc={rc}")
+                record_exit(f"uvicorn 异常退出 rc={rc}")
                 break
             if gw.poll() is not None:
-                log(f"桌面网关异常退出 rc={gw.returncode}，重启")
+                record_exit(f"桌面网关异常退出 rc={gw.returncode}，重启")
                 gw = subprocess.Popen(
                     [str(PY), str(PROXY / "webui_gateway.py"), str(BASE), str(TARGET)],
                     cwd=str(PROXY), env=env)
