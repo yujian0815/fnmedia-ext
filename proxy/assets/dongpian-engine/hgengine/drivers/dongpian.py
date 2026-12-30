@@ -177,6 +177,8 @@ _INTENT_SYNONYMS = (
     ("高智商", "悬疑"),
     ("烧脑", "悬疑"),
 )
+_NEGATION_CUES = ("不要", "不想看", "不想要", "别看", "不要看", "排除", "避开",
+                  "拒绝", "除了", "不含")
 _ANSWER_BOOK_RE = re.compile(r"《([^》]{1,120})》")
 _NO_MATCH_RE = re.compile(
     r"没有找到|未找到|没有足够|暂无|无匹配|没有合适|找不到|没有符合|无法找到")
@@ -194,23 +196,55 @@ def _card_extra(card) -> dict:
     return extra if isinstance(extra, dict) else {}
 
 
+def _term_negated(term: str, prompt: str) -> bool:
+    """该词是否被最近一个否定短语修饰；遇到句读/「的」/转折/「想要」等边界截断。"""
+    if not term:
+        return False
+    boundary = re.compile(
+        r"[，,。；;!！?？\n]|的|但是|但|不过|然而|而是|并且|而且|(?<!不)要|(?<!不)想看")
+    for match in re.finditer(re.escape(term), prompt):
+        prefix = prompt[:match.start()]
+        segment = boundary.split(prefix)[-1]
+        if any(cue in segment for cue in _NEGATION_CUES):
+            return True
+    return False
+
+
 def _prompt_intents(prompt: str):
     clean = _text(prompt)
-    kinds = {kind for kind, terms in _KIND_TERMS
-             if any(term in clean for term in terms)}
+    excluded = set()
+    kinds = set()
+    for kind, terms in _KIND_TERMS:
+        for term in terms:
+            if term not in clean:
+                continue
+            if _term_negated(term, clean):
+                excluded.add(term)
+            else:
+                kinds.add(kind)
     if not kinds and clean.endswith("片") and "纪录片" not in clean:
-        kinds.add("movie")
+        if not _term_negated("片", clean):
+            kinds.add("movie")
     if not kinds and clean.endswith("剧") and clean not in (
             "喜剧", "悲剧", "歌剧", "音乐剧", "舞剧"):
-        kinds.add("series")
-    hard_set = {term for term in _HARD_INTENT_TERMS if term in clean}
+        if not _term_negated("剧", clean):
+            kinds.add("series")
+    hard_set = {term for term in _HARD_INTENT_TERMS
+                if term in clean and not _term_negated(term, clean)}
     for cue, canonical in _INTENT_SYNONYMS:
         if cue in clean:
-            hard_set.add(canonical)
-    hard = [term for term in _HARD_INTENT_TERMS if term in hard_set]
-    hard.extend(sorted(t for t in hard_set if t not in hard))
+            if _term_negated(cue, clean):
+                excluded.add(canonical)
+            else:
+                hard_set.add(canonical)
+    for term in _HARD_INTENT_TERMS:
+        if term in clean and _term_negated(term, clean):
+            excluded.add(term)
+    hard = [term for term in _HARD_INTENT_TERMS
+            if term in hard_set and term not in excluded]
+    hard.extend(sorted(t for t in hard_set if t not in hard and t not in excluded))
     soft = [term for term in _SOFT_INTENT_TERMS if term in clean]
-    return kinds, hard, soft
+    return kinds, hard, soft, excluded
 
 
 def _kind_match(card, kinds: set) -> bool:
@@ -240,18 +274,19 @@ def _card_text(card) -> str:
 
 
 def _card_matches_intents(card, intents) -> bool:
-    kinds, hard, soft = intents
+    kinds, hard, soft, excluded = intents
+    text = _card_text(card)
+    if excluded and any(term in text for term in excluded):
+        return False
     if kinds and not _kind_match(card, kinds):
         return False
-    if hard:
-        text = _card_text(card)
-        if not any(term in text for term in hard):
-            return False
+    if hard and not any(term in text for term in hard):
+        return False
     return True
 
 
 def _card_intent_score(card, intents) -> int:
-    kinds, hard, soft = intents
+    kinds, hard, soft, _excluded = intents
     text = _card_text(card)
     score = sum(2 for term in hard if term in text)
     score += sum(1 for term in soft if term in text)
@@ -263,8 +298,8 @@ def _card_intent_score(card, intents) -> int:
 def _filter_prompt_cards(prompt: str, cards, limit: int = 8) -> list:
     cards = list(cards or [])
     intents = _prompt_intents(prompt)
-    kinds, hard, _soft = intents
-    if not kinds and not hard:
+    kinds, hard, _soft, excluded = intents
+    if not kinds and not hard and not excluded:
         return cards[:limit]
     ranked = [(_card_intent_score(card, intents), i, card)
               for i, card in enumerate(cards)
