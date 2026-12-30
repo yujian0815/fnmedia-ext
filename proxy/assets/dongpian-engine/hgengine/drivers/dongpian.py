@@ -82,8 +82,13 @@ _BUNDLE_JS_RES = (
     re.compile(r'(?:src|href)=["\']([^"\']*assets/[^"\']+\.js[^"\']*)["\']', re.I),
 )
 _EPISODES_RE = re.compile(r"(\d+)\s*集")
-_PROMPT_CUES = ("找", "推荐", "类似", "想看", "有没有", "适合", "一部",
-                "主角", "剧情", "穿越", "重生", "高分", "好看", "爽感")
+_PROMPT_CUES = ("找", "推荐", "类似", "想看", "有没有", "适合", "求", "一部",
+                "主角", "剧情", "穿越", "重生", "高分", "好看", "爽", "治愈",
+                "悬疑", "反转", "电影", "电视剧", "短剧", "动漫", "综艺", "纪录片",
+                "韩剧", "美剧", "日剧", "犯罪", "刑侦", "科幻", "恐怖", "古装", "奇幻")
+_SEASON_MARK_RE = re.compile(
+    r"第\s*[0-9一二三四五六七八九十]+\s*[季集]|\bseason\s*\d+\b|\bs\d{1,2}(?:e\d{1,2})?\b",
+    re.IGNORECASE)
 
 _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _SYSTEM_OPENER = urllib.request.build_opener()
@@ -863,10 +868,10 @@ class DongpianSite:
         clean = text.strip()
         if not clean:
             return False
-        if any(sep in clean for sep in (" ", "\t", "，", "。", "？", "?", "！", "!")):
-            return True
-        if len(clean) >= 12:
-            return True
+        # 「洛基 第1季」「The Last of Us」这类带季/集标记的片名即使有空格，
+        # 也必须走带 remarks/集数的富元数据检索，不能落到 fast_v3 只剩第1集。
+        if _SEASON_MARK_RE.search(clean):
+            return False
         return any(cue in clean for cue in _PROMPT_CUES)
 
     def _episodes(self, variant_id: str) -> list[Episode]:

@@ -5902,6 +5902,9 @@ def _looks_like_prompt(q: str) -> bool:
     clean = re.sub(r"\s+", " ", (q or "").strip())
     if not clean:
         return False
+    if re.search(r"第\s*[0-9一二三四五六七八九十]+\s*[季集]|\bseason\s*\d+\b|\bs\d{1,2}(?:e\d{1,2})?\b",
+                 clean, re.IGNORECASE):
+        return False
     return any(cue in clean for cue in _SEMANTIC_PROMPT_CUES)
 
 
