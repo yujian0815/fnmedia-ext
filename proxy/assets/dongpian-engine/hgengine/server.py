@@ -443,6 +443,19 @@ class Handler(BaseHTTPRequestHandler):
             out.setdefault("prompt", prompt)
             return self._json({"ok": True, **out})
 
+        if sub == "/invite":
+            if not _authorized(self, qs):
+                return self._json({"error": "unauthorized"}, 401)
+            try:
+                summary = site.invite_summary() if callable(
+                    getattr(site, "invite_summary", None)) else {}
+                progress = site.invite_progress() if callable(
+                    getattr(site, "invite_progress", None)) else {}
+            except DriverError as exc:
+                return self._json({"ok": False, "error": str(exc)[:200]}, 502)
+            return self._json({"ok": True, "summary": summary,
+                               "progress": progress})
+
         if sub == "/auth/status":
             if not _authorized(self, qs):
                 return self._json({"error": "unauthorized"}, 401)

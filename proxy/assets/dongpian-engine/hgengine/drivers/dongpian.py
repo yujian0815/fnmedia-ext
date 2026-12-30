@@ -681,6 +681,24 @@ class DongpianSite:
         self._persist_session()
         return self.auth_status()
 
+    def invite_summary(self) -> dict:
+        status, raw, text = self._session_request(
+            "GET", "/v1/users/me/invite")
+        if not (200 <= status < 300):
+            raise DriverError("懂片帝邀请信息获取失败："
+                              + self._describe_error(status, text))
+        return self._json_text(raw)
+
+    def invite_progress(self) -> dict:
+        status, raw, text = self._session_request(
+            "GET", "/v1/users/me/invite/progress")
+        if status in (401, 403):
+            return {}
+        if not (200 <= status < 300):
+            raise DriverError("懂片帝邀请进度获取失败："
+                              + self._describe_error(status, text))
+        return self._json_text(raw)
+
     def import_cookie(self, raw: str) -> dict:
         raw = _text(raw)
         if raw.lower().startswith("cookie:"):

@@ -2012,6 +2012,22 @@ html.ui-smooth{scroll-behavior:auto}
         </div>
       </div>
 
+      <div class="card" id="dpInviteCard">
+        <div class="card-title">邀请奖励 <span class="pill off" id="dpInvitePill">读取中</span></div>
+        <p class="card-sub">邀请好友注册 / 有效活跃可获得懂片帝官方词元奖励；登录后显示你的专属邀请码与进度（额度与规则以官方接口实际显示为准）。</p>
+        <div class="subgrp">
+          <div class="subrow"><span>邀请码</span><span id="dpInviteCode">—</span></div>
+          <div class="subrow"><span>邀请链接</span><span id="dpInviteLink" style="word-break:break-all">—</span></div>
+          <div class="subrow"><span>奖励规则</span><span id="dpInviteReward">—</span></div>
+          <div class="subrow"><span>邀请进度</span><span id="dpInviteProgress">—</span></div>
+        </div>
+        <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px">
+          <button class="small ghost" onclick="loadDongpianInvite()">刷新邀请信息</button>
+          <button class="small ghost" onclick="dpCopyInvite()">复制邀请链接</button>
+          <span class="hint sm" id="dpInviteMsg">—</span>
+        </div>
+      </div>
+
       <div class="card" id="dpLibCard">
         <div class="card-title">独立媒体库 <span class="pill" id="dpLibPill">—</span></div>
         <p class="card-sub">把懂片帝单独列成飞牛影视媒体库里的一张库卡（不是泛搜里的一条线路）。库内片库浏览、片名搜索不消耗 AI 词元。</p>
@@ -4307,6 +4323,51 @@ function dpRender(){
   if(loginBox)loginBox.style.display=signed?"none":"";
   if(logoutRow)logoutRow.style.display=signed?"":"none";
 }
+let DP_INVITE_DATA={summary:{},progress:{}};
+function _dpTokenText(n){
+  n=Number(n||0);
+  if(!n)return "0";
+  if(n>=10000)return (Math.round(n/1000)/10)+" 万";
+  return String(n);
+}
+function dpInviteRender(data){
+  data=data||{};DP_INVITE_DATA=data;
+  const s=data.summary||{},p=data.progress||{};
+  const code=$("dpInviteCode"),link=$("dpInviteLink"),rew=$("dpInviteReward"),prog=$("dpInviteProgress"),pill=$("dpInvitePill"),msg=$("dpInviteMsg");
+  const share=s.share_url||s.short_url||"";
+  if(code)code.textContent=s.code?String(s.code):"登录后显示专属邀请码";
+  if(link)link.textContent=share||"—";
+  const rules=[];
+  if(s.reward_per_invite_tokens)rules.push("有效邀请 "+_dpTokenText(s.reward_per_invite_tokens)+" 词元/人");
+  if(s.registration_reward_tokens)rules.push("注册 "+_dpTokenText(s.registration_reward_tokens));
+  if(s.link_open_reward_tokens)rules.push("链接打开 "+_dpTokenText(s.link_open_reward_tokens)+"/次"+(s.link_open_daily_limit?("（每日最多 "+s.link_open_daily_limit+" 次）"):""));
+  if(s.required_active_days)rules.push("需活跃 "+s.required_active_days+" 天");
+  if(rew)rew.textContent=rules.length?rules.join(" · "):"—";
+  const bits=[];
+  if(s.used_count!==undefined)bits.push("已邀请 "+(s.used_count||0));
+  if(s.pending_count!==undefined)bits.push("待确认 "+(s.pending_count||0));
+  if(s.qualified_count!==undefined)bits.push("有效 "+(s.qualified_count||0));
+  if(s.daily_reward_count!==undefined)bits.push("今日奖励 "+(s.daily_reward_count||0));
+  if(p.registration_count!==undefined)bits.push("注册 "+(p.registration_count||0));
+  if(p.qualified_count!==undefined&&s.qualified_count===undefined)bits.push("有效 "+(p.qualified_count||0));
+  if(prog)prog.textContent=bits.length?bits.join(" · "):(s.code?"暂无邀请记录":"登录后查看邀请进度");
+  if(pill){const on=!!s.reward_eligible||!!s.code;pill.textContent=on?"可邀请":"访客";pill.className="pill "+(on?"on":"off");}
+  if(msg)msg.textContent=s.requires_login_for_reward&&!s.code?"登录后领取专属邀请奖励。":"邀请规则以官方接口为准。";
+}
+async function loadDongpianInvite(){
+  try{
+    const r=await jget("/v/api/ext/dongpian/invite");
+    if(!r||r.code!==0){return;}
+    dpInviteRender(r.data||{});
+  }catch(e){}
+}
+async function dpCopyInvite(){
+  const s=(DP_INVITE_DATA&&DP_INVITE_DATA.summary)||{};
+  const link=s.share_url||s.short_url||"";
+  if(!link){toast("暂无邀请链接","fail");return;}
+  try{await navigator.clipboard.writeText(link);toast("邀请链接已复制");}
+  catch(e){toast("复制失败，请手动复制链接","fail");}
+}
 async function loadDongpianPage(){
   try{
     const r=await jget("/v/api/ext/dongpian/status");
@@ -4314,6 +4375,7 @@ async function loadDongpianPage(){
     DP_STATUS=r.data||{};
     dpRender();
     if(typeof dpAiHistoryRender==="function")dpAiHistoryRender();
+    if(typeof loadDongpianInvite==="function")loadDongpianInvite();
   }catch(e){
     const msg=$("dpAuthMsg");if(msg)msg.textContent="读取懂片帝状态失败："+(e.message||e);
   }

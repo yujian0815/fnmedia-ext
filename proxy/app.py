@@ -26843,6 +26843,16 @@ async def ext_dongpian_play(request: Request):
     }}
 
 
+@app.get("/v/api/ext/dongpian/invite")
+async def ext_dongpian_invite():
+    try:
+        data = await _dongpian_engine(
+            "/s/dongpian/invite", timeout=25.0)
+    except Exception as exc:  # noqa: BLE001
+        return _dongpian_error(exc)
+    return {"code": 0, "msg": "", "data": data}
+
+
 @app.get("/v/api/ext/dongpian/ai")
 async def ext_dongpian_ai(q: str = ""):
     prompt = str(q or "").strip()
