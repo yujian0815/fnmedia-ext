@@ -556,6 +556,52 @@ class DongpianSite:
         self._persist_session()
         return self.auth_status()
 
+    def captcha(self) -> dict:
+        status, raw, text = self._session_request(
+            "POST", "/v1/users/captcha", {}, include_cookie=False)
+        if not (200 <= status < 300):
+            raise DriverError("懂片帝验证码获取失败："
+                              + self._account_error(status, text))
+        data = self._json_text(raw)
+        challenge_id = _first(data.get("challenge_id"))
+        image_svg = _first(data.get("image_svg"))
+        if not challenge_id or not image_svg:
+            raise DriverError("懂片帝验证码响应缺少 challenge_id/image_svg")
+        return {"challenge_id": challenge_id, "image_svg": image_svg,
+                "expires_at": _first(data.get("expires_at"))}
+
+    def register(self, account: str, password: str, captcha_id: str,
+                 captcha_answer: str, invite_code: str = "") -> dict:
+        account = _text(account)
+        password = str(password or "")
+        challenge_id = _text(captcha_id)
+        answer = _text(captcha_answer)
+        invite = _text(invite_code)
+        if not account or not password:
+            raise DriverError("请输入官方注册账号和密码")
+        if not challenge_id or not answer:
+            raise DriverError("请填写官方验证码")
+        payload = {
+            "account": account, "password": password,
+            "captcha": {"challenge_id": challenge_id, "answer": answer},
+        }
+        if invite:
+            payload["invite_code"] = invite
+        status, raw, text = self._session_request(
+            "POST", "/v1/users/password/register", payload,
+            include_cookie=False)
+        if not (200 <= status < 300):
+            raise DriverError("懂片帝注册失败："
+                              + self._account_error(status, text))
+        data = self._json_text(raw)
+        token = _first(data.get("session_token"), data.get("token"))
+        if token and not self.cookie:
+            self._set_cookie("%s=%s" % (SESSION_COOKIE_NAME, token))
+        if not self.cookie:
+            raise DriverError("懂片帝注册成功但未收到会话，请用新账号登录")
+        self._persist_session()
+        return self.auth_status()
+
     def import_cookie(self, raw: str) -> dict:
         raw = _text(raw)
         if raw.lower().startswith("cookie:"):

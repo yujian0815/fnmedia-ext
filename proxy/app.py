@@ -26622,6 +26622,44 @@ async def ext_dongpian_login(request: Request):
     return {"code": 0, "msg": "已登录官方账号", "data": data}
 
 
+@app.post("/v/api/ext/dongpian/captcha")
+async def ext_dongpian_captcha(request: Request):
+    try:
+        data = await _dongpian_engine(
+            "/s/dongpian/auth/captcha", {}, timeout=25.0)
+    except Exception as exc:  # noqa: BLE001
+        return _dongpian_error(exc)
+    if isinstance(data, dict):
+        data = dict(data)
+        svg = str(data.get("image_svg") or "")
+        if svg:
+            data["image_data"] = ("data:image/svg+xml;base64,"
+                                  + base64.b64encode(svg.encode("utf-8")).decode("ascii"))
+    return {"code": 0, "msg": "", "data": data}
+
+
+@app.post("/v/api/ext/dongpian/register")
+async def ext_dongpian_register(request: Request):
+    body = await _driver_body(request)
+    password = str(body.get("password") or "")
+    confirm = str(body.get("password_confirm") or "")
+    if confirm and password != confirm:
+        return JSONResponse({"code": 400, "msg": "两次输入的密码不一致"},
+                            status_code=400)
+    try:
+        data = await _dongpian_engine(
+            "/s/dongpian/auth/register", {
+                "account": str(body.get("account") or ""),
+                "password": password,
+                "captcha_id": str(body.get("captcha_id") or ""),
+                "captcha_answer": str(body.get("captcha_answer") or ""),
+                "invite_code": str(body.get("invite_code") or ""),
+            }, timeout=30.0)
+    except Exception as exc:  # noqa: BLE001
+        return _dongpian_error(exc)
+    return {"code": 0, "msg": "官方账号注册成功", "data": data}
+
+
 @app.post("/v/api/ext/dongpian/cookie")
 async def ext_dongpian_cookie(request: Request):
     body = await _driver_body(request)

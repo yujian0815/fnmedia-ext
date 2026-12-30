@@ -323,7 +323,7 @@ class Handler(BaseHTTPRequestHandler):
         path, qs = parsed.path, urllib.parse.parse_qs(parsed.query)
         try:
             _auth_m = re.match(
-                r"^/s/([A-Za-z0-9_\-]+)/auth/(login|cookie|logout|qr/start|qr/poll|qr/cancel)$", path)
+                r"^/s/([A-Za-z0-9_\-]+)/auth/(login|cookie|logout|captcha|register|qr/start|qr/poll|qr/cancel)$", path)
             if not _auth_m:
                 return self._json({"error": "not found"}, 404)
             if not _authorized(self, qs):
@@ -437,6 +437,20 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"error": "该站点不支持账号登录"}, 404)
                 data = method(str(body.get("account") or ""),
                               str(body.get("password") or ""))
+            elif action == "captcha":
+                method = getattr(site, "captcha", None)
+                if not callable(method):
+                    return self._json({"error": "该站点不支持验证码"}, 404)
+                data = method()
+            elif action == "register":
+                method = getattr(site, "register", None)
+                if not callable(method):
+                    return self._json({"error": "该站点不支持注册"}, 404)
+                data = method(str(body.get("account") or ""),
+                              str(body.get("password") or ""),
+                              str(body.get("captcha_id") or ""),
+                              str(body.get("captcha_answer") or ""),
+                              str(body.get("invite_code") or ""))
             elif action == "qr/start":
                 method = getattr(site, "qr_login_start", None)
                 if not callable(method):

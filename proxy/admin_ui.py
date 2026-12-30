@@ -1980,7 +1980,27 @@ html.ui-smooth{scroll-behavior:auto}
             <input type="password" id="dpPassword" placeholder="官方密码" autocomplete="current-password" style="flex:1;min-width:180px"/>
             <button class="primary small" id="dpLoginBtn" onclick="dpLogin()">登录官方账号</button>
           </div>
-          <div class="hint sm">还没有账号？<a href="https://www.dongpian.ai/" target="_blank" rel="noopener">到官方站点注册</a>。注册/登录后的官方额度（如 1000 次元）会在上方按官方接口显示。</div>
+          <div class="hint sm">还没有账号？<a href="https://www.dongpian.ai/" target="_blank" rel="noopener">到官方站点注册</a>，或在本页直接注册；注册/登录后的官方额度（如 1000 次元，以官方为准）会在上方按官方接口显示。</div>
+          <details id="dpRegBox" style="margin-top:8px" ontoggle="if(this.open)dpCaptchaRefresh()">
+            <summary class="hint sm" style="cursor:pointer">注册官方账号</summary>
+            <div style="margin-top:8px">
+              <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center">
+                <input type="text" id="dpRegAccount" placeholder="注册账号（手机号 / 邮箱 / 用户名）" autocomplete="username" style="flex:1;min-width:200px"/>
+                <input type="password" id="dpRegPassword" placeholder="设置密码（至少 8 位，以官方要求为准）" autocomplete="new-password" style="flex:1;min-width:180px"/>
+                <input type="password" id="dpRegConfirm" placeholder="确认密码" autocomplete="new-password" style="flex:1;min-width:140px"/>
+              </div>
+              <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center;margin-top:6px">
+                <input type="text" id="dpRegInvite" placeholder="邀请码（选填）" autocomplete="off" style="flex:1;min-width:140px"/>
+                <input type="text" id="dpRegCaptcha" placeholder="图形验证码" autocomplete="off" style="flex:1;min-width:140px"/>
+                <button class="small ghost" onclick="dpCaptchaRefresh()">刷新验证码</button>
+              </div>
+              <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center;margin-top:6px">
+                <img id="dpRegCaptchaImg" alt="注册验证码" style="height:56px;width:160px;border-radius:8px;border:1px solid var(--line);background:var(--card);display:none"/>
+                <button class="primary small" id="dpRegBtn" onclick="dpRegister()">注册官方账号</button>
+                <span class="hint sm" id="dpRegMsg">注册请求会发送到懂片帝官方站点。</span>
+              </div>
+            </div>
+          </details>
           <details style="margin-top:8px">
             <summary class="hint sm" style="cursor:pointer">登录不上？用官方 Cookie 导入</summary>
             <textarea id="dpCookie" rows="3" spellcheck="false" placeholder="ai_movie_session=..." style="width:100%;margin-top:6px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px"></textarea>
@@ -4293,7 +4313,7 @@ async function loadDongpianPage(){
     const msg=$("dpAuthMsg");if(msg)msg.textContent="读取懂片帝状态失败："+(e.message||e);
   }
 }
-let DP_QR_ID="",DP_QR_PROOF="",DP_QR_TIMER=null,DP_QR_BUSY=false;
+let DP_QR_ID="",DP_QR_PROOF="",DP_QR_TIMER=null,DP_QR_BUSY=false,DP_CAPTCHA_ID="";
 function dpQrStop(){
   if(DP_QR_TIMER){clearInterval(DP_QR_TIMER);DP_QR_TIMER=null;}
   DP_QR_ID="";DP_QR_PROOF="";DP_QR_BUSY=false;
@@ -4353,6 +4373,47 @@ async function dpQrCancel(){
   dpQrStop();
   const box=$("dpQrBox");if(box)box.style.display="none";
   if(id){try{await jpost("/v/api/ext/dongpian/qr/cancel",{id:id,proof:proof});}catch(e){}}
+}
+async function dpCaptchaRefresh(){
+  const img=$("dpRegCaptchaImg"),msg=$("dpRegMsg");
+  if(msg)msg.textContent="正在获取验证码…";
+  DP_CAPTCHA_ID="";
+  try{
+    const r=await jpost("/v/api/ext/dongpian/captcha",{});
+    if(!r||r.code!==0){if(msg)msg.textContent=(r&&r.msg)||"验证码获取失败";return;}
+    const d=r.data||{};
+    DP_CAPTCHA_ID=d.challenge_id||"";
+    if(img&&d.image_data){img.src=d.image_data;img.style.display="";}
+    if(msg)msg.textContent=DP_CAPTCHA_ID?"请输入图中字符后提交注册。":"验证码响应缺少 challenge_id";
+  }catch(e){if(msg)msg.textContent="验证码获取失败："+(e.message||e);}
+}
+async function dpRegister(){
+  const account=((($("dpRegAccount")||{}).value)||"").trim();
+  const password=((($("dpRegPassword")||{}).value)||"");
+  const confirm=((($("dpRegConfirm")||{}).value)||"");
+  const invite=((($("dpRegInvite")||{}).value)||"").trim();
+  const answer=((($("dpRegCaptcha")||{}).value)||"").trim();
+  const msg=$("dpRegMsg"),btn=$("dpRegBtn");
+  if(!account||!password){toast("请输入注册账号和密码","fail");return;}
+  if(confirm!==password){toast("两次输入的密码不一致","fail");return;}
+  if(!DP_CAPTCHA_ID){toast("请先刷新图形验证码","fail");return;}
+  if(!answer){toast("请输入图形验证码","fail");return;}
+  if(btn)btn.disabled=true;
+  try{
+    const r=await jpost("/v/api/ext/dongpian/register",{account:account,password:password,password_confirm:confirm,invite_code:invite,captcha_id:DP_CAPTCHA_ID,captcha_answer:answer});
+    if(!r||r.code!==0){
+      const m=(r&&r.msg)||"注册失败";
+      if(msg)msg.textContent=m;toast(m,"fail");dpCaptchaRefresh();return;
+    }
+    const auth=r.data||{};
+    if(auth&&auth.authenticated){
+      DP_STATUS=DP_STATUS||{};DP_STATUS.engine_ok=true;DP_STATUS.engine_error="";DP_STATUS.auth=auth;
+      dpRender();toast("官方账号注册成功，已登录");
+    }else{
+      if(msg)msg.textContent="注册成功，但账号会话尚未同步，请用密码登录。";toast("注册成功，请登录","fail");
+    }
+  }catch(e){const m="注册失败："+(e.message||e);if(msg)msg.textContent=m;toast(m,"fail");}
+  finally{if(btn)btn.disabled=false;}
 }
 async function dpLogin(){
   const acc=(($("dpAccount")||{}).value||"").trim();
