@@ -88,7 +88,7 @@ _STRONG_PROMPT_CUES = ("找", "推荐", "类似", "想看", "有没有", "适合
                        "爽", "爽感", "治愈", "悬疑", "反转", "高智商", "烧脑", "搞笑",
                        "帮我", "来点", "有什么", "哪些")
 _GENRE_PROMPT_CUES = ("电影", "电视剧", "短剧", "网剧", "动漫", "动画", "番剧", "国漫",
-                      "日漫", "综艺", "纪录片", "韩剧", "美剧", "日剧", "犯罪", "刑侦",
+                      "日漫", "综艺", "纪录片", "韩剧", "美剧", "日剧", "港片", "年代", "犯罪", "刑侦",
                       "科幻", "恐怖", "惊悚", "古装", "奇幻", "动作", "喜剧", "爱情",
                       "战争", "灾难", "冒险", "武侠", "家庭", "音乐", "歌舞")
 _GENRE_SUFFIXES = ("片", "剧", "电影", "电视剧", "短剧", "动漫", "综艺", "纪录片")
@@ -179,6 +179,8 @@ _INTENT_SYNONYMS = (
 )
 _NEGATION_CUES = ("不要", "不想看", "不想要", "别看", "不要看", "排除", "避开",
                   "拒绝", "除了", "不含")
+_YEAR_TOKEN_RE = re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)")
+_DECADE_RE = re.compile(r"(?<!\d)(\d{2})\s*年代")
 _ANSWER_BOOK_RE = re.compile(r"《([^》]{1,120})》")
 _NO_MATCH_RE = re.compile(
     r"没有找到|未找到|没有足够|暂无|无匹配|没有合适|找不到|没有符合|无法找到")
@@ -248,6 +250,23 @@ def _term_negated(term: str, prompt: str) -> bool:
     return False
 
 
+def _prompt_years(prompt: str) -> set[int]:
+    years: set[int] = set()
+    for match in _YEAR_TOKEN_RE.finditer(prompt or ""):
+        try:
+            years.add(int(match.group(1)))
+        except ValueError:
+            pass
+    for match in _DECADE_RE.finditer(prompt or ""):
+        try:
+            two = int(match.group(1))
+        except ValueError:
+            continue
+        start = 1900 + two if two >= 30 else 2000 + two
+        years.update(range(start, start + 10))
+    return years
+
+
 def _prompt_intents(prompt: str):
     clean = _text(prompt)
     excluded = set()
@@ -282,7 +301,7 @@ def _prompt_intents(prompt: str):
             if term in hard_set and term not in excluded]
     hard.extend(sorted(t for t in hard_set if t not in hard and t not in excluded))
     soft = [term for term in _SOFT_INTENT_TERMS if term in clean]
-    return kinds, hard, soft, excluded
+    return kinds, hard, soft, excluded, _prompt_years(clean)
 
 
 def _kind_match(card, kinds: set) -> bool:
@@ -311,10 +330,19 @@ def _card_text(card) -> str:
                     ("title", "type_name", "intro"))
 
 
+def _card_year(card) -> int:
+    value = _first(_card_value(card, "year", ""),
+                   _card_extra(card).get("year"))
+    match = re.search(r"(?:19|20)\d{2}", value)
+    return _int(match.group(0), 0) if match else 0
+
+
 def _card_matches_intents(card, intents) -> bool:
-    kinds, hard, soft, excluded = intents
+    kinds, hard, soft, excluded, years = intents
     text = _card_text(card)
     if excluded and any(term in text for term in excluded):
+        return False
+    if years and _card_year(card) not in years:
         return False
     if kinds and not _kind_match(card, kinds):
         return False
@@ -324,7 +352,7 @@ def _card_matches_intents(card, intents) -> bool:
 
 
 def _card_intent_score(card, intents) -> int:
-    kinds, hard, soft, _excluded = intents
+    kinds, hard, soft, _excluded, _years = intents
     text = _card_text(card)
     score = sum(2 for term in hard if term in text)
     score += sum(1 for term in soft if term in text)
@@ -336,8 +364,8 @@ def _card_intent_score(card, intents) -> int:
 def _filter_prompt_cards(prompt: str, cards, limit: int = 8) -> list:
     cards = list(cards or [])
     intents = _prompt_intents(prompt)
-    kinds, hard, _soft, excluded = intents
-    if not kinds and not hard and not excluded:
+    kinds, hard, _soft, excluded, years = intents
+    if not kinds and not hard and not excluded and not years:
         return cards[:limit]
     ranked = [(_card_intent_score(card, intents), i, card)
               for i, card in enumerate(cards)
@@ -1078,6 +1106,9 @@ class DongpianSite:
             extra["seasons"] = seasons
         if kind:
             extra["content_kind"] = kind
+        year = _first(wire.get("year"))
+        if year:
+            extra["year"] = year[:4]
         return MediaCard(
             id=variant_id,
             title=_first(wire.get("title")),

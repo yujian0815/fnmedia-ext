@@ -4598,7 +4598,7 @@ function dpAiRenderCards(cards){
     if(kindLabel)lineBits.push(kindLabel);
     if(eps>0)lineBits.push(kind==="movie"?"1 集":("共 "+eps+" 集"));
     const lineText=lineBits.join(" · ");
-    const meta=[c.type_name,c.year,c.remarks].filter(Boolean).map(esc).join(" · ");
+    const meta=[c.type_name,c.year||extra.year,c.remarks].filter(Boolean).map(esc).join(" · ");
     return '<div class="dp-card">'+(poster?'<img loading="lazy" src="'+poster+'" alt="" onerror="this.style.display=\'none\'">':'')+'<div class="dp-t">'+title+'</div><div class="dp-m"><b>'+esc(lineText)+'</b></div>'+(meta?'<div class="dp-m">'+meta+'</div>':'')+'<div class="dp-b" style="display:flex;gap:6px;flex-wrap:wrap"><button class="primary small" data-title="'+title+'" data-card-id="'+esc(c.id||"")+'" onclick="dpPlayLine(this)">播放懂片帝线路</button><button class="small ghost" data-title="'+title+'" onclick="dpCopyTitle(this)">复制片名</button></div></div>';
   }).join("") || '<div class="hint">没有足够匹配的结果，换个描述试试。</div>';
 }
