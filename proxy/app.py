@@ -7937,6 +7937,33 @@ def _t4_wall_line_info(og: str, line: str) -> dict | None:
                 return info
     except Exception:  # noqa: BLE001
         pass
+    # Restart/cache replay can lose the in-memory wall match while the card is
+    # still on disk / in the client. Rebuild the same identity from the
+    # enabled T4 source (line suffix is its display name) and the T4 title
+    # already stored for the same CMS title/year.
+    try:
+        want_line = str(line or "")
+        brief = store.get_title_by_guid(og) or _play_brief(og) or {}
+        want_title = t4_wall.norm(brief.get("title"))
+        want_year = t4_wall._year(brief.get("year"))
+        for source in t4_wall.sources(config):
+            name = str(source.get("name") or source.get("id") or "T4")
+            sid = str(source.get("id") or "")
+            if not sid or t4_wall.line_name(sid, name) != want_line:
+                continue
+            for g, tb in list(store._titles.items()):
+                loc = tb.get("locator") or {}
+                if loc.get("kind") != "t4" or str(loc.get("source_id") or "") != sid:
+                    continue
+                if t4_wall.norm(tb.get("title")) != want_title:
+                    continue
+                t4_year = t4_wall._year(tb.get("year"))
+                if want_year and t4_year and want_year != t4_year:
+                    continue
+                return {"guid": g, "source_id": sid, "source_name": name,
+                        "year": tb.get("year") or ""}
+    except Exception:  # noqa: BLE001
+        pass
     return None
 
 

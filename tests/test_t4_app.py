@@ -331,6 +331,28 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         finally:
             t4_wall.reset()
 
+    async def test_t4_wall_line_resolves_without_inmemory_match(self):
+        t4_guid = await self.search()
+        detail = await self.client.get(f"/v/api/v1/item/{t4_guid}")
+        self.assertEqual(detail.status_code, 200)
+        source = next(s for s in self.config.enabled_sources()
+                      if s.get("kind") == "t4")
+        self.store.remember_merged([{
+            "guid": "cms-1", "title": "测试剧", "year": "2026",
+            "type_name": "电视剧", "type": "TV", "lines": {},
+        }])
+        t4_wall.reset()
+        line = t4_wall.line_name(source["id"], source.get("name") or "云霄T4")
+        guid = appmod._line_item_guid("cms-1", line, 0)
+        try:
+            response = await self.client.post("/v/api/v1/play/info",
+                                              json={"item_guid": guid})
+            self.assertEqual(response.status_code, 200, response.text)
+            stream = await self.client.get(f"/v/api/v1/stream/list/{guid}")
+            self.assertEqual(stream.status_code, 200, stream.text)
+        finally:
+            t4_wall.reset()
+
     async def test_history_isolated_per_fnos_login_account(self):
         """同一在线集在两个飞牛账号下进度与继续观看列表必须完全隔离。"""
         _, eg = await self.load_episode()
