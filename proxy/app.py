@@ -5892,9 +5892,13 @@ def _should_online(q: str) -> bool:
 _SEMANTIC_PROMPT_CUES = (
     "找", "推荐", "类似", "想看", "有没有", "适合", "求", "一部",
     "主角", "剧情", "穿越", "重生", "高分", "好看", "爽", "治愈",
-    "悬疑", "反转", "电影", "电视剧", "短剧", "动漫", "综艺", "纪录片",
+    "悬疑", "反转", "帮我", "来点", "有什么", "哪些",
+)
+_SEMANTIC_GENRE_CUES = (
+    "电影", "电视剧", "短剧", "动漫", "综艺", "纪录片",
     "韩剧", "美剧", "日剧", "犯罪", "刑侦", "科幻", "恐怖", "古装", "奇幻",
 )
+_SEMANTIC_GENRE_SUFFIXES = ("片", "剧", "电影", "电视剧", "短剧", "动漫", "综艺", "纪录片")
 
 
 def _looks_like_prompt(q: str) -> bool:
@@ -5905,7 +5909,16 @@ def _looks_like_prompt(q: str) -> bool:
     if re.search(r"第\s*[0-9一二三四五六七八九十]+\s*[季集]|\bseason\s*\d+\b|\bs\d{1,2}(?:e\d{1,2})?\b",
                  clean, re.IGNORECASE):
         return False
-    return any(cue in clean for cue in _SEMANTIC_PROMPT_CUES)
+    if any(cue in clean for cue in _SEMANTIC_PROMPT_CUES):
+        return True
+    hits = [cue for cue in _SEMANTIC_GENRE_CUES if cue in clean]
+    if not hits:
+        return False
+    # 「恐怖游轮」「犯罪现场」是片名；只有明确的类型词（「恐怖片」「电影」）
+    # 或同时带两个类型词时才交给 AI 找片，避免抢走全源片名搜索。
+    if clean in _SEMANTIC_GENRE_CUES or clean.endswith(_SEMANTIC_GENRE_SUFFIXES):
+        return True
+    return len(hits) >= 2
 
 
 _TV_INITIAL_RE = re.compile(r"^[A-Za-z]{2,12}$")

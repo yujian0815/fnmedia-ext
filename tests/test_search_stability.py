@@ -138,6 +138,11 @@ class SemanticPromptTests(unittest.TestCase):
         self.assertFalse(appmod._looks_like_prompt("爱情公寓"))
         self.assertFalse(appmod._looks_like_prompt("洛基 第1季"))
         self.assertFalse(appmod._looks_like_prompt("洛基 第一季"))
+        self.assertFalse(appmod._looks_like_prompt("恐怖游轮"))
+        self.assertFalse(appmod._looks_like_prompt("犯罪现场"))
+        self.assertTrue(appmod._looks_like_prompt("恐怖片"))
+        self.assertTrue(appmod._looks_like_prompt("电影"))
+        self.assertTrue(appmod._looks_like_prompt("古装奇幻"))
 
 class SemanticOnlinePathTests(unittest.IsolatedAsyncioTestCase):
     async def test_prompt_semantic_search_returns_directory_cards(self):

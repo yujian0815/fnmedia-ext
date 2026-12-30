@@ -82,10 +82,12 @@ _BUNDLE_JS_RES = (
     re.compile(r'(?:src|href)=["\']([^"\']*assets/[^"\']+\.js[^"\']*)["\']', re.I),
 )
 _EPISODES_RE = re.compile(r"(\d+)\s*集")
-_PROMPT_CUES = ("找", "推荐", "类似", "想看", "有没有", "适合", "求", "一部",
-                "主角", "剧情", "穿越", "重生", "高分", "好看", "爽", "治愈",
-                "悬疑", "反转", "电影", "电视剧", "短剧", "动漫", "综艺", "纪录片",
-                "韩剧", "美剧", "日剧", "犯罪", "刑侦", "科幻", "恐怖", "古装", "奇幻")
+_STRONG_PROMPT_CUES = ("找", "推荐", "类似", "想看", "有没有", "适合", "求", "一部",
+                       "主角", "剧情", "穿越", "重生", "高分", "好看", "爽", "治愈",
+                       "悬疑", "反转", "帮我", "来点", "有什么", "哪些")
+_GENRE_PROMPT_CUES = ("电影", "电视剧", "短剧", "动漫", "综艺", "纪录片", "韩剧", "美剧",
+                      "日剧", "犯罪", "刑侦", "科幻", "恐怖", "古装", "奇幻")
+_GENRE_SUFFIXES = ("片", "剧", "电影", "电视剧", "短剧", "动漫", "综艺", "纪录片")
 _SEASON_MARK_RE = re.compile(
     r"第\s*[0-9一二三四五六七八九十]+\s*[季集]|\bseason\s*\d+\b|\bs\d{1,2}(?:e\d{1,2})?\b",
     re.IGNORECASE)
@@ -872,7 +874,16 @@ class DongpianSite:
         # 也必须走带 remarks/集数的富元数据检索，不能落到 fast_v3 只剩第1集。
         if _SEASON_MARK_RE.search(clean):
             return False
-        return any(cue in clean for cue in _PROMPT_CUES)
+        if any(cue in clean for cue in _STRONG_PROMPT_CUES):
+            return True
+        hits = [cue for cue in _GENRE_PROMPT_CUES if cue in clean]
+        if not hits:
+            return False
+        # 「恐怖游轮」「犯罪现场」是片名，不能因为含「恐怖/犯罪」就抢走全源搜索；
+        # 明确是类型词（「恐怖片」「电影」）或同时带两个类型词时才走 AI 找片。
+        if clean in _GENRE_PROMPT_CUES or clean.endswith(_GENRE_SUFFIXES):
+            return True
+        return len(hits) >= 2
 
     def _episodes(self, variant_id: str) -> list[Episode]:
         variant_id = _text(variant_id)

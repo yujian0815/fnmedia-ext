@@ -2008,6 +2008,12 @@ html.ui-smooth{scroll-behavior:auto}
           <input type="text" id="dpPrompt" placeholder="例如：找一部高智商悬疑反转电影" style="flex:1;min-width:260px" onkeydown="if(event.key==='Enter')dpAiSearch()"/>
           <button class="primary small" id="dpAiBtn" onclick="dpAiSearch()">AI 找片</button>
         </div>
+        <div class="row" style="gap:6px;flex-wrap:wrap;margin-top:7px">
+          <span class="hint sm">试试：</span>
+          <button class="small ghost" onclick="dpAiExample('找一部高分恐怖片')">高分恐怖片</button>
+          <button class="small ghost" onclick="dpAiExample('找一部高智商悬疑反转电影')">悬疑反转电影</button>
+          <button class="small ghost" onclick="dpAiExample('主角穿越或重生逆袭的爽感短剧')">穿越重生短剧</button>
+        </div>
         <div class="hint" id="dpAiMsg">—</div>
         <div id="dpAiAnswer" class="hint" style="display:none;white-space:pre-wrap;line-height:1.6"></div>
         <div id="dpAiCards" class="dp-cards" style="margin-top:10px"></div>
@@ -4418,6 +4424,10 @@ async function dpPlayLine(btn){
     window.open(url,"_blank","noopener");
   }catch(e){toast("打开懂片帝线路失败："+(e.message||e),"fail");}
   finally{if(btn){btn.disabled=false;btn.textContent=oldText;}}
+}
+function dpAiExample(q){
+  const el=$("dpPrompt");if(el)el.value=q;
+  dpAiSearch();
 }
 async function dpAiSearch(){
   const q=(($("dpPrompt")||{}).value||"").trim();
