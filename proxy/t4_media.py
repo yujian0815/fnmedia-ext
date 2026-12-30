@@ -191,9 +191,17 @@ class T4Media:
             return RedirectResponse(url, status_code=302,
                                     headers={"Cache-Control": "no-store"})
         headers = httpx.Headers(playback.headers)
-        for name in ("range", "if-range"):
-            if name in request.headers:
-                headers[name] = request.headers[name]
+        # HLS manifests must be fetched whole. Forwarding the player's
+        # byte-range (iOS probes /media/range with small ranges) upstream
+        # returns a partial playlist such as "#", which is then rejected as
+        # "not an HLS manifest" (issue #192). Only media/segment requests
+        # should carry Range/If-Range.
+        is_manifest_req = (playback.wrapper == "HLS"
+                           if manifest is None else bool(manifest))
+        if not is_manifest_req:
+            for name in ("range", "if-range"):
+                if name in request.headers:
+                    headers[name] = request.headers[name]
         upstream = None
         try:
             req = client.build_request(request.method, url, headers=headers,

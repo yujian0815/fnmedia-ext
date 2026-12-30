@@ -247,6 +247,28 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(first.url.endswith(".m3u8"))
         self.assertTrue(second.url.endswith(".m3u8"))
 
+    async def test_hls_manifest_ignores_client_range(self):
+        seen = {}
+
+        def handler(request):
+            seen["range"] = request.headers.get("range")
+            return httpx.Response(
+                200, text="#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nv.m3u8\n",
+                headers={"Content-Type": "application/vnd.apple.mpegurl"})
+
+        request = httpx.Request(
+            "GET", "http://player.test/stream",
+            headers={"Range": "bytes=0-0"})
+        playback = t4.Playback("https://media.test/index.m3u8",
+                               {"User-Agent": "Mozilla/5.0"}, "HLS")
+        async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler)) as client:
+            response = await t4_media.T4Media().deliver(
+                client, playback.url, playback, request)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("#EXTM3U", response.body.decode())
+        self.assertIsNone(seen["range"])
+
 
     async def test_hls_nested_and_key_network_only(self):
         media = t4_media.T4Media()
