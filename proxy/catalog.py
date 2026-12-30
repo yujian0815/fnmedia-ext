@@ -2736,6 +2736,8 @@ class Catalog:
                         pool.append(b)
             seen = set()
             for b in pool:
+                if scope == AGG_SCOPE and not self._cover_brief_safe(b):
+                    continue
                 p = b.get("poster") or ""
                 if p and p not in seen:
                     seen.add(p)
@@ -2743,6 +2745,28 @@ class Catalog:
                     if len(out) >= n:
                         break
         return out
+
+    def _cover_brief_safe(self, b: dict) -> bool:
+        """Do not let adult/stale cache entries supply aggregate category
+        covers. This is display-only: explicit adult/standalone libraries keep
+        their own posters, while 海量电影/剧集/动漫/综艺 never show 18+ images."""
+        if not isinstance(b, dict):
+            return False
+        if str(b.get("catalog_cat") or "") == ADULT_CAT:
+            return False
+        title = str(b.get("title") or "")
+        if is_redline(title, str(b.get("remarks") or "")):
+            return False
+        for key in ("catalog_cat", "type_name", "title"):
+            if _is_adult_category(str(b.get(key) or "")):
+                return False
+        try:
+            src = self._source_by_id(str(b.get("catalog_source") or ""))
+            if src and src.get("adult"):
+                return False
+        except Exception:  # noqa: BLE001
+            pass
+        return True
 
     def cached_page_posters(self, cat: str, n: int = 8,
                             scope: str = AGG_SCOPE) -> list[str]:
