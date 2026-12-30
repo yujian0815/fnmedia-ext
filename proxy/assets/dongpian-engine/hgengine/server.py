@@ -323,7 +323,7 @@ class Handler(BaseHTTPRequestHandler):
         path, qs = parsed.path, urllib.parse.parse_qs(parsed.query)
         try:
             _auth_m = re.match(
-                r"^/s/([A-Za-z0-9_\-]+)/auth/(login|cookie|logout)$", path)
+                r"^/s/([A-Za-z0-9_\-]+)/auth/(login|cookie|logout|qr/start|qr/poll|qr/cancel)$", path)
             if not _auth_m:
                 return self._json({"error": "not found"}, 404)
             if not _authorized(self, qs):
@@ -437,6 +437,23 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"error": "该站点不支持账号登录"}, 404)
                 data = method(str(body.get("account") or ""),
                               str(body.get("password") or ""))
+            elif action == "qr/start":
+                method = getattr(site, "qr_login_start", None)
+                if not callable(method):
+                    return self._json({"error": "该站点不支持扫码登录"}, 404)
+                data = method()
+            elif action == "qr/poll":
+                method = getattr(site, "qr_login_poll", None)
+                if not callable(method):
+                    return self._json({"error": "该站点不支持扫码登录"}, 404)
+                data = method(str(body.get("id") or ""),
+                              str(body.get("proof") or ""))
+            elif action == "qr/cancel":
+                method = getattr(site, "qr_login_cancel", None)
+                if not callable(method):
+                    return self._json({"error": "该站点不支持扫码登录"}, 404)
+                data = method(str(body.get("id") or ""),
+                              str(body.get("proof") or ""))
             elif action == "cookie":
                 method = getattr(site, "import_cookie", None)
                 if not callable(method):

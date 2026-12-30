@@ -193,6 +193,8 @@ class DongpianSite:
         self._ep_cache: dict[str, tuple[float, list[Episode]]] = {}
         self._ai_lock = threading.Lock()
         self._ai_cache: dict[str, tuple[float, dict]] = {}
+        self._qr_lock = threading.Lock()
+        self._qr: dict | None = None
         self._static_cats = [
             Category(str(c.get("id")), str(c.get("name") or c.get("id")))
             for c in (conf.get("categories") or []) if isinstance(c, dict) and c.get("id")
@@ -247,6 +249,23 @@ class DongpianSite:
             if match:
                 found = "%s=%s" % (SESSION_COOKIE_NAME, match.group(1))
         return found
+
+    @staticmethod
+    def _cookies_from_headers(response) -> dict:
+        try:
+            values = response.headers.get_all("Set-Cookie") or []
+        except Exception:  # noqa: BLE001
+            return {}
+        out = {}
+        for raw in values:
+            first = str(raw or "").split(";", 1)[0].strip()
+            if "=" not in first:
+                continue
+            name, value = first.split("=", 1)
+            name = name.strip()
+            if name:
+                out[name] = value.strip()
+        return out
 
     def _session_request(self, method: str, path: str, payload=None, *,
                          include_cookie: bool = True):
@@ -404,6 +423,114 @@ class DongpianSite:
         self._anonymous_id = ""
         self._clear_cookie()
         return self.auth_status()
+
+    # ---- 官方 APP 扫码登录 ----
+    def _qr_http(self, payload: dict, browser_cookie: str = ""):
+        path = "/v1/users/qr-login"
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = {"User-Agent": self.user_agent, "Accept": "application/json",
+                   "Content-Type": "application/json"}
+        if browser_cookie:
+            headers["Cookie"] = browser_cookie
+        refreshed = False
+        while True:
+            request_headers = dict(headers)
+            request_headers.update(self._sign_headers(
+                "POST", path, self.secret, True))
+            response = self._open("POST", self.base + path, request_headers,
+                                  body, self.timeout)
+            cookies = self._cookies_from_headers(response)
+            status, raw = self._read_response(response)
+            text = raw.decode("utf-8", "replace")
+            if (status == 401 and "invalid_request_signature" in text
+                    and not refreshed):
+                self._refresh_secret(self.secret)
+                refreshed = True
+                continue
+            return status, raw, text, cookies
+
+    def qr_login_start(self) -> dict:
+        status, raw, text, cookies = self._qr_http(
+            {"action": "start", "clientType": "web"})
+        if not (200 <= status < 300):
+            raise DriverError("懂片帝扫码登录启动失败："
+                              + self._describe_error(status, text))
+        data = self._json_text(raw)
+        qr_id = _first(data.get("id"))
+        proof = _first(data.get("proof"))
+        if not qr_id or not proof:
+            raise DriverError("懂片帝二维码响应缺少 id/proof")
+        ttl_ms = max(5000, _int(data.get("ttl"), 120000) or 120000)
+        browser = cookies.get("ai_movie_browser") or ""
+        cookie = ("ai_movie_browser=%s" % browser) if browser else ""
+        if cookies.get(SESSION_COOKIE_NAME):
+            self._set_cookie("%s=%s" % (SESSION_COOKIE_NAME,
+                                        cookies[SESSION_COOKIE_NAME]))
+        state = {"id": qr_id, "proof": proof, "cookie": cookie,
+                 "expires": time.time() + ttl_ms / 1000.0}
+        with self._qr_lock:
+            self._qr = state
+        return {"id": qr_id, "proof": proof, "ttl": ttl_ms,
+                "qr_text": "aimovie:login:v1:" + qr_id,
+                "expires_at": int(state["expires"])}
+
+    def qr_login_poll(self, qr_id: str, proof: str) -> dict:
+        qr_id = _text(qr_id)
+        proof = _text(proof)
+        with self._qr_lock:
+            state = self._qr
+        if not state or state.get("id") != qr_id or state.get("proof") != proof:
+            raise DriverError("懂片帝扫码会话不存在或已失效")
+        if time.time() > float(state.get("expires") or 0):
+            with self._qr_lock:
+                self._qr = None
+            return {"state": "expired"}
+        status, raw, text, cookies = self._qr_http(
+            {"id": qr_id, "proof": proof, "action": "poll"},
+            state.get("cookie") or "")
+        if not (200 <= status < 300):
+            raise DriverError("懂片帝扫码状态读取失败："
+                              + self._describe_error(status, text))
+        browser = cookies.get("ai_movie_browser")
+        if browser:
+            with self._qr_lock:
+                if self._qr is state:
+                    state["cookie"] = "ai_movie_browser=" + browser
+        session = cookies.get(SESSION_COOKIE_NAME)
+        if session:
+            self._set_cookie("%s=%s" % (SESSION_COOKIE_NAME, session))
+        data = self._json_text(raw)
+        current = str(data.get("state") or "waiting")
+        if current == "signed_in":
+            with self._qr_lock:
+                self._qr = None
+            auth = None
+            if self.cookie:
+                try:
+                    auth = self.auth_status()
+                except DriverError:
+                    auth = None
+            return {"state": "signed_in",
+                    "account_id": _first(data.get("accountId"),
+                                         data.get("account_id")),
+                    "auth": auth}
+        if current in ("denied", "expired", "account_changed"):
+            with self._qr_lock:
+                self._qr = None
+        return {"state": current}
+
+    def qr_login_cancel(self, qr_id: str = "", proof: str = "") -> dict:
+        with self._qr_lock:
+            state = self._qr
+        if state and (not qr_id or state.get("id") == _text(qr_id)):
+            try:
+                self._qr_http({"id": state["id"], "proof": state["proof"],
+                               "action": "cancel"}, state.get("cookie") or "")
+            except DriverError:
+                pass
+        with self._qr_lock:
+            self._qr = None
+        return {"state": "cancelled"}
 
     # ---- HTTP / 签名 ----
     def _sign_headers(self, method: str, path_query: str, secret: str,

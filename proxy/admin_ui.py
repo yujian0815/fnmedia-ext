@@ -1967,6 +1967,15 @@ html.ui-smooth{scroll-behavior:auto}
         <div class="hint" id="dpAuthMsg">正在读取懂片帝账号状态…</div>
         <div id="dpLoginBox">
           <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px">
+            <button class="primary small" id="dpQrBtn" onclick="dpQrStart()">官方 APP 扫码登录</button>
+            <span class="hint sm">用已登录懂片帝的 APP 或网页「扫一扫」，自动使用官方账号额度</span>
+          </div>
+          <div id="dpQrBox" style="display:none;text-align:center;margin-top:8px">
+            <img id="dpQrImg" alt="官方登录二维码" style="width:200px;height:200px;border-radius:12px;background:#f6f3eb;border:1px solid var(--line)"/>
+            <div class="hint sm" id="dpQrState" style="margin-top:6px">正在生成二维码…</div>
+            <button class="small ghost" onclick="dpQrCancel()">取消扫码</button>
+          </div>
+          <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px">
             <input type="text" id="dpAccount" placeholder="官方账号（手机号 / 邮箱 / 用户名）" autocomplete="username" style="flex:1;min-width:220px"/>
             <input type="password" id="dpPassword" placeholder="官方密码" autocomplete="current-password" style="flex:1;min-width:180px"/>
             <button class="primary small" id="dpLoginBtn" onclick="dpLogin()">登录官方账号</button>
@@ -2663,6 +2672,7 @@ async function switchPage(page){
   if(page==="sources"){try{await refreshSources();}catch(e){}try{loadHealth();}catch(e){}try{renderQuality();}catch(e){}}
   if(page==="driver"){try{await loadDriverPage();}catch(e){}}
   if(page==="dongpian"){try{await loadDongpianPage();}catch(e){}}
+  else if(typeof dpQrStop==="function"){dpQrStop();}
   if(page==="data"){try{loadCacheStatus();}catch(e){}try{loadOnline();}catch(e){}}
   if(page==="network"){try{if(typeof initSubProxy==="function")initSubProxy();}catch(e){}try{initSrcProxy();}catch(e){}renderUpdateProxyState(CFG||{});}
   if(page==="playback"){try{loadAdfilter();}catch(e){}}
@@ -4276,6 +4286,67 @@ async function loadDongpianPage(){
   }catch(e){
     const msg=$("dpAuthMsg");if(msg)msg.textContent="读取懂片帝状态失败："+(e.message||e);
   }
+}
+let DP_QR_ID="",DP_QR_PROOF="",DP_QR_TIMER=null,DP_QR_BUSY=false;
+function dpQrStop(){
+  if(DP_QR_TIMER){clearInterval(DP_QR_TIMER);DP_QR_TIMER=null;}
+  DP_QR_ID="";DP_QR_PROOF="";DP_QR_BUSY=false;
+}
+async function dpQrStart(){
+  dpQrStop();
+  const box=$("dpQrBox"), img=$("dpQrImg"), st=$("dpQrState"), btn=$("dpQrBtn");
+  if(box)box.style.display="none";
+  if(st)st.textContent="正在生成二维码…";
+  if(btn)btn.disabled=true;
+  try{
+    const r=await jpost("/v/api/ext/dongpian/qr/start",{});
+    if(!r||r.code!==0){toast((r&&r.msg)||"二维码生成失败","fail");if(st)st.textContent=(r&&r.msg)||"二维码生成失败";return;}
+    const d=r.data||{};
+    DP_QR_ID=d.id||"";DP_QR_PROOF=d.proof||"";
+    if(!DP_QR_ID||!DP_QR_PROOF){toast("二维码响应缺少 id/proof","fail");return;}
+    if(img){img.src=d.qr_image||"";img.style.display=d.qr_image?"":"none";}
+    if(st)st.textContent=d.qr_image?"请用官方 App 扫描二维码（2 分钟内有效）":"二维码图片未下发，可复制登录码："+(d.qr_text||"");
+    if(box)box.style.display="";
+    DP_QR_TIMER=setInterval(dpQrPoll,1500);
+  }catch(e){toast("二维码生成失败："+(e.message||e),"fail");if(st)st.textContent="二维码生成失败";}
+  finally{if(btn)btn.disabled=false;}
+}
+async function dpQrPoll(){
+  if(!DP_QR_ID||DP_QR_BUSY)return;
+  DP_QR_BUSY=true;
+  const st=$("dpQrState");
+  try{
+    const r=await jpost("/v/api/ext/dongpian/qr/poll",{id:DP_QR_ID,proof:DP_QR_PROOF});
+    if(!r||r.code!==0){if(st)st.textContent=(r&&r.msg)||"扫码状态读取失败";return;}
+    const d=r.data||{};
+    if(d.state==="signed_in"){
+      dpQrStop();const box=$("dpQrBox");if(box)box.style.display="none";
+      if(d.auth&&d.auth.authenticated){
+        DP_STATUS=DP_STATUS||{};DP_STATUS.engine_ok=true;DP_STATUS.engine_error="";DP_STATUS.auth=d.auth;
+        dpRender();toast("官方账号扫码登录成功");
+      }else{
+        if(st)st.textContent="扫码已确认，但账号会话尚未同步；请稍后重试或使用密码 / Cookie 登录";
+        toast("扫码已确认，会话暂未同步","fail");
+      }
+    }else if(d.state==="scanned"){
+      if(st)st.textContent="已扫码，请在官方 App 上确认登录";
+    }else if(d.state==="denied"){
+      dpQrStop();const box=$("dpQrBox");if(box)box.style.display="none";toast("已在官方 App 取消登录","fail");
+    }else if(d.state==="expired"){
+      dpQrStop();const box=$("dpQrBox");if(box)box.style.display="none";if(st)st.textContent="二维码已过期，请重新生成";toast("二维码已过期","fail");
+    }else if(d.state==="account_changed"){
+      dpQrStop();const box=$("dpQrBox");if(box)box.style.display="none";toast("当前账号已变更，请重新扫码","fail");
+    }else if(st&&!st.textContent.includes("扫码")){
+      st.textContent="等待扫码…";
+    }
+  }catch(e){if(st)st.textContent="连接中断，正在重试…";}
+  finally{DP_QR_BUSY=false;}
+}
+async function dpQrCancel(){
+  const id=DP_QR_ID,proof=DP_QR_PROOF;
+  dpQrStop();
+  const box=$("dpQrBox");if(box)box.style.display="none";
+  if(id){try{await jpost("/v/api/ext/dongpian/qr/cancel",{id:id,proof:proof});}catch(e){}}
 }
 async function dpLogin(){
   const acc=(($("dpAccount")||{}).value||"").trim();

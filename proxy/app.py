@@ -26604,6 +26604,67 @@ async def ext_dongpian_cookie(request: Request):
     return {"code": 0, "msg": "官方 Cookie 已导入", "data": data}
 
 
+def _dongpian_qr_png(text: str) -> str:
+    """用随包 segno 生成登录二维码 data URL；缺组件时返回空串。"""
+    try:
+        import io
+        import os
+        import sys
+        vendor = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_vendor")
+        if os.path.isdir(vendor) and vendor not in sys.path:
+            sys.path.insert(0, vendor)
+        import segno  # type: ignore
+        buf = io.BytesIO()
+        segno.make(str(text or ""), error="m").save(
+            buf, kind="png", scale=8, border=4,
+            dark="#1d2823", light="#f6f3eb")
+        return "data:image/png;base64," + base64.b64encode(
+            buf.getvalue()).decode("ascii")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+@app.post("/v/api/ext/dongpian/qr/start")
+async def ext_dongpian_qr_start(request: Request):
+    try:
+        data = await _dongpian_engine(
+            "/s/dongpian/auth/qr/start", {}, timeout=25.0)
+    except Exception as exc:  # noqa: BLE001
+        return _dongpian_error(exc)
+    if isinstance(data, dict):
+        data = dict(data)
+        data["qr_image"] = _dongpian_qr_png(str(data.get("qr_text") or ""))
+    return {"code": 0, "msg": "", "data": data}
+
+
+@app.post("/v/api/ext/dongpian/qr/poll")
+async def ext_dongpian_qr_poll(request: Request):
+    body = await _driver_body(request)
+    try:
+        data = await _dongpian_engine(
+            "/s/dongpian/auth/qr/poll", {
+                "id": str(body.get("id") or ""),
+                "proof": str(body.get("proof") or ""),
+            }, timeout=25.0)
+    except Exception as exc:  # noqa: BLE001
+        return _dongpian_error(exc)
+    return {"code": 0, "msg": "", "data": data}
+
+
+@app.post("/v/api/ext/dongpian/qr/cancel")
+async def ext_dongpian_qr_cancel(request: Request):
+    body = await _driver_body(request)
+    try:
+        data = await _dongpian_engine(
+            "/s/dongpian/auth/qr/cancel", {
+                "id": str(body.get("id") or ""),
+                "proof": str(body.get("proof") or ""),
+            }, timeout=20.0)
+    except Exception as exc:  # noqa: BLE001
+        return _dongpian_error(exc)
+    return {"code": 0, "msg": "", "data": data}
+
+
 @app.post("/v/api/ext/dongpian/logout")
 async def ext_dongpian_logout(request: Request):
     try:
