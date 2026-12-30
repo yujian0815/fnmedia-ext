@@ -152,6 +152,43 @@ class T4WallProbeTests(unittest.IsolatedAsyncioTestCase):
                 self.fail("failed probe never settled")
         self.assertEqual(t4_wall.matches(BRIEF["guid"]), [])
 
+    async def test_slow_search_timeout_is_not_negative_cached(self):
+        async def slow(*args, **kwargs):
+            raise asyncio.TimeoutError()
+        with patch.object(t4_wall.t4, "search", slow):
+            self.assertTrue(t4_wall.kick(self.client, self.cfg, self.store,
+                                          BRIEF, None))
+            key = (BRIEF["guid"], SOURCE["id"])
+            for _ in range(200):
+                await asyncio.sleep(0.01)
+                if key not in t4_wall._INFLIGHT:
+                    break
+            else:
+                self.fail("timed out probe never settled")
+        self.assertFalse(t4_wall.cached(BRIEF["guid"], SOURCE["id"])[0])
+        self.assertEqual(
+            [s["id"] for s in t4_wall.pending_sources(self.cfg, BRIEF["guid"])],
+            [SOURCE["id"]])
+
+    async def test_slow_detail_timeout_is_not_negative_cached(self):
+        async def fake_search(client, source, keyword):
+            return [_cand()]
+
+        async def slow_detail(client, guid):
+            raise asyncio.TimeoutError()
+
+        with patch.object(t4_wall.t4, "search", fake_search):
+            self.assertTrue(t4_wall.kick(self.client, self.cfg, self.store,
+                                          BRIEF, slow_detail))
+            key = (BRIEF["guid"], SOURCE["id"])
+            for _ in range(200):
+                await asyncio.sleep(0.01)
+                if key not in t4_wall._INFLIGHT:
+                    break
+            else:
+                self.fail("timed out detail probe never settled")
+        self.assertFalse(t4_wall.cached(BRIEF["guid"], SOURCE["id"])[0])
+
     async def test_disabled_t4_library_probes_nothing(self):
         cfg = FakeConfig(enabled=False)
         self.assertFalse(t4_wall.kick(self.client, cfg, self.store, BRIEF, None))

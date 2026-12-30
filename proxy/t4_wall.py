@@ -209,6 +209,7 @@ async def _probe(client, store, brief: dict, todo: list[dict],
             continue
         _INFLIGHT.add(key)
         info = None
+        timed_out = False
         try:
             async with _slots():
                 info = await _probe_one(client, store, brief, source,
@@ -216,11 +217,20 @@ async def _probe(client, store, brief: dict, todo: list[dict],
         except asyncio.CancelledError:
             _INFLIGHT.discard(key)
             raise
+        except asyncio.TimeoutError:
+            # A slow T4 source is not proof that it lacks the title. Keep it
+            # pending and retry; caching a timeout as a 25m negative made
+            # search line-wall cards vanish for slow sources (issue #192).
+            timed_out = True
+            _log.info("t4 wall probe %s/%s: timeout", source.get("name"),
+                      brief.get("title"))
         except Exception as exc:  # noqa: BLE001
             _log.info("t4 wall probe %s/%s: %s", source.get("name"),
                       brief.get("title"), exc)
         finally:
             _INFLIGHT.discard(key)
+        if timed_out:
+            continue
         _remember(og, sid, info)
         if not info:
             continue
@@ -261,6 +271,9 @@ async def _probe_one(client, store, brief: dict, source: dict,
             await asyncio.wait_for(ensure_detail(client, guid), _DETAIL_TIMEOUT)
         except asyncio.CancelledError:
             raise
+        except asyncio.TimeoutError:
+            # Do not turn a slow detail fetch into a cached negative match.
+            raise
         except Exception as exc:  # noqa: BLE001
             _log.info("t4 wall detail %s: %s", guid, exc)
     loaded = store.get_title_by_guid(guid) or {}
@@ -300,4 +313,3 @@ def _pick(rows: list, title: str, want: str):
         if not pool:
             return None
     return pool[0]
-
