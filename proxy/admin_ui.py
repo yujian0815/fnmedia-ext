@@ -4442,7 +4442,7 @@ async function dpAiSearch(){
     const r=await jget("/v/api/ext/dongpian/ai?q="+encodeURIComponent(q));
     if(!r||r.code!==0){if(msg)msg.textContent=(r&&r.msg)||"AI 找片失败";if(pill){pill.textContent="失败";pill.className="pill off";}toast((r&&r.msg)||"AI 找片失败","fail");return;}
     const d=r.data||{}, cards=Array.isArray(d.cards)?d.cards:[];
-    if(msg)msg.textContent=(d.fallback?"AI 未返回片库卡，已切换目录快搜；":"")+(cards.length?("找到 "+cards.length+" 部（懂片帝线路、集数已显示），可复制片名去飞牛搜索，或在懂片帝独立库中观看。"):"本次未返回片库卡片。");
+    if(msg)msg.textContent=(d.fallback?"AI 未返回片库卡，已切换目录快搜；":"")+(cards.length?("找到 "+cards.length+" 部（懂片帝线路、集数已显示），可复制片名去飞牛搜索，或在懂片帝独立库中观看。"):"没有足够匹配的结果，换个描述试试。");
     if(ans&&d.answer){ans.style.display="";ans.textContent=d.answer;}
     if(box){
       box.innerHTML=cards.map(function(c){
@@ -4458,7 +4458,7 @@ async function dpAiSearch(){
         const lineText=lineBits.join(" · ");
         const meta=[c.type_name,c.year,c.remarks].filter(Boolean).map(esc).join(" · ");
         return '<div class="dp-card">'+(poster?'<img loading="lazy" src="'+poster+'" alt="" onerror="this.style.display=\'none\'">':'')+'<div class="dp-t">'+title+'</div><div class="dp-m"><b>'+esc(lineText)+'</b></div>'+(meta?'<div class="dp-m">'+meta+'</div>':'')+'<div class="dp-b" style="display:flex;gap:6px;flex-wrap:wrap"><button class="primary small" data-title="'+title+'" data-card-id="'+esc(c.id||"")+'" onclick="dpPlayLine(this)">播放懂片帝线路</button><button class="small ghost" data-title="'+title+'" onclick="dpCopyTitle(this)">复制片名</button></div></div>';
-      }).join("") || '<div class="hint">没有匹配的片库卡片。</div>';
+      }).join("") || '<div class="hint">没有足够匹配的结果，换个描述试试。</div>';
     }
     if(pill){pill.textContent=d.fallback?"已回退":"完成";pill.className="pill "+(d.fallback?"off":"on");}
     loadDongpianPage().catch(function(){});

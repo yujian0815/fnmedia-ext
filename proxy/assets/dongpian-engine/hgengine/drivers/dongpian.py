@@ -148,6 +148,152 @@ def _int(value, default: int = 0) -> int:
         return default
 
 
+_KIND_TERMS = (
+    ("short_drama", ("短剧", "爽剧", "微短剧")),
+    ("movie", ("电影", "影片", "大片", "院线")),
+    ("series", ("电视剧", "剧集", "连续剧", "美剧", "韩剧", "日剧", "港剧", "台剧", "国产剧")),
+    ("anime", ("动漫", "动画", "番剧")),
+    ("variety", ("综艺", "真人秀")),
+    ("documentary", ("纪录片",)),
+)
+_HARD_INTENT_TERMS = (
+    "穿越", "重生", "逆袭", "复仇", "打脸", "修仙", "仙侠", "赘婿", "神医", "战神",
+    "甜宠", "虐恋", "悬疑", "反转", "高智商", "烧脑", "犯罪", "刑侦", "科幻", "恐怖",
+    "惊悚", "奇幻", "古装", "动作", "喜剧", "爱情", "战争", "灾难", "冒险", "武侠",
+    "青春", "校园", "职场", "家庭", "音乐", "歌舞", "动画", "动漫", "综艺", "纪录片",
+    "真人秀",
+)
+_SOFT_INTENT_TERMS = (
+    "高分", "好看", "精彩", "爽感", "爽", "治愈", "轻松", "搞笑", "感动", "深刻",
+    "经典", "热门", "冷门", "新片", "大片", "主角", "故事", "剧情", "紧凑",
+)
+_ANSWER_BOOK_RE = re.compile(r"《([^》]{1,120})》")
+_NO_MATCH_RE = re.compile(
+    r"没有找到|未找到|没有足够|暂无|无匹配|没有合适|找不到|没有符合|无法找到")
+_TITLE_STRIP_RE = re.compile(r"[\s·:：,，.。!！?？、\-—_/\\()（）《》]+")
+
+
+def _card_value(card, key, default=""):
+    if isinstance(card, dict):
+        return card.get(key, default)
+    return getattr(card, key, default)
+
+
+def _card_extra(card) -> dict:
+    extra = _card_value(card, "extra", {})
+    return extra if isinstance(extra, dict) else {}
+
+
+def _prompt_intents(prompt: str):
+    clean = _text(prompt)
+    kinds = {kind for kind, terms in _KIND_TERMS
+             if any(term in clean for term in terms)}
+    if not kinds and clean.endswith("片") and "纪录片" not in clean:
+        kinds.add("movie")
+    hard = [term for term in _HARD_INTENT_TERMS if term in clean]
+    soft = [term for term in _SOFT_INTENT_TERMS if term in clean]
+    return kinds, hard, soft
+
+
+def _kind_match(card, kinds: set) -> bool:
+    if not kinds:
+        return True
+    kind = str(_card_extra(card).get("content_kind") or "").lower()
+    type_name = str(_card_value(card, "type_name") or "")
+    if "movie" in kinds and (kind == "movie" or "电影" in type_name):
+        return True
+    if "series" in kinds and (kind == "series" or "电视剧" in type_name or "剧集" in type_name):
+        return True
+    if "short_drama" in kinds and kind == "short_drama":
+        return True
+    if "anime" in kinds and (kind == "anime" or "动漫" in type_name or "动画" in type_name):
+        return True
+    if "variety" in kinds and (kind == "variety" or "综艺" in type_name):
+        return True
+    if "documentary" in kinds and (kind == "documentary" or "纪录片" in type_name):
+        return True
+    return False
+
+
+def _card_text(card) -> str:
+    return " ".join(str(_card_value(card, key, "") or "") for key in
+                    ("title", "type_name", "intro"))
+
+
+def _card_matches_intents(card, intents) -> bool:
+    kinds, hard, soft = intents
+    if kinds and not _kind_match(card, kinds):
+        return False
+    if hard:
+        text = _card_text(card)
+        if not any(term in text for term in hard):
+            return False
+    return True
+
+
+def _card_intent_score(card, intents) -> int:
+    kinds, hard, soft = intents
+    text = _card_text(card)
+    score = sum(2 for term in hard if term in text)
+    score += sum(1 for term in soft if term in text)
+    if kinds and _kind_match(card, kinds):
+        score += 1
+    return score
+
+
+def _filter_prompt_cards(prompt: str, cards, limit: int = 8) -> list:
+    cards = list(cards or [])
+    intents = _prompt_intents(prompt)
+    kinds, hard, _soft = intents
+    if not kinds and not hard:
+        return cards[:limit]
+    ranked = [(_card_intent_score(card, intents), i, card)
+              for i, card in enumerate(cards)
+              if _card_matches_intents(card, intents)]
+    ranked.sort(key=lambda row: (-row[0], row[1]))
+    return [row[2] for row in ranked[:limit]]
+
+
+def _title_key(value) -> str:
+    return _TITLE_STRIP_RE.sub("", str(value or "")).casefold()
+
+
+def _answer_mentioned(cards: list, answer: str) -> list[int]:
+    if not answer:
+        return []
+    found: list[int] = []
+    for raw in _ANSWER_BOOK_RE.findall(answer):
+        key = _title_key(raw)
+        if not key:
+            continue
+        for index, card in enumerate(cards):
+            card_key = _title_key(_card_value(card, "title"))
+            if card_key and (card_key == key or card_key in key or key in card_key):
+                if index not in found:
+                    found.append(index)
+                break
+    if found:
+        return found
+    answer_key = _title_key(answer)
+    for index, card in enumerate(cards):
+        card_key = _title_key(_card_value(card, "title"))
+        if len(card_key) >= 3 and card_key in answer_key:
+            found.append(index)
+    return found
+
+
+def _rank_ai_cards(prompt: str, cards, answer: str = "", limit: int = 8) -> list:
+    """AI 找片结果排序/过滤：优先保留回答中点名的作品，没有点名则按意图过滤。"""
+    cards = list(cards or [])
+    answer = str(answer or "")
+    mentioned = _answer_mentioned(cards, answer)
+    if mentioned:
+        return [cards[index] for index in mentioned]
+    if answer and _NO_MATCH_RE.search(answer):
+        return []
+    return _filter_prompt_cards(prompt, cards, limit=limit)
+
+
 class DongpianSite:
     """一个懂片帝站点（dongpian.ai 的 /v1 网页 API）。"""
 
@@ -860,10 +1006,15 @@ class DongpianSite:
             second["query_mode"] = "fast_v3"
         raw = self._json("GET", "/v1/browse/catalog?" + urllib.parse.urlencode(first))
         result = self._to_page(raw, page)
+        if prompt_like:
+            result.items = _filter_prompt_cards(keyword, result.items)
         if result.items:
             return result
         raw = self._json("GET", "/v1/browse/catalog?" + urllib.parse.urlencode(second))
-        return self._to_page(raw, page)
+        result = self._to_page(raw, page)
+        if prompt_like:
+            result.items = _filter_prompt_cards(keyword, result.items)
+        return result
 
     @staticmethod
     def _looks_like_prompt(text: str) -> bool:
@@ -1268,10 +1419,15 @@ class DongpianSite:
                 if answer:
                     result["answer"] = answer
             else:
-                result = {"answer": answer, "cards": [c.to_dict() for c in cards[:24]],
+                result = {"answer": answer,
+                          "cards": _rank_ai_cards(
+                              clean, [c.to_dict() for c in cards], answer),
                           "fallback": False}
         except DriverError:
             result = self._ai_fallback(clean)
+        if result.get("fallback"):
+            result["cards"] = _rank_ai_cards(
+                clean, result.get("cards") or [], result.get("answer") or "")
         if enrich_episodes:
             cards = result.get("cards") or []
             if isinstance(cards, list):
