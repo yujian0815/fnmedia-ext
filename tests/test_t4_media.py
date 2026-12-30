@@ -221,6 +221,8 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.identified)
         self.assertEqual(result.wrapper, "HLS")
         self.assertEqual(result.url, "https://media.test/video.m3u8")
+        self.assertEqual(result.headers.get("Referer"),
+                         "https://media.test/share/abc")
 
     async def test_identify_share_page_fetches_fresh_signed_url(self):
         state = {"n": 0}

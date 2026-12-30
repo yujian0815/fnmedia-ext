@@ -10380,17 +10380,29 @@ async def t4_range(mg: str, request: Request):
         target = _t4_selected_target(mg, target, request.query_params, request)
     except t4.T4Error as exc:
         return Response(str(exc), status_code=400)
-    try:
-        result = await _get_t4_service().resolve(ext_client(request), target)
-        await _get_t4_media().identify(ext_client(request), result)
-        if result.wrapper == "DASH":
-            raise t4.T4Error("当前飞牛适配尚未验证 DASH/双轨播放")
-    except t4.T4Error as exc:
-        return Response(str(exc), status_code=502)
-    response = await _get_t4_media().deliver(ext_client(request), result.url, result, request)
-    if response.status_code >= 400:
+    # One bounded retry on the media path: T4 share pages issue short-lived
+    # signed HLS URLs, and a transient manifest/CDN failure should not surface
+    # as a permanent 502. The retry only happens after an upstream failure.
+    for attempt in range(2):
+        try:
+            result = await _get_t4_service().resolve(ext_client(request), target)
+            await _get_t4_media().identify(ext_client(request), result)
+            if result.wrapper == "DASH":
+                raise t4.T4Error("当前飞牛适配尚未验证 DASH/双轨播放")
+        except t4.T4Error as exc:
+            _get_t4_service().invalidate_playback(target)
+            if attempt == 0 and "DASH" not in str(exc):
+                continue
+            return Response(str(exc), status_code=502)
+        response = await _get_t4_media().deliver(
+            ext_client(request), result.url, result, request)
+        if response.status_code < 400:
+            return response
         _get_t4_service().invalidate_playback(target)
-    return response
+        if attempt == 0:
+            continue
+        return response
+    return Response("T4 媒体取流失败", status_code=502)
 
 
 @app.api_route("/v/media/t4-resource/{token}", methods=["GET", "HEAD"])

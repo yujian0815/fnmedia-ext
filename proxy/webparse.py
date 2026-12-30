@@ -107,7 +107,9 @@ async def resolve(client, page_url: str, headers: dict | None = None,
         if media:
             out = dict(headers)
             out.setdefault("User-Agent", _UA)
-            out.setdefault("Referer", referer)
+            # The media host is commonly protected by the full play-page URL,
+            # not only its origin. Keep the caller's explicit Referer if set.
+            out.setdefault("Referer", page_url)
             return media, out
         return None
     finally:

@@ -9,7 +9,7 @@ import secrets
 import time
 from collections import OrderedDict
 from dataclasses import replace
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 from fastapi.responses import RedirectResponse, Response, StreamingResponse
@@ -25,6 +25,15 @@ MAX_MANIFEST = 2 * 1024 * 1024
 # the main manifest forever. Keep enough room for several long playlists.
 MAX_RESOURCES = 65536
 _log = logging.getLogger("fnmedia.t4.media")
+
+
+def _url_brief(url: str) -> str:
+    """Log host+path only; signed query strings can contain credentials."""
+    try:
+        parts = urlsplit(str(url))
+        return (parts.hostname or "") + (parts.path or "")[:140]
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 class T4Media:
@@ -135,8 +144,8 @@ class T4Media:
                 playback.headers = {**playback.headers,
                                     **(media_headers or {})}
                 playback.identified = True
-                _log.info("T4 media webpage resolved wrapper=%s",
-                          playback.wrapper)
+                _log.info("T4 media webpage resolved wrapper=%s url=%s",
+                          playback.wrapper, _url_brief(media_url))
                 return playback
         raise t4.T4Error("无法识别 T4 媒体格式，请检查媒体 GET 响应或服务端 type")
 
@@ -237,8 +246,10 @@ class T4Media:
                     return response
                 return Response(status_code=upstream.status_code, headers=forwarded)
         except (httpx.HTTPError, UnicodeError, t4.T4Error) as exc:
-            _log.warning("T4 media delivery method=%s error=%s wrapper=%s",
-                         request.method, type(exc).__name__, playback.wrapper)
+            _log.warning(
+                "T4 media delivery method=%s error=%s message=%s wrapper=%s "
+                "url=%s", request.method, type(exc).__name__,
+                str(exc)[:160], playback.wrapper, _url_brief(url))
             if upstream is not None:
                 await upstream.aclose()
             return Response("T4 媒体网络请求失败", status_code=502)
