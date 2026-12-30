@@ -87,8 +87,10 @@ _STRONG_PROMPT_CUES = ("找", "推荐", "类似", "想看", "有没有", "适合
                        "仙侠", "赘婿", "神医", "战神", "甜宠", "虐恋", "高分", "好看",
                        "爽", "爽感", "治愈", "悬疑", "反转", "高智商", "烧脑", "搞笑",
                        "帮我", "来点", "有什么", "哪些")
-_GENRE_PROMPT_CUES = ("电影", "电视剧", "短剧", "动漫", "综艺", "纪录片", "韩剧", "美剧",
-                      "日剧", "犯罪", "刑侦", "科幻", "恐怖", "古装", "奇幻")
+_GENRE_PROMPT_CUES = ("电影", "电视剧", "短剧", "网剧", "动漫", "动画", "番剧", "国漫",
+                      "日漫", "综艺", "纪录片", "韩剧", "美剧", "日剧", "犯罪", "刑侦",
+                      "科幻", "恐怖", "惊悚", "古装", "奇幻", "动作", "喜剧", "爱情",
+                      "战争", "灾难", "冒险", "武侠", "家庭", "音乐", "歌舞")
 _GENRE_SUFFIXES = ("片", "剧", "电影", "电视剧", "短剧", "动漫", "综艺", "纪录片")
 _SEASON_MARK_RE = re.compile(
     r"第\s*[0-9一二三四五六七八九十]+\s*[季集]|\bseason\s*\d+\b|\bs\d{1,2}(?:e\d{1,2})?\b",
@@ -153,8 +155,8 @@ def _int(value, default: int = 0) -> int:
 _KIND_TERMS = (
     ("short_drama", ("短剧", "爽剧", "微短剧")),
     ("movie", ("电影", "影片", "大片", "院线")),
-    ("series", ("电视剧", "剧集", "连续剧", "美剧", "韩剧", "日剧", "港剧", "台剧", "国产剧")),
-    ("anime", ("动漫", "动画", "番剧")),
+    ("series", ("电视剧", "剧集", "连续剧", "美剧", "韩剧", "日剧", "港剧", "台剧", "国产剧", "网剧")),
+    ("anime", ("动漫", "动画", "番剧", "国漫", "日漫")),
     ("variety", ("综艺", "真人秀")),
     ("documentary", ("纪录片",)),
 )
@@ -198,6 +200,9 @@ def _prompt_intents(prompt: str):
              if any(term in clean for term in terms)}
     if not kinds and clean.endswith("片") and "纪录片" not in clean:
         kinds.add("movie")
+    if not kinds and clean.endswith("剧") and clean not in (
+            "喜剧", "悲剧", "歌剧", "音乐剧", "舞剧"):
+        kinds.add("series")
     hard_set = {term for term in _HARD_INTENT_TERMS if term in clean}
     for cue, canonical in _INTENT_SYNONYMS:
         if cue in clean:
@@ -219,7 +224,8 @@ def _kind_match(card, kinds: set) -> bool:
         return True
     if "short_drama" in kinds and kind == "short_drama":
         return True
-    if "anime" in kinds and (kind == "anime" or "动漫" in type_name or "动画" in type_name):
+    if "anime" in kinds and (kind == "anime" or "动漫" in type_name or "动画" in type_name
+                             or "番剧" in type_name or "国漫" in type_name or "日漫" in type_name):
         return True
     if "variety" in kinds and (kind == "variety" or "综艺" in type_name):
         return True

@@ -2034,6 +2034,10 @@ html.ui-smooth{scroll-behavior:auto}
           <button class="small ghost" onclick="dpAiExample('找一部高智商悬疑反转电影')">悬疑反转电影</button>
           <button class="small ghost" onclick="dpAiExample('主角穿越或重生逆袭的爽感短剧')">穿越重生短剧</button>
         </div>
+        <div class="row" id="dpAiHistoryRow" style="display:none;gap:6px;flex-wrap:wrap;margin-top:6px">
+          <span class="hint sm">最近：</span><span id="dpAiHistory" class="row" style="gap:6px;flex-wrap:wrap"></span>
+          <button class="small ghost" onclick="dpAiHistoryClear()">清空</button>
+        </div>
         <div class="hint" id="dpAiMsg">—</div>
         <div id="dpAiAnswer" class="hint" style="display:none;white-space:pre-wrap;line-height:1.6"></div>
         <div id="dpAiCards" class="dp-cards" style="margin-top:10px"></div>
@@ -4309,6 +4313,7 @@ async function loadDongpianPage(){
     if(!r||r.code!==0){toast((r&&r.msg)||"读取懂片帝状态失败","fail");return;}
     DP_STATUS=r.data||{};
     dpRender();
+    if(typeof dpAiHistoryRender==="function")dpAiHistoryRender();
   }catch(e){
     const msg=$("dpAuthMsg");if(msg)msg.textContent="读取懂片帝状态失败："+(e.message||e);
   }
@@ -4486,6 +4491,65 @@ async function dpPlayLine(btn){
   }catch(e){toast("打开懂片帝线路失败："+(e.message||e),"fail");}
   finally{if(btn){btn.disabled=false;btn.textContent=oldText;}}
 }
+const DP_AI_HISTORY_KEY="fnmedia_dp_ai_history_v1";
+function dpAiHistoryRead(){
+  try{
+    const raw=localStorage.getItem(DP_AI_HISTORY_KEY);
+    const arr=JSON.parse(raw||"[]");
+    return Array.isArray(arr)?arr.filter(function(x){return x&&x.q&&Array.isArray(x.cards);}):[];
+  }catch(e){return [];}
+}
+function dpAiHistoryWrite(arr){
+  try{localStorage.setItem(DP_AI_HISTORY_KEY,JSON.stringify((arr||[]).slice(0,5)));}catch(e){}
+}
+function dpAiHistoryRender(){
+  const row=$("dpAiHistoryRow"), box=$("dpAiHistory");
+  if(!row||!box)return;
+  const arr=dpAiHistoryRead();
+  if(!arr.length){row.style.display="none";box.innerHTML="";return;}
+  row.style.display="";
+  box.innerHTML=arr.map(function(h,i){
+    return '<button class="small ghost" onclick="dpAiHistoryOpen('+i+')">'+esc(h.q)+'</button>';
+  }).join("");
+}
+function dpAiHistorySave(q,d){
+  const arr=dpAiHistoryRead().filter(function(x){return x.q!==q;});
+  arr.unshift({q:q,answer:d.answer||"",cards:Array.isArray(d.cards)?d.cards:[],fallback:!!d.fallback,ts:Date.now()});
+  dpAiHistoryWrite(arr);dpAiHistoryRender();
+}
+function dpAiHistoryClear(){
+  try{localStorage.removeItem(DP_AI_HISTORY_KEY);}catch(e){}
+  dpAiHistoryRender();
+}
+function dpAiRenderCards(cards){
+  const box=$("dpAiCards");
+  if(!box)return;
+  cards=Array.isArray(cards)?cards:[];
+  box.innerHTML=cards.map(function(c){
+    const title=esc(c.title||"");
+    const poster=esc(c.poster||"");
+    const extra=c.extra||{};
+    const kind=extra.content_kind||"";
+    const kindLabel=({movie:"电影",series:"剧集",anime:"动漫",variety:"综艺",short_drama:"短剧"})[kind]||"";
+    const eps=Number(extra.total_episodes||0);
+    const lineBits=["懂片帝线路"];
+    if(kindLabel)lineBits.push(kindLabel);
+    if(eps>0)lineBits.push(kind==="movie"?"1 集":("共 "+eps+" 集"));
+    const lineText=lineBits.join(" · ");
+    const meta=[c.type_name,c.year,c.remarks].filter(Boolean).map(esc).join(" · ");
+    return '<div class="dp-card">'+(poster?'<img loading="lazy" src="'+poster+'" alt="" onerror="this.style.display=\'none\'">':'')+'<div class="dp-t">'+title+'</div><div class="dp-m"><b>'+esc(lineText)+'</b></div>'+(meta?'<div class="dp-m">'+meta+'</div>':'')+'<div class="dp-b" style="display:flex;gap:6px;flex-wrap:wrap"><button class="primary small" data-title="'+title+'" data-card-id="'+esc(c.id||"")+'" onclick="dpPlayLine(this)">播放懂片帝线路</button><button class="small ghost" data-title="'+title+'" onclick="dpCopyTitle(this)">复制片名</button></div></div>';
+  }).join("") || '<div class="hint">没有足够匹配的结果，换个描述试试。</div>';
+}
+function dpAiHistoryOpen(i){
+  const arr=dpAiHistoryRead(), h=arr[i];
+  if(!h)return;
+  const msgs=$("dpAiMsg"), ans=$("dpAiAnswer"), pill=$("dpAiPill");
+  if(msgs)msgs.textContent="历史结果（未重新消耗 AI 词元） · 找到 "+h.cards.length+" 部";
+  if(ans){ans.style.display=h.answer?"":"none";ans.textContent=h.answer||"";}
+  dpAiRenderCards(h.cards);
+  if(pill){pill.textContent="历史";pill.className="pill off";}
+  const q=$("dpPrompt");if(q)q.value=h.q;
+}
 function dpAiExample(q){
   const el=$("dpPrompt");if(el)el.value=q;
   dpAiSearch();
@@ -4505,22 +4569,8 @@ async function dpAiSearch(){
     const d=r.data||{}, cards=Array.isArray(d.cards)?d.cards:[];
     if(msg)msg.textContent=(d.fallback?"AI 未返回片库卡，已切换目录快搜；":"")+(cards.length?("找到 "+cards.length+" 部（懂片帝线路、集数已显示），可复制片名去飞牛搜索，或在懂片帝独立库中观看。"):"没有足够匹配的结果，换个描述试试。");
     if(ans&&d.answer){ans.style.display="";ans.textContent=d.answer;}
-    if(box){
-      box.innerHTML=cards.map(function(c){
-        const title=esc(c.title||"");
-        const poster=esc(c.poster||"");
-        const extra=c.extra||{};
-        const kind=extra.content_kind||"";
-        const kindLabel=({movie:"电影",series:"剧集",anime:"动漫",variety:"综艺",short_drama:"短剧"})[kind]||"";
-        const eps=Number(extra.total_episodes||0);
-        const lineBits=["懂片帝线路"];
-        if(kindLabel)lineBits.push(kindLabel);
-        if(eps>0)lineBits.push(kind==="movie"?"1 集":("共 "+eps+" 集"));
-        const lineText=lineBits.join(" · ");
-        const meta=[c.type_name,c.year,c.remarks].filter(Boolean).map(esc).join(" · ");
-        return '<div class="dp-card">'+(poster?'<img loading="lazy" src="'+poster+'" alt="" onerror="this.style.display=\'none\'">':'')+'<div class="dp-t">'+title+'</div><div class="dp-m"><b>'+esc(lineText)+'</b></div>'+(meta?'<div class="dp-m">'+meta+'</div>':'')+'<div class="dp-b" style="display:flex;gap:6px;flex-wrap:wrap"><button class="primary small" data-title="'+title+'" data-card-id="'+esc(c.id||"")+'" onclick="dpPlayLine(this)">播放懂片帝线路</button><button class="small ghost" data-title="'+title+'" onclick="dpCopyTitle(this)">复制片名</button></div></div>';
-      }).join("") || '<div class="hint">没有足够匹配的结果，换个描述试试。</div>';
-    }
+    dpAiRenderCards(cards);
+    dpAiHistorySave(q,d);
     if(pill){pill.textContent=d.fallback?"已回退":"完成";pill.className="pill "+(d.fallback?"off":"on");}
     loadDongpianPage().catch(function(){});
   }catch(e){
