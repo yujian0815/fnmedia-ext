@@ -1,0 +1,67 @@
+{
+  "id": "dongpian",
+  "name": "懂片帝",
+  "driver": "dongpian",
+  "enabled": true,
+  "verified": true,
+  "base": "https://www.dongpian.ai",
+  "page_size": 8,
+  "timeout": 20,
+  "prefer": "hls",
+  "avoid_4k": true,
+  "prefer_providers": [
+    "bytevod-yun-1080",
+    "bytevod-cloudflare",
+    "official-r"
+  ],
+  "home_sort": "trending",
+  "home_window": "week",
+  "media_direct": true,
+  "media_cross_origin": true,
+  "media_origin_suffixes": [
+    "110.42.52.12",
+    "wikjdd.cn",
+    "cmecloud.cn",
+    "xlzyd.com",
+    "jisuts.com",
+    "ymuuy.com",
+    "wsyzym3u8.com",
+    "xgplay17.com",
+    "modujx17.com",
+    "xluuss.com",
+    "bfvvs.com",
+    "jisuzyv.com",
+    "zshtys888.com"
+  ],
+  "verified_at": "2026-12-29T11:19:01+0800",
+  "last_verify": {
+    "ok": true,
+    "steps": [
+      {
+        "step": "categories",
+        "ok": true,
+        "detail": "5 项"
+      },
+      {
+        "step": "home",
+        "ok": true,
+        "detail": "24 条"
+      },
+      {
+        "step": "detail",
+        "ok": true,
+        "detail": "共 31 集"
+      },
+      {
+        "step": "play",
+        "ok": true,
+        "detail": "kind=hls（第 3/9 个分集可播）"
+      },
+      {
+        "step": "manifest",
+        "ok": true,
+        "detail": "1005 行 / 499 分片 / 1 主机"
+      }
+    ]
+  }
+}

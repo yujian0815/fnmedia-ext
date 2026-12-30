@@ -3312,6 +3312,28 @@ async def lifespan(app: FastAPI):
                   ext_auth.tighten_state_permissions(_state_dir))
     except Exception as exc:  # noqa: BLE001
         _log.warning("state permission tightening failed: %r", exc)
+    # 随插件分发的懂片帝引擎：已有源时迁移旧地址；全新安装（真实 state）自动登记。
+    try:
+        import dongpian_bundled as _dpb
+        _auto_bundled = not os.environ.get("FNM_STATE_DIR") and not os.environ.get("FNM_DATA_DIR")
+        if _dongpian_source() is not None or _auto_bundled:
+            _dp_base = await asyncio.to_thread(_dpb.ensure_started, _state_dir)
+            if _dp_base:
+                _sync_dongpian_source_api()
+                if _dongpian_source() is None and _auto_bundled:
+                    _ok, _sid = config.add_source(
+                        "懂片帝", _dpb.cms_api(), enabled=True, standalone=True)
+                    if _ok:
+                        try:
+                            import driver_admin as _drv
+                            _drv._ensure_dongpian_priority(config, _sid)
+                        except Exception as exc:  # noqa: BLE001
+                            _log.warning("dongpian bundled priority failed: %r", exc)
+                        _log.info("dongpian bundled source registered: %s", _sid)
+                _sync_dongpian_source_api()
+                _log.info("dongpian bundled engine ready: %s", _dp_base)
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("dongpian bundled engine startup failed: %r", exc)
     # 本地直连令牌：UDS 请求不再仅凭 Host 放行（防反代伪造 Host 绕过鉴权），
     # 本机自调用/运维脚本须带 X-Fnmedia-Local；令牌值不进日志。
     try:
@@ -3628,6 +3650,11 @@ async def lifespan(app: FastAPI):
             pass
         try:
             await asyncio.to_thread(store.close)
+        except Exception:
+            pass
+        try:
+            import dongpian_bundled as _dpb
+            _dpb.stop()
         except Exception:
             pass
         try:
@@ -26477,10 +26504,49 @@ def _dongpian_source():
     return None
 
 
+def _sync_dongpian_source_api() -> bool:
+    """把懂片帝源地址指向随插件分发的内置引擎，保留源 ID/优先级。"""
+    try:
+        import dongpian_bundled as _dpb
+        base = _dpb.base_url()
+        if not base:
+            return False
+        target = base.rstrip("/") + "/s/dongpian/provide/vod/at/json"
+        cfg = config.get()
+        sources = cfg.get("sources") or []
+        changed = False
+        for row in sources:
+            api = str(row.get("api") or "")
+            if "/s/dongpian/" in api.lower() or providers.is_semantic_source(row):
+                if api != target:
+                    row["api"] = target
+                    changed = True
+        if changed:
+            config.save({"sources": sources})
+            _log.info("dongpian source api -> bundled engine: %s", target)
+        return changed
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("dongpian source api sync failed: %r", exc)
+        return False
+
+
 async def _dongpian_engine(path: str, payload: dict | None = None,
                             timeout: float = 25.0):
     import driver_admin as _drv
-    state = _drv._read()
+    state = None
+    try:
+        import dongpian_bundled as _dpb
+        base = _dpb.base_url()
+        if not base:
+            base = await netutil.run_blocking_source(_dpb.ensure_started)
+            if base:
+                _sync_dongpian_source_api()
+        if base:
+            state = {"engine_url": base}
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("dongpian bundled engine unavailable, fallback external: %r", exc)
+    if state is None:
+        state = _drv._read()
     return await netutil.run_blocking_source(
         lambda: _drv._engine_json(state, path, payload, timeout=timeout))
 

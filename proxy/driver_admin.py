@@ -653,6 +653,29 @@ def _ensure_dongpian_priority(store, sid: str) -> None:
     store.save({"source_priority": pr})
 
 
+def _set_source_api(store, sid: str, api: str) -> int:
+    if not sid or not api:
+        return 0
+    changed = 0
+    cfg = store.get()
+    for row in cfg.get("sources", []):
+        if row.get("id") == sid and str(row.get("api") or "") != api:
+            row["api"] = api
+            changed += 1
+    if changed:
+        store.save({"sources": cfg.get("sources", [])})
+    return changed
+
+
+def _bundled_dongpian_api() -> str:
+    try:
+        import dongpian_bundled as _dpb
+        base = _dpb.ensure_started()
+        return (base.rstrip("/") + "/s/dongpian/provide/vod/at/json") if base else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def _reconcile(state: dict, engine: str, bundle_url: str,
                 store=None, fetcher=None) -> dict:
     """按引擎配置包对齐 fnmedia 源：新增/恢复启用、停用已关闭、删除已移除。"""
@@ -661,11 +684,19 @@ def _reconcile(state: dict, engine: str, bundle_url: str,
     version, sites = _parse_bundle(raw, engine)
     store = _store(store)
     mapping, registered, warnings = {}, [], []
+    _dp_api = _bundled_dongpian_api()
+    if _dp_api:
+        for row in store.all_sources():
+            if "/s/dongpian/" in str(row.get("api") or "").lower() \
+                    or str(row.get("name") or "") == "懂片帝":
+                _set_source_api(store, row["id"], _dp_api)
     for site in sites:
         if not site["enabled"]:
             continue
         api = site["api"] or "%s/s/%s/provide/vod/at/json" % (
             engine.rstrip("/"), site["id"])
+        if site["id"] == "dongpian" and _dp_api:
+            api = _dp_api
         ok, info = store.add_source(site["name"] or site["id"], api,
                                     enabled=True,
                                     standalone=(site["id"] == "dongpian"),
