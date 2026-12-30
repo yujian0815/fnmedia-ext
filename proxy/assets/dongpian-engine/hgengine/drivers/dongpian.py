@@ -185,6 +185,44 @@ _NO_MATCH_RE = re.compile(
 _TITLE_STRIP_RE = re.compile(r"[\s·:：,，.。!！?？、\-—_/\\()（）《》]+")
 
 
+def _season_entries(wire: dict, default_variant: str = "") -> list[dict]:
+    """从详情/列表的 seasons 或 variants 提取可播放季（供多季线路展示）。"""
+    raw = wire.get("seasons") if isinstance(wire.get("seasons"), list) else []
+    if not raw and isinstance(wire.get("variants"), list):
+        raw = wire.get("variants")
+    entries = []
+    seen = set()
+    order = 0
+    for season in raw:
+        if not isinstance(season, dict):
+            continue
+        vid = _first(season.get("variant_id"), season.get("id"), season.get("selected_variant_id"))
+        if not vid or vid in seen:
+            continue
+        if season.get("has_playback") is False:
+            continue
+        count = _int(season.get("available_episode_count"), 0)
+        if count <= 0:
+            count = _int(season.get("episode_count"), 0)
+        if count <= 0:
+            continue
+        label = _first(season.get("season_label"), season.get("title"))
+        number = _int(season.get("season_number"), 0)
+        if not label and number > 0:
+            label = "第%d季" % number
+        label = label or ("第%d季" % (len(entries) + 1))
+        seen.add(vid)
+        entries.append({"variant_id": vid, "label": label[:24],
+                        "count": count, "order": number or len(entries) + 1,
+                        "raw_order": order})
+        order += 1
+    entries.sort(key=lambda item: (item["order"], item["raw_order"]))
+    for item in entries:
+        item.pop("order", None)
+        item.pop("raw_order", None)
+    return entries
+
+
 def _card_value(card, key, default=""):
     if isinstance(card, dict):
         return card.get(key, default)
@@ -1017,6 +1055,9 @@ class DongpianSite:
             type_name = KIND_LABELS.get(kind, kind)
         count = self._episode_count_hint(wire, variant_id)
         extra = {"total_episodes": count} if count > 0 else {}
+        seasons = _season_entries(wire, variant_id)
+        if len(seasons) > 1:
+            extra["seasons"] = seasons
         if kind:
             extra["content_kind"] = kind
         return MediaCard(
@@ -1212,6 +1253,12 @@ class DongpianSite:
         remarks = _first(raw.get("remarks"), raw.get("episode_progress_text"))
         if not remarks and episodes:
             remarks = "共%d集" % len(episodes)
+        detail_extra = {"total_episodes": len(episodes),
+                        "work_id": _first(raw.get("work_id")),
+                        "content_kind": _first(raw.get("content_kind"))}
+        seasons = _season_entries(raw, variant_id)
+        if len(seasons) > 1:
+            detail_extra["seasons"] = seasons
         return MediaDetail(
             id=variant_id or media_id,
             title=_first(raw.get("title"), card.title),
@@ -1223,9 +1270,7 @@ class DongpianSite:
             actor=" / ".join(_text(a) for a in actor_list if _text(a))[:200],
             remarks=remarks,
             episodes=episodes,
-            extra={"total_episodes": len(episodes),
-                   "work_id": _first(raw.get("work_id")),
-                   "content_kind": _first(raw.get("content_kind"))},
+            extra=detail_extra,
         )
 
     @staticmethod

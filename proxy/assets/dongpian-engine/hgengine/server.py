@@ -144,6 +144,33 @@ def card_episode_count(card) -> int:
     return 1
 
 
+def _multi_season_cms(site, site_id: str, base: str, seasons) -> tuple[str, str]:
+    """多季卡片：每季一条 CMS 线路，播放 URL 以该季 variant id 为段首。"""
+    if not isinstance(seasons, list):
+        return "", ""
+    froms, groups = [], []
+    suffix = getattr(site, "stream_suffix", ".m3u8")
+    for season in seasons:
+        if not isinstance(season, dict):
+            continue
+        vid = str(season.get("variant_id") or "").strip()
+        try:
+            count = int(season.get("count") or 0)
+        except (TypeError, ValueError):
+            count = 0
+        label = str(season.get("label") or "").strip()
+        if not vid or count <= 0:
+            continue
+        q = urllib.parse.quote(vid, safe="")
+        froms.append(f"{site.name}｜{label or vid}")
+        groups.append("#".join(
+            f"第{ep}集{DOLLAR}{base}/s/{site_id}/play/{q}/{ep}{suffix}"
+            for ep in range(1, min(count, 1000) + 1)))
+    if len(froms) <= 1:
+        return "", ""
+    return "$$$".join(froms), "$$$".join(groups)
+
+
 def card_to_cms(site, site_id: str, card, base: str) -> dict:
     vid = card.id
     out = {
@@ -158,6 +185,12 @@ def card_to_cms(site, site_id: str, card, base: str) -> dict:
         "vod_content": card.intro,
     }
     if vid:
+        seasons = (getattr(card, "extra", None) or {}).get("seasons")
+        froms, groups = _multi_season_cms(site, site_id, base, seasons)
+        if froms:
+            out["vod_play_from"] = froms
+            out["vod_play_url"] = groups
+            return out
         out["vod_play_from"] = site.name
         suffix = getattr(site, "stream_suffix", ".m3u8")
         qid = urllib.parse.quote(str(vid), safe="")
@@ -169,14 +202,7 @@ def card_to_cms(site, site_id: str, card, base: str) -> dict:
 
 def detail_to_cms(site, site_id: str, det, base: str) -> dict:
     suffix = getattr(site, "stream_suffix", ".m3u8")
-    names = [ep.title for ep in det.episodes]
-    # 影片 id 可能是「栏目/单词」或整段播放页地址，必须编码成单段路径，
-    # 否则 /play/<id>/<ref>.m3u8 会被路由按斜杠拆开，选集地址取不到。
-    qid = urllib.parse.quote(str(det.id), safe="")
-    urls = [f"{base}/s/{site_id}/play/{qid}/"
-            f"{urllib.parse.quote(ep.play_ref, safe='')}{suffix}"
-            for ep in det.episodes]
-    return {
+    out = {
         "vod_id": det.id,
         "vod_name": det.title,
         "vod_pic": poster_url(site, site_id, det.poster, base, det.id),
@@ -186,9 +212,23 @@ def detail_to_cms(site, site_id: str, det, base: str) -> dict:
         "vod_score": det.score,
         "vod_actor": det.actor,
         "vod_remarks": det.remarks,
-        "vod_play_from": site.name,
-        "vod_play_url": "#".join(f"{n}{DOLLAR}{u}" for n, u in zip(names, urls)),
     }
+    seasons = (getattr(det, "extra", None) or {}).get("seasons")
+    froms, groups = _multi_season_cms(site, site_id, base, seasons)
+    if froms:
+        out["vod_play_from"] = froms
+        out["vod_play_url"] = groups
+        return out
+    names = [ep.title for ep in det.episodes]
+    # 影片 id 可能是「栏目/单词」或整段播放页地址，必须编码成单段路径，
+    # 否则 /play/<id>/<ref>.m3u8 会被路由按斜杠拆开，选集地址取不到。
+    qid = urllib.parse.quote(str(det.id), safe="")
+    urls = [f"{base}/s/{site_id}/play/{qid}/"
+            f"{urllib.parse.quote(ep.play_ref, safe='')}{suffix}"
+            for ep in det.episodes]
+    out["vod_play_from"] = site.name
+    out["vod_play_url"] = "#".join(f"{n}{DOLLAR}{u}" for n, u in zip(names, urls))
+    return out
 
 
 def page_to_cms(site, site_id: str, page, base: str) -> dict:
