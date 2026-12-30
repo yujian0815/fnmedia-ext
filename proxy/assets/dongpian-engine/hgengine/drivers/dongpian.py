@@ -83,8 +83,10 @@ _BUNDLE_JS_RES = (
 )
 _EPISODES_RE = re.compile(r"(\d+)\s*集")
 _STRONG_PROMPT_CUES = ("找", "推荐", "类似", "想看", "有没有", "适合", "求", "一部",
-                       "主角", "剧情", "穿越", "重生", "高分", "好看", "爽", "治愈",
-                       "悬疑", "反转", "帮我", "来点", "有什么", "哪些")
+                       "主角", "剧情", "穿越", "重生", "逆袭", "复仇", "打脸", "修仙",
+                       "仙侠", "赘婿", "神医", "战神", "甜宠", "虐恋", "高分", "好看",
+                       "爽", "爽感", "治愈", "悬疑", "反转", "高智商", "烧脑", "搞笑",
+                       "帮我", "来点", "有什么", "哪些")
 _GENRE_PROMPT_CUES = ("电影", "电视剧", "短剧", "动漫", "综艺", "纪录片", "韩剧", "美剧",
                       "日剧", "犯罪", "刑侦", "科幻", "恐怖", "古装", "奇幻")
 _GENRE_SUFFIXES = ("片", "剧", "电影", "电视剧", "短剧", "动漫", "综艺", "纪录片")
@@ -167,6 +169,12 @@ _SOFT_INTENT_TERMS = (
     "高分", "好看", "精彩", "爽感", "爽", "治愈", "轻松", "搞笑", "感动", "深刻",
     "经典", "热门", "冷门", "新片", "大片", "主角", "故事", "剧情", "紧凑",
 )
+_INTENT_SYNONYMS = (
+    ("搞笑", "喜剧"),
+    ("爽感", "爽"),
+    ("高智商", "悬疑"),
+    ("烧脑", "悬疑"),
+)
 _ANSWER_BOOK_RE = re.compile(r"《([^》]{1,120})》")
 _NO_MATCH_RE = re.compile(
     r"没有找到|未找到|没有足够|暂无|无匹配|没有合适|找不到|没有符合|无法找到")
@@ -190,7 +198,12 @@ def _prompt_intents(prompt: str):
              if any(term in clean for term in terms)}
     if not kinds and clean.endswith("片") and "纪录片" not in clean:
         kinds.add("movie")
-    hard = [term for term in _HARD_INTENT_TERMS if term in clean]
+    hard_set = {term for term in _HARD_INTENT_TERMS if term in clean}
+    for cue, canonical in _INTENT_SYNONYMS:
+        if cue in clean:
+            hard_set.add(canonical)
+    hard = [term for term in _HARD_INTENT_TERMS if term in hard_set]
+    hard.extend(sorted(t for t in hard_set if t not in hard))
     soft = [term for term in _SOFT_INTENT_TERMS if term in clean]
     return kinds, hard, soft
 

@@ -143,6 +143,9 @@ class SemanticPromptTests(unittest.TestCase):
         self.assertTrue(appmod._looks_like_prompt("恐怖片"))
         self.assertTrue(appmod._looks_like_prompt("电影"))
         self.assertTrue(appmod._looks_like_prompt("古装奇幻"))
+        self.assertTrue(appmod._looks_like_prompt("搞笑"))
+        self.assertTrue(appmod._looks_like_prompt("逆袭"))
+        self.assertTrue(appmod._looks_like_prompt("高智商"))
 
 class SemanticOnlinePathTests(unittest.IsolatedAsyncioTestCase):
     async def test_prompt_semantic_search_returns_directory_cards(self):
