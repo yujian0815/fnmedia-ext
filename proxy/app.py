@@ -655,13 +655,29 @@ def _apply_seg_prefetch() -> dict:
     只改预取窗口、并发与内存缓存池参数，不改当前分片回源/解密/网盘路径。
     """
     cfg = config.get()
+    import sys as _sys
+    import state_paths as _sp
+    # unittest/pytest 默认不落盘，避免单测往仓库 state 写分片；显式
+    # FNM_SEG_DISK_FORCE=1 时才在测试里启用磁盘池。
+    _test_env = bool(os.environ.get("PYTEST_CURRENT_TEST")
+                     or "unittest" in _sys.modules or "pytest" in _sys.modules)
+    _disk_on = bool(cfg.get("seg_prefetch_disk_enabled", True))
+    if _test_env and os.environ.get("FNM_SEG_DISK_FORCE") != "1":
+        _disk_on = False
     try:
+        _disk_dir = _sp.data_dir("seg-cache") if _disk_on else ""
         info = segprefetch.configure(
             enabled=bool(cfg.get("seg_prefetch_enabled", True)),
             lookahead=cfg.get("seg_prefetch_ahead", 3),
             concurrency=cfg.get("seg_prefetch_concurrency", 2),
             cache_ttl=cfg.get("seg_prefetch_cache_ttl_sec", 120),
-            cache_mb=cfg.get("seg_prefetch_cache_mb", 128))
+            cache_mb=cfg.get("seg_prefetch_cache_mb", 128),
+            disk_enabled=_disk_on,
+            disk_ttl=cfg.get("seg_prefetch_disk_ttl_sec", 86400),
+            disk_mb=cfg.get("seg_prefetch_disk_mb", 2048),
+            disk_dir=_disk_dir,
+            episode_enabled=bool(cfg.get("seg_prefetch_episode_enabled", True)) and _disk_on,
+            episode_limit=cfg.get("seg_prefetch_episode_limit", 0))
     except Exception:  # noqa: BLE001
         return {}
     # 并发数变了：换新信号量（在途任务继续用旧闸门收尾）。
@@ -23038,6 +23054,7 @@ try:
 except (TypeError, ValueError):
     _SEG_PREFETCH_JOIN_WAIT = 0.4
 _SEG_PREFETCH_TASKS: dict[str, asyncio.Task] = {}
+_SEG_EPISODE_KICKED: set[str] = set()
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 
@@ -23178,6 +23195,22 @@ def _seg_prefetch_response(request: Request, hit) -> Response:
     return Response(content=body, status_code=int(status or 200), headers=hs)
 
 
+def _seg_cached_response(request: Request, hit) -> Response:
+    """内存/磁盘命中共用：支持 Range，头按既有分片契约收敛。"""
+    status, src_headers, body = hit
+    _rng = _parse_single_range(request.headers.get("range", ""), len(body or b""))
+    if _rng is not None:
+        _st, _en = _rng
+        _body = (body or b"")[_st:_en + 1]
+        return Response(content=_body, status_code=206, headers={
+            "Content-Type": "video/mp2t",
+            "Content-Length": str(len(_body)),
+            "Content-Range": f"bytes {_st}-{_en}/{len(body or b'')}",
+            "Accept-Ranges": "bytes",
+            "Access-Control-Allow-Origin": "*"})
+    return _seg_prefetch_response(request, hit)
+
+
 async def _seg_prefetch_task(request: Request, url: str, headers: dict,
                              dec: dict | None = None) -> None:
     """后台拉下一片进内存。所有异常吞掉：预取只是加速，失败等于没做。"""
@@ -23239,6 +23272,8 @@ async def _seg_prefetch_task(request: Request, url: str, headers: dict,
             if not body:
                 return
             segprefetch.put(url, 200, hdrs, body)
+            if segprefetch.DISK_ENABLED:
+                await segprefetch.disk_put(url, 200, hdrs, body)
             segprefetch.mark_prefetched()
     except Exception as exc:  # noqa: BLE001
         _log.debug("seg prefetch skip %s %s", type(exc).__name__, url[:80])
@@ -23270,7 +23305,19 @@ def _seg_kick_window(request: Request, src_url: str, headers: dict,
     if not segprefetch.ENABLED or not src_url:
         return
     try:
-        urls = segprefetch.window_of(src_url, count)
+        urls = []
+        if segprefetch.DISK_ENABLED and segprefetch.EPISODE_ENABLED:
+            _root = segprefetch.chain_root(src_url)
+            # 整集预取每个分片链只发起一次；后续仍用 3 片窗口接力，避免每个
+            # 分片命中都遍历整集重新登记任务。
+            if not _root or _root not in _SEG_EPISODE_KICKED:
+                urls = segprefetch.episode_window(src_url)
+                if _root:
+                    _SEG_EPISODE_KICKED.add(_root)
+                    if len(_SEG_EPISODE_KICKED) > 2000:
+                        _SEG_EPISODE_KICKED.clear()
+        if not urls:
+            urls = segprefetch.window_of(src_url, count)
     except Exception:  # noqa: BLE001
         urls = []
     if not urls:
@@ -23406,18 +23453,7 @@ async def hls_seg(mg: str, request: Request):
         if _hit is not None:
             # 命中也要接力预取下一片，否则「命中/回源」交替，每隔一片仍要等源站。
             _seg_relay_next(mg, request, src_url)
-            _rng = _parse_single_range(request.headers.get("range", ""),
-                                       len(_hit[2] or b""))
-            if _rng is not None:
-                _st, _en = _rng
-                _body = (_hit[2] or b"")[_st:_en + 1]
-                return Response(content=_body, status_code=206, headers={
-                    "Content-Type": "video/mp2t",
-                    "Content-Length": str(len(_body)),
-                    "Content-Range": f"bytes {_st}-{_en}/{len(_hit[2] or b'')}",
-                    "Accept-Ranges": "bytes",
-                    "Access-Control-Allow-Origin": "*"})
-            return _seg_prefetch_response(request, _hit)
+            return _seg_cached_response(request, _hit)
         # 播放器要的这一片正在后台预取：等它一小会儿，而不是再拉一模一样的第二份
         # （同一源站上重复拉流会把带宽减半）。等不到就照原路径回源，绝不卡播放。
         if segprefetch.inflight(src_url):
@@ -23426,7 +23462,7 @@ async def hls_seg(mg: str, request: Request):
                     _hit2 = segprefetch.take(src_url)
                     if _hit2 is not None:
                         _seg_relay_next(mg, request, src_url)
-                        return _seg_prefetch_response(request, _hit2)
+                        return _seg_cached_response(request, _hit2)
             except Exception:
                 pass
             # 预取未在短暂窗口内完成：播放器已经来要这一片，取消后台整段预取，
@@ -23438,7 +23474,12 @@ async def hls_seg(mg: str, request: Request):
                 _hit3 = None
             if _hit3 is not None:
                 _seg_relay_next(mg, request, src_url)
-                return _seg_prefetch_response(request, _hit3)
+                return _seg_cached_response(request, _hit3)
+        # 内存池未命中：查 NAS 磁盘分片池（整集预加载后，源站卡顿也能本地直发）。
+        _disk_hit = await segprefetch.disk_get(src_url)
+        if _disk_hit is not None:
+            _seg_relay_next(mg, request, src_url)
+            return _seg_cached_response(request, _disk_hit)
     if _is_pan_seg:
         picked = None
     else:
@@ -26020,6 +26061,9 @@ async def ext_set_config(request: Request):
         "seg_prefetch_enabled", "seg_prefetch_ahead",
         "seg_prefetch_concurrency", "seg_prefetch_cache_mb",
         "seg_prefetch_cache_ttl_sec",
+        "seg_prefetch_disk_enabled", "seg_prefetch_disk_mb",
+        "seg_prefetch_disk_ttl_sec", "seg_prefetch_episode_enabled",
+        "seg_prefetch_episode_limit",
         "ios_next_preload_enabled",
         "pan_cache_cleanup_enabled", "pan_cache_ttl_hours",
         "pan_cache_cleanup_interval_hours",
@@ -26070,7 +26114,8 @@ async def ext_set_config(request: Request):
         patch["search_client_pool_enabled"] = bool(
             patch["search_client_pool_enabled"])
     for _bk in ("t4_wall_placeholder_enabled", "wall_cache_compress_enabled",
-                "ios_next_preload_enabled", "seg_prefetch_enabled"):
+                "ios_next_preload_enabled", "seg_prefetch_enabled",
+                "seg_prefetch_disk_enabled", "seg_prefetch_episode_enabled"):
         if _bk in patch:
             patch[_bk] = bool(patch[_bk])
     for _wk, _lo, _hi in (("wall_cache_write_delay_sec", 0.1, 30.0),
@@ -26305,7 +26350,9 @@ async def ext_set_config(request: Request):
     if any(k in patch for k in (
             "seg_prefetch_enabled", "seg_prefetch_ahead",
             "seg_prefetch_concurrency", "seg_prefetch_cache_mb",
-            "seg_prefetch_cache_ttl_sec")):
+            "seg_prefetch_cache_ttl_sec", "seg_prefetch_disk_enabled",
+            "seg_prefetch_disk_mb", "seg_prefetch_disk_ttl_sec",
+            "seg_prefetch_episode_enabled", "seg_prefetch_episode_limit")):
         try:
             _apply_seg_prefetch()
         except Exception:

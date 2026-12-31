@@ -231,3 +231,22 @@
    `FNM_SEG_PREFETCH=0` 一票关闭并清空缓存池；`seg_prefetch_ahead=1` 可回退为
    原先单步下一片语义，`seg_prefetch_cache_mb=24` / `seg_prefetch_cache_ttl_sec=8`
    可回到原缓存规模。
+
+## 十七、2027-01-01 用户授权：NAS 磁盘分片缓存 + 整集预加载
+
+用户要求继续开发「整集预加载 + NAS 磁盘分片缓存」，在第十六节内存池基础上新增有界实现：
+
+1. **磁盘池**：`segprefetch` 增加 `state/seg-cache/` 落盘；默认开启，磁盘上限 2048MB、TTL 86400s
+   （`seg_prefetch_disk_mb` / `seg_prefetch_disk_ttl_sec` 可调，生效范围 64-8192MB / 60-604800s）。
+   预取分片（含 AES 解密后的明文 TS）写盘；`hls_seg` 内存未命中时查磁盘，命中仍按原有响应头/Range 契约直接返回；
+   磁盘写失败、读失败、过期均静默回退原流式回源。
+2. **整集预取**：`seg_prefetch_episode_enabled`（默认开，需磁盘池开启）在某个分片链首次点亮时，
+   按清单顺序后台预取当前分片之后的整集剩余分片；`seg_prefetch_episode_limit` 默认 0=不限（硬上限 2000）。
+   仍受 `seg_prefetch_concurrency`（默认 2）和磁盘容量/TTL 约束；同一分片链只发起一次，后续仍用 3 片窗口接力。
+3. **不改变**：当前分片回源/流式发送、AES 解密、选线/竞速/清单、网盘分片、iOS relay、URL 签名校验不变；
+   单测/PYTEST 环境默认不启用磁盘池（`FNM_SEG_DISK_FORCE=1` 可强制），避免污染 state。
+4. **开关**：`seg_prefetch_disk_enabled`、`seg_prefetch_episode_enabled` 及管理台「播放设置」可即时关闭/调整；
+   关闭磁盘池后不再读/写磁盘，已落盘文件保留到下一次清理/TTL。
+5. **边界**：此节明确覆盖第十六节“不落盘”的条文；整集预取只作用于普通 HLS GET 分片，会提前占用源站/NAS 带宽与磁盘，
+   由配置关闭；按用户要求默认开启。磁盘池不是全库缓存，容量满时按最旧写入淘汰。
+

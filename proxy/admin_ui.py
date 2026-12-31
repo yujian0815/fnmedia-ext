@@ -2205,15 +2205,25 @@ html.ui-smooth{scroll-behavior:auto}
         <label class="switch-row"><input type="checkbox" id="iosNextPreload"/>
           <span>iOS 下一集预加载<span class="sub">当前集播放稳定（转封装完成、CPU 回落）后，后台准备同剧同线下一集，最多 1 集、仅片长 >1 分钟；默认关闭，失败不影响当前播放，关闭即回原行为。低配 NAS 开启后可能增加 CPU/带宽占用，短剧/低配设备收益有限，建议按需开启。</span></span></label>
         <label class="switch-row"><input type="checkbox" id="segPrefetch"/>
-          <span>分片并行预拉取（内存缓存池）<span class="sub">播放 HLS 分片时，后台按清单顺序并行预取后续分片进内存缓存池，播放器随后请求时直接命中；只预取有限窗口、不落盘、不预取完整清单，网盘线不参与，失败不影响当前分片。低配/带宽紧张可减少预取片数或关闭。</span></span></label>
-        <label class="field" style="max-width:260px"><span>预取后续分片数（1-8）</span>
+          <span>分片并行预拉取（内存+磁盘缓存池）<span class="sub">播放 HLS 分片时，后台按清单顺序并行预取后续分片；内存池命中直接返回，开启磁盘池后命中也可由 NAS 本地磁盘下发。网盘线不参与，失败不影响当前分片。低配/带宽紧张可减少预取片数或关闭。</span></span></label>
+        <label class="field" style="max-width:260px"><span>预取后续分片数（内存窗口，1-8）</span>
           <input type="number" id="segPrefetchAhead" min="1" max="8" style="width:100%"/></label>
         <label class="field" style="max-width:260px"><span>预取并发（1-8）</span>
           <input type="number" id="segPrefetchConcurrency" min="1" max="8" style="width:100%"/></label>
-        <label class="field" style="max-width:260px"><span>缓存池上限（MB，8-1024）</span>
+        <label class="field" style="max-width:260px"><span>内存缓存上限（MB，8-1024）</span>
           <input type="number" id="segPrefetchCacheMb" min="8" max="1024" style="width:100%"/></label>
-        <label class="field" style="max-width:260px"><span>缓存有效期（秒，10-600）</span>
+        <label class="field" style="max-width:260px"><span>内存缓存有效期（秒，10-600）</span>
           <input type="number" id="segPrefetchTtl" min="10" max="600" style="width:100%"/></label>
+        <label class="switch-row"><input type="checkbox" id="segPrefetchDisk"/>
+          <span>NAS 磁盘分片缓存池<span class="sub">预取分片同时落盘到 state/seg-cache；播放器再次请求/源站卡顿时由 NAS 本地磁盘直接下发。默认开启；单测环境默认不落盘。</span></span></label>
+        <label class="field" style="max-width:260px"><span>磁盘缓存上限（MB，64-8192）</span>
+          <input type="number" id="segPrefetchDiskMb" min="64" max="8192" style="width:100%"/></label>
+        <label class="field" style="max-width:260px"><span>磁盘缓存有效期（秒，60-604800）</span>
+          <input type="number" id="segPrefetchDiskTtl" min="60" max="604800" style="width:100%"/></label>
+        <label class="switch-row"><input type="checkbox" id="segPrefetchEpisode"/>
+          <span>整集预加载<span class="sub">首次播放某个分片后，按清单顺序后台预取该集剩余分片进磁盘池（受磁盘上限/有效期约束）；需要磁盘池开启。会提前占用带宽和磁盘，按需开启。</span></span></label>
+        <label class="field" style="max-width:260px"><span>整集预取上限（片，0=不限制）</span>
+          <input type="number" id="segPrefetchEpisodeLimit" min="0" max="2000" style="width:100%"/></label>
         <label class="switch-row"><input type="checkbox" id="directPlay"/>
           <span>混合直连（视频分片不经 NAS 中转）<span class="sub">仅对验证可裸连的普通 HLS 直放线生效，播放端直连源站分片以省 NAS 带宽/负载；加密、去广告、解析线、网盘等自动回退中转。默认关闭。</span></span></label>
         <div class="btn-row"><button class="primary small" onclick="saveLines()">保存播放设置</button></div>
@@ -5262,6 +5272,11 @@ async function saveLines(){
     seg_prefetch_concurrency:Math.max(1,Math.min(8,parseInt($("segPrefetchConcurrency").value)||2)),
     seg_prefetch_cache_mb:Math.max(8,Math.min(1024,parseInt($("segPrefetchCacheMb").value)||128)),
     seg_prefetch_cache_ttl_sec:Math.max(10,Math.min(600,parseFloat($("segPrefetchTtl").value)||120)),
+    seg_prefetch_disk_enabled:$("segPrefetchDisk").checked,
+    seg_prefetch_disk_mb:Math.max(64,Math.min(8192,parseInt($("segPrefetchDiskMb").value)||2048)),
+    seg_prefetch_disk_ttl_sec:Math.max(60,Math.min(604800,parseFloat($("segPrefetchDiskTtl").value)||86400)),
+    seg_prefetch_episode_enabled:$("segPrefetchEpisode").checked,
+    seg_prefetch_episode_limit:Math.max(0,Math.min(2000,parseInt($("segPrefetchEpisodeLimit").value)||0)),
     direct_play_enabled:$("directPlay").checked};
   const r=await jpost("/v/api/ext/config",body);
   if(r.code===0){toast("已保存");Object.assign(CFG,body);}else toast("保存失败 "+r.msg,"fail");
@@ -5784,6 +5799,11 @@ async function init(){
     if($("segPrefetchConcurrency"))$("segPrefetchConcurrency").value=CFG.seg_prefetch_concurrency||2;
     if($("segPrefetchCacheMb"))$("segPrefetchCacheMb").value=CFG.seg_prefetch_cache_mb||128;
     if($("segPrefetchTtl"))$("segPrefetchTtl").value=CFG.seg_prefetch_cache_ttl_sec||120;
+    if($("segPrefetchDisk"))$("segPrefetchDisk").checked=CFG.seg_prefetch_disk_enabled!==false;
+    if($("segPrefetchDiskMb"))$("segPrefetchDiskMb").value=CFG.seg_prefetch_disk_mb||2048;
+    if($("segPrefetchDiskTtl"))$("segPrefetchDiskTtl").value=CFG.seg_prefetch_disk_ttl_sec||86400;
+    if($("segPrefetchEpisode"))$("segPrefetchEpisode").checked=CFG.seg_prefetch_episode_enabled!==false;
+    if($("segPrefetchEpisodeLimit"))$("segPrefetchEpisodeLimit").value=CFG.seg_prefetch_episode_limit||0;
     $("fastestMax").value=CFG.line_fastest_max||6;
     $("fastestTimeout").value=CFG.line_fastest_timeout||4;
     renderKw();

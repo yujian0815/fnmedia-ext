@@ -309,6 +309,11 @@ DEFAULTS = {
     "seg_prefetch_concurrency": 2,
     "seg_prefetch_cache_mb": 128,
     "seg_prefetch_cache_ttl_sec": 120,
+    "seg_prefetch_disk_enabled": True,
+    "seg_prefetch_disk_mb": 2048,
+    "seg_prefetch_disk_ttl_sec": 86400,
+    "seg_prefetch_episode_enabled": True,
+    "seg_prefetch_episode_limit": 0,
     # iOS 下一集预加载（体验优化，默认关闭）：仅在 iOS relay 路径、当前集转封装
     # 完成（CPU/带宽回落）且片长 >60s 后，准备同剧同线下一集的最多 1 集；
     # 失败静默，不影响当前播放、选线与记录；关闭即完全保持原行为。

@@ -14,8 +14,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import os
+import shutil
+import threading
 import time
 from collections import OrderedDict
 
@@ -52,7 +56,22 @@ CACHE_BYTES_MAX = _env_int("FNM_SEG_PREFETCH_CACHE_MB", 128, 8, 1024) * 1024 * 1
 LOOKAHEAD = _env_int("FNM_SEG_PREFETCH_AHEAD", 3, 1, 8)
 CONCURRENCY = _env_int("FNM_SEG_PREFETCH_CONCURRENCY", 2, 1, 8)
 
+# 磁盘分片池：默认关闭，由 app._apply_seg_prefetch 按 config 开启。必须显式配置目录，
+# 避免未初始化时把分片写进 repo/proxy/state。整集预取仅在磁盘池开启时生效。
+DISK_ENABLED = False
+DISK_TTL = 86400.0
+DISK_BYTES_MAX = 2048 * 1024 * 1024
+DISK_DIR = ""
+EPISODE_ENABLED = False
+EPISODE_LIMIT = 0
+_EPISODE_HARD_MAX = 2000
+_disk_lock = threading.RLock()
+_disk_index: "OrderedDict[str, tuple[float, int, str]]" = OrderedDict()
+_disk_bytes = 0
+_disk_loaded_dir = ""
+
 _next: "OrderedDict[str, tuple[float, str]]" = OrderedDict()
+_prev: "OrderedDict[str, tuple[float, str]]" = OrderedDict()
 _cache: "OrderedDict[str, tuple[float, int, dict, bytes]]" = OrderedDict()
 _startup_urls: set[str] = set()
 _inflight: "set[str]" = set()
@@ -65,10 +84,14 @@ _prefetched = 0
 
 
 def configure(*, enabled=None, lookahead=None, concurrency=None,
-              cache_ttl=None, cache_mb=None, cache_max=None) -> dict:
+              cache_ttl=None, cache_mb=None, cache_max=None,
+              disk_enabled=None, disk_ttl=None, disk_mb=None, disk_dir=None,
+              episode_enabled=None, episode_limit=None) -> dict:
     """按管理台配置热更新缓存池参数；环境变量（FNM_SEG_PREFETCH*）可作为
     运维级覆盖/紧急关闭。非法值钳制到安全范围。返回当前参数快照。"""
     global ENABLED, LOOKAHEAD, CONCURRENCY, CACHE_TTL, CACHE_MAX, CACHE_BYTES_MAX
+    global DISK_ENABLED, DISK_TTL, DISK_BYTES_MAX, DISK_DIR
+    global EPISODE_ENABLED, EPISODE_LIMIT
     if enabled is not None:
         ENABLED = bool(enabled)
     if (os.environ.get("FNM_SEG_PREFETCH") or "").strip().lower() in (
@@ -86,6 +109,19 @@ def configure(*, enabled=None, lookahead=None, concurrency=None,
             CACHE_BYTES_MAX // (1024 * 1024)) * 1024 * 1024
     if cache_max is not None:
         CACHE_MAX = _clamp_int(cache_max, 1, 256, CACHE_MAX)
+    if disk_enabled is not None:
+        DISK_ENABLED = bool(disk_enabled)
+    if disk_ttl is not None:
+        DISK_TTL = _clamp_float(disk_ttl, 60.0, 604800.0, DISK_TTL)
+    if disk_mb is not None:
+        DISK_BYTES_MAX = _clamp_int(disk_mb, 64, 8192,
+                                    DISK_BYTES_MAX // (1024 * 1024)) * 1024 * 1024
+    if disk_dir is not None:
+        DISK_DIR = str(disk_dir or "")
+    if episode_enabled is not None:
+        EPISODE_ENABLED = bool(episode_enabled)
+    if episode_limit is not None:
+        EPISODE_LIMIT = _clamp_int(episode_limit, 0, _EPISODE_HARD_MAX, EPISODE_LIMIT)
     # 运维环境变量优先级高于管理台（便于一键关闭/压测）
     LOOKAHEAD = _env_int("FNM_SEG_PREFETCH_AHEAD", LOOKAHEAD, 1, 8)
     CONCURRENCY = _env_int("FNM_SEG_PREFETCH_CONCURRENCY", CONCURRENCY, 1, 8)
@@ -98,6 +134,12 @@ def configure(*, enabled=None, lookahead=None, concurrency=None,
         _startup_urls.clear()
     else:
         _evict_cache()
+    if DISK_ENABLED and DISK_DIR:
+        try:
+            _disk_load_index()
+            _disk_prune()
+        except Exception:  # noqa: BLE001
+            _log.info("seg disk cache unavailable", exc_info=True)
     return info()
 
 
@@ -141,6 +183,8 @@ def register_chain(urls) -> int:
         if prev and prev != u:
             _next[prev] = (now, u)
             _next.move_to_end(prev)
+            _prev[u] = (now, prev)
+            _prev.move_to_end(u)
             n += 1
         prev = u
     while len(_next) > _NEXT_MAX:
@@ -232,7 +276,9 @@ def ready(url: str) -> bool:
     if not ENABLED:
         return False
     hit = _cache.get(url)
-    return bool(hit and time.time() - hit[0] <= CACHE_TTL)
+    if hit and time.time() - hit[0] <= CACHE_TTL:
+        return True
+    return disk_ready(url)
 
 
 def try_begin(url: str) -> bool:
@@ -355,6 +401,221 @@ def trim(level: int = 1) -> int:
     return dropped
 
 
+def _disk_key(url: str) -> str:
+    return hashlib.sha256(str(url or "").encode("utf-8")).hexdigest()
+
+
+def _disk_paths(url: str) -> tuple[str, str]:
+    key = _disk_key(url)
+    base = os.path.join(DISK_DIR, key[:2])
+    return os.path.join(base, key + ".bin"), os.path.join(base, key + ".meta")
+
+
+def _disk_load_index() -> None:
+    global _disk_index, _disk_bytes, _disk_loaded_dir
+    if not DISK_ENABLED or not DISK_DIR:
+        return
+    with _disk_lock:
+        if _disk_loaded_dir == DISK_DIR and _disk_index:
+            return
+        _disk_index = OrderedDict()
+        _disk_bytes = 0
+        _disk_loaded_dir = DISK_DIR
+        try:
+            for root, _dirs, files in os.walk(DISK_DIR):
+                for name in files:
+                    if not name.endswith(".meta"):
+                        continue
+                    mp = os.path.join(root, name)
+                    try:
+                        meta = json.loads(open(mp, "r", encoding="utf-8").read())
+                        url = str(meta.get("url") or "")
+                        if not url:
+                            continue
+                        bp = mp[:-5] + ".bin"
+                        if not os.path.isfile(bp):
+                            continue
+                        size = int(os.path.getsize(bp) or 0)
+                        ts = float(meta.get("ts") or 0)
+                        _disk_index[url] = (ts, size, bp)
+                        _disk_bytes += size
+                    except Exception:  # noqa: BLE001
+                        continue
+        except Exception:  # noqa: BLE001
+            _disk_index = OrderedDict()
+
+
+def _disk_remove_locked(url: str) -> None:
+    global _disk_bytes
+    hit = _disk_index.pop(url, None)
+    if not hit:
+        return
+    _disk_bytes = max(0, _disk_bytes - int(hit[1] or 0))
+    try:
+        os.remove(hit[2])
+        os.remove(hit[2][:-4] + ".meta")
+    except OSError:
+        pass
+
+
+def _disk_prune() -> None:
+    global _disk_bytes
+    if not DISK_ENABLED or not DISK_DIR:
+        return
+    _disk_load_index()
+    now = time.time()
+    removed = 0
+    with _disk_lock:
+        for url, (ts, _size, _path) in list(_disk_index.items()):
+            if now - ts > DISK_TTL:
+                _disk_remove_locked(url)
+                removed += 1
+        while _disk_bytes > DISK_BYTES_MAX and _disk_index:
+            url = next(iter(_disk_index))
+            _disk_remove_locked(url)
+            removed += 1
+    if removed:
+        _log.info("seg disk cache pruned=%d bytes=%d", removed, _disk_bytes)
+
+
+def disk_ready(url: str) -> bool:
+    if not DISK_ENABLED or not url or not DISK_DIR:
+        return False
+    _disk_load_index()
+    with _disk_lock:
+        hit = _disk_index.get(url)
+        if not hit:
+            return False
+        if time.time() - hit[0] > DISK_TTL:
+            _disk_remove_locked(url)
+            return False
+        return os.path.isfile(hit[2])
+
+
+def _disk_put_sync(url: str, status: int, headers: dict, body: bytes) -> bool:
+    global _disk_bytes
+    if not DISK_ENABLED or not DISK_DIR or not url or not body:
+        return False
+    _disk_load_index()
+    bp, mp = _disk_paths(url)
+    try:
+        os.makedirs(os.path.dirname(bp), exist_ok=True)
+        with _disk_lock:
+            prev = _disk_index.get(url)
+            if prev:
+                _disk_bytes = max(0, _disk_bytes - int(prev[1] or 0))
+            tmp_bin = bp + ".tmp"
+            with open(tmp_bin, "wb") as fh:
+                fh.write(body)
+                fh.flush()
+            os.replace(tmp_bin, bp)
+            meta = {"url": url, "ts": time.time(), "status": int(status or 200),
+                    "headers": dict(headers or {}), "size": len(body)}
+            tmp_meta = mp + ".tmp"
+            with open(tmp_meta, "w", encoding="utf-8") as fh:
+                json.dump(meta, fh, ensure_ascii=False)
+            os.replace(tmp_meta, mp)
+            _disk_index.pop(url, None)
+            _disk_index[url] = (meta["ts"], len(body), bp)
+            _disk_bytes += len(body)
+        if _disk_bytes > DISK_BYTES_MAX:
+            _disk_prune()
+        return True
+    except Exception:  # noqa: BLE001
+        _log.info("seg disk put failed", exc_info=True)
+        return False
+
+
+async def disk_put(url: str, status: int, headers: dict, body: bytes) -> bool:
+    if not DISK_ENABLED or not url or not body:
+        return False
+    try:
+        return await asyncio.to_thread(_disk_put_sync, url, status, headers, body)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _disk_get_sync(url: str):
+    if not DISK_ENABLED or not url or not DISK_DIR:
+        return None
+    _disk_load_index()
+    with _disk_lock:
+        hit = _disk_index.get(url)
+        if not hit:
+            return None
+        if time.time() - hit[0] > DISK_TTL:
+            _disk_remove_locked(url)
+            return None
+        try:
+            mp = hit[2][:-4] + ".meta"
+            meta = json.loads(open(mp, "r", encoding="utf-8").read())
+            body = open(hit[2], "rb").read()
+        except Exception:  # noqa: BLE001
+            _disk_remove_locked(url)
+            return None
+    return int(meta.get("status") or 200), dict(meta.get("headers") or {}), body
+
+
+async def disk_get(url: str):
+    if not DISK_ENABLED or not url:
+        return None
+    try:
+        return await asyncio.to_thread(_disk_get_sync, url)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def chain_root(url: str) -> str:
+    """沿分片链反向找首个分片，用于整集预取只发起一次。"""
+    cur = str(url or "")
+    if not cur:
+        return ""
+    seen = {cur}
+    for _ in range(_EPISODE_HARD_MAX + 8):
+        hit = _prev.get(cur)
+        if not hit:
+            break
+        if time.time() - hit[0] > _NEXT_TTL:
+            break
+        nxt = hit[1]
+        if not nxt or nxt in seen:
+            break
+        seen.add(nxt)
+        cur = nxt
+    return cur
+
+
+def episode_window(url: str, limit=None) -> list[str]:
+    """当前分片之后整集剩余分片（磁盘池模式），0/None=不设人工上限。"""
+    if not DISK_ENABLED or not EPISODE_ENABLED or not url:
+        return []
+    try:
+        n = EPISODE_LIMIT if limit is None else int(limit)
+    except (TypeError, ValueError):
+        n = EPISODE_LIMIT
+    n = max(0, min(_EPISODE_HARD_MAX, n))
+    out: list[str] = []
+    seen = {url}
+    cur = url
+    while len(out) < (n or _EPISODE_HARD_MAX):
+        nxt = next_of(cur)
+        if not nxt or nxt in seen:
+            break
+        seen.add(nxt)
+        out.append(nxt)
+        cur = nxt
+    return out
+
+
+def disk_stats() -> dict:
+    _disk_load_index()
+    with _disk_lock:
+        return {"enabled": bool(DISK_ENABLED), "dir": DISK_DIR,
+                "cached": len(_disk_index), "bytes": _disk_bytes,
+                "max_bytes": DISK_BYTES_MAX, "ttl": DISK_TTL,
+                "episode": bool(EPISODE_ENABLED), "episode_limit": EPISODE_LIMIT}
+
+
 def info() -> dict:
     return {"enabled": bool(ENABLED), "next": len(_next), "cached": len(_cache),
             "inflight": len(_inflight), "hits": _hits, "misses": _misses,
@@ -363,13 +624,15 @@ def info() -> dict:
             "bytes": sum(len(v[3]) for v in _cache.values()),
             "lookahead": LOOKAHEAD, "concurrency": CONCURRENCY,
             "cache_ttl": CACHE_TTL, "cache_max": CACHE_MAX,
-            "cache_mb": round(CACHE_BYTES_MAX / (1024 * 1024), 1)}
+            "cache_mb": round(CACHE_BYTES_MAX / (1024 * 1024), 1),
+            "disk": disk_stats()}
 
 
 def clear() -> None:
     """测试用：清空所有状态。"""
     global _hits, _misses, _prefetched
     _next.clear()
+    _prev.clear()
     _cache.clear()
     _startup_urls.clear()
     _inflight.clear()
