@@ -249,7 +249,7 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         data = response.json()["data"]
         self.assertEqual(response.status_code, 200)
         self.assertEqual(data["wrapper"], "HLS")
-        self.assertTrue(data["play_link"].startswith("http://fnmedia.test/v/media/online/"))
+        self.assertTrue(data["play_link"].startswith("/v/media/online/"))
         # The adapter probes ?play= first but this fixture ignores it for direct
         # URLs, so playback must still fetch the original direct URL.
         self.assertTrue(any(r.url.host == "t4.test" and "play" in r.url.params
@@ -774,8 +774,12 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(response.content, MEDIA_BYTES[504:520])
                     played = await self.client.post("/v/api/v1/play/play",
                         json={"media_guid": mg}, headers=headers)
+                    # Normal play/play links are relative for App/Web/TV
+                    # (only Harmony gets an absolute URL); T4 must match so
+                    # iOS does not reject an absolute http:// host before
+                    # issuing media/range.
                     self.assertTrue(played.json()["data"]["play_link"].startswith(
-                        f"{origin}/v/media/online/"))
+                        f"/v/media/online/{mg}/"))
 
     async def test_t4_hls_stream_stays_manifest_delivery(self):
         self.wrapper = "m3u8"

@@ -10466,10 +10466,20 @@ async def _t4_play_response(mg: str, target: dict, body: dict, request: Request)
     # Headers stay server-side; unsigned public results need no extra media hop.
     if result.wrapper == "HLS":
         session = _get_t4_service().create_session(mg, target)
-        link = _t4_media_url(request, mg, hls=True, session=session)
+        # Match the normal play/play contract: relative for App/Web so the
+        # player reuses its current server origin/scheme. An absolute
+        # http://<host> link made the iOS player fail before fetching
+        # media/range (same note as the generic play_link path below).
+        link = _play_link_for(
+            request, f"{ONLINE_PREFIX}/{mg}/t4.m3u8?" +
+            urllib.parse.urlencode({"session": session}))
     else:
-        link = _t4_media_url(request, mg, line=target["line"]) \
-            if result.needs_proxy else result.url
+        if result.needs_proxy:
+            link = _play_link_for(
+                request, f"{ONLINE_PREFIX}/{mg}/t4?" +
+                urllib.parse.urlencode({"line": target["line"]}))
+        else:
+            link = result.url
     _log.info("T4 handoff media=%s client=%s wrapper=%s delivery=%s absolute=%s",
               mg, _client_of(request).label, result.wrapper,
               "server" if result.needs_proxy else "direct",
@@ -13142,8 +13152,9 @@ async def stream_post(request: Request):
                         direct_link_qualities=raw)
         else:
             session = _get_t4_service().create_session(mg, target)
-            data["play_link"] = _t4_media_url(
-                request, mg, hls=True, session=session)
+            data["play_link"] = _play_link_for(
+                request, f"{ONLINE_PREFIX}/{mg}/t4.m3u8?" +
+                urllib.parse.urlencode({"session": session}))
         _log.info("T4 stream media=%s client=%s wrapper=%s delivery=%s lines=%d "
                   "qualities=%d audio=%d elapsed_ms=%d",
                   mg, _client_of(request).label, playback.wrapper,
