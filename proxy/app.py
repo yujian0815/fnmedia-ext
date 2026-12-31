@@ -11066,11 +11066,14 @@ def _ios_relay_job_for(target: dict, request: Request = None) -> tuple[dict, int
 
 
 def _relay_url_identity(mg: str, line: object, index: object,
-                        start: object, season: object = None) -> str:
+                        start: object, season: object = None,
+                        dp_line: object = None) -> str:
     """代际账本的键只由 relay URL 的 query 身份决定，与解析出的 target 无关。
     mint 与 play 都从这里派生，故"同一 URL 同一代际"是构造性事实。"""
     raw = "|".join([str(mg or ""), str(line or ""), str(int(index or 0)),
                     "start:%d" % int(start or 0), "season:%d" % int(season or 0)])
+    if dp_line:
+        raw += "|dp:" + str(dp_line)
     return "url:" + hashlib.md5(raw.encode()).hexdigest()
 
 
@@ -13325,7 +13328,7 @@ async def media_range(mg: str, request: Request):
                 resume_target, request,
                 identity_of=lambda r: _relay_url_identity(
                     mg, params.get("line", ""), params.get("index", 0),
-                    r, params.get("season")))
+                    r, params.get("season"), params.get("dp_line", "")))
             # start与generation共同固定fncache资源；重建后旧偏移不能进入新MKV。
             params["start"] = resume
             params["g"] = generation
@@ -13562,6 +13565,8 @@ def _relay_key(target: dict) -> str:
     source = target.get("_xiaoya_path") or target.get("online_guid")
     raw = (f"{source}|{target.get('line')}|{target.get('index')}|resume:{start}"
            f"|compat:{mode}|audio:{compat.get('selected_audio_index', -1)}")
+    if target.get("_dp_line"):
+        raw += f"|dp:{target.get('_dp_line')}"
     return hashlib.md5(raw.encode()).hexdigest()
 
 
@@ -15472,7 +15477,8 @@ async def ios_relay(mg: str, request: Request):
             mg, request.query_params.get("line", ""),
             request.query_params.get("index", 0),
             request.query_params.get("start", 0),
-            request.query_params.get("season", 0))
+            request.query_params.get("season", 0),
+            request.query_params.get("dp_line", ""))
     if target:
         target = dict(target, _relay_gid=relay_gid)
     if not target or not target.get("url"):
@@ -16235,7 +16241,7 @@ def _stream_play_link(target: dict, mg: str, request: Request = None) -> str:
             resume_target, request,
             identity_of=lambda r: _relay_url_identity(
                 mg, params.get("line", ""), params.get("index", 0),
-                r, params.get("season")))
+                r, params.get("season"), params.get("dp_line", "")))
         params["start"] = resume  # start=0同样是不可变资源身份的一部分。
         params["g"] = generation
         # 1.13+可能纯走play-info/stream取play_link而不经media_range；在此同样绑定
@@ -16477,7 +16483,7 @@ async def play_play(request: Request):
                 resume_target, request,
                 identity_of=lambda r: _relay_url_identity(
                     mg, params.get("line", ""), params.get("index", 0),
-                    r, params.get("season")))
+                    r, params.get("season"), params.get("dp_line", "")))
             params["start"] = resume
             params["g"] = generation
             q = urllib.parse.urlencode(params)
