@@ -611,7 +611,8 @@ def is_semantic_source(source: dict) -> bool:
 
 
 async def search_source(client: httpx.AsyncClient, source: dict,
-                        keyword: str, *, _raise: bool = False) -> list[OnlineTitle]:
+                        keyword: str, *, _raise: bool = False,
+                        timeout: float | None = None) -> list[OnlineTitle]:
     if source.get("kind") == "t4":
         import logging
         import t4
@@ -624,7 +625,8 @@ async def search_source(client: httpx.AsyncClient, source: dict,
             return []
     params = {"ac": "detail", "wd": keyword}
     try:
-        j = await cms_feed(client, source["api"], params, HTTP_TIMEOUT)
+        j = await cms_feed(client, source["api"], params,
+                           HTTP_TIMEOUT if timeout is None else timeout)
     except Exception:
         if _raise:
             raise

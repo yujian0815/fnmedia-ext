@@ -264,6 +264,21 @@ def _prompt_years(prompt: str) -> set[int]:
             continue
         start = 1900 + two if two >= 30 else 2000 + two
         years.update(range(start, start + 10))
+    now = time.localtime().tm_year
+    if "今年" in prompt:
+        years.add(now)
+    if "去年" in prompt:
+        years.add(now - 1)
+    if "前年" in prompt:
+        years.add(now - 2)
+    if "明年" in prompt:
+        years.add(now + 1)
+    span_marks = ((1, "1", "一"), (2, "2", "二"), (3, "3", "三"), (5, "5", "五"))
+    for span, digit, chinese in span_marks:
+        if any(mark in prompt for mark in (
+                "近%d年" % span, "最近%d年" % span,
+                "近%s年" % chinese, "最近%s年" % chinese)):
+            years.update(range(now - span + 1, now + 1))
     return years
 
 
@@ -408,7 +423,13 @@ def _rank_ai_cards(prompt: str, cards, answer: str = "", limit: int = 8) -> list
     answer = str(answer or "")
     mentioned = _answer_mentioned(cards, answer)
     if mentioned:
-        return [cards[index] for index in mentioned]
+        intents = _prompt_intents(prompt)
+        years = intents[4]
+        if years:
+            mentioned = [index for index in mentioned
+                         if _card_year(cards[index]) in years]
+        if mentioned:
+            return [cards[index] for index in mentioned]
     if answer and _NO_MATCH_RE.search(answer):
         return []
     return _filter_prompt_cards(prompt, cards, limit=limit)
@@ -1172,7 +1193,7 @@ class DongpianSite:
         return self._browse(page, {"kind": cat_id, "sort": self.home_sort,
                                    "window": self.home_window if self.home_sort == "trending" else ""})
 
-    def search(self, keyword: str, page: int = 1) -> Page:
+    def search(self, keyword: str, page: int = 1, *, _allow_ai: bool = True) -> Page:
         keyword = _text(keyword)
         if not keyword:
             return Page(items=[], page=1, pagecount=1, total=0, limit=self.page_size)
@@ -1204,6 +1225,32 @@ class DongpianSite:
         result = self._to_page(raw, page)
         if prompt_like:
             result.items = _filter_prompt_cards(keyword, result.items)
+        if result.items or not prompt_like or not _allow_ai:
+            return result
+        # 目录检索没有符合意图的结果（例如「今年评分最高的科幻片」这类
+        # 带年份/评价要求、目录里缺少的新片），再让 AI 端点兜底一次。
+        try:
+            ai = self.ai_search(keyword, enrich_episodes=True)
+        except Exception:  # noqa: BLE001
+            return result
+        cards = []
+        for wire in ai.get("cards") or []:
+            if not isinstance(wire, dict):
+                continue
+            title = _text(wire.get("title"))
+            if not title:
+                continue
+            extra = wire.get("extra") if isinstance(wire.get("extra"), dict) else {}
+            cards.append(MediaCard(
+                id=_text(wire.get("id")), title=title,
+                poster=_text(wire.get("poster")),
+                remarks=_text(wire.get("remarks")),
+                score=_text(wire.get("score")),
+                type_name=_text(wire.get("type_name")),
+                intro=_text(wire.get("intro")), extra=dict(extra)))
+        if cards:
+            return Page(items=cards, page=1, pagecount=1,
+                        total=len(cards), limit=max(1, len(cards)))
         return result
 
     @staticmethod
@@ -1541,7 +1588,7 @@ class DongpianSite:
 
     def _ai_fallback(self, prompt: str) -> dict:
         try:
-            page = self.search(prompt)
+            page = self.search(prompt, _allow_ai=False)
         except DriverError:
             page = Page(items=[], page=1, pagecount=1, total=0, limit=self.page_size)
         answer = ("AI 智能找片暂不可用，已切换快速检索结果。"

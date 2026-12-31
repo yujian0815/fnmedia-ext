@@ -4762,7 +4762,10 @@ async def _online_semantic_search(keyword: str, client,
 
     async def one(source):
         try:
-            return await providers.search_source(client, source, keyword)
+            # AI 端点兜底可能超过普通 CMS 的 12s 超时；语义源单次给 25s，
+            # 由外层 prompt 搜索预算兜住，避免「今年评分最高」这类查询被提前截断。
+            return await providers.search_source(
+                client, source, keyword, timeout=25.0)
         except Exception:  # noqa: BLE001
             return None
 
@@ -10191,15 +10194,21 @@ async def _search_online_fast(q: str, request: Request,
     _online_kwargs = {"fast_only": True}
     if native_cards:
         _online_kwargs["native_cards"] = True
+    # 整句找片可能在目录无匹配时回退 AI 端点（首次约 10–15s）；普通片名搜索
+    # 保持 5s+1s 的快速预算，整句提示词给 25s+5s，避免有结果却提前返回空。
+    _prompt = _looks_like_prompt(q)
+    _first_timeout = 25.0 if _prompt else 5.0
+    _retry_timeout = 5.0 if _prompt else 1.0
     try:
         return await asyncio.wait_for(
-            online_search(q, src_client(request), **_online_kwargs), timeout=5.0)
+            online_search(q, src_client(request), **_online_kwargs),
+            timeout=_first_timeout)
     except (asyncio.TimeoutError, TimeoutError):
         _log.info("online search timeout, retry within budget: %s", q)
         try:
             return await asyncio.wait_for(
                 online_search(q, src_client(request), **_online_kwargs),
-                timeout=1.0)
+                timeout=_retry_timeout)
         except Exception:
             return []
     except Exception:
