@@ -443,6 +443,20 @@ class Handler(BaseHTTPRequestHandler):
             out.setdefault("prompt", prompt)
             return self._json({"ok": True, **out})
 
+        if sub == "/lines":
+            if not _authorized(self, qs):
+                return self._json({"error": "unauthorized"}, 401)
+            media_id = str((qs.get("media_id") or [""])[0])
+            ref = str((qs.get("ref") or [""])[0])
+            method = getattr(site, "line_options", None)
+            if not callable(method):
+                return self._json({"error": "该站点不支持线路列表"}, 404)
+            try:
+                data = method(media_id, ref)
+            except DriverError as exc:
+                return self._json({"ok": False, "error": str(exc)[:200]}, 502)
+            return self._json({"ok": True, **data})
+
         if sub == "/invite":
             if not _authorized(self, qs):
                 return self._json({"error": "unauthorized"}, 401)
@@ -475,7 +489,7 @@ class Handler(BaseHTTPRequestHandler):
         m = re.match(r"^/play/([^/]+)/(.+)\.(m3u8|mp4)$", sub)
         if m:
             return self._serve_manifest(site, urllib.parse.unquote(m.group(1)),
-                                        urllib.parse.unquote(m.group(2)))
+                                        urllib.parse.unquote(m.group(2)), qs)
 
         if "/provide/vod" in sub:
             return self._cms(site, site_id, qs)
@@ -536,8 +550,12 @@ class Handler(BaseHTTPRequestHandler):
         out = dict(data) if isinstance(data, dict) else {}
         return self._json({"ok": True, **out})
 
-    def _serve_manifest(self, site, media_id: str, play_ref: str):
-        state = site.resolve_stream(media_id, play_ref)
+    def _serve_manifest(self, site, media_id: str, play_ref: str, qs=None):
+        line_id = str(((qs or {}).get("dp_line") or [""])[0] or "")
+        if line_id:
+            state = site.resolve_stream(media_id, play_ref, line_id=line_id)
+        else:
+            state = site.resolve_stream(media_id, play_ref)
         manifest = state["manifest"]
         headers = state.get("headers") or {}
         if state.get("kind") != "hls":

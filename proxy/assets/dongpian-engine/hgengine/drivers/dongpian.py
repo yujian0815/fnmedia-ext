@@ -1497,7 +1497,7 @@ class DongpianSite:
             raise last_error
         raise DriverError("懂片帝没有可用播放线路")
 
-    def resolve_stream(self, media_id: str, play_ref: str) -> dict:
+    def _play_token(self, media_id: str, play_ref: str) -> str:
         ref = urllib.parse.unquote(_text(play_ref))
         if not ref:
             raise DriverError("懂片帝缺少分集引用")
@@ -1506,19 +1506,65 @@ class DongpianSite:
             episodes = self._episodes(_text(media_id))
             if index < 0 or index >= len(episodes):
                 raise DriverError("第%s集超出详情分集数（共%d集）" % (ref, len(episodes)))
-            token = episodes[index].play_ref
-        else:
-            token = ref
+            return episodes[index].play_ref
+        return ref
+
+    def _playback_lines(self, media_id: str, play_ref: str):
+        token = self._play_token(media_id, play_ref)
         raw = self._json("GET", "/v1/playback/resolve/%s?view=compact"
                          % urllib.parse.quote(token, safe=""))
         raw_lines = raw.get("line_options") if isinstance(raw.get("line_options"), list) else []
         if not raw_lines:
             raw_lines = raw.get("lines") if isinstance(raw.get("lines"), list) else []
-        lines = [line for line in (self._line(x) for x in raw_lines) if line]
+        return [line for line in (self._line(x) for x in raw_lines) if line]
+
+    @staticmethod
+    def _line_group(line: dict) -> str:
+        provider = (line.get("provider_id") or "").lower()
+        if provider.startswith(("official", "bytevod", "bytedance")):
+            return "official"
+        return "ordinary"
+
+    def line_options(self, media_id: str, play_ref: str) -> dict:
+        """返回当前集官方全部线路（官方线路/普通线路），供播放页换源。"""
+        lines = self._playback_lines(media_id, play_ref)
         if not lines:
             raise DriverError("懂片帝未返回播放线路")
-        chosen = self._select_line(lines)
-        url = str(chosen.get("url") or "")
+        out = []
+        for line in lines:
+            out.append({
+                "id": _first(line.get("id"), line.get("provider_id")),
+                "provider_id": line.get("provider_id") or "",
+                "label": _first(line.get("label"), line.get("provider_id")),
+                "group": self._line_group(line),
+                "quality": line.get("quality") or "",
+                "resolve_required": bool(line.get("resolve_required")),
+                "preference_weight": int(line.get("preference_weight") or 0),
+                "selected": bool(line.get("selected")),
+            })
+        return {"lines": out, "official": sum(1 for x in out if x["group"] == "official"),
+                "ordinary": sum(1 for x in out if x["group"] == "ordinary")}
+
+    def resolve_stream(self, media_id: str, play_ref: str, *,
+                       line_id: str = "") -> dict:
+        lines = self._playback_lines(media_id, play_ref)
+        if not lines:
+            raise DriverError("懂片帝未返回播放线路")
+        line_key = _text(line_id)
+        if line_key:
+            chosen = next((line for line in lines
+                           if line_key in (line.get("id"), line.get("provider_id"))),
+                          None)
+            if chosen is None:
+                raise DriverError("懂片帝线路不存在或已失效")
+            if chosen.get("resolve_required"):
+                chosen = self._resolve_ticket(chosen)
+            url = str(chosen.get("url") or "")
+            if not url.startswith(("http://", "https://")):
+                raise DriverError("懂片帝所选线路没有可用播放地址")
+        else:
+            chosen = self._select_line(lines)
+            url = str(chosen.get("url") or "")
         kind = "hls" if self._is_hls(chosen) else "file"
         headers = {"User-Agent": self.user_agent}
         return {"manifest": url, "kind": kind, "headers": headers}

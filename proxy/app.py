@@ -20581,7 +20581,9 @@ _NOT_HLS = object()
 
 
 def _playlist_cache_key(picked: dict) -> str:
-    return f'{picked.get("online_guid","")}|{picked.get("line","")}|{int(picked.get("index",0) or 0)}'
+    base = f'{picked.get("online_guid","")}|{picked.get("line","")}|{int(picked.get("index",0) or 0)}'
+    dp = str(picked.get("_dp_line") or "")
+    return base + (("|" + dp) if dp else "")
 
 
 def _playlist_key_duration(key: str) -> float:
@@ -22414,6 +22416,17 @@ async def _hls_main_impl(mg: str, request: Request):
 
     # 起播即跳过已知坏线（用户显式选线除外），避免无谓探测延迟
     picked = _dodge_known_bad(picked, request)
+
+    # 懂片帝内部换源：dp_line 是官方 playback line id/provider_id；透传给内置引擎，
+    # 引擎 resolve_stream(line_id=...) 只解析该线路；本地缓存键也带 dp_line。
+    _dp_line = str(request.query_params.get("dp_line") or "").strip()
+    if picked and _dp_line:
+        _dp_url = str(picked.get("url") or "")
+        if "/s/dongpian/play/" in _dp_url:
+            picked = dict(picked)
+            picked["_dp_line"] = _dp_line
+            picked["url"] = (_dp_url + ("&" if "?" in _dp_url else "?")
+                             + "dp_line=" + urllib.parse.quote(_dp_line, safe=""))
 
     # 社区 v0.0.2.16 的 iOS from=mr 完整路径：只给真实清单 2.2s 就绪预算。
     # stream/list、stream 和 media/range 已启动的同一 _PLAYLIST_FUT 会被复用；
@@ -26860,6 +26873,42 @@ async def ext_dongpian_invite():
     except Exception as exc:  # noqa: BLE001
         return _dongpian_error(exc)
     return {"code": 0, "msg": "", "data": data}
+
+
+@app.get("/v/api/ext/dongpian/lines")
+async def ext_dongpian_lines(item_guid: str = "", index: int = -1):
+    """当前懂片帝线路播放页的官方换源列表（官方线路/普通线路）。"""
+    parts = _parse_line_item_parts(item_guid)
+    if not parts:
+        return JSONResponse({"code": 400, "msg": "缺少有效的懂片帝线路卡 guid"},
+                            status_code=400)
+    og, line, parsed_index, _season = parts
+    brief = store.get_title_by_guid(og) or catalog.find_brief_by_guid(og) or {}
+    eps = (brief.get("lines") or {}).get(line) or []
+    use_index = index if index is not None and index >= 0 else parsed_index
+    if not eps or use_index < 0 or use_index >= len(eps):
+        return JSONResponse({"code": 404, "msg": "找不到当前集线路"},
+                            status_code=404)
+    url = str((eps[use_index] or {}).get("url") or "")
+    match = re.match(r"^[^?]*/s/dongpian/play/([^/]+)/(.+)\.(?:m3u8|mp4)(?:\?|$)",
+                     url)
+    if not match:
+        return JSONResponse({"code": 404, "msg": "当前不是懂片帝线路"},
+                            status_code=404)
+    media_id = urllib.parse.unquote(match.group(1))
+    ref = urllib.parse.unquote(match.group(2))
+    q = urllib.parse.urlencode({"media_id": media_id, "ref": ref})
+    try:
+        data = await _dongpian_engine(
+            "/s/dongpian/lines?" + q, timeout=25.0)
+    except Exception as exc:  # noqa: BLE001
+        return _dongpian_error(exc)
+    if not isinstance(data, dict) or not data.get("ok"):
+        msg = (data.get("error") if isinstance(data, dict) else "") or "读取懂片帝线路失败"
+        return JSONResponse({"code": 502, "msg": str(msg)[:200]}, status_code=502)
+    return {"code": 0, "msg": "", "data": {
+        "lines": data.get("lines") or [], "official": data.get("official", 0),
+        "ordinary": data.get("ordinary", 0), "current_index": use_index}}
 
 
 @app.get("/v/api/ext/dongpian/ai")

@@ -52,6 +52,21 @@ video{width:100%;height:100%;object-fit:contain;background:#000}
   background:var(--panel);backdrop-filter:blur(16px) saturate(120%);box-shadow:0 18px 50px rgba(0,0,0,.45);
   opacity:0;transform:translateY(8px) scale(.985);pointer-events:none;transition:.28s var(--ease)}
 #panel.on{opacity:1;transform:none;pointer-events:auto}
+#srcBtn{pointer-events:auto;display:none;align-items:center;height:30px;padding:0 11px;border-radius:999px;
+  border:1px solid var(--line);background:rgba(0,0,0,.3);color:var(--dim);font-size:12px;cursor:pointer;
+  backdrop-filter:blur(8px)}
+#srcBtn.on{display:inline-flex}
+#srcPanel{position:fixed;right:clamp(12px,2vw,24px);top:64px;z-index:24;width:min(300px,86vw);
+  max-height:min(70vh,560px);overflow:auto;padding:14px 12px 10px;border-radius:16px;border:1px solid var(--line);
+  background:var(--panel);backdrop-filter:blur(16px) saturate(120%);box-shadow:0 18px 50px rgba(0,0,0,.45);
+  opacity:0;transform:translateY(-6px) scale(.985);pointer-events:none;transition:.24s var(--ease)}
+#srcPanel.on{opacity:1;transform:none;pointer-events:auto}
+#srcPanel h4{margin:0 6px 8px;font-size:11px;letter-spacing:.12em;color:var(--dim);font-weight:600}
+.src-group{margin:8px 6px 5px;font-size:11px;color:var(--dim);letter-spacing:.06em}
+.src-item{display:block;width:100%;text-align:left;padding:8px 10px;margin:3px 0;border-radius:9px;
+  border:1px solid transparent;background:transparent;color:var(--ink);font-size:12.5px;cursor:pointer}
+.src-item:hover{background:rgba(255,255,255,.08)}
+.src-item.active{border-color:rgba(157,187,159,.5);background:rgba(157,187,159,.15);color:#dff0e0}
 #panel h4{margin:0 0 12px;font-size:12px;letter-spacing:.14em;text-transform:uppercase;color:var(--dim);font-weight:600}
 .row{display:flex;align-items:center;gap:10px;margin:10px 0;font-size:13px}
 .row label{flex:0 0 56px;color:var(--dim)}
@@ -100,6 +115,7 @@ video{width:100%;height:100%;object-fit:contain;background:#000}
   <div id="title">弹幕播放</div>
   <div id="meta"></div>
   <div id="dmState">弹幕 · 待加载</div>
+  <button id="srcBtn" title="懂片帝内部换源">换源</button>
 </div>
 
 <button id="gear" title="弹幕设置">⚙</button>
@@ -111,6 +127,11 @@ video{width:100%;height:100%;object-fit:contain;background:#000}
   <div class="row"><label>速度</label><input id="sp" type="range" min="6" max="16" value="10"><span class="val" id="spv">1.0×</span></div>
   <div class="row"><label>偏移</label><input id="of" type="range" min="-50" max="50" value="0"><span class="val" id="ofv">0.0s</span></div>
   <div class="panel-foot">弹幕来自弹弹play 数据（经本机 danmu_api 组件）。设置只存本浏览器。</div>
+</div>
+<div id="srcPanel">
+  <h4>懂片帝 · 换源</h4>
+  <div id="srcList"></div>
+  <div class="panel-foot">线路由懂片帝官方返回；切换会重载当前集，可能重新缓冲。</div>
 </div>
 
 <div id="guide"><div class="box">
@@ -141,6 +162,7 @@ video{width:100%;height:100%;object-fit:contain;background:#000}
     active: [], topLane: 0, W: 0, H: 0
   };
   var info = null, mediaGuid = "", epIndex = 0, dmTotal = 0;
+  var dpLines = [], dpLine = (qs.get("dp_line") || ""), hlsInst = null;
 
   function toast(msg){
     var t = $("#toast"); t.textContent = msg; t.classList.add("on");
@@ -300,7 +322,63 @@ video{width:100%;height:100%;object-fit:contain;background:#000}
   }
 
   /* ---------- 播放 ---------- */
+  function escHtml(s){
+    return String(s == null ? "" : s).replace(/[&<>"']/g, function(c){
+      return ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"})[c];
+    });
+  }
+  function playerSrc(){
+    var src = "/v/media/online/" + encodeURIComponent(mediaGuid) + "/main.m3u8?index=" + epIndex;
+    var line = qs.get("line"); if(line) src += "&line=" + encodeURIComponent(line);
+    if(dpLine) src += "&dp_line=" + encodeURIComponent(dpLine);
+    return src;
+  }
+  function renderDpLines(){
+    var list = $("#srcList"); if(!list) return;
+    list.innerHTML = "";
+    function item(label, id, cls){
+      var b = document.createElement("button");
+      b.type = "button"; b.className = "src-item" + (cls ? " " + cls : "");
+      b.textContent = label; b.dataset.line = id || "";
+      b.addEventListener("click", function(){ switchDpLine(this.dataset.line || ""); });
+      list.appendChild(b);
+    }
+    item("自动选择（引擎默认）", "", dpLine ? "" : "active");
+    [["official", "官方线路"], ["ordinary", "普通线路"]].forEach(function(pair){
+      var group = pair[0], rows = dpLines.filter(function(x){ return (x.group || "ordinary") === group; });
+      if(!rows.length) return;
+      var head = document.createElement("div"); head.className = "src-group";
+      head.textContent = pair[1] + " · " + rows.length; list.appendChild(head);
+      rows.forEach(function(x){
+        item(String(x.label || x.provider_id || x.id), String(x.id || ""),
+             dpLine && dpLine === String(x.id || "") ? "active" : "");
+      });
+    });
+  }
+  function loadDpLines(guid){
+    var btn = $("#srcBtn"); if(!guid || !btn) return;
+    fetch("/v/api/ext/dongpian/lines?item_guid=" + encodeURIComponent(guid) + "&index=" + epIndex)
+      .then(function(r){ return r.json(); })
+      .then(function(r){
+        var d = (r && r.data) || {};
+        dpLines = Array.isArray(d.lines) ? d.lines : [];
+        if(!dpLines.length){ btn.style.display = "none"; return; }
+        btn.style.display = "";
+        btn.textContent = "换源 " + dpLines.length;
+        renderDpLines();
+      }).catch(function(){ btn.style.display = "none"; });
+  }
+  function switchDpLine(id){
+    dpLine = id || "";
+    try{ if(hlsInst){ hlsInst.destroy(); hlsInst = null; } }catch(e){}
+    var t = (v && isFinite(v.currentTime)) ? v.currentTime : 0;
+    playHls(playerSrc(), t > 3 ? t : 0);
+    $("#srcPanel").classList.remove("on");
+    renderDpLines();
+    toast(dpLine ? "已切换懂片帝线路" : "已恢复自动选线");
+  }
   function playHls(src, startTs){
+    try{ if(hlsInst){ hlsInst.destroy(); hlsInst = null; } }catch(e){}
     var native = v.canPlayType("application/vnd.apple.mpegurl");
     function go(){
       v.play().catch(function(){ /* 自动播放被拦，等用户点 */ });
@@ -315,6 +393,7 @@ video{width:100%;height:100%;object-fit:contain;background:#000}
     }
     if(window.Hls && Hls.isSupported()){
       var hls = new Hls({maxBufferLength: 30, enableWorker: true});
+      hlsInst = hls;
       hls.on(Hls.Events.ERROR, function(_, d){
         if(d && d.fatal){
           if(d.type === Hls.ErrorTypes.NETWORK_ERROR){ showErr("清单/分片拉取失败：" + (d.details||"")); hls.startLoad(); }
@@ -372,10 +451,9 @@ video{width:100%;height:100%;object-fit:contain;background:#000}
       if(info.episode_number) bits.push("第 " + String(info.episode_number).padStart(2, "0") + " 集");
       if(info.release_date) bits.push(String(info.release_date).slice(0, 4));
       $("#meta").textContent = bits.join(" · ");
-      var src = "/v/media/online/" + encodeURIComponent(mediaGuid) + "/main.m3u8?index=" + epIndex;
-      var line = qs.get("line"); if(line) src += "&line=" + encodeURIComponent(line);
-      playHls(src, d.ts || 0);
+      playHls(playerSrc(), d.ts || 0);
       loadDanmaku();
+      loadDpLines(guid);
       noteProgress(name, info);
     }).catch(function(e){
       showErr("拿不到播放信息：" + e.message + "（guid 可能不对，或该片没有可用线路）");
@@ -402,6 +480,7 @@ video{width:100%;height:100%;object-fit:contain;background:#000}
   }
 
   $("#gear").addEventListener("click", function(){ $("#panel").classList.toggle("on"); });
+  $("#srcBtn").addEventListener("click", function(){ $("#srcPanel").classList.toggle("on"); });
   $("#swOn").addEventListener("click", function(){
     S.on = !S.on; syncUI(); savePrefs();
     if(!S.on) ctx.clearRect(0, 0, S.W, S.H);
