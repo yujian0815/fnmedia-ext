@@ -1219,12 +1219,16 @@ class DongpianSite:
         result = self._to_page(raw, page)
         if prompt_like:
             result.items = _filter_prompt_cards(keyword, result.items)
+        else:
+            self._attach_official_lines(result, keyword)
         if result.items:
             return result
         raw = self._json("GET", "/v1/browse/catalog?" + urllib.parse.urlencode(second))
         result = self._to_page(raw, page)
         if prompt_like:
             result.items = _filter_prompt_cards(keyword, result.items)
+        else:
+            self._attach_official_lines(result, keyword)
         if result.items or not prompt_like or not _allow_ai:
             return result
         # 目录检索没有符合意图的结果（例如「今年评分最高的科幻片」这类
@@ -1521,9 +1525,45 @@ class DongpianSite:
     @staticmethod
     def _line_group(line: dict) -> str:
         provider = (line.get("provider_id") or "").lower()
+        label = str(line.get("label") or "")
         if provider.startswith(("official", "bytevod", "bytedance")):
             return "official"
+        if any(word in label for word in ("官方", "专享", "海外", "腾讯视频")):
+            return "official"
         return "ordinary"
+
+    def _official_lines_for_card(self, card) -> list[dict]:
+        """为标题搜索卡预取当前季的可播放官方线路（供原生线路墙展开）。"""
+        try:
+            episodes = self._episodes(card.id)
+            if not episodes:
+                return []
+            lines = self._playback_lines(card.id, episodes[0].play_ref)
+        except Exception:  # noqa: BLE001
+            return []
+        out = []
+        for line in lines:
+            pid = _first(line.get("provider_id"))
+            if not pid:
+                continue
+            out.append({"provider_id": pid,
+                        "label": _first(line.get("label"), pid),
+                        "group": self._line_group(line)})
+        return out
+
+    def _attach_official_lines(self, result: Page, keyword: str) -> None:
+        if not result.items:
+            return
+        want = _title_key(keyword)
+        if not want:
+            return
+        target = next((card for card in result.items
+                       if _title_key(card.title) == want), None)
+        if target is None:
+            return
+        lines = self._official_lines_for_card(target)
+        if len(lines) > 1:
+            target.extra["official_lines"] = lines
 
     def line_options(self, media_id: str, play_ref: str) -> dict:
         """返回当前集官方全部线路（官方线路/普通线路），供播放页换源。"""
@@ -1533,7 +1573,9 @@ class DongpianSite:
         out = []
         for line in lines:
             out.append({
-                "id": _first(line.get("id"), line.get("provider_id")),
+                # 用 provider_id 作为换源键：同一 provider 在不同集/季的
+                # playback id 可能变化，provider 才是稳定标识。
+                "id": _first(line.get("provider_id"), line.get("id")),
                 "provider_id": line.get("provider_id") or "",
                 "label": _first(line.get("label"), line.get("provider_id")),
                 "group": self._line_group(line),

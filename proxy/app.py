@@ -7720,6 +7720,8 @@ def _vod_line_card(brief: dict, line: str, index: int, parent: str,
     og = brief["guid"]
     provider = line.split("::", 1)[0]
     source = _provider_display(provider)
+    line_label = line.split("::", 1)[1] if "::" in line else line
+    source_label = line_label if "｜" in line_label else source
     title = brief.get("title", "")
     if base_row is None:
         base_row = _WALL_BASE_ROW
@@ -7745,7 +7747,7 @@ def _vod_line_card(brief: dict, line: str, index: int, parent: str,
     row.update({
         "guid": item_guid,
         # 角标放最前：列表卡片只显示标题前段，放后面要点进详情才看得见。
-        "title": _line_speed_badge(og, line, index) + f"{source}｜{title}",
+        "title": _line_speed_badge(og, line, index) + f"{source_label}｜{title}",
         "can_play": 1,
         "play_item_guid": item_guid,
         "parent_guid": folder_guid,
@@ -9643,14 +9645,18 @@ async def _vod_line_folder(parent: str, body: dict, client, request=None) -> JSO
         if not line:
             continue
         provider = _wall_provider(line)
-        old = source_rows.get(provider)
+        _raw_label = str(line).split("::", 1)[1] if "::" in str(line) else ""
+        # 多季/官方内部线路用「｜」区分：同一源 id 下仍各自成卡；普通
+        # 同源技术线继续按源聚合，保持原有去重行为。
+        _group_key = (provider + "::" + _raw_label) if "｜" in _raw_label else provider
+        old = source_rows.get(_group_key)
         if old is None:
-            source_rows[provider] = t
+            source_rows[_group_key] = t
             continue
         old_direct = bool(old.get("m3u8") or not old.get("resolve"))
         new_direct = bool(t.get("m3u8") or not t.get("resolve"))
         if new_direct and not old_direct:
-            source_rows[provider] = t
+            source_rows[_group_key] = t
     _wall_og = str((brief or {}).get("guid") or parent)
     _wall_priority = config.get().get("source_priority") or {}
     ordered_targets = sorted(

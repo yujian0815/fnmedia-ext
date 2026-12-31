@@ -171,6 +171,34 @@ def _multi_season_cms(site, site_id: str, base: str, seasons) -> tuple[str, str]
     return "$$$".join(froms), "$$$".join(groups)
 
 
+def _official_cms_lines(site, site_id: str, base: str, variant: str,
+                        count: int, official, season_label: str = ""):
+    """把官方 line_options 展开成 CMS 多线路（每线路 URL 带 dp_line=provider_id）。"""
+    if not isinstance(official, list) or not official:
+        return [], []
+    froms, groups = [], []
+    suffix = getattr(site, "stream_suffix", ".m3u8")
+    qid = urllib.parse.quote(str(variant or ""), safe="")
+    for item in official:
+        if not isinstance(item, dict):
+            continue
+        pid = str(item.get("provider_id") or "").strip()
+        label = str(item.get("label") or pid).strip()
+        group = str(item.get("group") or "ordinary").strip()
+        if not pid or not qid or count <= 0:
+            continue
+        name = site.name
+        if season_label:
+            name += "｜" + season_label
+        name += "｜" + ("官方线路" if group == "official" else "普通线路") + "｜" + label
+        dp = urllib.parse.quote(pid, safe="")
+        froms.append(name[:96])
+        groups.append("#".join(
+            f"第{ep}集{DOLLAR}{base}/s/{site_id}/play/{qid}/{ep}{suffix}?dp_line={dp}"
+            for ep in range(1, min(int(count), 1000) + 1)))
+    return froms, groups
+
+
 def card_to_cms(site, site_id: str, card, base: str) -> dict:
     vid = card.id
     out = {
@@ -185,7 +213,27 @@ def card_to_cms(site, site_id: str, card, base: str) -> dict:
         "vod_content": card.intro,
     }
     if vid:
-        seasons = (getattr(card, "extra", None) or {}).get("seasons")
+        extra = getattr(card, "extra", None) or {}
+        official = extra.get("official_lines")
+        seasons = extra.get("seasons")
+        if isinstance(official, list) and len(official) > 1:
+            froms, groups = [], []
+            if isinstance(seasons, list) and len(seasons) > 1:
+                for season in seasons:
+                    if not isinstance(season, dict):
+                        continue
+                    sf, sg = _official_cms_lines(
+                        site, site_id, base, season.get("variant_id") or "",
+                        int(season.get("count") or 0), official,
+                        str(season.get("label") or ""))
+                    froms.extend(sf); groups.extend(sg)
+            else:
+                froms, groups = _official_cms_lines(
+                    site, site_id, base, vid, card_episode_count(card), official)
+            if froms:
+                out["vod_play_from"] = "$$$".join(froms)
+                out["vod_play_url"] = "$$$".join(groups)
+                return out
         froms, groups = _multi_season_cms(site, site_id, base, seasons)
         if froms:
             out["vod_play_from"] = froms
