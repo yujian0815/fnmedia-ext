@@ -199,7 +199,8 @@ class T4Media:
 
     async def deliver(self, client, url: str, playback: t4.Playback, request,
                       *, manifest: bool | None = None,
-                      flatten_master: bool = False):
+                      flatten_master: bool = False,
+                      flatten_single_master: bool = False):
         if playback.inline:
             return self._inline_response(playback, request)
         if not playback.needs_proxy:
@@ -244,7 +245,8 @@ class T4Media:
                 if not text.lstrip().startswith("#EXTM3U"):
                     raise t4.T4Error("T4 返回的不是 HLS 清单")
                 base = str(upstream.url)
-                if flatten_master:
+                if flatten_master or (flatten_single_master and
+                                      self._single_variant_master(text)):
                     text, base = await self._flatten_master(
                         client, text, base, headers)
                 body = self._rewrite_manifest(text, base, playback)
@@ -294,6 +296,18 @@ class T4Media:
 
         return StreamingResponse(pump(), status_code=upstream.status_code,
                                  headers=forwarded)
+
+    @staticmethod
+    def _single_variant_master(text: str) -> bool:
+        """A master with exactly one variant has no quality menu; return its
+        media playlist directly so clients with weak master support (iOS) and
+        proxies that misclassify the player UA always get playable output."""
+        lines = text.splitlines()
+        if any(line.strip().startswith("#EXT-X-MEDIA:")
+               for line in lines):
+            return False
+        return sum(line.strip().startswith("#EXT-X-STREAM-INF:")
+                   for line in lines) == 1
 
     async def _flatten_master(self, client, text: str, base: str,
                               headers, depth: int = 0) -> tuple[str, str]:

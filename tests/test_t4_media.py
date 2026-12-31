@@ -269,6 +269,41 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("#EXTM3U", response.body.decode())
         self.assertIsNone(seen["range"])
 
+    async def test_single_variant_master_flattens_for_any_client(self):
+        def handler(request):
+            if request.url.path == "/master.m3u8":
+                return httpx.Response(200, text=(
+                    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\n"
+                    "media.m3u8\n"))
+            return httpx.Response(200, text=(
+                "#EXTM3U\n#EXTINF:6,\nseg.ts\n#EXT-X-ENDLIST\n"))
+        request = httpx.Request("GET", "http://player.test/media/range/x")
+        playback = t4.Playback("https://media.test/master.m3u8",
+                               {"User-Agent": "Mozilla/5.0"}, "HLS")
+        async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler)) as client:
+            response = await t4_media.T4Media().deliver(
+                client, playback.url, playback, request,
+                flatten_single_master=True)
+        body = response.body.decode()
+        self.assertIn("#EXTINF", body)
+        self.assertNotIn("#EXT-X-STREAM-INF", body)
+
+    async def test_multi_variant_master_is_not_flattened_by_single_flag(self):
+        def handler(request):
+            return httpx.Response(200, text=(
+                "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\na.m3u8\n"
+                "#EXT-X-STREAM-INF:BANDWIDTH=2\nb.m3u8\n"))
+        request = httpx.Request("GET", "http://player.test/media/range/x")
+        playback = t4.Playback("https://media.test/master.m3u8",
+                               {"User-Agent": "Mozilla/5.0"}, "HLS")
+        async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler)) as client:
+            response = await t4_media.T4Media().deliver(
+                client, playback.url, playback, request,
+                flatten_single_master=True)
+        self.assertIn("#EXT-X-STREAM-INF", response.body.decode())
+
     async def test_ios_flattens_master_playlist(self):
         def handler(request):
             if request.url.path == "/master.m3u8":
