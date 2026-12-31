@@ -5456,7 +5456,7 @@ def _briefs_from_titles(titles: list, keyword: str, maxn: int | None,
     remote = [inj.brief_of(t) for t in titles if t.locator.get("kind") == "t4"
               and not catalogmod._is_adult_category(t.type_name)
               and not catalogmod.is_redline(t.title, t.remarks)
-              and (t.provider in loose_ids or not config.is_junk(t.title, t.remarks))]
+              and (t.provider in loose_ids or not config.is_junk(t.title))]
     titles = [t for t in titles if t.locator.get("kind") != "t4"]
     groups: dict[tuple, dict] = {}
 
@@ -5471,7 +5471,9 @@ def _briefs_from_titles(titles: list, keyword: str, maxn: int | None,
             pass
         if catalogmod._is_adult_category(t.type_name):
             continue
-        if t.provider not in loose_ids and config.is_junk(t.title, t.remarks):
+        # 备注常只是「最新一集是特辑/预告」，不能让整部片被垃圾词误杀
+        # （如综艺「现在就出发 第4季」备注「2026-12-27 特辑」）。
+        if t.provider not in loose_ids and config.is_junk(t.title):
             continue
         playable = [e for line in t.sources.values() for e in line
                     if e.direct or e.resolve]
@@ -5736,6 +5738,21 @@ _TITLE_NOISE_SUFFIX_RE = re.compile(
     r"4k|1080p|720p|hdr|hd|bd|tc)$", re.I)
 
 
+_CN_SEASON_DIGITS = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
+                     "六": 6, "七": 7, "八": 8, "九": 9}
+
+
+def _cn_season_number(text: str) -> int:
+    """把「四」「十二」「二十三」转成季号；只用于第N季标记，不碰片名其余部分。"""
+    raw = str(text or "")
+    if not raw or "十" not in raw:
+        return _CN_SEASON_DIGITS.get(raw, 0)
+    left, _, right = raw.partition("十")
+    tens = _CN_SEASON_DIGITS.get(left, 1) if left else 1
+    ones = _CN_SEASON_DIGITS.get(right, 0) if right else 0
+    return tens * 10 + ones
+
+
 def _norm_title(t: str) -> str:
     """跨源同名归并的片名规范化：去空白/标点/语言画质后缀，便于把不同站的同一部片聚到一起。"""
     import unicodedata
@@ -5744,6 +5761,10 @@ def _norm_title(t: str) -> str:
     t = unicodedata.normalize("NFKC", t or "").strip().lower()
     # 去掉空格与常见分隔标点
     t = re.sub(r"[\s·・:：,，.。!！?？'’\"\-—_()（）\[\]【】]+", "", t)
+    # 第4季 / 第四季 视为同一季；否则搜索词「第四季」对不上片名「第4季」。
+    t = re.sub(r"第([一二三四五六七八九十]+)季",
+               lambda m: "第%d季" % _cn_season_number(m.group(1))
+               if _cn_season_number(m.group(1)) else m.group(0), t)
     # 去掉尾部的语言/画质/版本标记（「流浪地球2 4K」「美人余粤语」与正片同名）。
     # 仅去掉整段尾缀且剩余片名非空，避免把片名本身就叫「蓝光」的作品清空；
     # 「第二季」「剧场版」等不是噪声，保留为不同作品。
