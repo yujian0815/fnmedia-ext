@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import faulthandler
+import shutil
 from concurrent.futures import ThreadPoolExecutor
 import base64
 import contextlib
@@ -3370,6 +3372,10 @@ async def lifespan(app: FastAPI):
     except Exception as exc:  # noqa: BLE001
         _log.warning("memory guard unavailable: %r", exc)
     try:
+        start_loop_stall_watchdog()
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("loop stall watchdog unavailable: %r", exc)
+    try:
         import guard_native_engine as _guard_engine
         _guard_engine.start_reaper()
     except Exception as exc:  # noqa: BLE001
@@ -3760,6 +3766,79 @@ def _setup_app_log_file():
 
 
 _setup_app_log_file()
+
+# The asynchronous core occasionally stops answering without exiting the
+# process (issue #192): the app log simply ends, no [supervise] line exists and
+# the UI reports a network error. A tiny heartbeat + stack dumper distinguishes
+# an event-loop stall from an external SIGKILL on the next report.
+_LOOP_STALL = {"last": 0.0, "dumped": False, "thread": None}
+
+
+def loop_stall_watchdog_dump(path, lag: float) -> None:
+    try:
+        f = open(path, "a", encoding="utf-8")
+    except Exception:
+        return
+    try:
+        f.write(f"\n=== event loop stall {lag:.1f}s; dumping thread stacks ===\n")
+        try:
+            du = shutil.disk_usage(str(Path(path).parent))
+            f.write(f"state disk free_mb={du.free // 1048576} "
+                    f"total_mb={du.total // 1048576}\n")
+        except Exception:
+            pass
+        f.flush()
+        faulthandler.dump_traceback(file=f, all_threads=True)
+        f.flush()
+    except Exception:
+        pass
+    finally:
+        try:
+            f.close()
+        except Exception:
+            pass
+
+
+def start_loop_stall_watchdog() -> None:
+    if _LOOP_STALL["thread"] is not None:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    async def _beat() -> None:
+        while True:
+            _LOOP_STALL["last"] = time.monotonic()
+            await asyncio.sleep(1.0)
+
+    loop.create_task(_beat())
+
+    def _watch() -> None:
+        while True:
+            time.sleep(5.0)
+            last = float(_LOOP_STALL["last"] or 0.0)
+            if not last:
+                continue
+            lag = time.monotonic() - last
+            if lag >= 20.0 and not _LOOP_STALL["dumped"]:
+                _LOOP_STALL["dumped"] = True
+                path = _APP_LOG_PATH
+                if path is None:
+                    try:
+                        import state_paths
+                        path = Path(state_paths.data_dir("logs")) / "app.log"
+                    except Exception:
+                        path = None
+                if path is not None:
+                    loop_stall_watchdog_dump(str(path), lag)
+            elif lag < 5.0 and _LOOP_STALL["dumped"]:
+                _LOOP_STALL["dumped"] = False
+
+    t = threading.Thread(target=_watch, name="loop-stall-watchdog",
+                         daemon=True)
+    t.start()
+    _LOOP_STALL["thread"] = t
 
 
 def _app_log_status() -> dict:
