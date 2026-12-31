@@ -4,6 +4,7 @@ from __future__ import annotations
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
@@ -49,6 +50,38 @@ class ChannelTests(unittest.TestCase):
         with patch.object(updater._config, "config") as mc:
             mc.get.return_value = {"update_channel": "xxx"}
             self.assertEqual(updater._get_channel(), "stable")
+
+
+class StableReleaseEndpointTests(unittest.TestCase):
+    def _client(self, response):
+        client = mock.MagicMock()
+        client.__enter__.return_value.get.return_value = response
+        return client
+
+    def test_stable_uses_latest_endpoint_even_when_first_page_is_beta(self):
+        response = mock.MagicMock(status_code=200)
+        response.json.return_value = {
+            "tag_name": "v2.0.0", "draft": False,
+            "prerelease": False, "name": "v2.0.0"}
+        client = self._client(response)
+        with patch.object(updater, "_get_channel", return_value="stable"), \
+                patch.object(updater, "_proxy_candidates", return_value=[None]), \
+                patch.object(updater.httpx, "Client", return_value=client):
+            got = updater._fetch_release_sync()
+        self.assertEqual(got["tag_name"], "v2.0.0")
+        # The code must hit /releases/latest for stable, not the 20-item list.
+        called_url = client.__enter__.return_value.get.call_args[0][0]
+        self.assertTrue(called_url.endswith("/releases/latest"))
+
+    def test_stable_latest_404_is_not_reported_as_network_failure(self):
+        response = mock.MagicMock(status_code=404)
+        with patch.object(updater, "_get_channel", return_value="stable"), \
+                patch.object(updater, "_proxy_candidates", return_value=[None]), \
+                patch.object(updater.httpx, "Client", return_value=self._client(response)):
+            with self.assertRaises(RuntimeError) as ctx:
+                updater._fetch_release_sync()
+        self.assertIn("暂无可用正式版 Release", str(ctx.exception))
+        self.assertNotIn("网络通道均失败", str(ctx.exception))
 
 
 if __name__ == "__main__":

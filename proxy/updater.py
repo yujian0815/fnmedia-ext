@@ -422,7 +422,9 @@ def _fetch_release_sync() -> dict | None:
     """
     headers = {"Accept": "application/vnd.github+json",
                "User-Agent": "fnmedia-ext-updater"}
+    channel = _get_channel()
     last_err = ""
+    no_release = ""
     for proxy in _proxy_candidates():
         try:
             kwargs = dict(timeout=httpx.Timeout(20, connect=12),
@@ -431,19 +433,36 @@ def _fetch_release_sync() -> dict | None:
             if proxy:
                 kwargs["proxy"] = proxy
             with httpx.Client(**kwargs) as client:
-                r = client.get(f"{API_BASE}?per_page=20")
+                if channel == "stable":
+                    # The release list is paginated newest-first. After many
+                    # beta releases the last stable v2.0.0 falls off the first
+                    # 20 entries, so a list-based stable check falsely said
+                    # "no stable Release" (issue #200). /releases/latest is
+                    # GitHub's stable-only endpoint and avoids pagination.
+                    r = client.get(f"{API_BASE}/latest")
+                    if r.status_code == 404:
+                        no_release = (
+                            "当前更新通道（stable）暂无可用正式版 Release；"
+                            "可在管理台切换到 Beta 通道查看预发布")
+                        break
+                    if r.status_code != 200:
+                        raise RuntimeError(f"GitHub 返回 {r.status_code}")
+                    release = r.json()
+                    if not isinstance(release, dict) or release.get("draft") \
+                            or release.get("prerelease"):
+                        no_release = "当前更新通道（stable）暂无可用正式版 Release"
+                        break
+                    return release
+                # beta 通道：拉一页 100 条，正式版+预发布都参与比较。
+                r = client.get(f"{API_BASE}?per_page=100")
                 if r.status_code != 200:
                     raise RuntimeError(f"GitHub 返回 {r.status_code}")
                 releases = r.json()
-            # 过滤草稿；按更新通道筛选：stable 仅正式版，beta 正式+预发布。
-            # Moo 商店只推正式版，beta 通道由本更新器直连 GitHub Release 提供。
-            channel = _get_channel()
             candidates = [x for x in releases
                           if isinstance(x, dict) and not x.get("draft")]
-            if channel == "stable":
-                candidates = [x for x in candidates if not x.get("prerelease")]
             if not candidates:
-                raise RuntimeError(f"当前更新通道（{channel}）无可用 Release")
+                no_release = f"当前更新通道（{channel}）无可用 Release"
+                break
             candidates.sort(
                 key=lambda x: _version_key(x.get("tag_name", "")),
                 reverse=True)
@@ -452,6 +471,8 @@ def _fetch_release_sync() -> dict | None:
             last_err = f"{'代理' if proxy else '直连'}：" \
                        f"{type(exc).__name__} {str(exc)[:80]}"
             continue
+    if no_release:
+        raise RuntimeError(no_release)
     raise RuntimeError("检查更新的所有网络通道均失败：" + last_err)
 
 
