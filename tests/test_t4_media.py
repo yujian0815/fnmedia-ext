@@ -359,6 +359,7 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
             child_response = await media.resource_response(client, child_token, request)
             segment_token = child_response.body.decode().strip().splitlines()[-1].rsplit("/", 1)[-1]
             self.assertFalse(segment_token.endswith(".m3u8"))
+            self.assertTrue(segment_token.endswith(".ts"))
             segment = await media.resource_response(client, segment_token, request)
             self.assertEqual(b"".join([part async for part in segment.body_iterator]),
                              b"synthetic-media")

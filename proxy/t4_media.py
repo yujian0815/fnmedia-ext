@@ -42,7 +42,8 @@ class T4Media:
         self._resource_key = secrets.token_bytes(32)
         self.metadata = MediaProbe()
 
-    def resource(self, url: str, playback: t4.Playback, *, manifest=False) -> str:
+    def resource(self, url: str, playback: t4.Playback, *, manifest=False,
+                 suffix: str | None = None) -> str:
         # HLS implicit byte ranges require repeated URIs to stay identical.
         identity = json.dumps([url, sorted(playback.headers.items()),
                                playback.wrapper, manifest,
@@ -59,9 +60,18 @@ class T4Media:
         target = playback
         if playback.inline and url != playback.url:
             target = replace(playback, inline="")
-        # Give playlist resources a playlist extension: native players decide
-        # HLS vs raw media from the URL suffix before reading Content-Type.
-        key = token + (".m3u8" if manifest else "")
+        # Native players decide HLS vs raw media from the URL suffix before
+        # reading Content-Type. Keep playlists .m3u8, keys .key, and media
+        # segments .ts (or their original extension).
+        if suffix is None:
+            if manifest:
+                suffix = ".m3u8"
+            else:
+                path = urlsplit(url).path
+                tail = path.rsplit("/", 1)[-1]
+                ext = ("." + tail.rsplit(".", 1)[1].lower()) if "." in tail else ""
+                suffix = ext if (ext and len(ext) <= 6 and ext[1:].isalnum()) else ".ts"
+        key = token + suffix
         self._resources[key] = now + 6 * 3600, url, target, manifest
         return f"{PREFIX}/{key}"
 
@@ -163,10 +173,14 @@ class T4Media:
                 playlist = stripped.startswith((
                     "#EXT-X-MEDIA:", "#EXT-X-I-FRAME-STREAM-INF:",
                     "#EXT-X-IMAGE-STREAM-INF:", "#EXT-X-RENDITION-REPORT:"))
+                key_uri = stripped.startswith((
+                    "#EXT-X-KEY:", "#EXT-X-SESSION-KEY:"))
                 line = re.sub(r'URI="([^"]+)"', lambda match:
                               'URI="' + self.resource(
                                   urljoin(base, match[1]), playback,
-                                  manifest=playlist) + '"', line)
+                                  manifest=playlist,
+                                  suffix=".key" if key_uri else None) + '"',
+                              line)
             lines.append(line)
         return "\n".join(lines) + "\n"
 
