@@ -11425,6 +11425,7 @@ async def _stream_list_impl(guid: str, request: Request):
                 pass
         if _client_of(request).kind == clientmod.IOS and _compat.get("mode") in ("audio", "video"):
             _relay_spawn_background(target, request)
+    await _prefetch_dp_quality(target)
     quals = _qualities(target) if target else []
     if target and target.get("t4"):
         # Menus never start a media probe. Reuse an exact episode/line result.
@@ -12642,6 +12643,126 @@ async def ext_skip_marks_delete(request: Request):
     return JSONResponse({"code": 0, "msg": "", "data": True})
 
 
+_DP_MENU_CACHE: dict[str, tuple[float, dict]] = {}
+_DP_MENU_TTL = 300
+_DP_CHOICE_SEP = "@@dp="
+
+
+def _dp_play_query(url: str) -> tuple[str, str] | None:
+    """从懂片帝引擎播放地址取 (variant/ref)；带 dp_line 也兼容。"""
+    try:
+        path = urllib.parse.urlsplit(str(url or "")).path
+    except Exception:  # noqa: BLE001
+        return None
+    m = re.search(r"/s/dongpian/play/([^/]+)/(.+)\.(?:m3u8|mp4)$", path)
+    if not m:
+        return None
+    return (urllib.parse.unquote(m.group(1)), urllib.parse.unquote(m.group(2)))
+
+
+def _dp_set_provider(url: str, provider: str) -> str:
+    try:
+        parts = urllib.parse.urlsplit(str(url or ""))
+        qs = [(k, v) for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+              if k != "dp_line"]
+        if provider:
+            qs.append(("dp_line", provider))
+        return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path,
+                                        urllib.parse.urlencode(qs), parts.fragment))
+    except Exception:  # noqa: BLE001
+        return str(url or "")
+
+
+def _dp_choice_line(base: str, provider: str) -> str:
+    return str(base or "") + _DP_CHOICE_SEP + str(provider or "")
+
+
+def _dp_quality_data(target: dict) -> dict:
+    pair = _dp_play_query((target or {}).get("url", ""))
+    if not pair:
+        return {}
+    hit = _DP_MENU_CACHE.get("|".join(pair))
+    if not hit or time.time() - hit[0] > _DP_MENU_TTL:
+        return {}
+    return hit[1] if isinstance(hit[1], dict) else {}
+
+
+def _dp_apply_choices(target: dict, out: list[dict]) -> list[dict] | None:
+    """把当前懂片帝聚合线替换成该资源官方的内部线路选项。"""
+    data = _dp_quality_data(target)
+    lines = data.get("lines") if isinstance(data, dict) else None
+    if not isinstance(lines, list) or not lines:
+        return None
+    base_line = str(target.get("line") or "")
+    base_t = next((t for t in out if t.get("line") == base_line), None) or target
+    base_url = str(base_t.get("url") or target.get("url") or "")
+    if not _dp_play_query(base_url):
+        return None
+    default = str(data.get("default") or "")
+    current = str(target.get("_dp_line") or "") or default
+    ordered = sorted(lines, key=lambda x: 0 if str(x.get("provider_id") or "") == current else 1)
+    dp_choices = []
+    for opt in ordered:
+        if not isinstance(opt, dict):
+            continue
+        provider = str(opt.get("provider_id") or "")
+        if not provider:
+            continue
+        group = "官方线路" if str(opt.get("group") or "") == "official" else "普通线路"
+        label = str(opt.get("label") or provider)
+        choice = dict(base_t)
+        choice.update({
+            "line": _dp_choice_line(base_line, provider),
+            "label": f"{_provider_display(base_line.split('::', 1)[0])}｜{group}｜{label}",
+            "url": _dp_set_provider(base_url, provider),
+            "_dp_provider": provider,
+            "_dp_base_line": base_line,
+        })
+        dp_choices.append(choice)
+    if not dp_choices:
+        return None
+    rest = [t for t in out if t.get("line") != base_line]
+    return dp_choices + rest
+
+
+def _dp_choice_target(target: dict, line: str) -> dict:
+    """body.bitrate 选中的官方内部线路 → 当前聚合线 + dp_line 的播放目标。"""
+    if not target or not line or _DP_CHOICE_SEP not in str(line):
+        return target
+    base_line, provider = str(line).rsplit(_DP_CHOICE_SEP, 1)
+    if not base_line or not provider:
+        return target
+    data = _dp_quality_data(target)
+    if not any(str(x.get("provider_id") or "") == provider
+               for x in (data.get("lines") or []) if isinstance(x, dict)):
+        return target
+    t = dict(target)
+    t["line"] = base_line
+    t["_dp_line"] = provider
+    t["url"] = _dp_set_provider(str(target.get("url") or ""), provider)
+    return t
+
+
+async def _prefetch_dp_quality(target: dict) -> None:
+    pair = _dp_play_query((target or {}).get("url", ""))
+    if not pair:
+        return
+    key = "|".join(pair)
+    now = time.time()
+    hit = _DP_MENU_CACHE.get(key)
+    if hit and now - hit[0] <= _DP_MENU_TTL:
+        return
+    q = urllib.parse.urlencode({"media_id": pair[0], "ref": pair[1]})
+    try:
+        data = await _dongpian_engine("/s/dongpian/lines?" + q, timeout=25.0)
+    except Exception:  # noqa: BLE001
+        return
+    if not isinstance(data, dict) or not data.get("ok"):
+        return
+    _DP_MENU_CACHE[key] = (now, {
+        "lines": data.get("lines") or [], "default": str(data.get("default") or "")})
+
+
 def _line_choices(target: dict, *, include_pansou: bool = True) -> list[dict]:
     """该播放目标可切换的线路：按资源站去重（同一站直链优先于 share 页），
     当前播放线路排第一；T4 保持稳定菜单顺序，防止切线后序号漂移。
@@ -12688,6 +12809,10 @@ def _line_choices(target: dict, *, include_pansou: bool = True) -> list[dict]:
         out.append({**_xiaoya_manual_target(
             target["online_guid"], int(target.get("index", 0) or 0)),
             "label": XIAOYA_LABEL})
+    # 懂片帝：聚合线在播放界面展开为官方内部线路（不走海报墙）。
+    _dp_out = _dp_apply_choices(target, out)
+    if _dp_out is not None:
+        return _dp_out
     # 保持当前线路第一
     out.sort(key=lambda t: t["line"] != cur)
     return out
@@ -12828,7 +12953,8 @@ def _qualities(target: dict) -> list[dict]:
     # 旧线路墙卡从 catalog brief 恢复出的线路可能不在当前 store 的 target_lines
     # 里：必须把实际播放线补进菜单，否则菜单/高亮显示另一条线而分片来自这条线。
     _cur = str(target.get("line") or "")
-    if _cur and not any(str(t.get("line") or "") == _cur for t in lines):
+    if _cur and not any(str(t.get("line") or "") == _cur for t in lines) \
+            and not _dp_quality_data(target):
         lines = [{"line": _cur, "url": str(target.get("url") or ""),
                   "m3u8": bool(target.get("m3u8")),
                   "label": str(target.get("label") or "")}] + lines
@@ -12915,6 +13041,15 @@ async def stream_post(request: Request):
         return _instant_stream_response(mg)
     if not target:
         return await forward_upstream(request)
+    await _prefetch_dp_quality(target)
+    _dp_pick = None
+    try:
+        _dp_pick = _line_of_bitrate(
+            body.get("bitrate"), [c.get("line") for c in _line_choices(target)])
+    except Exception:  # noqa: BLE001
+        _dp_pick = None
+    if _dp_pick and _DP_CHOICE_SEP in str(_dp_pick):
+        target = _dp_choice_target(target, _dp_pick)
     if target.get("t4"):
         started = _clock.monotonic()
         _log.info("T4 stream start media=%s client=%s",
@@ -13144,6 +13279,8 @@ async def media_range(mg: str, request: Request):
     # 名是为了在无更快预测时回落到它。用户从线路菜单手切的请求不带 auto=1，
     # 严格尊重所选线。
     params = {"line": target["line"], "index": target["index"]}
+    if target.get("_dp_line"):
+        params["dp_line"] = target["_dp_line"]
     # 小雅手动卡是用户明确点选，绝不能带 auto=1 被竞速改回普通 CMS 线。
     if not target.get("_fixed_line") and not target.get("_xiaoya_manual"):
         params["auto"] = "1"
@@ -16079,6 +16216,8 @@ def _stream_play_link(target: dict, mg: str, request: Request = None) -> str:
         # 请求路径必须先判空再调用；漏判属程序错误，这里直接炸出来。
         raise ValueError("play_link 身份必须非空")
     params = {"line": target.get("line", ""), "index": int(target.get("index", 0) or 0)}
+    if target.get("_dp_line"):
+        params["dp_line"] = target["_dp_line"]
     if _is_xiaoya_line_name(target.get("line", "")):
         params["season"] = int(target.get("season", 1) or 1)
     # 小雅手动卡是用户明确点选，绝不能带 auto=1 被竞速改回普通 CMS 线。
@@ -16192,10 +16331,17 @@ async def play_play(request: Request):
                                 status_code=400)
         return await _t4_play_response(mg, target, body, request)
     # 播放器「清晰度/线路」菜单切换时会带我们编码的 bitrate，据此选线路
+    await _prefetch_dp_quality(base_target)
     choices = _line_choices(base_target)
     chosen_line = None
     if base_target.get("_fixed_line"):
         chosen_line = base_target.get("line")
+        # 固定线路卡（海报墙上的「懂片帝」聚合线）也允许在播放界面切内部线。
+        if len(choices) > 1:
+            _dp_pick = _line_of_bitrate(
+                body.get("bitrate"), [t["line"] for t in choices])
+            if _dp_pick and _DP_CHOICE_SEP in str(_dp_pick):
+                chosen_line = _dp_pick
     elif len(choices) > 1:
         chosen_line = _line_of_bitrate(body.get("bitrate"), [t["line"] for t in choices])
     if chosen_line:
@@ -16291,7 +16437,10 @@ async def play_play(request: Request):
             "video_index": 0, "wrapper": _xwrap, "non_fatal_errno": None,
             "video_encoder": "", "not_supported_resolution": "",
             "supported_highest_resolution": ""}})
-    if chosen_line and chosen_line != base_target.get("line"):
+    _dp_target = _dp_choice_target(base_target, chosen_line) if chosen_line else base_target
+    if _dp_target is not base_target and _dp_target.get("_dp_line"):
+        target = _dp_target
+    elif chosen_line and chosen_line != base_target.get("line"):
         if base_target.get("kind") == "episode" and base_target.get("ep_guid"):
             target = store.get_episode_target(base_target["ep_guid"], chosen_line) or base_target
         else:
@@ -16313,6 +16462,8 @@ async def play_play(request: Request):
     use_ios_relay = is_hls and _client_of(request).kind == clientmod.IOS
     # 固定线路卡等价于用户手动选线：不带 auto=1，禁止被自动选优覆盖。
     params = {"line": target["line"], "index": target["index"]}
+    if target.get("_dp_line"):
+        params["dp_line"] = target["_dp_line"]
     # 小雅手动卡是用户明确点选，绝不能带 auto=1 被竞速改回普通 CMS 线。
     if not target.get("_fixed_line") and not target.get("_xiaoya_manual"):
         params["auto"] = "1"
@@ -17630,7 +17781,7 @@ def _line_key_match(want: str, got: str) -> bool:
     return disp(want) == disp(got)
 
 
-def _pick_episode(mg: str, request: Request) -> dict | None:
+def _pick_episode_raw(mg: str, request: Request) -> dict | None:
     # 固定线路卡：优先按 guid 中携带的影片/线路/集序号直接解析，禁止自动选优。
     fixed = _fixed_media_target(mg, request)
     if fixed is not None:
@@ -17641,7 +17792,7 @@ def _pick_episode(mg: str, request: Request) -> dict | None:
     # mg 本身是 chart guid（媒体库直进）：绑定记录挂在其确定性 media guid 上，
     # 先按 media guid 取集；取不到再落入下面的常规解析（兼容旧记录/回源）。
     if mg and chart_cache.is_chart_guid(mg) and not store.resolve_media_guid(mg):
-        _t = _pick_episode(media_guid(mg), request)
+        _t = _pick_episode_raw(media_guid(mg), request)
         if _t:
             return _t
     # 全网回源别名：内置线路全死、已按片名找到别的可播记录时，原 mg 改指新记录
@@ -17704,6 +17855,24 @@ def _pick_episode(mg: str, request: Request) -> dict | None:
     except ValueError:
         index = 0
     return store.resolve_episode(og, request.query_params.get("line"), index)
+
+
+def _dp_request_target(target: dict, request: Request) -> dict:
+    """query dp_line（播放界面所选官方内部线路）挂到懂片帝引擎 URL。"""
+    try:
+        dp_line = str(request.query_params.get("dp_line") or "").strip()
+    except Exception:  # noqa: BLE001
+        dp_line = ""
+    if not target or not dp_line or not _dp_play_query(target.get("url", "")):
+        return target
+    t = dict(target)
+    t["_dp_line"] = dp_line
+    t["url"] = _dp_set_provider(str(t.get("url") or ""), dp_line)
+    return t
+
+
+def _pick_episode(mg: str, request: Request) -> dict | None:
+    return _dp_request_target(_pick_episode_raw(mg, request), request)
 
 
 def _client_direct_only(t: dict) -> bool:
@@ -22511,8 +22680,7 @@ async def _hls_main_impl(mg: str, request: Request):
         if "/s/dongpian/play/" in _dp_url:
             picked = dict(picked)
             picked["_dp_line"] = _dp_line
-            picked["url"] = (_dp_url + ("&" if "?" in _dp_url else "?")
-                             + "dp_line=" + urllib.parse.quote(_dp_line, safe=""))
+            picked["url"] = _dp_set_provider(_dp_url, _dp_line)
 
     # 社区 v0.0.2.16 的 iOS from=mr 完整路径：只给真实清单 2.2s 就绪预算。
     # stream/list、stream 和 media/range 已启动的同一 _PLAYLIST_FUT 会被复用；

@@ -1219,16 +1219,12 @@ class DongpianSite:
         result = self._to_page(raw, page)
         if prompt_like:
             result.items = _filter_prompt_cards(keyword, result.items)
-        else:
-            self._attach_official_lines(result, keyword)
         if result.items:
             return result
         raw = self._json("GET", "/v1/browse/catalog?" + urllib.parse.urlencode(second))
         result = self._to_page(raw, page)
         if prompt_like:
             result.items = _filter_prompt_cards(keyword, result.items)
-        else:
-            self._attach_official_lines(result, keyword)
         if result.items or not prompt_like or not _allow_ai:
             return result
         # 目录检索没有符合意图的结果（例如「今年评分最高的科幻片」这类
@@ -1565,8 +1561,28 @@ class DongpianSite:
         if len(lines) > 1:
             target.extra["official_lines"] = lines
 
+    def _default_provider(self, lines: list[dict]) -> str:
+        """与 _select_line 同一优先级，但不发起 ticket 解析；给播放页标记默认线。"""
+        preferred = [line for line in lines
+                     if (line.get("provider_id") or "").lower() in self.prefer_providers]
+        if preferred:
+            return str(preferred[0].get("provider_id") or "")
+        tickets = sorted((line for line in lines if line.get("resolve_required")),
+                         key=lambda x: x.get("preference_weight", 0), reverse=True)
+        for line in tickets:
+            if self.avoid_4k and self._is_4k(line):
+                continue
+            return str(line.get("provider_id") or "")
+        directs = sorted((line for line in lines if not line.get("resolve_required")),
+                         key=lambda x: x.get("preference_weight", 0), reverse=True)
+        for line in directs:
+            if self.avoid_4k and self._is_4k(line):
+                continue
+            return str(line.get("provider_id") or "")
+        return str(lines[0].get("provider_id") or "") if lines else ""
+
     def line_options(self, media_id: str, play_ref: str) -> dict:
-        """返回当前集官方全部线路（官方线路/普通线路），供播放页换源。"""
+        """返回当前集官方全部线路（官方线路/普通线路），供播放界面换源。"""
         lines = self._playback_lines(media_id, play_ref)
         if not lines:
             raise DriverError("懂片帝未返回播放线路")
@@ -1585,7 +1601,8 @@ class DongpianSite:
                 "selected": bool(line.get("selected")),
             })
         return {"lines": out, "official": sum(1 for x in out if x["group"] == "official"),
-                "ordinary": sum(1 for x in out if x["group"] == "ordinary")}
+                "ordinary": sum(1 for x in out if x["group"] == "ordinary"),
+                "default": self._default_provider(lines)}
 
     def resolve_stream(self, media_id: str, play_ref: str, *,
                        line_id: str = "") -> dict:
