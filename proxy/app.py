@@ -5925,6 +5925,37 @@ def _tag_dongpian_title(title: str) -> str:
     return "🎬" + text
 
 
+_SEASON_TOKEN_RE = re.compile(r"第\s*([0-9一二三四五六七八九十]+)\s*季")
+
+
+def _line_label_season(line: str) -> int:
+    """从线路名（懂片帝｜第7季）解析季号；普通单季线返回 0。"""
+    label = str(line or "").split("::", 1)[-1]
+    m = _SEASON_TOKEN_RE.search(label)
+    if not m:
+        return 0
+    raw = m.group(1)
+    if raw.isdigit():
+        return int(raw)
+    return _cn_season_number(raw)
+
+
+def _title_without_season(title: str) -> str:
+    """线路名已标明季号时，标题里的「第1季」会与新季号冲突，展示时去掉。"""
+    text = str(title or "")
+    m = _SEASON_TOKEN_RE.search(text)
+    if not m:
+        return text
+    cleaned = (text[:m.start()] + text[m.end():]).strip(" ·・-—_|/")
+    return cleaned or text
+
+
+def _display_title_for_line(title: str, line: str, is_tv: bool) -> str:
+    if is_tv and _line_label_season(line):
+        return _title_without_season(title)
+    return title
+
+
 def _should_title_semantic_fallback(keyword: str) -> bool:
     """中文片名搜索缺少懂片帝时，允许单独快速补一次语义源。"""
     q = (keyword or "").strip()
@@ -7916,6 +7947,8 @@ def _vod_line_card(brief: dict, line: str, index: int, parent: str,
     item_guid = _line_item_guid(og, line, index)
     folder_guid = _line_folder_guid(og)
     is_tv = inj.is_tv(brief)
+    line_season = _line_label_season(line) if is_tv else 0
+    display_title = _display_title_for_line(title, line, is_tv)
     if is_tv:
         ep_count = _line_episode_count(og, line)
         row.update({
@@ -7934,13 +7967,13 @@ def _vod_line_card(brief: dict, line: str, index: int, parent: str,
     row.update({
         "guid": item_guid,
         # 角标放最前：列表卡片只显示标题前段，放后面要点进详情才看得见。
-        "title": _line_speed_badge(og, line, index) + f"{source_label}｜{title}",
+        "title": _line_speed_badge(og, line, index) + f"{source_label}｜{display_title}",
         "can_play": 1,
         "play_item_guid": item_guid,
         "parent_guid": folder_guid,
-        "parent_title": title,
+        "parent_title": display_title,
         "ancestor_guid": folder_guid,
-        "ancestor_name": title,
+        "ancestor_name": display_title,
         "ancestor_category": row.get("type"),
         "local_number_of_episodes": 0,
         "local_number_of_seasons": 0,
@@ -7965,6 +7998,7 @@ def _vod_line_card(brief: dict, line: str, index: int, parent: str,
         "ts": 0,
         "watched": 0,
         "episode_number": row.get("episode_number") or 0,
+        "season_number": line_season if is_tv else 0,
     })
     _register_line_media(row.get("media_guid", ""), og, line, index)
     return _apply_marks(row)
@@ -12009,7 +12043,7 @@ def _vod_play_info_from_snapshot(og: str, line: str, index: int,
     """
     try:
         is_xiaoya = _is_xiaoya_line_name(line)
-        fixed_season = max(1, int(season or 1))
+        fixed_season = max(1, int(season or _line_label_season(line) or 1))
         eg = (_xiaoya_episode_guid(og, index, fixed_season)
               if is_xiaoya else episode_guid(og, "", index))
         # 显式集与历史记录必须严格对应：其他集/影片级快照只能补元数据，
@@ -12058,6 +12092,9 @@ def _vod_play_info_from_snapshot(og: str, line: str, index: int,
             info["type"] = "Episode"
             witem["season_number"] = _sn
             witem["episode_number"] = index + 1
+            witem["tv_title"] = _display_title_for_line(
+                str(brief.get("title") or ""), line, True)
+            witem["parent_title"] = inj.season_title(_sn)
             witem["ancestor_guid"] = og
             info["ts"] = int((same_ep_rec or {}).get("ts", 0) or 0)
         else:
@@ -12109,10 +12146,14 @@ def _vod_play_info(guid: str, client, request: Request = None) -> JSONResponse |
     # 弹幕烧录版：清单由本进程生成（已烧进弹幕的 HLS），不解析资源站、不竞速。
     # 与网盘/小雅手动线同构：target 里已带 url/m3u8，本函数只负责套原生 play/info。
     is_burn = dm_burn.is_line(line)
+    line_season = _line_label_season(line)
     if not is_xiaoya and not is_pansou:
-        fixed_season = int(fixed_season or _title_season_of_brief(brief, 1))
+        fixed_season = int(fixed_season or line_season
+                           or _title_season_of_brief(brief, 1))
     else:
-        fixed_season = int(fixed_season or 1)
+        fixed_season = int(fixed_season or line_season or 1)
+    display_title = _display_title_for_line(
+        str(brief.get("title") or ""), line, inj.is_tv(brief))
     if not is_burn and request is not None:
         # play/play 只带媒体哈希：反查出烧录 line 时同样要按烧录线处理。
         _rl = _line_media_ref(str(guid))
@@ -12270,6 +12311,8 @@ def _vod_play_info(guid: str, client, request: Request = None) -> JSONResponse |
             info["type"] = "Episode"
             _witem["season_number"] = _wseason
             _witem["episode_number"] = index + 1
+            _witem["tv_title"] = display_title
+            _witem["parent_title"] = inj.season_title(_wseason)
             _witem["ancestor_guid"] = og
             # 显式选集只继承同一集的进度；og 是整部剧的旧记录，不能回退。
             _rec = history.get(eg)
@@ -12327,8 +12370,8 @@ def _vod_play_info(guid: str, client, request: Request = None) -> JSONResponse |
                         if is_tv else og),
         "ancestor_guid": og if is_tv else "",
         "parent_title": (inj.season_title(_tv_season) if is_tv
-                         else brief.get("title", "")),
-        "tv_title": brief.get("title", "") if is_tv else "",
+                         else display_title),
+        "tv_title": display_title if is_tv else "",
         "number_of_episodes": 0 if is_tv else ep_count,
         "number_of_seasons": 1 if is_tv else 0,
         "local_number_of_episodes": 0,
@@ -12338,6 +12381,8 @@ def _vod_play_info(guid: str, client, request: Request = None) -> JSONResponse |
         "overview": f"来源：{source_label}\n"
                     f"指定线路直接播放，不自动竞速。\n\n{brief.get('overview') or ''}",
     })
+    if is_tv:
+        item["title"] = display_title
     info["item"] = item
     if is_tv:
         # 原生端用外层 parent_guid 拉 season/list 选集；与 item.parent_guid /
