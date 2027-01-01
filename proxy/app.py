@@ -10467,9 +10467,13 @@ async def search_list(request: Request):
         except (TypeError, ValueError):
             _upstream_bad = bool(_upstream_code)
         if _upstream_bad:
+            # 上游签名失败时仍可能塞回一批默认/热门(含成人)本地卡；这些不是
+            # 对当前查询的有效结果，绝不能和在线结果拼在一起污染首屏。
+            _local_bad = len(items)
+            items = []
             _log.info("search upstream error masked by online results: q=%s "
-                      "code=%s msg=%s online=%s", q, _upstream_code,
-                      str(data.get("msg") or "")[:80], len(online))
+                      "code=%s msg=%s online=%s dropped_local=%s", q, _upstream_code,
+                      str(data.get("msg") or "")[:80], len(online), _local_bad)
             data["code"] = 0
             data["msg"] = ""
     if config.get().get("online_first", True):

@@ -83,6 +83,38 @@ class SearchListConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row.get("title") for row in payload["data"]],
                          ["信封修复验证"])
 
+    async def test_upstream_error_drops_invalid_local_items(self):
+        item = {"guid": "online-1", "title": "懂片帝结果", "media_guid": "m1"}
+        bad_local = [{"guid": "local-bad", "title": "无关成人结果"}]
+
+        async def fake_local(_request):
+            return appmod.Response(
+                content=json.dumps({"code": 5000, "msg": "invalid sign",
+                                    "data": bad_local}),
+                media_type="application/json")
+
+        async def fake_online(q, client, fast_only=False):
+            return {"items": [item], "complete": False, "partial": True,
+                    "final": False}
+
+        req = Request({"type": "http", "method": "GET",
+                       "path": "/v/api/v1/search/list",
+                       "query_string": "q=现在就出发".encode(),
+                       "headers": [], "app": appmod.app})
+        with patch.object(appmod, "forward_upstream", new=fake_local), \
+                patch.object(appmod, "online_search", new=fake_online), \
+                patch.object(appmod, "_should_online", return_value=True), \
+                patch.object(appmod.vlibs, "account_online_allowed", return_value=True), \
+                patch.object(appmod, "src_client", return_value=object()), \
+                patch.object(appmod.clientmod, "normalize_cards",
+                             side_effect=lambda rows, _client: rows):
+            response = await asyncio.wait_for(appmod.search_list(req), timeout=1.5)
+
+        payload = json.loads(response.body)
+        self.assertEqual(payload["code"], 0)
+        self.assertEqual([row.get("title") for row in payload["data"]],
+                         ["懂片帝结果"])
+
     async def test_upstream_error_is_preserved_without_online_items(self):
         async def fake_local(_request):
             return appmod.Response(
