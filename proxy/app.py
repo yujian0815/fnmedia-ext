@@ -26996,6 +26996,30 @@ def _sync_dongpian_source_api() -> bool:
         return False
 
 
+def _ensure_dongpian_source_registered() -> None:
+    """补齐内置懂片帝源：若启动期的引擎启动失败、后续懒启动才成功，
+    源登记不能只剩启动期一次机会（#202：引擎页面可用但媒体库没有懂片帝卡）。"""
+    try:
+        if _dongpian_source() is not None:
+            return
+        if os.environ.get("FNM_STATE_DIR") or os.environ.get("FNM_DATA_DIR"):
+            return
+        import dongpian_bundled as _dpb
+        if not _dpb.base_url():
+            return
+        ok, sid = config.add_source(
+            "懂片帝", _dpb.cms_api(), enabled=True, standalone=True)
+        if ok:
+            try:
+                import driver_admin as _drv
+                _drv._ensure_dongpian_priority(config, sid)
+            except Exception as exc:  # noqa: BLE001
+                _log.warning("dongpian bundled priority failed: %r", exc)
+            _log.info("dongpian bundled source registered (lazy): %s", sid)
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("dongpian lazy source registration failed: %r", exc)
+
+
 async def _dongpian_engine(path: str, payload: dict | None = None,
                             timeout: float = 25.0):
     import driver_admin as _drv
@@ -27007,6 +27031,7 @@ async def _dongpian_engine(path: str, payload: dict | None = None,
             base = await netutil.run_blocking_source(_dpb.ensure_started)
             if base:
                 _sync_dongpian_source_api()
+                _ensure_dongpian_source_registered()
         if base:
             state = {"engine_url": base}
     except Exception as exc:  # noqa: BLE001
@@ -27040,6 +27065,7 @@ async def ext_dongpian_status(request: Request):
             "/s/dongpian/auth/status", timeout=25.0)
         data["engine_ok"] = True
     except Exception as exc:  # noqa: BLE001
+        _log.warning("dongpian status engine request failed: %r", exc)
         data["engine_error"] = str(exc)[:200]
     return {"code": 0, "msg": "", "data": data}
 
