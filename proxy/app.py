@@ -763,6 +763,8 @@ def _folder_strip_noise_prefix(title: str) -> str | None:
     if tag not in _FOLDER_NOISE_TAGS:
         return None
     rest = title[match.end():].strip()
+    if rest.startswith("🎬"):
+        rest = rest[1:].lstrip()
     return rest or None
 
 
@@ -5733,7 +5735,7 @@ async def online_search(keyword: str, client: httpx.AsyncClient,
              else _search_result_card(b, native=bool(native_cards))
              for b in briefs]
     # 全源扇出可能让懂片帝源超时/失败（或只拿到别的源）。对中文片名搜索，
-    # 如果首屏没有懂片帝线路，单独快速补一次语义源；成功即前置并带【懂片帝】。
+    # 如果首屏没有懂片帝线路，单独快速补一次语义源；成功即前置并带 🎬 图标。
     if _should_title_semantic_fallback(keyword) \
             and not any(_brief_has_dongpian_source(b) for b in briefs):
         try:
@@ -5912,11 +5914,15 @@ def _brief_has_dongpian_source(brief: dict) -> bool:
 
 
 def _tag_dongpian_title(title: str) -> str:
-    """在原生搜索结果标题前加懂片帝标签；保留客户端依赖的【在线】前缀。"""
+    """在原生搜索结果标题前加紧凑图标；保留客户端依赖的【在线】前缀。
+
+    原生卡片没有独立 icon/tag 字段，标题只能用文本；用单个 🎬 代替
+    「【懂片帝】」文字，避免搜索列表里占位。
+    """
     text = str(title or "")
     if text.startswith("【在线】"):
-        return "【在线】【懂片帝】" + text[len("【在线】"):]
-    return "【懂片帝】" + text
+        return "【在线】🎬" + text[len("【在线】"):]
+    return "🎬" + text
 
 
 def _should_title_semantic_fallback(keyword: str) -> bool:
