@@ -13181,9 +13181,9 @@ async def stream_post(request: Request):
             if playback.wrapper == "DASH":
                 raise t4.T4Error("当前飞牛适配尚未验证 DASH/双轨播放")
         except t4.T4Error as exc:
-            _log.warning("T4 stream failed media=%s client=%s stage=resolve elapsed_ms=%d",
+            _log.warning("T4 stream failed media=%s client=%s stage=resolve elapsed_ms=%d error=%s",
                          mg, _client_of(request).label,
-                         int((_clock.monotonic() - started) * 1000))
+                         int((_clock.monotonic() - started) * 1000), exc)
             return JSONResponse({"code": -1, "msg": str(exc), "data": None},
                                 status_code=502)
         if target.get("kind") == "episode":
