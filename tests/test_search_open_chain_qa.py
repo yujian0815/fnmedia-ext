@@ -170,7 +170,7 @@ def _producer_state(sources, clock=None):
         patch.object(appmod, "_FOLDER_REVISION", 0),
         patch.object(appmod.config, "enabled_sources",
                      side_effect=lambda: list(sources)),
-        patch.object(appmod.config, "peek", return_value=SAFE_CONFIG),
+        patch.object(appmod.config, "get", return_value=SAFE_CONFIG),
         patch.object(appmod.config, "is_junk", return_value=False),
         patch.object(appmod, "_xiaoya_available", return_value=False),
         patch.object(appmod, "_pansou_available", return_value=False),
@@ -646,7 +646,7 @@ class MediaByteChainTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(appmod, "_resolve_if_needed", new=AsyncMock()), \
                 patch.object(appmod, "_direct_eligible",
                              new=AsyncMock(return_value=False)), \
-                patch.object(appmod.config, "peek", return_value=SAFE_CONFIG):
+                patch.object(appmod.config, "get", return_value=SAFE_CONFIG):
             body, _base = await appmod._build_playlist_body(
                 "mg-qa", self._picked(),
                 _requests("/v/media/online/mg-qa/main.m3u8",

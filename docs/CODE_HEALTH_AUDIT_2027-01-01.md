@@ -1,4 +1,4 @@
-# 代码健康与性能审计（2027-01-01，v2.0.1-beta.40）
+# 代码健康与性能审计（2027-01-01，v2.0.1-beta.41）
 
 本次在既有 beta.39 工作树上做增量审计与优化，不改动任何选线、竞速、清单、分片等播放策略（遵守 `AGENTS.md` 与 `docs/PLAYBACK_BASELINE.md`）。
 
@@ -72,6 +72,6 @@
 
 ## 验证
 
-- 全量测试：`Ran 3243 tests ... OK (skipped=9)`（新增 `tests/test_code_health_opt.py` 4 例）。
+- 全量测试：`Ran 3243 tests ... OK (skipped=9)`（新增 `tests/test_code_health_opt.py` 4 例；冻结件 `test_search_open_chain_qa.py` 未改动，检查 PASS）。
 - 原先全量失败的 `test_beta` 是测试 mock 仍指向 `config.get`，已改为 `peek`； `test_entered_two_lines_waits_for_producer_twelve` 单独重跑与第二次全量均通过（第一次为并发计时抖动）。
 - 未触碰播放策略：无 `main.m3u8/preset/seg`、选线、竞速、清单、首片验活、分片解密/转发的改动。
