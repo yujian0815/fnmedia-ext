@@ -18,6 +18,14 @@ class LineSeasonTitleTests(unittest.TestCase):
             app._display_title_for_line("向往的生活 第1季", line, True),
             "向往的生活")
 
+    def test_old_wall_cache_season_conflict_is_detected(self):
+        self.assertTrue(app._wall_season_conflict_title(
+            "懂片帝｜第7季｜向往的生活 第1季"))
+        self.assertFalse(app._wall_season_conflict_title(
+            "懂片帝｜第7季｜向往的生活"))
+        self.assertFalse(app._wall_season_conflict_title(
+            "懂片帝｜第1季｜向往的生活 第1季"))
+
     def test_line_card_and_play_info_use_season_7(self):
         brief = {
             "guid": "og-test", "title": "向往的生活 第1季",

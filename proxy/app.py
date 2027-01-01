@@ -1318,6 +1318,24 @@ def _wall_cache_enabled() -> bool:
     return "unittest" not in sys.modules
 
 
+_WALL_SEASON_CONFLICT_RE = re.compile(
+    r"第\s*([0-9一二三四五六七八九十]+)\s*季\s*[｜|].*?"
+    r"第\s*([0-9一二三四五六七八九十]+)\s*季")
+
+
+def _wall_season_conflict_title(title: str) -> bool:
+    """旧墙快照里线路名季号与基础标题季号冲突（第7季｜…第1季）则判过期。"""
+    m = _WALL_SEASON_CONFLICT_RE.search(str(title or ""))
+    if not m:
+        return False
+    try:
+        a = int(m.group(1)) if m.group(1).isdigit() else _cn_season_number(m.group(1))
+        b = int(m.group(2)) if m.group(2).isdigit() else _cn_season_number(m.group(2))
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(a and b and a != b)
+
+
 def _wall_cache_load() -> dict:
     """线路墙磁盘缓存：损坏/缺失一律空表，绝不影响主流程。"""
     try:
@@ -1434,6 +1452,12 @@ def _wall_cache_load() -> dict:
             if now - at > _FOLDERS_WALL_TTL:
                 continue
             if not isinstance(rec.get("list"), list) or not rec["list"]:
+                continue
+            if any(_wall_season_conflict_title(
+                    str((row or {}).get("title") or ""))
+                   for row in rec["list"]):
+                # 旧版本生成的线路卡标题带「第7季｜…第1季」冲突，跳过整条墙
+                # 快照，让本次 item/list 重新按线路名季号投影出新标题。
                 continue
             out[str(guid)] = rec
     _WALL_CACHE_MEM = {"sig": sig, "data": out}
