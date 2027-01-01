@@ -85,6 +85,15 @@ svg.icon{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.5;s
 @keyframes fadeIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
 h2.page-title{margin:0;font-size:32px;line-height:1.2;font-weight:500;letter-spacing:-.01em}
 .page-desc{color:var(--secondary);font-size:14px;margin:8px 0 28px}
+.play-tabs{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 18px;padding:8px 0;position:sticky;top:64px;z-index:20;background:var(--bg);border-bottom:1px solid var(--line)}
+.play-tabs button{border:1px solid var(--line);background:rgba(255,255,255,.48);color:var(--secondary);border-radius:999px;padding:7px 14px;font-size:12.5px;cursor:pointer;white-space:nowrap;transition:all .18s var(--ease)}
+.play-tabs button:hover{border-color:var(--border);color:var(--text)}
+.play-tabs button.on{background:var(--accent-soft);border-color:rgba(87,114,91,.35);color:var(--accent-strong);font-weight:600}
+.play-panel{display:none}.play-panel.on{display:block}
+.play-tabs-note{font-size:11.5px;color:var(--muted);margin:-8px 0 14px}
+.play-quick{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0 14px;padding:10px 12px;border:1px solid var(--line);border-radius:12px;background:rgba(255,255,255,.35);font-size:12px;color:var(--secondary)}
+.play-quick b{color:var(--text);font-weight:600}
+@media(max-width:900px){.play-tabs{top:56px;overflow-x:auto;justify-content:flex-start;flex-wrap:nowrap}.play-tabs button{flex:0 0 auto}}
 .page-head{display:flex;align-items:flex-end;justify-content:space-between;gap:24px;margin-bottom:28px}
 .page-head .page-desc{margin-bottom:0}.page-meta{color:var(--muted);font-size:12px;white-space:nowrap;font-variant-numeric:tabular-nums}
 .card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:24px;margin-bottom:24px;box-shadow:var(--shadow)}
@@ -2073,18 +2082,26 @@ html.ui-smooth{scroll-behavior:auto}
     <!-- ============ 播放设置 ============ -->
     <section class="page" id="page-playback">
       <h2 class="page-title">播放设置</h2>
-      <p class="page-desc">仅管理播放链路：线路选择、坏线切换、分片直连与去广告；不改变订阅、源站或媒体库配置。</p>
-      <div class="card" id="v146PlayCard">
-        <div class="card-title">画质与片头裁剪 <span class="pill off" id="v146PlayPill">读取中</span></div>
-        <p class="card-sub">码率偏好只影响线路菜单排序：上限只剔除明确高于上限的线路，全部超限时保留最低一条，不影响秒播基线。</p>
+      <p class="page-desc">按标签切换：线路/直连、预加载缓存、高级、弹幕、去广告。仅管理播放链路，不改变订阅、源站或媒体库配置。</p>
+      <div class="play-tabs" id="playTabs">
+        <button type="button" class="on" data-tab="lines" onclick="playTab('lines')">线路与直连</button>
+        <button type="button" data-tab="prefetch" onclick="playTab('prefetch')">预加载缓存</button>
+        <button type="button" data-tab="advanced" onclick="playTab('advanced')">高级：画质/裁剪</button>
+        <button type="button" data-tab="danmaku" onclick="playTab('danmaku')">弹幕</button>
+        <button type="button" data-tab="ads" onclick="playTab('ads')">去广告</button>
+      </div>
+      <div class="play-tabs-note">常用功能在前三个标签；「画质」只影响线路菜单排序，不转码、不改变片源清晰度；「片头裁剪」只对指定源生效，默认 0，一般不用改。</div>
+      <div class="card play-panel" id="v146PlayCard" data-play-panel="advanced">
+        <div class="card-title">高级：线路排序 / 片头裁剪 / 显示名 <span class="pill off" id="v146PlayPill">读取中</span></div>
+        <p class="card-sub">一般保持默认即可。码率偏好只影响播放器线路菜单的排序与上限过滤，不做转码、不改片源清晰度；片头裁剪只对指定源按秒裁掉开头，留 0 不裁，不修改源站文件；线路显示名只改菜单文字。</p>
         <div class="fx-grid">
-          <label class="field"><span>码率偏好</span>
+          <label class="field"><span>线路排序偏好（按码率）</span>
             <select id="v146Brmode">
               <option value="auto">自动（按网络与片源）</option>
               <option value="high">优先高码率</option>
               <option value="low">优先低码率</option>
             </select></label>
-          <label class="field"><span>码率上限（kbps，0 = 不限）</span>
+          <label class="field"><span>线路码率上限（kbps，0 = 不限）</span>
             <input type="number" id="v146BrCap" min="0" max="100000" step="500" placeholder="0"/></label>
         </div>
         <div class="btn-row" style="margin-top:10px">
@@ -2109,7 +2126,7 @@ html.ui-smooth{scroll-behavior:auto}
           <span class="hint" id="v146AliasMsg"></span></div>
       </div>
 
-      <div class="card" id="dmCard">
+      <div class="card play-panel" id="dmCard" data-play-panel="danmaku">
         <div class="card-title">弹幕 <span class="pill off" id="dmPill">读取中</span></div>
         <p class="card-sub">可选组件：danmu_api 不随本安装包分发，点「安装组件」会下载到数据目录、装好即自动启动，
           之后默认走本机 <code>127.0.0.1:端口</code>，<b>不需要填外部地址</b>；只有想复用别人/别的机器上的实例时才填。
@@ -2188,8 +2205,8 @@ html.ui-smooth{scroll-behavior:auto}
         <pre class="dm-log" id="dmLog" hidden></pre>
       </div>
 
-      <div class="card">
-        <div class="card-title">播放线路</div>
+      <div class="card play-panel on" id="playLineCard" data-play-panel="lines">
+        <div class="card-title">线路与直连</div>
         <label class="switch-row"><input type="checkbox" id="lineFastest"/>
           <span>自动选最快线路<span class="sub">起播时并行测速、自动选首字节最快的线路；同一集短时间内固定用它</span></span></label>
         <label class="field" style="max-width:260px"><span>参与测速的线路数</span>
@@ -2204,6 +2221,14 @@ html.ui-smooth{scroll-behavior:auto}
           <span>本片线路预测<span class="sub">浏览海报时轻量探活预测本片最快线，点播放零竞速；关闭只影响预热，不改选线</span></span></label>
         <label class="switch-row"><input type="checkbox" id="iosNextPreload"/>
           <span>iOS 下一集预加载<span class="sub">当前集播放稳定（转封装完成、CPU 回落）后，后台准备同剧同线下一集，最多 1 集、仅片长 >1 分钟；默认关闭，失败不影响当前播放，关闭即回原行为。低配 NAS 开启后可能增加 CPU/带宽占用，短剧/低配设备收益有限，建议按需开启。</span></span></label>
+        <label class="switch-row"><input type="checkbox" id="directPlay"/>
+          <span>混合直连（视频分片不经 NAS 中转）<span class="sub">仅对验证可裸连的普通 HLS 直放线生效，播放端直连源站分片以省 NAS 带宽/负载；加密、去广告、解析线、网盘等自动回退中转。默认关闭。直连分片不经过本机 /seg，预加载不会拦截、改写或强制切回 NAS；它只服务经 NAS 代理的分片。</span></span></label>
+        <div class="btn-row"><button class="primary small" onclick="saveLines()">保存播放设置</button></div>
+      </div>
+      <div class="card play-panel" id="segCacheCard" data-play-panel="prefetch">
+        <div class="card-title">预加载与缓存 <span class="pill on">推荐值已内置</span></div>
+        <p class="card-sub">默认就是推荐配置：内存预取 3 片 / 并发 2 / 128MB / 120 秒；磁盘池 2GB / 24 小时；整集预加载开启。磁盘池命中或分片已缓存时由 NAS 直接下发。<b>直连播放</b>时视频分片由播放端直连源站，不经过本机 /seg，预加载不会拦截、改写或强制回中转到 NAS；只有回退到 NAS 中转的分片才会使用缓存池。</p>
+        <div class="play-quick"><b>一键推荐</b><span>不确定怎么填就点右侧：恢复“内存 3 片 / 并发 2 / 128MB / 120s + 磁盘 2GB / 24h + 整集预加载”。</span><button type="button" class="small" onclick="segPresetFill();saveLines()">填入并保存推荐值</button><span class="hint" id="segPresetMsg"></span></div>
         <label class="switch-row"><input type="checkbox" id="segPrefetch"/>
           <span>分片并行预拉取（内存+磁盘缓存池）<span class="sub">播放 HLS 分片时，后台按清单顺序并行预取后续分片；内存池命中直接返回，开启磁盘池后命中也可由 NAS 本地磁盘下发。网盘线不参与，失败不影响当前分片。低配/带宽紧张可减少预取片数或关闭。</span></span></label>
         <label class="field" style="max-width:260px"><span>预取后续分片数（内存窗口，1-8）</span>
@@ -2224,11 +2249,9 @@ html.ui-smooth{scroll-behavior:auto}
           <span>整集预加载<span class="sub">首次播放某个分片后，按清单顺序后台预取该集剩余分片进磁盘池（受磁盘上限/有效期约束）；需要磁盘池开启。会提前占用带宽和磁盘，按需开启。</span></span></label>
         <label class="field" style="max-width:260px"><span>整集预取上限（片，0=不限制）</span>
           <input type="number" id="segPrefetchEpisodeLimit" min="0" max="2000" style="width:100%"/></label>
-        <label class="switch-row"><input type="checkbox" id="directPlay"/>
-          <span>混合直连（视频分片不经 NAS 中转）<span class="sub">仅对验证可裸连的普通 HLS 直放线生效，播放端直连源站分片以省 NAS 带宽/负载；加密、去广告、解析线、网盘等自动回退中转。默认关闭。</span></span></label>
-        <div class="btn-row"><button class="primary small" onclick="saveLines()">保存播放设置</button></div>
+        <div class="btn-row"><button class="primary small" onclick="saveLines()">保存播放设置</button><span class="hint">保存后立即生效；整集预加载只在源站带宽充足时建议开启。</span></div>
       </div>
-      <div class="card">
+      <div class="card play-panel" data-play-panel="ads">
         <div class="card-title">播放去广告（m3u8 流层）
           <label style="float:right;display:flex;align-items:center;gap:6px;font-size:12px;font-weight:400;cursor:pointer">
             <input type="checkbox" id="adfEnable" style="width:14px;height:14px;accent-color:var(--accent)" onchange="toggleAdfilter(this.checked)"/> 启用去广告</label></div>
@@ -5259,6 +5282,24 @@ async function saveCfg(){
   const r=await jpost("/v/api/ext/config",body);
   if(r.code===0){toast("已保存");Object.assign(CFG,body);}else toast("保存失败 "+r.msg,"fail");
 }
+function playTab(name){
+  const page=document.getElementById("page-playback"); if(!page) return;
+  page.querySelectorAll(".play-panel").forEach(el=>el.classList.toggle("on", el.getAttribute("data-play-panel")===name));
+  page.querySelectorAll("#playTabs [data-tab]").forEach(el=>el.classList.toggle("on", el.getAttribute("data-tab")===name));
+  try{page.scrollIntoView({behavior:"smooth",block:"start"});}catch(e){}
+}
+window.playTab=playTab;
+function segPresetFill(){
+  const set=(id,v)=>{const el=document.getElementById(id); if(el) el.value=v;};
+  const chk=(id,v)=>{const el=document.getElementById(id); if(el) el.checked=!!v;};
+  chk("segPrefetch",true); set("segPrefetchAhead",3); set("segPrefetchConcurrency",2);
+  set("segPrefetchCacheMb",128); set("segPrefetchTtl",120);
+  chk("segPrefetchDisk",true); set("segPrefetchDiskMb",2048); set("segPrefetchDiskTtl",86400);
+  chk("segPrefetchEpisode",true); set("segPrefetchEpisodeLimit",0);
+  const msg=document.getElementById("segPresetMsg"); if(msg) msg.textContent="已填入推荐值并保存";
+  if(typeof toast==="function") toast("已填入推荐预加载值");
+}
+window.segPresetFill=segPresetFill;
 async function saveLines(){
   const body={line_fastest:$("lineFastest").checked,
     line_fastest_max:Math.max(2,Math.min(12,parseInt($("fastestMax").value)||6)),

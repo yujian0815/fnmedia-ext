@@ -21517,6 +21517,16 @@ def _kick_first_seg_for_picked(request: Request, picked: dict, body) -> None:
         items = _seg_items(body)
         if not items:
             return
+        # 混合直连已验证的 host 由播放端直连源站；跳过首片预热，别在后台
+        # 白拉一片占用带宽/磁盘。未验证或回退中转的 host 仍正常预热。
+        if _direct_play_on():
+            try:
+                _dhost = urllib.parse.urlsplit(items[0]["u"]).netloc.lower()
+                _dhit = _DIRECT_HOST_CACHE.get(_dhost)
+                if _dhit and bool(_dhit[1]):
+                    return
+            except Exception:  # noqa: BLE001
+                pass
         segprefetch.register_chain([it["u"] for it in items])
         for _it in items:
             _seg_remember_dec(_it)
