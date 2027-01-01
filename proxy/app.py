@@ -15334,6 +15334,14 @@ async def _ensure_relay_job(target: dict, request: Request = None) -> dict:
         # 只在真正需要解析的后台任务里联网；普通 CMS 直链没有额外起播探测。
         target = dict(target, _relay_full_headers=True)
         target = await _resolve_if_needed(target, request) or target
+        # A DRPY page/api that the webpage parser did not resolve must never be
+        # handed to ffmpeg as if it were a media URL. Otherwise the 502 looks
+        # like an upstream failure and ffmpeg reports a JSON syntax error
+        # (e.g. 优酷 X returns search.youku.com/api/search, #193).
+        if target.get("drpy_unsupported") or target.get("drpy"):
+            raise _RelayManualPending(
+                "drpy", "unsupported",
+                {"status": 404, "reason": "drpy_unsupported"})
         target = dict(target, _relay_start=resume)
     if not target.get("url"):
         raise ValueError("relay 未解析出媒体地址")

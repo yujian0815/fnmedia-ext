@@ -100,6 +100,23 @@ class _RelayInputResolutionTests(unittest.IsolatedAsyncioTestCase):
                          "用例污染了 proxy/state/relay 目录")
         return captured
 
+    async def test_unresolved_drpy_never_reaches_ffmpeg(self):
+        target = {
+            "url": "https://search.youku.com/api/search?appScene=show_episode",
+            "line": "drpy-sub-x::🦐优酷", "index": 0, "headers": {},
+            "xsrc": True, "drpy": True, "online_guid": "og-dp",
+            "media_guid": "mg-dp", "play_from": "drpy-sub-x:正片",
+        }
+        exec_mock = AsyncMock(side_effect=AssertionError("ffmpeg must not spawn"))
+        with patch.object(appmod, "_resolve_if_needed",
+                          AsyncMock(return_value=dict(target, drpy_unsupported=True))), \
+                patch.object(appmod.asyncio, "create_subprocess_exec", exec_mock):
+            with self.assertRaises(appmod._RelayManualPending) as ctx:
+                await appmod._ensure_relay_job(dict(target), _request())
+        self.assertEqual(ctx.exception.kind, "drpy")
+        self.assertEqual(ctx.exception.state, "unsupported")
+        exec_mock.assert_not_awaited()
+
     @staticmethod
     def _legacy_relay_files() -> int:
         d = _ROOT / "proxy" / "state" / "relay"
