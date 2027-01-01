@@ -4843,8 +4843,10 @@ def _aggregate_sources(fast_only: bool = False) -> list[dict]:
 
 
 async def _online_semantic_search(keyword: str, client,
-                                  native_cards: bool = False):
-    """整句找片快路径：只问懂片帝等语义源，避免被大量片名源拖到超时。"""
+                                  native_cards: bool = False,
+                                  *, ai_tag: bool = True,
+                                  source_timeout: float = 25.0):
+    """整句找片/懂片帝补源快路径：只问语义源，避免被大量片名源拖到超时。"""
     if client is None:
         return None
     try:
@@ -4860,7 +4862,7 @@ async def _online_semantic_search(keyword: str, client,
             # AI 端点兜底可能超过普通 CMS 的 12s 超时；语义源单次给 25s，
             # 由外层 prompt 搜索预算兜住，避免「今年评分最高」这类查询被提前截断。
             return await providers.search_source(
-                client, source, keyword, timeout=25.0)
+                client, source, keyword, timeout=source_timeout)
         except Exception:  # noqa: BLE001
             return None
 
@@ -4885,9 +4887,10 @@ async def _online_semantic_search(keyword: str, client,
         maxn = 12
     try:
         briefs = _briefs_from_titles(titles, keyword, maxn, sources, persist=True)
-        for _b in briefs:
-            if isinstance(_b, dict):
-                _b["_ai_search"] = True
+        if ai_tag:
+            for _b in briefs:
+                if isinstance(_b, dict):
+                    _b["_ai_search"] = True
         briefs = _search_order(briefs, keyword)
         items = [_search_result_card(brief, native=bool(native_cards))
                  for brief in briefs]
@@ -5674,7 +5677,8 @@ async def online_search(keyword: str, client: httpx.AsyncClient,
                                                  native_cards=native_cards)
         if semantic is not None:
             return semantic
-    del client  # provider fan-out owns its bounded clients; no request client is captured.
+    # provider fan-out owns its bounded clients; keep client for the short
+    # Dongpian title补源 below.
     aggregate_key = _aggregate_key(keyword, "fast" if fast_only else "full")
     # 结果级缓存键含 search_line_wall 形态：管理台切换开关立即生效，
     # 不必等 TTL 或手动清缓存。
@@ -5728,6 +5732,22 @@ async def online_search(keyword: str, client: httpx.AsyncClient,
              if b.get("locator", {}).get("kind") == "t4"
              else _search_result_card(b, native=bool(native_cards))
              for b in briefs]
+    # 全源扇出可能让懂片帝源超时/失败（或只拿到别的源）。对中文片名搜索，
+    # 如果首屏没有懂片帝线路，单独快速补一次语义源；成功即前置并带【懂片帝】。
+    if _should_title_semantic_fallback(keyword) \
+            and not any(_brief_has_dongpian_source(b) for b in briefs):
+        try:
+            _fast_dp = await _online_semantic_search(
+                keyword, client, native_cards=bool(native_cards),
+                ai_tag=False, source_timeout=4.0)
+        except Exception:  # noqa: BLE001
+            _fast_dp = None
+        if isinstance(_fast_dp, dict) and _fast_dp.get("items"):
+            _seen_dp = {str(x.get("guid") or x.get("title")) for x in items}
+            _extra_dp = [x for x in (_fast_dp.get("items") or [])
+                         if str(x.get("guid") or x.get("title")) not in _seen_dp]
+            if _extra_dp:
+                items = _extra_dp + items
     # No poster/playback prewarm here: search only returns this query's cards.
     payload = SearchResult(dict(result))
     payload["items"] = items
@@ -5880,6 +5900,25 @@ def _brief_is_semantic(brief: dict) -> bool:
         return bool((brief.get("locator") or {}).get("semantic"))
     except Exception:  # noqa: BLE001
         return False
+
+
+def _brief_has_dongpian_source(brief: dict) -> bool:
+    """该卡至少有一条懂片帝来源线路（用于原生搜索标签与补源）。"""
+    try:
+        return any(("懂片帝" in str(line)) or ("custom_edf963fb60" in str(line))
+                   for line in (brief.get("lines") or {}))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _should_title_semantic_fallback(keyword: str) -> bool:
+    """中文片名搜索缺少懂片帝时，允许单独快速补一次语义源。"""
+    q = (keyword or "").strip()
+    if not q or not _CJK_RE.search(q) or _looks_like_prompt(q):
+        return False
+    if _MIXED_PINYIN_TAIL_RE.search(q) and " " not in q:
+        return False
+    return len(_norm_title(q)) >= 2
 
 
 def _search_rel(title: str, year: str, keyword: str) -> int:
@@ -7186,7 +7225,7 @@ def _search_result_card(brief: dict, native: bool = False) -> dict:
     """
     row = inj.search_item(brief)
     # AI 语义搜索（懂片帝）出来的资源在原生搜索里带来源标签；普通标题搜索不加。
-    if brief.get("_ai_search"):
+    if brief.get("_ai_search") or _brief_has_dongpian_source(brief):
         try:
             row["title"] = "【懂片帝】" + str(row.get("title") or "")
         except Exception:  # noqa: BLE001
