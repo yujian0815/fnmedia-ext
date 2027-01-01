@@ -4885,6 +4885,9 @@ async def _online_semantic_search(keyword: str, client,
         maxn = 12
     try:
         briefs = _briefs_from_titles(titles, keyword, maxn, sources, persist=True)
+        for _b in briefs:
+            if isinstance(_b, dict):
+                _b["_ai_search"] = True
         briefs = _search_order(briefs, keyword)
         items = [_search_result_card(brief, native=bool(native_cards))
                  for brief in briefs]
@@ -7173,6 +7176,12 @@ def _search_result_card(brief: dict, native: bool = False) -> dict:
     无线路的卡（榜单/T4 占位等）保持原形态，不锁死原生详情。
     """
     row = inj.search_item(brief)
+    # AI 语义搜索（懂片帝）出来的资源在原生搜索里带来源标签；普通标题搜索不加。
+    if brief.get("_ai_search"):
+        try:
+            row["title"] = "【懂片帝】" + str(row.get("title") or "")
+        except Exception:  # noqa: BLE001
+            pass
     try:
         # TV 搜索页只按原生 Movie/TV 卡渲染；Directory 会让搜索在线结果
         # 被整段忽略，只剩官方本地库结果（#187）。TV 搜索固定回原生

@@ -91,6 +91,12 @@ class SearchOrderTests(SearchRelTests):
             [semantic, unrelated], "找一部高智商悬疑反转电影")
         self.assertEqual([r["guid"] for r in rows], ["g1"])
 
+    def test_ai_semantic_card_gets_dongpian_prefix(self):
+        brief = _brief("g1", "测试片")
+        brief["_ai_search"] = True
+        card = appmod._search_result_card(dict(brief))
+        self.assertTrue(card["title"].startswith("【懂片帝】"))
+
     def test_title_search_drops_semantic_results_when_title_matches(self):
         semantic = _brief("g1", "王牌对王牌")
         semantic["locator"] = {"semantic": True}

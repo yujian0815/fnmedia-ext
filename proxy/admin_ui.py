@@ -2073,6 +2073,7 @@ html.ui-smooth{scroll-behavior:auto}
         .dp-card{border:1px solid var(--line);border-radius:10px;overflow:hidden;background:rgba(127,127,127,.05);display:flex;flex-direction:column}
         .dp-card img{width:100%;aspect-ratio:2/3;object-fit:cover;background:rgba(127,127,127,.12);display:block}
         .dp-card .dp-t{padding:8px 9px 2px;font-size:12px;font-weight:600;line-height:1.35;word-break:break-word}
+        .dp-card .dp-tag{display:inline-block;margin-right:4px;padding:1px 5px;border-radius:5px;background:var(--accent-soft);color:var(--accent-strong);font-size:10px;font-weight:700;vertical-align:1px;white-space:nowrap}
         .dp-card .dp-m{padding:0 9px 6px;font-size:11px;opacity:.65;word-break:break-word}
         .dp-card .dp-b{margin:auto 9px 9px;padding-top:4px}
       </style>
@@ -4632,7 +4633,7 @@ function dpAiRenderCards(cards){
     if(eps>0)lineBits.push(kind==="movie"?"1 集":("共 "+eps+" 集"));
     const lineText=lineBits.join(" · ");
     const meta=[c.type_name,c.year||extra.year,c.remarks].filter(Boolean).map(esc).join(" · ");
-    return '<div class="dp-card">'+(poster?'<img loading="lazy" src="'+poster+'" alt="" onerror="this.style.display=\'none\'">':'')+'<div class="dp-t">'+title+'</div><div class="dp-m"><b>'+esc(lineText)+'</b></div>'+(meta?'<div class="dp-m">'+meta+'</div>':'')+'<div class="dp-b" style="display:flex;gap:6px;flex-wrap:wrap"><button class="primary small" data-title="'+title+'" data-card-id="'+esc(c.id||"")+'" onclick="dpPlayLine(this)">播放懂片帝线路</button><button class="small ghost" data-title="'+title+'" onclick="dpCopyTitle(this)">复制片名</button></div></div>';
+    return '<div class="dp-card">'+(poster?'<img loading="lazy" src="'+poster+'" alt="" onerror="this.style.display=\'none\'">':'')+'<div class="dp-t"><span class="dp-tag">懂片帝</span>'+title+'</div><div class="dp-m"><b>'+esc(lineText)+'</b></div>'+(meta?'<div class="dp-m">'+meta+'</div>':'')+'<div class="dp-b" style="display:flex;gap:6px;flex-wrap:wrap"><button class="primary small" data-title="'+title+'" data-card-id="'+esc(c.id||"")+'" onclick="dpPlayLine(this)">播放懂片帝线路</button><button class="small ghost" data-title="'+title+'" onclick="dpCopyTitle(this)">复制片名</button></div></div>';
   }).join("") || '<div class="hint">没有足够匹配的结果，换个描述试试。</div>';
 }
 function dpAiHistoryOpen(i){
