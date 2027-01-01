@@ -95,7 +95,7 @@ class SearchOrderTests(SearchRelTests):
         brief = _brief("g1", "测试片")
         brief["_ai_search"] = True
         card = appmod._search_result_card(dict(brief))
-        self.assertTrue(card["title"].startswith("【懂片帝】"))
+        self.assertTrue(card["title"].startswith("【在线】【懂片帝】"))
 
     def test_title_search_drops_semantic_results_when_title_matches(self):
         semantic = _brief("g1", "王牌对王牌")

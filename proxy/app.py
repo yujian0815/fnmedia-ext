@@ -739,7 +739,7 @@ _FOLDER_VARIANT_SUFFIX_RE = re.compile(
 
 # 目录卡名字里的平台噪声：只在白名单内剥离，避免把《【斗罗大陆】》这类真名剥掉。
 _FOLDER_NOISE_TAGS = frozenset({
-    "在线", "完结", "全集", "hd", "高清", "超清", "蓝光", "国语", "粤语",
+    "在线", "懂片帝", "完结", "全集", "hd", "高清", "超清", "蓝光", "国语", "粤语",
     "中字", "独播", "热播", "新片", "推荐",
 })
 _FOLDER_NOISE_TAG_RE = re.compile(r"^\s*[【\[（(]\s*([^】\]）)]{1,8})\s*[】\]）)]\s*")
@@ -5911,6 +5911,14 @@ def _brief_has_dongpian_source(brief: dict) -> bool:
         return False
 
 
+def _tag_dongpian_title(title: str) -> str:
+    """在原生搜索结果标题前加懂片帝标签；保留客户端依赖的【在线】前缀。"""
+    text = str(title or "")
+    if text.startswith("【在线】"):
+        return "【在线】【懂片帝】" + text[len("【在线】"):]
+    return "【懂片帝】" + text
+
+
 def _should_title_semantic_fallback(keyword: str) -> bool:
     """中文片名搜索缺少懂片帝时，允许单独快速补一次语义源。"""
     q = (keyword or "").strip()
@@ -7227,7 +7235,7 @@ def _search_result_card(brief: dict, native: bool = False) -> dict:
     # AI 语义搜索（懂片帝）出来的资源在原生搜索里带来源标签；普通标题搜索不加。
     if brief.get("_ai_search") or _brief_has_dongpian_source(brief):
         try:
-            row["title"] = "【懂片帝】" + str(row.get("title") or "")
+            row["title"] = _tag_dongpian_title(row.get("title") or "")
         except Exception:  # noqa: BLE001
             pass
     try:
