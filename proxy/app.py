@@ -5991,6 +5991,9 @@ def _search_stable_briefs(aggregate_key: tuple, keyword: str,
 _CJK_RE = re.compile(r"[一-鿿]")
 # 拼音输入碎片：含音节分隔符 ' 或 ’（gan、gang't、gang'tie'xia）
 _PINYIN_SEP_RE = re.compile(r"['’]")
+# 中文输入法上屏过程中的中间态：已有中文后跟未上屏的拼音尾巴，如
+# 现在ji / 现在jiu'ch。它不是最终片名，不应触发全源在线搜索风暴。
+_MIXED_PINYIN_TAIL_RE = re.compile(r"[\u4e00-\u9fff][a-z']{1,10}$")
 
 
 def _should_online(q: str) -> bool:
@@ -6002,7 +6005,13 @@ def _should_online(q: str) -> bool:
     if _CJK_RE.search(q):
         # 输入法逐字上屏（“电”->“电视”->“电视剧”）时，单字即触发一次全源
         # 搜索会浪费连接并挤占下一次查询。至少两个字符才是有效词。
-        return len(re.sub(r"\s+", "", q)) >= 2
+        if len(re.sub(r"\s+", "", q)) < 2:
+            return False
+        # 「现在ji」「现在jiu'ch」是中文已上屏、拼音还没选定；若也发全源，
+        # 每次按键都会起一轮 170+ 源请求，最终中文词反而被挤超时。
+        if _MIXED_PINYIN_TAIL_RE.search(q) and " " not in q.strip():
+            return False
+        return True
     if _PINYIN_SEP_RE.search(q):
         return False
     if " " in q.strip() and len(q.strip()) >= 4:
@@ -10325,11 +10334,12 @@ async def _search_online_fast(q: str, request: Request,
     _online_kwargs = {"fast_only": True}
     if native_cards:
         _online_kwargs["native_cards"] = True
-    # 整句找片可能在目录无匹配时回退 AI 端点（首次约 10–15s）；普通片名搜索
-    # 保持 5s+1s 的快速预算，整句提示词给 25s+5s，避免有结果却提前返回空。
+    # 整句找片可能在目录无匹配时回退 AI 端点（首次约 10–15s）；整句提示词给
+    # 25s+5s。普通片名搜索给 8s+2s：源站慢时 5s 提前截断会表现为“搜索无结果”
+    # （前端仍显示本地旧结果）；中间态拼音已由 _should_online 拦掉，不再放大负载。
     _prompt = _looks_like_prompt(q)
-    _first_timeout = 25.0 if _prompt else 5.0
-    _retry_timeout = 5.0 if _prompt else 1.0
+    _first_timeout = 25.0 if _prompt else 8.0
+    _retry_timeout = 5.0 if _prompt else 2.0
     try:
         return await asyncio.wait_for(
             online_search(q, src_client(request), **_online_kwargs),

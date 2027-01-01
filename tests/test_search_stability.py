@@ -157,6 +157,17 @@ class SemanticPromptTests(unittest.TestCase):
         self.assertTrue(appmod._looks_like_prompt("90年代港片"))
         self.assertFalse(appmod._looks_like_prompt("爱情公寓"))
 
+class PinyinInputTests(unittest.TestCase):
+    def test_mixed_pinyin_tail_does_not_trigger_online_search(self):
+        self.assertFalse(appmod._should_online("现在ji"))
+        self.assertFalse(appmod._should_online("现在jiu'ch"))
+        self.assertFalse(appmod._should_online("现在jiu'chu'f"))
+        self.assertTrue(appmod._should_online("现在就出发"))
+        self.assertTrue(appmod._should_online("现在就出发第四季"))
+        self.assertTrue(appmod._should_online("X战警"))
+        self.assertTrue(appmod._should_online("洛基 第1季"))
+
+
 class SemanticOnlinePathTests(unittest.IsolatedAsyncioTestCase):
     async def test_prompt_semantic_search_returns_directory_cards(self):
         from unittest import mock
