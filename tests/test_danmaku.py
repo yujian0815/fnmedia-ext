@@ -46,10 +46,10 @@ def test_file_name_formats():
 
 
 def test_external_base_overrides_local_port(monkeypatch):
-    monkeypatch.setattr(config.config, "get", lambda: {
+    monkeypatch.setattr(config.config, "peek", lambda: {
         "danmaku_api_base": "http://10.0.0.5:9000/", "danmaku_port": 19321})
     assert danmaku.base_url() == "http://10.0.0.5:9000"
-    monkeypatch.setattr(config.config, "get", lambda: {"danmaku_api_base": "",
+    monkeypatch.setattr(config.config, "peek", lambda: {"danmaku_api_base": "",
                                                        "danmaku_port": 20001})
     assert danmaku.base_url() == "http://127.0.0.1:20001"
 

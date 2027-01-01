@@ -26,6 +26,9 @@ class _StubConfig:
     def get(self):
         return {"standalone_fixed_total": 240}
 
+    def peek(self):
+        return self.get()
+
     def save(self, patch: dict) -> None:
         self.saved = dict(patch)
 
@@ -85,11 +88,11 @@ class StandaloneTotalAdminUiTests(unittest.TestCase):
 class StandaloneFixedTotalReaderTests(unittest.TestCase):
     def test_fixed_total_from_config(self):
         with patch.object(cfgmod, "config") as cfg:
-            cfg.get.return_value = {"standalone_fixed_total": 500}
+            cfg.peek.return_value = {"standalone_fixed_total": 500}
             self.assertEqual(catalog._standalone_fixed_total(), 500)
-            cfg.get.return_value = {"standalone_fixed_total": 0}
+            cfg.peek.return_value = {"standalone_fixed_total": 0}
             self.assertEqual(catalog._standalone_fixed_total(), 0)
-            cfg.get.return_value = {"standalone_fixed_total": "800"}
+            cfg.peek.return_value = {"standalone_fixed_total": "800"}
             self.assertEqual(catalog._standalone_fixed_total(), 800)
 
 

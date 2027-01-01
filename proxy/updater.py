@@ -405,7 +405,7 @@ def _version_key(tag: str) -> tuple:
 def _get_channel() -> str:
     """更新通道：stable=仅正式版；beta=正式+预发布。默认 stable。"""
     try:
-        ch = str(_config.config.get().get("update_channel", "stable")
+        ch = str(_config.config.peek().get("update_channel", "stable")
                  or "stable").strip().lower()
         return ch if ch in ("stable", "beta") else "stable"
     except Exception:
@@ -676,7 +676,7 @@ def _proxy_candidates() -> list[str | None]:
     cands: list[str | None] = []
     if _config is not None:
         try:
-            cfg = _config.config.get()
+            cfg = _config.config.peek()
             for key in ("update_proxy", "subscription_proxy"):
                 v = (cfg.get(key) or "").strip()
                 if v and v not in cands:

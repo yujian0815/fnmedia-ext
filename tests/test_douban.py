@@ -83,7 +83,7 @@ class MergeTests(unittest.TestCase):
         with patch.object(tmdb, "_key", return_value=""), \
                 patch.object(douban, "enabled", return_value=True), \
                 patch("config.config") as cfg:
-            cfg.get.return_value = {"tmdb_enabled": True}
+            cfg.peek.return_value = {"tmdb_enabled": True}
             self.assertTrue(tmdb.enabled())
 
 

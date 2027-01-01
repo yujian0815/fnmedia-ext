@@ -16,6 +16,7 @@
 绝不因为去广告导致无法播放。
 """
 from __future__ import annotations
+import state_paths
 
 import asyncio
 import json
@@ -28,7 +29,7 @@ from urllib.parse import urljoin, urlsplit
 import config as _cfg
 
 # ---- 持久化 --------------------------------------------------------------
-_STATE_DIR = Path(__file__).resolve().parent.parent / "state"
+_STATE_DIR = Path(state_paths.state_path())
 _RULES_FILE = _STATE_DIR / "ad_rules.json"   # 订阅合并来的去广告规则
 _ENABLE_KEY = "ad_filter_enabled"            # 总开关存 config.json
 
@@ -332,7 +333,7 @@ def _segment_url_count(text: str) -> int:
 # ---- 播放时动态检测（OK影视 Pro 式：当下分析分片序列识别广告段） ----------
 def _dynamic_enabled() -> bool:
     try:
-        return bool(_cfg.config.get().get("ad_filter_dynamic", True))
+        return bool(_cfg.config.peek().get("ad_filter_dynamic", True))
     except Exception:
         return True
 
@@ -1290,7 +1291,7 @@ _sps_drop_cache: dict[str, tuple[frozenset[str], float]] = {}
 def sps_enabled() -> bool:
     """SPS 编码指纹去广告开关，默认开启；可在管理页单独关闭。"""
     try:
-        return bool(_cfg.config.get().get("ad_filter_sps", True))
+        return bool(_cfg.config.peek().get("ad_filter_sps", True))
     except Exception:
         return True
 

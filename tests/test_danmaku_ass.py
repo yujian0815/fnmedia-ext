@@ -92,7 +92,7 @@ class StampTests(unittest.IsolatedAsyncioTestCase):
     async def test_stamp_sets_subtitle_fields(self):
         obj = {"code": 0, "data": {"guid": "g", "item": {
             "tv_title": "庆余年", "season_number": 2, "episode_number": 3}}}
-        with patch.object(appmod.config, "get", lambda: self._cfg()), \
+        with patch.object(appmod.config, "peek", lambda: self._cfg()), \
              patch.object(appmod, "_client_of",
                           lambda r: type("C", (), {"kind": clientmod.IOS})()):
             self.assertTrue(appmod._dm_stamp_payload(obj, _req()))
@@ -114,7 +114,7 @@ class StampTests(unittest.IsolatedAsyncioTestCase):
         # 综艺显示集号「第3期上」优先于播放列表内部序号 E25
         obj = {"code": 0, "data": {"guid": "line-item-g", "item": {
             "tv_title": "现在就出发", "season_number": 4, "episode_number": 25}}}
-        with patch.object(appmod.config, "get", lambda: self._cfg()), \
+        with patch.object(appmod.config, "peek", lambda: self._cfg()), \
              patch.object(appmod, "_client_of",
                           lambda r: type("C", (), {"kind": clientmod.IOS})()), \
              patch.object(appmod, "_parse_line_item_parts",
@@ -128,7 +128,7 @@ class StampTests(unittest.IsolatedAsyncioTestCase):
         # 批3：Web 只挂字幕菜单轨、不设 subtitle_guid 自动选中
         # （默认走 canvas 弹幕层，避免双份弹幕）。
         obj = {"code": 0, "data": {"item": {"title": "x"}}}
-        with patch.object(appmod.config, "get", lambda: self._cfg()), \
+        with patch.object(appmod.config, "peek", lambda: self._cfg()), \
              patch.object(appmod, "_client_of",
                           lambda r: type("C", (), {"kind": clientmod.WEB})()):
             self.assertTrue(appmod._dm_stamp_payload(obj, _req()))
@@ -137,7 +137,7 @@ class StampTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_switch_off(self):
         obj = {"code": 0, "data": {"item": {"title": "x"}}}
-        with patch.object(appmod.config, "get",
+        with patch.object(appmod.config, "peek",
                           lambda: {"danmaku_native_sub": False}), \
              patch.object(appmod, "_client_of",
                           lambda r: type("C", (), {"kind": clientmod.IOS})()):
@@ -145,7 +145,7 @@ class StampTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_existing_subtitle_kept(self):
         obj = {"code": 0, "data": {"item": {"title": "x"}, "subtitle_guid": "real"}}
-        with patch.object(appmod.config, "get", lambda: self._cfg()), \
+        with patch.object(appmod.config, "peek", lambda: self._cfg()), \
              patch.object(appmod, "_client_of",
                           lambda r: type("C", (), {"kind": clientmod.IOS})()):
             self.assertFalse(appmod._dm_stamp_payload(obj, _req()))
@@ -161,7 +161,7 @@ class StampTests(unittest.IsolatedAsyncioTestCase):
 
         req = _req()
         with patch.object(appmod, "_dm_sub_on", lambda: True), \
-             patch.object(appmod.config, "get", lambda: self._cfg()), \
+             patch.object(appmod.config, "peek", lambda: self._cfg()), \
              patch.object(appmod, "_client_of",
                           lambda r: type("C", (), {"kind": clientmod.ANDROID})()):
             resp = await appmod._dm_subtitle_mw(req, call_next)
@@ -189,7 +189,7 @@ class StreamStampTests(unittest.IsolatedAsyncioTestCase):
         obj = {"code": 0, "data": {"file_stream": {"path": "/x.m3u8"},
                                    "subtitle_streams": []}}
         target = {"kind": "episode", "online_guid": "og-1", "index": 3, "season": 2}
-        with patch.object(appmod.config, "get", lambda: self._cfg()), \
+        with patch.object(appmod.config, "peek", lambda: self._cfg()), \
              patch.object(appmod, "_client_of",
                           lambda r: type("C", (), {"kind": clientmod.ANDROID})()), \
              patch.object(appmod, "_fixed_media_target", lambda mg: target), \
@@ -203,7 +203,7 @@ class StreamStampTests(unittest.IsolatedAsyncioTestCase):
     async def test_stamp_movie_hint_has_no_episode(self):
         obj = {"code": 0, "data": {"subtitle_streams": []}}
         target = {"kind": "movie", "online_guid": "og-2", "index": 0, "season": 0}
-        with patch.object(appmod.config, "get", lambda: self._cfg()), \
+        with patch.object(appmod.config, "peek", lambda: self._cfg()), \
              patch.object(appmod, "_client_of",
                           lambda r: type("C", (), {"kind": clientmod.ANDROID})()), \
              patch.object(appmod, "_fixed_media_target", lambda mg: target), \
@@ -216,7 +216,7 @@ class StreamStampTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unknown_media_guid_is_not_stamped(self):
         obj = {"code": 0, "data": {"subtitle_streams": []}}
-        with patch.object(appmod.config, "get", lambda: self._cfg()), \
+        with patch.object(appmod.config, "peek", lambda: self._cfg()), \
              patch.object(appmod, "_client_of",
                           lambda r: type("C", (), {"kind": clientmod.ANDROID})()), \
              patch.object(appmod, "_fixed_media_target", lambda mg: None), \
@@ -242,7 +242,7 @@ class StreamStampTests(unittest.IsolatedAsyncioTestCase):
             return {"kind": "episode", "online_guid": "og-9", "index": 0, "season": 1}
 
         with patch.object(appmod, "_dm_sub_on", lambda: True), \
-             patch.object(appmod.config, "get", lambda: self._cfg()), \
+             patch.object(appmod.config, "peek", lambda: self._cfg()), \
              patch.object(appmod, "_client_of",
                           lambda r: type("C", (), {"kind": clientmod.ANDROID})()), \
              patch.object(appmod, "_fixed_media_target", fake_target), \
@@ -431,7 +431,7 @@ class MovieStampTests(unittest.IsolatedAsyncioTestCase):
         obj = {"code": 0, "data": {"guid": "g", "media_guid": "mg1",
                                    "item": {"tv_title": "侦战", "type": "Episode",
                                             "season_number": 1, "episode_number": 1}}}
-        with patch.object(appmod.config, "get", lambda: self._cfg()), \
+        with patch.object(appmod.config, "peek", lambda: self._cfg()), \
              patch.object(appmod, "_client_of",
                           lambda r: type("C", (), {"kind": clientmod.ANDROID})()), \
              patch.object(appmod.store, "get_title_by_guid", lambda g: rec):
@@ -444,7 +444,7 @@ class MovieStampTests(unittest.IsolatedAsyncioTestCase):
                "lines": {"youku": [{"name": "第1集"}, {"name": "第2集"}]}}
         obj = {"code": 0, "data": {"guid": "g", "item": {
             "tv_title": "庆余年", "season_number": 2, "episode_number": 4}}}
-        with patch.object(appmod.config, "get", lambda: self._cfg()), \
+        with patch.object(appmod.config, "peek", lambda: self._cfg()), \
              patch.object(appmod, "_client_of",
                           lambda r: type("C", (), {"kind": clientmod.ANDROID})()), \
              patch.object(appmod.store, "get_title_by_guid", lambda g: rec):
@@ -544,7 +544,7 @@ class WarmUpTests(unittest.IsolatedAsyncioTestCase):
 
         rec = {"title": "捕风追影", "type_name": "电影",
                "lines": {"x": [{"name": "正片"}]}}
-        with patch.object(appmod.config, "get",
+        with patch.object(appmod.config, "peek",
                           lambda: {"danmaku_native_sub": True}), \
              patch.object(appmod.store, "get_title_by_guid", lambda g: rec), \
              patch.object(appmod.store, "get_episode", lambda g: None), \
@@ -568,7 +568,7 @@ class PlayInfoWarmTests(unittest.TestCase):
         obj = {"code": 0, "data": {"item": {"tv_title": "捕风追影",
                                             "season_number": 0,
                                             "episode_number": 0}}}
-        with patch.object(appmod.config, "get",
+        with patch.object(appmod.config, "peek",
                           lambda: {"danmaku_native_sub": True}), \
              patch.object(appmod, "_client_of",
                           lambda r: SimpleNamespace(kind="ANDROID", label="Android")), \
@@ -601,7 +601,7 @@ class AssInflightTests(unittest.IsolatedAsyncioTestCase):
         async def fake_cache(*a, **k):
             return None
 
-        with patch.object(appmod.config, "get", lambda: {}), \
+        with patch.object(appmod.config, "peek", lambda: {}), \
              patch.object(appmod.danmaku, "for_title", fake_for_title), \
              patch.object(appmod, "_dm_ass_cache_path", fake_cache):
             r1, r2 = await asyncio.gather(
@@ -619,7 +619,7 @@ class AssInflightTests(unittest.IsolatedAsyncioTestCase):
         async def fake_cache(*a, **k):
             return None
 
-        with patch.object(appmod.config, "get", lambda: {}), \
+        with patch.object(appmod.config, "peek", lambda: {}), \
              patch.object(appmod, "_DM_ASS_TIMEOUT", 0.05), \
              patch.object(appmod.danmaku, "for_title", slow_for_title), \
              patch.object(appmod, "_dm_ass_cache_path", fake_cache):
@@ -639,7 +639,7 @@ class AssSlowThenCacheTests(unittest.IsolatedAsyncioTestCase):
         appmod._DM_NODATA.clear()
         appmod._DM_SLOW.clear()
         text = danmaku.ass_for(ITEMS, title="慢片")
-        with patch.object(appmod.config, "get", lambda: {}), \
+        with patch.object(appmod.config, "peek", lambda: {}), \
              patch.object(appmod, "_dm_sub_offset", lambda: 0.0):
             cache = appmod._dm_ass_cache_path("慢片2", 0, 0, 0.0)
             cache.parent.mkdir(parents=True, exist_ok=True)

@@ -29,7 +29,7 @@ def _request(payload: dict, *, confirmed: bool = True) -> Request:
 
 class TakeoverControlTests(unittest.IsolatedAsyncioTestCase):
     async def test_status_reports_active_takeover(self):
-        with patch.object(appmod.config, "get", return_value={"source_priority": {}}), \
+        with patch.object(appmod.config, "peek", return_value={"source_priority": {}}), \
                 patch.object(appmod.config, "all_sources", return_value=[]), \
                 patch.object(appmod.hot_cache, "status", return_value={}), \
                 patch.object(appmod.chart_cache, "status", return_value={}), \

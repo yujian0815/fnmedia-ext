@@ -75,7 +75,7 @@ def _aggregate_state(sources: list[dict]):
             patch.object(appmod, "_SEARCH_FINAL_WAIT", 0.5), \
             patch.object(appmod, "_SEARCH_FIRST_SCREEN_WAIT", 0.5), \
             patch.object(appmod.config, "enabled_sources", return_value=sources), \
-            patch.object(appmod.config, "get", return_value=safe_config), \
+            patch.object(appmod.config, "peek", return_value=safe_config), \
             patch.object(appmod.config, "is_junk", return_value=False), \
             patch.object(appmod.store, "remember_merged",
                          side_effect=lambda rows: rows), \

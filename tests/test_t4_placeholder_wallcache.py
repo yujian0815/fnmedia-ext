@@ -37,6 +37,9 @@ class FakeConfig:
     def get(self):
         return dict(self._cfg)
 
+    def peek(self):
+        return self._cfg
+
     def enabled_sources(self):
         return list(self._sources)
 
@@ -150,7 +153,7 @@ class WallCachePersistTest(unittest.TestCase):
 
     def test_gzip_roundtrip_and_smaller(self):
         data = self._data()
-        with patch.object(appmod.config, "get", return_value={
+        with patch.object(appmod.config, "peek", return_value={
                 "wall_cache_compress_enabled": True}):
             appmod._wall_cache_write_sync(self.path, data)
             blob = self.path.read_bytes()
@@ -169,7 +172,7 @@ class WallCachePersistTest(unittest.TestCase):
 
     def test_rollback_writes_plaintext(self):
         data = self._data()
-        with patch.object(appmod.config, "get", return_value={
+        with patch.object(appmod.config, "peek", return_value={
                 "wall_cache_compress_enabled": False}):
             appmod._wall_cache_write_sync(self.path, data)
         blob = self.path.read_bytes()
@@ -178,7 +181,7 @@ class WallCachePersistTest(unittest.TestCase):
 
     def test_unchanged_content_skips_write(self):
         data = self._data(5)
-        with patch.object(appmod.config, "get", return_value={}):
+        with patch.object(appmod.config, "peek", return_value={}):
             appmod._wall_cache_write_sync(self.path, data)
             mtime = self.path.stat().st_mtime_ns
             time.sleep(0.02)
@@ -188,7 +191,7 @@ class WallCachePersistTest(unittest.TestCase):
     def test_trailing_debounce_merges_burst(self):
         cfg = {"wall_cache_write_delay_sec": 0.25,
                "wall_cache_write_max_delay_sec": 5.0}
-        with patch.object(appmod.config, "get", return_value=cfg), \
+        with patch.object(appmod.config, "peek", return_value=cfg), \
                 patch.object(appmod, "_wall_cache_flush") as flush:
             for _ in range(10):
                 appmod._wall_cache_schedule_write()
@@ -201,7 +204,7 @@ class WallCachePersistTest(unittest.TestCase):
     def test_max_delay_caps_wait(self):
         cfg = {"wall_cache_write_delay_sec": 5.0,
                "wall_cache_write_max_delay_sec": 0.3}
-        with patch.object(appmod.config, "get", return_value=cfg), \
+        with patch.object(appmod.config, "peek", return_value=cfg), \
                 patch.object(appmod, "_wall_cache_flush") as flush:
             appmod._wall_cache_schedule_write()
             time.sleep(0.15)
@@ -221,7 +224,7 @@ class WallCachePersistTest(unittest.TestCase):
         self.assertEqual(rec["total"], 1)
 
     def test_write_params_clamped(self):
-        with patch.object(appmod.config, "get", return_value={
+        with patch.object(appmod.config, "peek", return_value={
                 "wall_cache_write_delay_sec": 999,
                 "wall_cache_write_max_delay_sec": 1}):
             delay, max_delay, _c = appmod._wall_cache_write_params()

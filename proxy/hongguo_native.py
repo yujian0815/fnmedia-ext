@@ -184,13 +184,6 @@ def _ffmpeg() -> str:
     return os.environ.get("HONGGUO_FFMPEG") or shutil.which("ffmpeg") or ""
 
 
-def _version_tuple(text: str) -> tuple[int, int, int]:
-    m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", text or "")
-    if not m:
-        return (0, 0, 0)
-    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
-
-
 def _binary_version(binary: str, *args: str, env: dict[str, str] | None = None) -> str:
     if not binary:
         return ""

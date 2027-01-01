@@ -8,6 +8,7 @@
 - 热门缓存中的完整 brief 会写入 store，保证详情、选集、播放链可直接复用。
 """
 from __future__ import annotations
+import state_paths
 
 import asyncio
 
@@ -46,7 +47,7 @@ from typing import Any
 import providers
 import catalog
 
-STATE = Path(__file__).resolve().parent.parent / "state" / "hot.json"
+STATE = Path(state_paths.state_path("hot.json"))
 REFRESH_TIMEOUT = 180.0
 
 
@@ -375,7 +376,7 @@ class HotCache:
         self._refreshing = True
         self._task = loop.create_future()
         try:
-            cfg = config.get()
+            cfg = config.peek()
             if not cfg.get("hot_library_enabled", True):
                 with self._lock:
                     self._meta["last_error"] = "热门媒体库已关闭"
@@ -423,7 +424,7 @@ class HotCache:
 def config_hot_enabled() -> bool:
     try:
         from config import config
-        return bool(config.get().get("hot_library_enabled", True))
+        return bool(config.peek().get("hot_library_enabled", True))
     except Exception:
         return True
 

@@ -28,7 +28,7 @@ class AdaptiveWebRace(unittest.IsolatedAsyncioTestCase):
         self.patch(patch.object(app,"_bitrate_cap_filter",side_effect=lambda c:c))
         self.patch(patch.object(app,"remembered_fast_line",return_value=None))
         self.patch(patch.object(app.store,"best_line",return_value="default::hls"))
-        self.patch(patch.object(app.config,"get",return_value={"line_fastest_max":2}))
+        self.patch(patch.object(app.config,"peek",return_value={"line_fastest_max":2}))
         self.patch(patch.object(app.sourcehealth,"is_dead",return_value=False))
         self.patch(patch.object(app.sourcehealth,"stats",side_effect=lambda k:self.health.get(k,{})))
         self.patch(patch.object(app.linepredict,"fastest",return_value=None))

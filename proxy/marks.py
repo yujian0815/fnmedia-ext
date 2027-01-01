@@ -12,13 +12,14 @@ item/list、item/{guid}、favorite/list 中回填，使收藏夹和「已看」�
   收藏）；新写入一定带 owner，删除只删当前账号那一条。
 """
 from __future__ import annotations
+import state_paths
 
 import json
 import threading
 import time
 from pathlib import Path
 
-_STATE = Path(__file__).resolve().parent.parent / "state" / "marks.json"
+_STATE = Path(state_paths.state_path("marks.json"))
 _LOCK = threading.RLock()
 _MAX = 5000
 _SEP = "\x00"  # 复合键分隔符：owner + SEP + guid；纯 guid 键 = 旧版全局记录

@@ -11,6 +11,7 @@
 默认落盘持久化（config linepredict_persist，重启恢复未过期记忆），不打全站。
 """
 from __future__ import annotations
+import state_paths
 
 import json
 import threading
@@ -53,7 +54,7 @@ def configure(ttl_sec=None, wall_rate_ttl_sec=None) -> dict:
     return {"ttl_sec": _TTL, "wall_rate_ttl_sec": _WALL_RATE_TTL}
 
 # ---- 冠军线记忆持久化（方案B，仅 persist 模式启用）----
-_STATE = Path(__file__).resolve().parent.parent / "state" / "linepredict_fast.json"
+_STATE = Path(state_paths.state_path("linepredict_fast.json"))
 _persist_enabled = False
 _flush_timer: "threading.Timer | None" = None
 _FLUSH_DEBOUNCE = 5.0

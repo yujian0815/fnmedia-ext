@@ -27,7 +27,7 @@ def _brief(g="og1"):
 class BrowseFillTests(unittest.TestCase):
     def test_disabled_does_not_start_fill_lines(self):
         calls = []
-        with patch.object(appmod.config, "get",
+        with patch.object(appmod.config, "peek",
                           return_value={"linepredict_enabled": True,
                                         "browse_fill_lines_enabled": False}), \
                 patch.object(appmod.store, "get_title_by_guid", return_value=None), \
@@ -41,7 +41,7 @@ class BrowseFillTests(unittest.TestCase):
 
     def test_enabled_starts_fill_lines(self):
         calls = []
-        with patch.object(appmod.config, "get",
+        with patch.object(appmod.config, "peek",
                           return_value={"linepredict_enabled": True,
                                         "browse_fill_lines_enabled": True}), \
                 patch.object(appmod.store, "get_title_by_guid", return_value=None), \
@@ -60,7 +60,7 @@ class BrowseFillTests(unittest.TestCase):
             threads.append(threading.current_thread() is threading.main_thread())
             return None
 
-        with patch.object(appmod.config, "get",
+        with patch.object(appmod.config, "peek",
                           return_value={"linepredict_enabled": True,
                                         "browse_fill_lines_enabled": False}), \
                 patch.object(appmod.store, "get_title_by_guid", side_effect=_get), \
@@ -71,7 +71,7 @@ class BrowseFillTests(unittest.TestCase):
         rem.assert_called_once()
 
     def test_linepredict_disabled_skips_whole_warm(self):
-        with patch.object(appmod.config, "get",
+        with patch.object(appmod.config, "peek",
                           return_value={"linepredict_enabled": False}), \
                 patch.object(appmod, "start_fill_lines") as fill, \
                 patch.object(appmod.store, "remember_merged") as rem:

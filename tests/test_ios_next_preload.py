@@ -90,7 +90,7 @@ class IosNextPreloadTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(appmod, "_IOS_NEXT_PRELOAD_DELAY", 0.0), \
                 patch.object(appmod, "_IOS_NEXT_PRELOAD_STABLE_WAIT", 0.2), \
                 patch.object(appmod, "_IOS_NEXT_PRELOAD_POLL", 0.01), \
-                patch.object(appmod.config, "get",
+                patch.object(appmod.config, "peek",
                              return_value={"ios_next_preload_enabled": cfg}), \
                 patch.object(appmod, "_next_episode_cand",
                              return_value=cand), \
@@ -142,14 +142,14 @@ class IosNextPreloadTests(unittest.IsolatedAsyncioTestCase):
         job = {"key": "cur", "start": 0, "proc": _Proc(0), "duration": 65}
         started = []
         req = _request()
-        with patch.object(appmod.config, "get",
+        with patch.object(appmod.config, "peek",
                           return_value={"ios_next_preload_enabled": False}), \
                 patch.object(appmod, "_bg_task",
                              side_effect=lambda c: started.append(c)):
             appmod._ios_maybe_schedule_next_preload(target, req, job)
         self.assertEqual(started, [])
 
-        with patch.object(appmod.config, "get",
+        with patch.object(appmod.config, "peek",
                           return_value={"ios_next_preload_enabled": True}), \
                 patch.object(appmod, "_bg_task",
                              side_effect=lambda c: started.append(c)):
@@ -168,7 +168,7 @@ class IosNextPreloadTests(unittest.IsolatedAsyncioTestCase):
         appmod._RELAY_JOBS["cur"] = job
         with patch.object(appmod, "_IOS_NEXT_PRELOAD_DELAY", 0.0), \
                 patch.object(appmod, "_IOS_NEXT_PRELOAD_STABLE_WAIT", 0.2), \
-                patch.object(appmod.config, "get",
+                patch.object(appmod.config, "peek",
                              return_value={"ios_next_preload_enabled": True}), \
                 patch.object(appmod, "_next_episode_cand", return_value=_cand()), \
                 patch.object(appmod, "_apply_hongguo_wrapper", new=AsyncMock()), \

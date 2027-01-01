@@ -7,6 +7,7 @@
 provider 只负责"搜索→条目→播放 URL 列表"，不做转码。
 """
 from __future__ import annotations
+import state_paths
 
 import asyncio
 import contextlib
@@ -1280,7 +1281,6 @@ async def search_all(keyword: str, sources=None,
 
 def detail_source(source: dict, vod_id: str) -> OnlineTitle | None:
     """同步取详情（带缓存由调用方做）。"""
-    import requests  # 仅 PoC；主代理内用 httpx 异步版
     return None
 
 
@@ -1427,7 +1427,6 @@ async def xinmo_import_sites(items: list[dict], cfg, *, subscription: str = "",
                              deadline_seconds: float = 15.0) -> dict:
     """探测心魔配置源：能解析出条目的登记启用，其余如实报告原因。"""
     import asyncio
-    import json as _json
     import xinmo
     report = {"added": 0, "updated": 0, "enabled_count": 0, "items": [],
               "not_xinmo": []}

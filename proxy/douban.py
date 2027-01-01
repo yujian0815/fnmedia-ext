@@ -45,7 +45,7 @@ _COOLDOWN_SEC = 300
 def enabled() -> bool:
     try:
         import config
-        c = config.config.get()
+        c = config.config.peek()
         return bool(c.get("tmdb_enabled", True)) and bool(
             c.get("douban_enabled", True))
     except Exception:
@@ -78,7 +78,7 @@ _load()
 def _proxy() -> str:
     try:
         import config
-        c = config.config.get()
+        c = config.config.peek()
         return str(c.get("source_proxy") or c.get("update_proxy") or "").strip()
     except Exception:
         return ""

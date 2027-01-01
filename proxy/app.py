@@ -83,13 +83,13 @@ import danmaku_ui
 import danmakuburn as dm_burn  # 弹幕烧录（预生成 HLS，按需、单并发）
 import panqr
 import inject as inj
+import state_paths
 import config as cfgmod
 from config import config
 import vlibs
 import pyspiders as _pyspider
 import fnusers
 import ext_auth
-import hot as hotmod
 from hot import hot_cache
 import charts as chartmod
 from charts import chart_cache
@@ -98,10 +98,9 @@ import catalog as catalogmod
 from catalog import catalog
 import history as histmod
 from history import history
-import marks as marksmod
 from marks import marks
 import updater
-from store import (store, make_guid, media_guid, video_guid, is_online_guid,
+from store import (store, make_guid, media_guid, video_guid,
                    season_guid, episode_guid, ep_media_guid, ep_video_guid)
 
 # T4 运行时【懒加载】：导入期保持 None，绝不构造重型对象（T4Browser.__init__ 会读
@@ -135,7 +134,7 @@ def _get_t4_browser():
 
 
 def _t4_sources():
-    if not config.get().get("t4_library_enabled", True):
+    if not config.peek().get("t4_library_enabled", True):
         return []
     return [s for s in config.enabled_sources() if s.get("kind") == "t4"]
 
@@ -384,12 +383,12 @@ def standalone_lib_name(src: dict) -> str:
 
 
 def charts_enabled() -> bool:
-    return bool(config.get().get("hot_library_enabled", True))
+    return bool(config.peek().get("hot_library_enabled", True))
 
 
 def catalog_enabled() -> bool:
     """海量四库独立开关（与热门榜单互不影响）。"""
-    return bool(config.get().get("catalog_library_enabled", True))
+    return bool(config.peek().get("catalog_library_enabled", True))
 
 
 _CATALOG_DIAG_AT = [0.0]
@@ -469,7 +468,15 @@ def _tv_compat_date(v) -> str:
 
 
 def _client_of(request: Request) -> clientmod.Client:
-    """从请求 UA 解析客户端画像（TV/iOS/Android/Web）。"""
+    """从请求 UA 解析客户端画像（TV/iOS/Android/Web）。
+
+    同一请求内会多次判定（中间件、卡片规整、日志），结果存入 request.state
+    避免重复解析；没有 state 的轻量请求对象回退到模块级 UA 缓存。
+    """
+    st = getattr(request, "state", None)
+    cached = getattr(st, "_client_profile", None) if st is not None else None
+    if cached is not None:
+        return cached
     ua = request.headers.get("user-agent", "")
     profile = clientmod.parse_user_agent(ua)
     if profile.kind == clientmod.UNKNOWN:
@@ -478,8 +485,14 @@ def _client_of(request: Request) -> clientmod.Client:
         hints = " ".join((request.headers.get("x-trim-client", ""),
                           request.headers.get("x-access-source", ""))).lower()
         if "tv" in hints or "fntv" in hints or "tvos" in hints:
-            return clientmod.Client(kind=clientmod.TV, ua=ua or hints.strip(),
-                                    is_tv=True, strict_card=True)
+            profile = clientmod.Client(kind=clientmod.TV,
+                                       ua=ua or hints.strip(),
+                                       is_tv=True, strict_card=True)
+    if st is not None:
+        try:
+            st._client_profile = profile
+        except Exception:  # noqa: BLE001 - 只读 state 不应影响请求
+            pass
     return profile
 
 
@@ -559,7 +572,7 @@ def prewarm_persist_mode() -> bool:
     """预热方式开关：
     True  = 方案B 持久化（绑定结果落盘，重启直接恢复，少重新搜源）；
     False = 方案A 实时（重启后启动任务现场 resolve，默认）。"""
-    return str(config.get().get("prewarm_mode", "realtime")) == "persist"
+    return str(config.peek().get("prewarm_mode", "realtime")) == "persist"
 
 
 def _apply_ranking_thresholds() -> dict:
@@ -567,7 +580,7 @@ def _apply_ranking_thresholds() -> dict:
 
     2026-12-22 用户授权阈值调优：只调判级/熔断/记忆门槛与墙证据窗，
     不改选线/竞速/清单语义。preset="legacy" 一键回滚全部旧值。"""
-    cfg = config.get()
+    cfg = config.peek()
     if str(cfg.get("ranking_thresholds_preset", "tuned")) == "legacy":
         sourcehealth.configure(**sourcehealth.LEGACY)
         linepredict.configure(ttl_sec=30 * 60, wall_rate_ttl_sec=180)
@@ -607,7 +620,7 @@ def _apply_wall_budget() -> dict:
 
     只调等待预算/轮询/补线并发，不改选线/竞速/清单语义。
     preset="legacy" 一键回滚全部旧值。"""
-    cfg = config.get()
+    cfg = config.peek()
     if str(cfg.get("wall_budget_preset", "tuned")) == "legacy":
         vals = dict(_WALL_BUDGET_LEGACY)
     else:
@@ -654,7 +667,7 @@ def _apply_seg_prefetch() -> dict:
 
     只改预取窗口、并发与内存缓存池参数，不改当前分片回源/解密/网盘路径。
     """
-    cfg = config.get()
+    cfg = config.peek()
     import sys as _sys
     import state_paths as _sp
     # unittest/pytest 默认不落盘，避免单测往仓库 state 写分片；显式
@@ -1336,29 +1349,6 @@ def _wall_season_conflict_title(title: str) -> bool:
     return bool(a and b and a != b)
 
 
-def _wall_cache_load() -> dict:
-    """线路墙磁盘缓存：损坏/缺失一律空表，绝不影响主流程。"""
-    try:
-        raw = json.loads(_FOLDERS_WALL_PATH.read_text("utf-8"))
-    except Exception:
-        return {}
-    if not isinstance(raw, dict):
-        return {}
-    now = _clock.time()
-    out = {}
-    for guid, rec in raw.items():
-        if not isinstance(rec, dict):
-            continue
-        try:
-            at = float(rec.get("at") or 0.0)
-        except (TypeError, ValueError):
-            continue
-        if now - at > _FOLDERS_WALL_TTL:
-            continue
-        if not isinstance(rec.get("list"), list) or not rec["list"]:
-            continue
-        out[str(guid)] = rec
-    return out
 
 
 # 线路墙缓存内存快照 + 防抖落盘（用户 m59952 重构）：
@@ -1380,7 +1370,7 @@ def _wall_cache_write_params() -> tuple[float, float, bool]:
     （500 墙 JSON 数 MB、dumps 数十 ms 持 GIL 在 Timer 线程）。现 trailing
     合并 + max_delay 封顶崩溃丢快照窗口；回滚：delay=0.4、compress=False。"""
     try:
-        cfg = config.get()
+        cfg = config.peek()
         delay = max(0.1, min(30.0, float(cfg.get(
             "wall_cache_write_delay_sec", 2.0))))
         # max_delay 独立封顶：即使 delay 配得更大，首脏后 max_delay 必写
@@ -3321,7 +3311,7 @@ async def _pan_cache_cleanup_once() -> dict:
     """对已登录的夸克/UC/阿里各执行一次过期转存清理（lite 无 pan 模块则跳过）。"""
     out = {}
     try:
-        ttl = int(float(config.get().get("pan_cache_ttl_hours", 6) or 6)) * 3600
+        ttl = int(float(config.peek().get("pan_cache_ttl_hours", 6) or 6)) * 3600
     except (TypeError, ValueError):
         ttl = 6 * 3600
     for name, modname in (("quark", "pan"), ("uc", "panuc"), ("ali", "panali")):
@@ -3445,7 +3435,7 @@ async def lifespan(app: FastAPI):
     # 弹幕可选组件：默认关闭。开启且本地已安装时后台拉起 Node 子进程；
     # 任何失败都只记日志，不参与播放路径。
     try:
-        _dmsg = config.get()
+        _dmsg = config.peek()
         if bool(_dmsg.get("danmaku_enabled")) and bool(_dmsg.get("danmaku_autostart", True)):
             if danmaku.installed() and not danmaku.running():
                 asyncio.create_task(asyncio.to_thread(danmaku.start))
@@ -3490,14 +3480,14 @@ async def lifespan(app: FastAPI):
             await asyncio.sleep(90)  # 启动后等服务稳定再首轮
             while True:
                 try:
-                    if bool(config.get().get("pan_cache_cleanup_enabled", True)):
+                    if bool(config.peek().get("pan_cache_cleanup_enabled", True)):
                         await _pan_cache_cleanup_once()
                 except Exception:
                     pass
                 # 定时清理间隔（默认 6 小时，可配置）：到期转存资源按 TTL 清理，
                 # 防止持续转存撑爆网盘容量。
                 try:
-                    _iv = int(float(config.get().get(
+                    _iv = int(float(config.peek().get(
                         "pan_cache_cleanup_interval_hours", 6) or 6))
                 except (TypeError, ValueError):
                     _iv = 6
@@ -3715,7 +3705,7 @@ async def _hot_worker(app: FastAPI):
     """榜单 + 海量库路由后台刷新。启动先读旧缓存，稍等再刷新；之后按配置轮询。"""
     await asyncio.sleep(4)
     while not app.state.stop_hot.is_set():
-        cfg = config.get()
+        cfg = config.peek()
         charts_on = cfg.get("hot_library_enabled", True)
         catalog_on = cfg.get("catalog_library_enabled", True)
         interval = max(1800, int(cfg.get("hot_refresh_interval", 6 * 3600)))
@@ -4486,7 +4476,7 @@ def _dm_stamp_payload(obj: dict, request: Request, guid_hint: str = "") -> bool:
     if not isinstance(obj, dict) or obj.get("code") not in (0, None):
         return False
     try:
-        if not config.get().get("danmaku_native_sub", True):
+        if not config.peek().get("danmaku_native_sub", True):
             _DM_STATS["skipped_disabled"] += 1
             return False
     except Exception:
@@ -5496,7 +5486,7 @@ async def _aggregate_briefs(keyword: str, maxn: int | None = None,
 def _briefs_from_titles(titles: list, keyword: str, maxn: int | None,
                         sources: list[dict], *, persist: bool = False) -> list[dict]:
     if maxn is None:
-        maxn = int(config.get().get("max_per_keyword", 12))
+        maxn = int(config.peek().get("max_per_keyword", 12))
     # 跨源同名合并：同 规范化片名+年份 聚成一个条目，每个来源各成一条
     # 播放线路（供播放器「切换线路」）；过滤解说/预告/无直链。
     loose_ids = {s["id"] for s in sources if s.get("loose_filter")}
@@ -5593,9 +5583,9 @@ def _briefs_from_titles(titles: list, keyword: str, maxn: int | None,
         _log.info("briefs yearless merged=%s keyword=%s", _absorbed_groups, keyword)
     # 排序：热门资源优先高质量源（源质量权重），同权重再按可播直链总数（跨线路）降序；
     # 开启「自动优选」时叠加实测健康度（死亡/高失败率/慢源排后，issue #4）。
-    prefer_q = bool(config.get().get("prefer_quality_source", True))
-    auto_best = bool(config.get().get("auto_best_source", True))
-    overrides = config.get().get("source_priority") or {}
+    prefer_q = bool(config.peek().get("prefer_quality_source", True))
+    auto_best = bool(config.peek().get("auto_best_source", True))
+    overrides = config.peek().get("source_priority") or {}
     _now_h = time.time()
 
     def _group_key(g) -> tuple:
@@ -5745,10 +5735,9 @@ async def online_search(keyword: str, client: httpx.AsyncClient,
             "source_status": {}, "source_epoch": aggregate_key[1], "search_id": "",
             "cache_control": "public, max-age=120", "refetch": False,
         })
+    # _search_stable_briefs 内部已对 union 结果执行 _search_order；
+    # 这里不再重复排序（同一快照内重复调用结果幂等，纯浪费 CPU）。
     briefs = _search_stable_briefs(aggregate_key, keyword, result["items"])
-    # stable union 会把历次快照的同名卡重新并回来，展示前再过一遍
-    # 排序/去重/错配治理，保证与单次快照同一口径。
-    briefs = _search_order(briefs, keyword)
     try:
         _maxn = max(1, int(config.peek().get("max_per_keyword", 12)))
     except Exception:  # noqa: BLE001
@@ -7510,7 +7499,7 @@ def _wall_preresolve_rows(rows, request, og, index, title) -> None:
         if not rows or request is None:
             return
         if not preresolve.enabled(
-                bool(config.get().get("wall_preresolve_enabled", True))):
+                bool(config.peek().get("wall_preresolve_enabled", True))):
             return
         candidates = []
         for row in rows:
@@ -8316,7 +8305,7 @@ def _t4_wall_tail_rows(brief: dict, index: int, parent: str) -> list[dict]:
         if row is not None:
             rows.append(row)
     try:
-        placeholder_on = bool(config.get().get(
+        placeholder_on = bool(config.peek().get(
             "t4_wall_placeholder_enabled", True)) and not os.environ.get(
             "FNM_DISABLE_T4_PLACEHOLDER")
     except Exception:  # noqa: BLE001
@@ -9903,7 +9892,7 @@ async def _vod_line_folder(parent: str, body: dict, client, request=None) -> JSO
         if new_direct and not old_direct:
             source_rows[_group_key] = t
     _wall_og = str((brief or {}).get("guid") or parent)
-    _wall_priority = config.get().get("source_priority") or {}
+    _wall_priority = config.peek().get("source_priority") or {}
     ordered_targets = sorted(
         source_rows.values(),
         key=lambda t: (_line_content_penalty(str(t.get("line") or ""),
@@ -10395,7 +10384,7 @@ async def _item_list_impl(request: Request, body: dict, aguid, client, parent):
             "dir": "", "total": 0, "list": [], "jump_list": clientmod.jump_list_for(client),
         }})
     # 榜单只读、秒开；缓存过期时后台补刷（stale-while-revalidate），不阻塞本次响应。
-    interval = max(1800, int(config.get().get("hot_refresh_interval", 6 * 3600)))
+    interval = max(1800, int(config.peek().get("hot_refresh_interval", 6 * 3600)))
     try:
         if chart_cache.stale(interval) and not chart_cache._refreshing:
             _bg_task(chart_cache.refresh(force=True))
@@ -10548,7 +10537,7 @@ async def search_list(request: Request):
                       str(data.get("msg") or "")[:80], len(online), _local_bad)
             data["code"] = 0
             data["msg"] = ""
-    if config.get().get("online_first", True):
+    if config.peek().get("online_first", True):
         data["data"] = online + items
     else:
         data["data"] = items + online
@@ -13071,7 +13060,7 @@ _BITRATE_HINTS = (
 def _play_bitrate_mode() -> str:
     """auto=跟随最快线/默认顺序；low=优先低码率线；high=优先高码率线。"""
     try:
-        mode = str(config.get().get("play_bitrate_mode") or "auto").strip().lower()
+        mode = str(config.peek().get("play_bitrate_mode") or "auto").strip().lower()
     except Exception:  # noqa: BLE001
         return "auto"
     return mode if mode in ("low", "high") else "auto"
@@ -13097,7 +13086,7 @@ def _play_bitrate_cap() -> int:
     """码率上限（kbps，0=不限）。只剔除备注明确高于上限的线，未知码率不误伤。"""
     try:
         return _normalize_bitrate_cap(
-            config.get().get("play_bitrate_cap_kbps") or 0)
+            config.peek().get("play_bitrate_cap_kbps") or 0)
     except Exception:  # noqa: BLE001
         return 0
 
@@ -17282,7 +17271,7 @@ def _dm_capture_play(ig: str, body: dict, line: str = "") -> None:
         if brief and _dm_rec_is_movie(brief):
             season, ep, ep_title = 0, 0, ""
         try:
-            if config.get().get("danmaku_native_sub", True):
+            if config.peek().get("danmaku_native_sub", True):
                 if ep_title:
                     _dm_warm(title, season, ep, ep_title)
                 else:
@@ -18220,7 +18209,7 @@ _DIRECT_HOST_CACHE: dict[str, tuple[float, bool]] = {}
 
 def _direct_play_on() -> bool:
     try:
-        return bool(config.get().get("direct_play_enabled", False))
+        return bool(config.peek().get("direct_play_enabled", False))
     except Exception:
         return False
 
@@ -18236,7 +18225,7 @@ async def _direct_eligible(client: httpx.AsyncClient, url: str) -> bool:
     if not host:
         return False
     try:
-        ttl = float(config.get().get("direct_play_probe_ttl", 1800) or 1800)
+        ttl = float(config.peek().get("direct_play_probe_ttl", 1800) or 1800)
     except (TypeError, ValueError):
         ttl = 1800.0
     now = time.time()
@@ -18244,7 +18233,7 @@ async def _direct_eligible(client: httpx.AsyncClient, url: str) -> bool:
     if hit and now - hit[0] < ttl:
         return hit[1]
     ok = False
-    if not bool(config.get().get("direct_play_probe", True)):
+    if not bool(config.peek().get("direct_play_probe", True)):
         # 关闭探测=乐观直连（仍由失败回退兜底）
         ok = True
     else:
@@ -18674,7 +18663,7 @@ def _line_is_bad(picked: dict) -> bool:
 
 def _autofail_on() -> bool:
     try:
-        return bool(config.get().get("line_autofail", True))
+        return bool(config.peek().get("line_autofail", True))
     except Exception:
         return True
 
@@ -19208,7 +19197,7 @@ _IOS_NEXT_PREFETCH_LAST: dict[str, float] = {}
 
 def _ios_next_preload_enabled() -> bool:
     try:
-        return bool(config.get().get("ios_next_preload_enabled", False))
+        return bool(config.peek().get("ios_next_preload_enabled", False))
     except Exception:  # noqa: BLE001
         return False
 
@@ -19981,7 +19970,7 @@ def remembered_fast_line(picked: dict) -> str | None:
 
 def _fastest_on() -> bool:
     try:
-        return bool(config.get().get("line_fastest", False))
+        return bool(config.peek().get("line_fastest", False))
     except Exception:
         return False
 
@@ -20047,9 +20036,9 @@ def _race_candidates(picked: dict, *, adaptive=False) -> list[dict]:
     fast = remembered_fast_line(picked)
     allc = [c for c in allc if not _line_is_bad(c)] or allc
     try:
-        n = int(config.get().get("line_fastest_max", 8))
+        n = int(config.peek().get("line_fastest_max", 6))
     except Exception:
-        n = 8
+        n = 6
     n = max(2, n)
     ordered = _predict_order_lines(allc, picked)
 
@@ -20132,8 +20121,8 @@ async def _race_and_build(picked: dict, request: Request) -> dict | None:
         return None
     default = store.best_line(picked.get("online_guid", ""))
     try:
-        timeout = float(config.get().get("line_fastest_timeout", 4.0))
-        prefer = float(config.get().get("line_fastest_prefer", 0.25))
+        timeout = float(config.peek().get("line_fastest_timeout", 4.0))
+        prefer = float(config.peek().get("line_fastest_prefer", 0.25))
     except Exception:
         timeout, prefer = 4.0, 0.25
     sem = asyncio.Semaphore(_RACE_CONCURRENCY)
@@ -20425,7 +20414,7 @@ def _warm_catalog_store(briefs: list) -> list:
     首屏 18 条目录片逐条 get_title_by_guid + remember_merged，在库大/写锁
     争用时同步执行会把事件循环卡住数秒（实测首次进入分类 3.8~15.3s，
     之后命中 store 才变 20ms）。"""
-    if not briefs or not bool(config.get().get("linepredict_enabled", True)):
+    if not briefs or not bool(config.peek().get("linepredict_enabled", True)):
         return []
     # 批量大小由调用方控制（首屏渲染/后台全量预热各自分批），这里不再硬截断
     items = []
@@ -20454,7 +20443,7 @@ def _warm_catalog_after(items: list) -> None:
         try:
             # 浏览期批量补线默认关闭（避免首屏 18 部片排队跨源搜索拖慢二级菜单）；
             # 起播路径仍会单独补当前影片，线路菜单完整性不受影响。
-            if bool(config.get().get("browse_fill_lines_enabled", False)):
+            if bool(config.peek().get("browse_fill_lines_enabled", False)):
                 start_fill_lines(g)        # 后台补齐全网同名 CMS 线路
         except Exception:
             pass
@@ -20491,7 +20480,7 @@ async def startup_prewarm_hot() -> None:
     """
     try:
         await asyncio.sleep(8)
-        if not bool(config.get().get("linepredict_enabled", True)):
+        if not bool(config.peek().get("linepredict_enabled", True)):
             return
         try:
             if catalog.routes_stale():
@@ -20562,9 +20551,9 @@ async def startup_prewarm_hot() -> None:
 async def _prewarm_title_task(og: str, index: int, ekey: str) -> None:
     try:
         try:
-            n = max(1, int(config.get().get("linepredict_max_lines", 2) or 2))
+            n = max(1, int(config.peek().get("linepredict_max_lines", 3) or 3))
         except Exception:
-            n = 2
+            n = 3
         # 构造一个 picked 壳以复用 target_lines / 候选逻辑
         picked = {"online_guid": og, "index": int(index or 0),
                   "title": (store.get_title_by_guid(og) or {}).get("title", "")}
@@ -20812,7 +20801,7 @@ _MAIN_SERVE_FUT: dict[str, asyncio.Future] = {}
 # 仅【慢源】（加固/爬虫/drpy/专有解码/小雅，常需十几秒解析）才用短预算先占位；普通
 # CMS 直链不用预算、直接等出正片（恢复秒播），只在真正抓不到时才回占位。
 try:
-    _MAIN_SLOW_BUDGET = float(config.get().get("main_ready_budget", 2.4))
+    _MAIN_SLOW_BUDGET = float(config.peek().get("main_ready_budget", 2.4))
 except Exception:
     _MAIN_SLOW_BUDGET = 2.4
 _MAIN_SLOW_BUDGET = min(max(_MAIN_SLOW_BUDGET, 0.8), 2.8)
@@ -20909,7 +20898,7 @@ def _hongguo_hls_mode(request: Request) -> bool:
             return False
         if str(os.environ.get(_HONGGUO_HLS_ENV) or "").strip().lower() in _HONGGUO_HLS_ON:
             return True
-        cfg = config.get() or {}
+        cfg = config.peek() or {}
         if cfg.get("hongguo_web_direct"):
             return False
         if cfg.get("hongguo_web_hls"):
@@ -22497,7 +22486,7 @@ def _provider_display(provider: str) -> str:
     形如 custom_xxxx，否则会直接露出技术 id，见 issue #6），再回退内置中文名表，
     最后才用原始 id。"""
     try:
-        alias = (config.get().get("line_names") or {}).get(provider)
+        alias = (config.peek().get("line_names") or {}).get(provider)
         if isinstance(alias, str) and alias.strip():
             return alias.strip()
     except Exception:
@@ -24079,9 +24068,24 @@ async def hls_short_seg(mg: str, sid: str, request: Request):
 
 # ------------------------------------------------------------- 海报代理
 
+@functools.lru_cache(maxsize=512)
 def _decode_tok(tok: str) -> str:
     tok = tok.split(".", 1)[0]
     return b64d(tok)
+
+
+@functools.lru_cache(maxsize=512)
+def _poster_tok_json(tok: str) -> dict:
+    """解码并解析海报 JSON token 一次；同一张图在一个请求里会被读 4 次元数据。"""
+    try:
+        raw = _decode_tok(tok)
+        if raw[:1] in ("{", "["):
+            j = json.loads(raw)
+            if isinstance(j, dict):
+                return j
+    except Exception:  # noqa: BLE001
+        pass
+    return {}
 
 
 def _decode_poster_tok(tok: str) -> tuple[str, str, int | None, int | None]:
@@ -24092,18 +24096,17 @@ def _decode_poster_tok(tok: str) -> tuple[str, str, int | None, int | None]:
     raw = _decode_tok(tok)
     pan_label, grade, speed = "", None, None
     url = raw
-    if raw[:1] in ("{", "["):
+    j = _poster_tok_json(tok)
+    if j:
+        url = j.get("u", raw)
+        pan_label = str(j.get("p", "") or "")
         try:
-            j = json.loads(raw)
-            if isinstance(j, dict):
-                url = j.get("u", "")
-                pan_label = str(j.get("p", "") or "")
-                if j.get("h") is not None:
-                    grade = int(j["h"])
-                if j.get("s") is not None:
-                    speed = int(j["s"])
+            if j.get("h") is not None:
+                grade = int(j["h"])
+            if j.get("s") is not None:
+                speed = int(j["s"])
         except Exception:
-            url = raw
+            grade, speed = None, None
     return url, pan_label, grade, speed
 
 
@@ -24234,41 +24237,38 @@ def _poster_url_safe(url: str) -> bool:
 
 
 def _poster_tok_alt(tok: str) -> str:
-    try:
-        raw = _decode_tok(tok)
-        if raw[:1] == "{":
-            j = json.loads(raw)
-            if isinstance(j, dict):
-                return str(j.get("a") or "")
-    except Exception:
-        pass
-    return ""
+    return str(_poster_tok_json(tok).get("a") or "")
 
 
 def _poster_tok_crop(tok: str) -> str:
     """从 JSON 海报 token 里取裁切标记（横幅 token 为 c=16x9）。"""
-    try:
-        raw = _decode_tok(tok)
-        if raw[:1] == "{":
-            j = json.loads(raw)
-            if isinstance(j, dict):
-                return str(j.get("c") or "")
-    except Exception:  # noqa: BLE001
-        pass
-    return ""
+    return str(_poster_tok_json(tok).get("c") or "")
 
 
 def _poster_tok_meta(tok: str) -> tuple[str, str]:
     """从 JSON 海报 token 里取片名/年份（旧 token 没有则空）。"""
-    try:
-        raw = _decode_tok(tok)
-        if raw[:1] == "{":
-            j = json.loads(raw)
-            if isinstance(j, dict):
-                return str(j.get("t") or ""), str(j.get("y") or "")
-    except Exception:  # noqa: BLE001
-        pass
-    return "", ""
+    j = _poster_tok_json(tok)
+    return str(j.get("t") or ""), str(j.get("y") or "")
+
+
+_TITLE_POSTER_EXEC = ThreadPoolExecutor(max_workers=2,
+                                        thread_name_prefix="title-poster")
+
+
+async def _poster_fallback_async(title: str = "", year: str = "") -> Response:
+    """异步版片名兜底：Pillow 渲染/写盘放独立小线程池，不阻塞事件循环。"""
+    if (title or "").strip():
+        try:
+            import titleposter
+            loop = asyncio.get_running_loop()
+            body = await loop.run_in_executor(
+                _TITLE_POSTER_EXEC, titleposter.render,
+                str(title).strip()[:60], str(year or "")[:4])
+            return Response(content=body, media_type="image/jpeg",
+                            headers={"Cache-Control": "max-age=60"})
+        except Exception:  # noqa: BLE001
+            pass
+    return _poster_fallback("", "")
 
 
 def _poster_fallback(title: str = "", year: str = "") -> Response:
@@ -24497,9 +24497,9 @@ async def _poster_fetch(request: Request, url: str, headers: dict,
     # 目标仍是 image.tmdb.org 原始 URL，不改图床、不用第三方镜像。
     if host == "image.tmdb.org":
         try:
-            px = str(config.get().get("tmdb_proxy")
-                     or config.get().get("source_proxy")
-                     or config.get().get("update_proxy") or "").strip()
+            px = str(config.peek().get("tmdb_proxy")
+                     or config.peek().get("source_proxy")
+                     or config.peek().get("update_proxy") or "").strip()
             if px:
                 async with httpx.AsyncClient(proxy=px, trust_env=False,
                                              timeout=_POSTER_RETRY_TIMEOUT) as cli:
@@ -24772,7 +24772,7 @@ async def _poster_warm_run(key: str, u: str, headers: dict, host: str,
                                       timeout=_POSTER_BG_TIMEOUT,
                                       fallback_url=fallback_url))
             if rec is not None:
-                cache.schedule_put(key, rec[0], rec[1])
+                cache.schedule_put(key, rec[0], rec[1], rec[2])
     except Exception:
         pass
     finally:
@@ -24876,7 +24876,7 @@ def _poster_bg_fill(key: str, u: str, headers: dict, host: str,
                     want_badge, want_landscape, timeout=_POSTER_BG_TIMEOUT,
                     fallback_url=fallback_url)
                 if rec is not None:
-                    cache.schedule_put(key, rec[0], rec[1])
+                    cache.schedule_put(key, rec[0], rec[1], rec[2])
                     _POSTER_STATS["bg_fill_ok"] += 1
         except Exception:
             pass
@@ -24897,12 +24897,12 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
     if marker in tok_path:
         tok_path = tok_path.split(marker, 1)[1]
     if not inj.poster_token_valid(tok_path):
-        return _poster_fallback()
+        return await _poster_fallback_async()
     meta_title, meta_year = _poster_tok_meta(tok_path)
     try:
         u, pan_label, health_grade, _speed_grade = _decode_poster_tok(tok_path)
     except Exception:
-        return _poster_fallback(meta_title, meta_year)
+        return await _poster_fallback_async(meta_title, meta_year)
     # 播放历史横幅：查询串或 token 内任一标记为 16x9 即中心裁切（在线源只有
     # 竖幅封面）。iOS 加载图片时可能丢掉 ?crop=16x9，token 内 c=16x9 兜底。
     _land = ("16x9", "1", "landscape")
@@ -24911,7 +24911,7 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
         or _poster_tok_crop(tok_path) in _land
     )
     if not u.startswith("http"):
-        return _poster_fallback(meta_title, meta_year)
+        return await _poster_fallback_async(meta_title, meta_year)
     # 签名 HEIC 封面（红果 human/comic/ai）→ 无签名 byteimg JPEG，Web 可渲染且不过期。
     hd = request.query_params.get("hd", "") == "1"
     _alt = _poster_tok_alt(tok_path)
@@ -24919,7 +24919,7 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
     u = _normalize_poster_url(u, hd=hd)
     # 已过期的签名地址 / 只剩域名根的占位封面：立即占位，不等回源超时。
     if _poster_url_unusable(u) or not _poster_url_http(u):
-        return _poster_fallback(meta_title, meta_year)
+        return await _poster_fallback_async(meta_title, meta_year)
     if fallback_url and not _poster_url_http(fallback_url):
         fallback_url = ""
     want_badge = bool(pan_label) or health_grade is not None
@@ -24931,7 +24931,7 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
         headers["Referer"] = "https://movie.douban.com/"
     # 刚连续连不上/连续超时的图床：直接占位，把连接/重试预算还给整墙。
     if _poster_host_dead(host) or _poster_slow_dead(host):
-        return _poster_fallback(meta_title, meta_year)
+        return await _poster_fallback_async(meta_title, meta_year)
     key = _poster_cache_key(u, want_landscape, pan_label, health_grade,
                             want_badge, hd=hd)
     cache = _poster_cache()
@@ -24953,8 +24953,8 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
             _poster_bg_fill(key, u, headers, host, pan_label, health_grade,
                             want_badge, want_landscape, cache,
                             fallback_url=fallback_url)
-            return _poster_fallback(meta_title, meta_year)
-        cache.schedule_put(key, rec[0], rec[1])
+            return await _poster_fallback_async(meta_title, meta_year)
+        cache.schedule_put(key, rec[0], rec[1], rec[2])
         return _poster_cached_response(request, rec[0], rec[1], rec[2])
     try:
         async with _poster_sem_for(host):
@@ -24968,7 +24968,7 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
                     timeout=_POSTER_TOTAL_TIMEOUT)
         ctype = (r.headers.get("content-type") or "").lower()
         if r.status_code != 200 or not r.content:
-            return _poster_fallback(meta_title, meta_year)
+            return await _poster_fallback_async(meta_title, meta_year)
         # 部分图床给 webp/jpg 标成 application/octet-stream，按魔数嗅探真实类型
         sniff = ""
         head = r.content[:12]
@@ -24981,7 +24981,7 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
         elif head[:6] in (b"GIF87a", b"GIF89a"):
             sniff = "image/gif"
         if not (ctype.startswith("image/") or sniff):
-            return _poster_fallback(meta_title, meta_year)
+            return await _poster_fallback_async(meta_title, meta_year)
         ctype = ctype if ctype.startswith("image/") else sniff
         _poster_host_ok(host)
         _poster_slow_ok(host)
@@ -24998,7 +24998,7 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
         elif isinstance(exc, (httpx.ReadTimeout, asyncio.TimeoutError,
                               TimeoutError)):
             _poster_slow_failed(host)
-        return _poster_fallback(meta_title, meta_year)
+        return await _poster_fallback_async(meta_title, meta_year)
 
     # 角标（网盘资源 / 源健康点）与横幅裁切（播放历史 backdrop）一次完成：
     # 先裁 16:9 再画角标，避免右下健康点被裁掉；只用独立有界线程池，不占
@@ -25447,7 +25447,7 @@ _FEEDBACK_LOCK = asyncio.Lock()
 _FEEDBACK_REFRESH_TASK = None
 _FEEDBACK_TOKEN_CACHE: dict = {"token": "", "at": 0.0}
 _FEEDBACK_TOKEN_TTL = 1800.0
-_FEEDBACK_TOKEN_FILE = Path(__file__).resolve().parents[1] / "state" / "github_feedback_token"
+_FEEDBACK_TOKEN_FILE = Path(state_paths.state_path("github_feedback_token"))
 _FEEDBACK_SUBMIT_LOCK = asyncio.Lock()
 _FEEDBACK_SUBMIT_LAST: dict[str, float] = {}
 _FEEDBACK_SUBMIT_INTERVAL = 30.0
@@ -25799,13 +25799,13 @@ async def ext_feedback_submit(request: Request):
 
 @app.get("/v/api/ext/status")
 async def ext_status(request: Request):
-    overrides = config.get().get("source_priority") or {}
+    overrides = config.peek().get("source_priority") or {}
     priorities = {s["id"]: providers.source_priority(s, overrides)
                   for s in config.all_sources()}
     payload = {"ok": True,
                "takeover_active": True,
                "version": updater.current_version(),
-               "config": _status_config_dto(config.get(), _guard_jar_hints()),
+               "config": _status_config_dto(config.peek(), _guard_jar_hints()),
                "source_priority": priorities,
                "cached_titles": len(store._titles),
                "folder_title_noise_match": _folder_noise_hits(),
@@ -25901,7 +25901,7 @@ async def ext_update_channel(request: Request):
     if ch not in ("stable", "beta"):
         return JSONResponse({"code": 400, "msg": "channel 须为 stable 或 beta"},
                             status_code=400)
-    if config.get().get("update_channel") != ch:
+    if config.peek().get("update_channel") != ch:
         config.save({"update_channel": ch})
     return await updater.check(force=True)
 
@@ -26116,8 +26116,8 @@ async def ext_accounts(request: Request):
         u["acl"] = acl.get(u["guid"])  # None=默认；[]=全禁
     return {"code": 0, "msg": "", "data": {
         "users": users,
-        "default_visible": bool(config.get().get("acl_default_visible", True)),
-        "default_online": bool(config.get().get("acl_default_online", True)),
+        "default_visible": bool(config.peek().get("acl_default_visible", True)),
+        "default_online": bool(config.peek().get("acl_default_online", True)),
         "libs": [{"key": d["key"], "title": d["title"]}
                  for d in _virtual_lib_list()]}}
 
@@ -26544,7 +26544,7 @@ async def ext_set_subscription_proxy(request: Request):
     raw_proxy = body.get("proxy")
     if body.get("clear") is not True and not str(raw_proxy or "").strip():
         return {"code": 0, "msg": "unchanged",
-                "data": {"has_proxy": bool(config.get().get("subscription_proxy")), "mode": "on"}}
+                "data": {"has_proxy": bool(config.peek().get("subscription_proxy")), "mode": "on"}}
     px = "" if body.get("clear") is True else str(raw_proxy or "").strip()
     ok, msg = config.set_subscription_proxy(px)
     if not ok:
@@ -26578,7 +26578,7 @@ async def ext_set_source_proxy(request: Request):
     raw_proxy = body.get("proxy")
     if body.get("clear") is not True and not str(raw_proxy or "").strip():
         return {"code": 0, "msg": "unchanged",
-                "data": {"has_proxy": bool(config.get().get("source_proxy")),
+                "data": {"has_proxy": bool(config.peek().get("source_proxy")),
                          "mode": config.source_proxy_mode()}}
     px = "" if body.get("clear") is True else str(raw_proxy or "").strip()
     ok, msg = config.set_source_proxy(px)
@@ -27069,7 +27069,7 @@ def _sync_dongpian_source_api() -> bool:
         if not base:
             return False
         target = base.rstrip("/") + "/s/dongpian/provide/vod/at/json"
-        cfg = config.get()
+        cfg = config.peek()
         sources = cfg.get("sources") or []
         changed = False
         for row in sources:
@@ -29252,10 +29252,10 @@ async def linepredict_status():
                                   ).get("title", r.get("og", "")[:12]))
                    for r in linepredict.snapshot(40)],
         "config": {
-            "enabled": bool(config.get().get("linepredict_enabled", True)),
-            "max_lines": int(config.get().get("linepredict_max_lines", 3) or 3),
-            "ttl_min": int(config.get().get("linepredict_ttl_min", 60) or 60),
-            "prewarm_mode": str(config.get().get("prewarm_mode", "realtime")),
+            "enabled": bool(config.peek().get("linepredict_enabled", True)),
+            "max_lines": int(config.peek().get("linepredict_max_lines", 3) or 3),
+            "ttl_min": int(config.peek().get("linepredict_ttl_min", 60) or 60),
+            "prewarm_mode": str(config.peek().get("prewarm_mode", "realtime")),
             "chart_bindings": chartbind.bind_store.status()}}})
 
 
@@ -29321,7 +29321,10 @@ async def ext_title_poster(t: str = "", y: str = ""):
         return Response(status_code=404)
     try:
         import titleposter
-        body = titleposter.render(title, (y or "").strip()[:4])
+        loop = asyncio.get_running_loop()
+        body = await loop.run_in_executor(
+            _TITLE_POSTER_EXEC, titleposter.render, title,
+            (y or "").strip()[:4])
     except Exception as exc:  # noqa: BLE001
         return JSONResponse({"code": -1, "msg": f"poster {type(exc).__name__}"},
                             status_code=500)
@@ -29331,7 +29334,7 @@ async def ext_title_poster(t: str = "", y: str = ""):
 @app.get("/v/api/ext/bind-ready")
 async def ext_bind_ready(request: Request):
     """概览「绑定就绪」：就绪时间与当前可播结论（只读，过期时顺手后台补抓）。"""
-    cfg = config.get()
+    cfg = config.peek()
     if cfg.get("hot_library_enabled", True):
         # 打开概览发现热门资源过期/为空时自动补抓，不必等用户点按钮。
         hot_cache.maybe_refresh_in_background(
@@ -29441,7 +29444,7 @@ _DM_ASS_TTL = 6 * 3600
 def _dm_sub_offset() -> float:
     """字幕轨弹幕的整体时间偏移（秒），用于对齐带前贴广告的片源。"""
     try:
-        return float(config.get().get("danmaku_sub_offset") or 0)
+        return float(config.peek().get("danmaku_sub_offset") or 0)
     except (TypeError, ValueError, AttributeError):
         return 0.0
 
@@ -30333,7 +30336,7 @@ def _bind_ready_snapshot() -> dict:
     旧数据照常可播，过期只触发后台刷新、不会中断播放。
     """
     now = time.time()
-    cfg = config.get()
+    cfg = config.peek()
     ttl = max(1800, int(cfg.get("hot_refresh_interval", 6 * 3600)))
     ch = chart_cache.status()
     ht = hot_cache.status()
@@ -30505,7 +30508,7 @@ def _indie_libs() -> list[dict]:
     for s in config.all_sources():
         if not s.get("indie_lib"):
             continue
-        _ln = ((config.get().get("line_names") or {}).get(s["id"]) or "")
+        _ln = ((config.peek().get("line_names") or {}).get(s["id"]) or "")
         out.append({"id": s["id"], "name": s.get("name") or s["id"],
                     "line_name": _ln,
                     "source_key": s.get("indie_key") or "",

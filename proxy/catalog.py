@@ -404,7 +404,7 @@ def _ethics_on() -> bool:
     """伦理片一级分类展示开关（管理台显式开启才可见；默认关）。硬红线不受其影响。"""
     try:
         from config import config
-        return bool(config.get().get("catalog_ethics_enabled", False))
+        return bool(config.peek().get("catalog_ethics_enabled", False))
     except Exception:
         return False
 
@@ -428,7 +428,7 @@ def _standalone_fixed_total() -> int:
     """单源独立媒体库固定条数（0 = 不限制）。"""
     try:
         from config import config
-        return max(0, int((config.get() or {}).get("standalone_fixed_total") or 0))
+        return max(0, int((config.peek() or {}).get("standalone_fixed_total") or 0))
     except Exception:  # noqa: BLE001
         return 0
 
@@ -3827,7 +3827,8 @@ class Catalog:
             import state_paths
             return os.path.join(state_paths.data_dir(), "standalone_stream.json")
         except Exception:  # noqa: BLE001
-            return "/vol3/@appcenter/fnmedia-ext/repo/state/standalone_stream.json"
+            return os.path.join(os.path.dirname(os.path.dirname(
+                os.path.abspath(__file__))), "state", "standalone_stream.json")
 
     def _load_stream_raws(self) -> dict:
         """读取 state 里的全部库流槽（兼容旧版单库格式）。

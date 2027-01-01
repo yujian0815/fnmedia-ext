@@ -115,7 +115,7 @@ class StartupPair(unittest.IsolatedAsyncioTestCase):
             return .01
         with (patch.object(app, "_race_candidates", return_value=[alt,self.c]),
               patch.object(app.store,"best_line",return_value=self.c["line"]),
-              patch.object(app.config,"get",return_value={"line_fastest_prefer":.1}),
+              patch.object(app.config,"peek",return_value={"line_fastest_prefer":.1}),
               patch.object(app,"_remember_fast"),patch.object(app,"_startup_probe",probe)):
             self.assertIs(await app._race_fastest(alt,self.req),self.c)
         locked=dict(alt,_fixed_line=True)
@@ -137,7 +137,7 @@ class StartupPair(unittest.IsolatedAsyncioTestCase):
             return .001
         with (patch.object(app, "_race_candidates", return_value=[alt, self.c]),
               patch.object(app.store, "best_line", return_value=None),
-              patch.object(app.config, "get", return_value={"line_fastest_prefer":.1}),
+              patch.object(app.config, "peek", return_value={"line_fastest_prefer":.1}),
               patch.object(app, "_remember_fast"), patch.object(app, "_startup_probe", probe)):
             self.assertIs(await app._race_fastest(self.c, self.req), self.c)
 

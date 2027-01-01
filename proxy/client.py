@@ -32,6 +32,7 @@ from __future__ import annotations
 import re
 
 from dataclasses import dataclass
+from functools import lru_cache
 from datetime import date, datetime
 
 # 端类别常量
@@ -58,9 +59,15 @@ class Client:
                 WEB: "Web", UNKNOWN: "?"}.get(self.kind, "?")
 
 
+@lru_cache(maxsize=256)
 def parse_user_agent(ua: str | None) -> Client:
     """把原始 User-Agent 解析成 Client。无法识别时按最宽松（UNKNOWN）处理，
-    绝不为了“严格”而误伤未知客户端。"""
+    绝不为了“严格”而误伤未知客户端。
+
+    UA 在一台设备上基本固定，而同一请求会多次判定客户端（中间件/规整/日志）；
+    缓存解析结果可避免每个请求重复做十余次子串匹配。Client 是 frozen dataclass，
+    共享缓存对象不会被调用方修改。
+    """
     s = (ua or "").strip()
     low = s.lower()
 

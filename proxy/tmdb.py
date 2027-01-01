@@ -36,7 +36,7 @@ _CHANNEL_GOOD: dict = {"proxy": "", "until": 0.0}
 def _key() -> str:
     try:
         import config
-        return str(config.config.get().get("tmdb_api_key", "") or "").strip()
+        return str(config.config.peek().get("tmdb_api_key", "") or "").strip()
     except Exception:
         return ""
 
@@ -44,7 +44,7 @@ def _key() -> str:
 def enabled() -> bool:
     try:
         import config
-        c = config.config.get()
+        c = config.config.peek()
         if not c.get("tmdb_enabled", True):
             return False
         # 豆瓣免 Key 可作为主源；TMDB 无 Key 时仅跳过 TMDB 自身请求。
@@ -72,7 +72,7 @@ _AGG_SCOPE = "__agg__"
 def _lib_whitelist() -> list:
     try:
         import config
-        v = config.config.get().get("tmdb_libs", None)
+        v = config.config.peek().get("tmdb_libs", None)
     except Exception:
         v = None
     if not isinstance(v, list):
@@ -200,7 +200,7 @@ def _fallback_proxy() -> str:
     """直连失败时复用用户已配置的持久代理（目标仍是 TMDB 官方地址）。"""
     try:
         import config
-        c = config.config.get()
+        c = config.config.peek()
         return str(c.get("source_proxy") or c.get("update_proxy") or "").strip()
     except Exception:
         return ""
@@ -210,7 +210,7 @@ def _explicit_proxy() -> str:
     """用户为 TMDB 单独配置的代理（配置项 tmdb_proxy）；空=未配置。"""
     try:
         import config
-        return str(config.config.get().get("tmdb_proxy") or "").strip()
+        return str(config.config.peek().get("tmdb_proxy") or "").strip()
     except Exception:
         return ""
 

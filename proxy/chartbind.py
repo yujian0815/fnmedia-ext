@@ -13,6 +13,7 @@
 开关：config["prewarm_mode"] = "persist"（方案B）或 "realtime"（方案A，默认）。
 """
 from __future__ import annotations
+import state_paths
 
 import json
 import os
@@ -22,7 +23,7 @@ import time
 from collections import OrderedDict
 from pathlib import Path
 
-STATE = Path(__file__).resolve().parent.parent / "state" / "chart_bindings.json"
+STATE = Path(state_paths.state_path("chart_bindings.json"))
 
 # 绑定保鲜期：超过后视为“需懒校验”，恢复进内存但不强制信任，播放失败会重搜。
 BIND_TTL = 6 * 3600

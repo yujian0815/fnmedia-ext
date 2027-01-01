@@ -68,7 +68,7 @@ def line_name(source_id: str, source_name: str = "") -> str:
 def sources(config) -> list[dict]:
     """已启用的 T4 源；总开关关掉时一个都不探。"""
     try:
-        if not config.get().get("t4_library_enabled", True):
+        if not config.peek().get("t4_library_enabled", True):
             return []
         return [s for s in config.enabled_sources() if s.get("kind") == "t4"]
     except Exception:  # noqa: BLE001

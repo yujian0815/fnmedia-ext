@@ -27,6 +27,15 @@ def data_dir(*parts: str) -> str:
     return d
 
 
+def state_path(*parts: str) -> str:
+    """状态根目录下的路径（不创建目录）：供模块级常量/单文件状态使用。
+
+    FNM_STATE_DIR/FNM_DATA_DIR 存在时跟随它们，否则仍是 repo/state；生产环境
+    不设这两个变量，因此路径与旧版完全一致，只让测试/开发隔离生效。
+    """
+    return os.path.join(_root(), *parts)
+
+
 def migrate_file(name: str, mode: int = 0o600, prefer_newer: bool = False) -> str:
     """旧版本写在 repo/proxy/<name> 的单个文件，搬到 state/<name>。
 

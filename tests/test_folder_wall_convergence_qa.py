@@ -126,7 +126,7 @@ def _producer_state(sources):
         patch.object(appmod, "_FOLDER_REVISION", 0),
         patch.object(appmod.config, "enabled_sources",
                      side_effect=lambda: list(sources)),
-        patch.object(appmod.config, "get", return_value=SAFE_CONFIG),
+        patch.object(appmod.config, "peek", return_value=SAFE_CONFIG),
         patch.object(appmod.config, "is_junk", return_value=False),
         patch.object(appmod, "_xiaoya_available", return_value=False),
         patch.object(appmod, "_pansou_available", return_value=False),

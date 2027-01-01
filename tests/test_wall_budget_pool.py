@@ -23,12 +23,12 @@ import netutil
 
 class WallBudgetApplyTest(unittest.TestCase):
     def tearDown(self):
-        with patch.object(appmod.config, "get",
+        with patch.object(appmod.config, "peek",
                           return_value={"wall_budget_preset": "tuned"}):
             appmod._apply_wall_budget()
 
     def _apply(self, cfg):
-        with patch.object(appmod.config, "get", return_value=cfg):
+        with patch.object(appmod.config, "peek", return_value=cfg):
             return appmod._apply_wall_budget()
 
     def test_tuned_defaults(self):

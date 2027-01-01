@@ -175,7 +175,7 @@ class ApplyThresholdsTest(unittest.TestCase):
     def test_legacy_and_tuned_presets(self):
         import app as appmod
         with patch.object(linepredict, "set_persist") as sp:
-            with patch.object(appmod.config, "get", return_value={
+            with patch.object(appmod.config, "peek", return_value={
                     "ranking_thresholds_preset": "legacy",
                     "prewarm_mode": "realtime"}):
                 appmod._apply_ranking_thresholds()
@@ -183,7 +183,7 @@ class ApplyThresholdsTest(unittest.TestCase):
             self.assertEqual(linepredict._TTL, 1800)
             self.assertEqual(linepredict._WALL_RATE_TTL, 180)
             sp.assert_called_with(False)
-            with patch.object(appmod.config, "get", return_value={
+            with patch.object(appmod.config, "peek", return_value={
                     "ranking_thresholds_preset": "tuned",
                     "health_dead_fails": 4,
                     "linepredict_ttl_min": 45,

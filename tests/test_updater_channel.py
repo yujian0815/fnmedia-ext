@@ -38,17 +38,17 @@ class VersionKeyTests(unittest.TestCase):
 class ChannelTests(unittest.TestCase):
     def test_default_stable(self):
         with patch.object(updater._config, "config") as mc:
-            mc.get.return_value = {}
+            mc.peek.return_value = {}
             self.assertEqual(updater._get_channel(), "stable")
 
     def test_beta(self):
         with patch.object(updater._config, "config") as mc:
-            mc.get.return_value = {"update_channel": "beta"}
+            mc.peek.return_value = {"update_channel": "beta"}
             self.assertEqual(updater._get_channel(), "beta")
 
     def test_invalid_falls_back_stable(self):
         with patch.object(updater._config, "config") as mc:
-            mc.get.return_value = {"update_channel": "xxx"}
+            mc.peek.return_value = {"update_channel": "xxx"}
             self.assertEqual(updater._get_channel(), "stable")
 
 

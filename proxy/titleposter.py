@@ -4,6 +4,7 @@
 接口：render(title, year) -> JPEG bytes；带内存 LRU + 磁盘缓存，失败时退回纯色图。
 """
 from __future__ import annotations
+import state_paths
 
 import hashlib
 import io
@@ -33,11 +34,11 @@ _PALETTES = (
     ((34, 24, 34), (13, 10, 16)),
 )
 
-_CACHE_DIR = os.path.abspath(
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "state", "title-posters"))
+_CACHE_DIR = os.path.abspath(state_paths.state_path("title-posters"))
 _MEM_MAX = 240
 _mem: "OrderedDict[str, bytes]" = OrderedDict()
 _lock = threading.Lock()
+_font_lock = threading.Lock()
 _fonts: dict[int, ImageFont.FreeTypeFont] = {}
 
 
@@ -80,10 +81,11 @@ def available() -> bool:
 
 
 def _font(size: int):
-    f = _fonts.get(size)
-    if f is None:
-        f = ImageFont.truetype(_FP, size)
-        _fonts[size] = f
+    with _font_lock:
+        f = _fonts.get(size)
+        if f is None:
+            f = ImageFont.truetype(_FP, size)
+            _fonts[size] = f
     return f
 
 
@@ -221,7 +223,7 @@ def render(title: str, year: str = "") -> bytes:
 
     try:
         os.makedirs(_CACHE_DIR, exist_ok=True)
-        tmp = path + ".tmp%d" % os.getpid()
+        tmp = path + ".tmp%d-%d" % (os.getpid(), threading.get_ident())
         with open(tmp, "wb") as fp:
             fp.write(body)
         os.replace(tmp, path)

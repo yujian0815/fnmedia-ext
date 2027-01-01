@@ -74,7 +74,7 @@ def _cache_cfg() -> tuple[int, int, float]:
     config 在函数内导入，避免与 config->providers 形成模块加载环。"""
     try:
         import config
-        c = config.get()
+        c = config.peek()
         max_n = int(c.get("titles_cache_max_entries", _MAX_TITLES))
         max_mb = float(c.get("titles_cache_max_mb", 4))
         debounce = float(c.get("titles_flush_debounce", 5))

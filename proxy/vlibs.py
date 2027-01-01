@@ -95,7 +95,7 @@ def key_of_guid(guid: str) -> str | None:
 def hidden_libs() -> set[str]:
     """管理员手动隐藏的库键集合。"""
     try:
-        return set(config.get().get("lib_hidden", []) or [])
+        return set(config.peek().get("lib_hidden", []) or [])
     except Exception:
         return set()
 
@@ -105,7 +105,7 @@ def is_hidden(key: str) -> bool:
 
 
 def set_hidden(key: str, hidden: bool) -> None:
-    cur = set(config.get().get("lib_hidden", []) or [])
+    cur = set(config.peek().get("lib_hidden", []) or [])
     (cur.add if hidden else cur.discard)(key)
     _update({"lib_hidden": sorted(cur)})
 
@@ -122,17 +122,17 @@ def _update(patch: dict) -> None:
 def lib_order() -> list[str]:
     """虚拟库的自定义相对顺序（库键数组）。未列入的库按默认顺序追加在后。"""
     try:
-        return list(config.get().get("lib_order", []) or [])
+        return list(config.peek().get("lib_order", []) or [])
     except Exception:
         return []
 
 
 def lib_placement_default() -> str:
-    return str(config.get().get("lib_placement", "front"))  # front/back/after
+    return str(config.peek().get("lib_placement", "front"))  # front/back/after
 
 
 def lib_anchor() -> str:
-    return str(config.get().get("lib_anchor", "") or "")
+    return str(config.peek().get("lib_anchor", "") or "")
 
 
 def apply_placement(dbs: list, block: list, placement: str,
@@ -189,7 +189,7 @@ def sort_keys(keys: list[str]) -> list[str]:
 
 def _acl() -> dict:
     try:
-        return dict(config.get().get("lib_acl", {}) or {})
+        return dict(config.peek().get("lib_acl", {}) or {})
     except Exception:
         return {}
 
@@ -225,7 +225,7 @@ def account_can_see(user: dict, key: str) -> bool:
         return True
     allow = _acl().get(user.get("guid", ""))
     if allow is None:
-        return bool(config.get().get("acl_default_visible", True))
+        return bool(config.peek().get("acl_default_visible", True))
     return key in allow
 
 
@@ -235,6 +235,6 @@ def account_online_allowed(user: dict) -> bool:
         return True
     allow = _acl().get(user.get("guid", ""))
     if allow is None:
-        return bool(config.get().get("acl_default_online", True))
+        return bool(config.peek().get("acl_default_online", True))
     # 已配置账号：用其授权里的特殊标记 "__online__" 决定
     return "__online__" in allow

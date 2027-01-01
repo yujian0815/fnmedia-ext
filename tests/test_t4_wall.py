@@ -31,6 +31,9 @@ class FakeConfig:
     def get(self):
         return {"t4_library_enabled": self._enabled}
 
+    def peek(self):
+        return self.get()
+
     def enabled_sources(self):
         return list(self._sources)
 

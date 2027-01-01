@@ -106,10 +106,10 @@ class HongguoHlsModeTest(unittest.TestCase):
 
     def test_config_switch_both_ways(self):
         with self._clean_env():
-            with mock.patch.object(a.config, "get",
+            with mock.patch.object(a.config, "peek",
                                    return_value={"hongguo_web_direct": True}):
                 self.assertFalse(a._hongguo_hls_mode(_Req(WEB_UA)))
-            with mock.patch.object(a.config, "get",
+            with mock.patch.object(a.config, "peek",
                                    return_value={"hongguo_web_hls": True}):
                 self.assertTrue(a._hongguo_hls_mode(_Req(TV_UA)))
 

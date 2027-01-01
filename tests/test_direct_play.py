@@ -38,7 +38,7 @@ class DirectPlayTests(unittest.IsolatedAsyncioTestCase):
     async def _build(self, enabled, eligible):
         cfg = {"direct_play_enabled": enabled, "direct_play_probe": True,
                "direct_play_probe_ttl": 1800}
-        with patch.object(appmod.config, "get", return_value=cfg), \
+        with patch.object(appmod.config, "peek", return_value=cfg), \
                 patch.object(appmod, "_fetch_playlist",
                              new=AsyncMock(return_value=(M3U8, "https://cdn.test/list.m3u8"))), \
                 patch.object(appmod, "_resolve_if_needed", new=AsyncMock()), \
@@ -71,7 +71,7 @@ class DirectPlayTests(unittest.IsolatedAsyncioTestCase):
             '#EXT-X-VERSION:3\n#EXT-X-KEY:METHOD=AES-128,URI="https://cdn.test/key",IV=0x0\n')
         cfg = {"direct_play_enabled": True, "direct_play_probe": True}
         key = b"\0" * 16
-        with patch.object(appmod.config, "get", return_value=cfg), \
+        with patch.object(appmod.config, "peek", return_value=cfg), \
                 patch.object(appmod, "_fetch_playlist",
                              new=AsyncMock(return_value=(key_m3u8, "https://cdn.test/list.m3u8"))), \
                 patch.object(appmod, "_resolve_if_needed", new=AsyncMock()), \

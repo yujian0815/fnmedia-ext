@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """fnmedia-ext 运行配置（可热加载）。state/config.json。"""
 from __future__ import annotations
+import state_paths
 
 import hashlib
 import json
@@ -15,7 +16,7 @@ import features
 from providers import (BOOTSTRAP_SOURCES, DEFAULT_SOURCES,
                        RETIRED_BUILTIN_IDS)
 
-_STATE = Path(__file__).resolve().parent.parent / "state" / "config.json"
+_STATE = Path(state_paths.state_path("config.json"))
 _LOCK = threading.RLock()
 _log = logging.getLogger("fnmedia.config")
 

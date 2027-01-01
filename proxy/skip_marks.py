@@ -7,6 +7,7 @@ POST /play/setConfigByItem 写入。这里同时保留 LibreTV 风格的通用 s
 飞牛尚未支持的 middle 原生字段。
 """
 from __future__ import annotations
+import state_paths
 
 import json
 import threading
@@ -15,7 +16,7 @@ from pathlib import Path
 
 import history as _history
 
-_STATE = Path(__file__).resolve().parent.parent / "state" / "skip_marks.json"
+_STATE = Path(state_paths.state_path("skip_marks.json"))
 _LOCK = threading.RLock()
 _TYPES = {"opening", "middle", "ending"}
 MIN_SEGMENT_SECONDS = 3

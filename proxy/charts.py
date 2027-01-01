@@ -11,6 +11,7 @@
 后台定时刷新榜单元数据到 state/charts.json，失败保留旧缓存；榜单只读、秒开。
 """
 from __future__ import annotations
+import state_paths
 
 import asyncio
 import json
@@ -26,7 +27,7 @@ import httpx
 
 _log = logging.getLogger(__name__)
 
-STATE = Path(__file__).resolve().parent.parent / "state" / "charts.json"
+STATE = Path(state_paths.state_path("charts.json"))
 REFRESH_TIMEOUT = 60.0
 
 # 60s API：主用社区实例，官方公共实例兜底（数据中心 IP 常被 Cloudflare 拦）。

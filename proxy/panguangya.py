@@ -9,16 +9,15 @@
 
 from __future__ import annotations
 
-import base64
 import io
 import json
 import os
+import state_paths
 import re
 import time
 import urllib.parse
 import urllib.request
 
-import httpx
 
 ACCOUNT_BASE = "https://account.guangyapan.com"
 API_BASE = "https://api.guangyapan.com"
@@ -30,8 +29,7 @@ PROTOCOL_VERSION = "301"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36")
 
-STATE_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                          "state", "pan_guangya.json")
+STATE_PATH = state_paths.state_path("pan_guangya.json")
 
 SAVE_DIR = "fnmedia转存"
 VIDEO_EXT = (".mp4", ".mkv", ".avi", ".mov", ".m4v", ".flv", ".ts", ".webm",
@@ -552,8 +550,9 @@ def cache_touch(fid) -> None:
 
 
 def cache_summary() -> dict:
-    return {"count": 0, "items": []}
+    return {"count": 0, "size": 0, "oldest_age": 0}
 
 
-def cleanup_expired(ttl_seconds=6 * 3600, max_delete=50) -> int:
-    return 0
+def cleanup_expired(ttl_seconds=6 * 3600, max_delete=50) -> dict:
+    # 与夸克/UC/阿里同契约，避免未来接入统一清理循环时把 dict 当 int 用。
+    return {"deleted": 0, "freed": 0, "reason": "not_supported"}

@@ -310,6 +310,9 @@ class T4PlaceholderNoiseTests(unittest.TestCase):
                 return {"t4_library_enabled": True,
                         "t4_wall_placeholder_enabled": True}
 
+            def peek(self):
+                return self.get()
+
             def enabled_sources(self):
                 return list(sources)
 

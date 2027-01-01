@@ -72,7 +72,7 @@ def _aggregate_state(sources: list[dict], *, final_wait: float = 0.06):
             patch.object(appmod, "_SEARCH_FULL_WAIT", final_wait), \
             patch.object(appmod, "_SEARCH_FIRST_SCREEN_WAIT", final_wait), \
             patch.object(appmod.config, "enabled_sources", return_value=sources), \
-            patch.object(appmod.config, "get", return_value=safe_config), \
+            patch.object(appmod.config, "peek", return_value=safe_config), \
             patch.object(appmod.config, "is_junk", return_value=False), \
             patch.object(appmod.store, "remember_merged", side_effect=lambda rows: rows), \
             patch.object(providers.netutil, "async_client",
@@ -413,7 +413,7 @@ class RelevanceTests(unittest.IsolatedAsyncioTestCase):
         low, high = _source("low"), _source("high")
         keep = _title(low, "keep", name="Keep", year="2024")
         drop = _title(high, "drop", name="Drop", year="2024")
-        with patch.object(appmod.config, "get", return_value={
+        with patch.object(appmod.config, "peek", return_value={
                 "prefer_quality_source": False, "auto_best_source": False,
                 "source_priority": {}, "max_per_keyword": 1}), \
                 patch.object(appmod, "_brief_line_flags",
@@ -435,7 +435,7 @@ class RelevanceTests(unittest.IsolatedAsyncioTestCase):
         def health(source_key, _now):
             return (0, 10.0, 1) if source_key.startswith("low:") else (10, 0.01, 0)
 
-        with patch.object(appmod.config, "get", return_value={
+        with patch.object(appmod.config, "peek", return_value={
                 "prefer_quality_source": True, "auto_best_source": True,
                 "source_priority": {"high": 100, "low": 0}}), \
                 patch.object(providers, "source_priority", side_effect=priority), \
@@ -458,7 +458,7 @@ class YearlessLineMergeTests(unittest.TestCase):
     """加固/爬虫源缺年份时，线路必须并进唯一版本的正片卡（线路墙缺 TVBox 线）。"""
 
     def _briefs(self, titles, *, maxn=12, sources=None):
-        with patch.object(appmod.config, "get", return_value={
+        with patch.object(appmod.config, "peek", return_value={
                 "max_per_keyword": 12, "prefer_quality_source": False,
                 "auto_best_source": False, "source_priority": {}}), \
                 patch.object(appmod, "_brief_line_flags",

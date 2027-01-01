@@ -153,7 +153,7 @@ class FolderSourceGenerationTests(unittest.TestCase):
             progress = {"sources": {"alpha": alpha},
                         "source_status": {"alpha": "success_rows"}}
             with patch.object(appmod.config, "enabled_sources", return_value=[alpha]), \
-                    patch.object(appmod.config, "get",
+                    patch.object(appmod.config, "peek",
                                  return_value=dict(SAFE_CONFIG, sources=configured)):
                 committed = appmod._commit_folder_generation(
                     GUID, "测试片", "2026", [_brief("alpha")],
@@ -244,7 +244,7 @@ def test_folder_view_reuses_all_source_producer_and_ignores_unrelated_t4_failure
                     patch.object(appmod, "_FOLDER_FULL_DONE", set()), \
                     patch.object(appmod, "_FOLDER_SOURCE_SEEN", {}), \
                     patch.object(appmod.config, "enabled_sources", return_value=sources), \
-                    patch.object(appmod.config, "get", return_value=SAFE_CONFIG), \
+                    patch.object(appmod.config, "peek", return_value=SAFE_CONFIG), \
                     patch.object(appmod.config, "is_junk", return_value=False), \
                     patch.object(appmod.store, "remember_merged", side_effect=lambda rows: rows), \
                     patch.object(appmod.providers, "search_all", side_effect=search_all):
@@ -312,7 +312,7 @@ def _old_epoch_result_cannot_persist_or_overwrite_new_generation(outcome):
                     patch.object(appmod, "_FOLDER_SOURCE_SEEN", {}), \
                     patch.object(appmod, "_FOLDER_DEGRADED_RETRY", {}), \
                     patch.object(appmod.config, "enabled_sources", side_effect=lambda: sources), \
-                    patch.object(appmod.config, "get", return_value=SAFE_CONFIG), \
+                    patch.object(appmod.config, "peek", return_value=SAFE_CONFIG), \
                     patch.object(appmod.config, "is_junk", return_value=False), \
                     patch.object(store, "merge_source_results",
                                  side_effect=lambda *a, **kw: persisted.append((a, kw)) or {"accepted": True}), \

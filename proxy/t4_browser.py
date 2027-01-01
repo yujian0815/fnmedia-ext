@@ -1,5 +1,6 @@
 """On-demand native T4 directories; no crawler or player execution here."""
 from __future__ import annotations
+import state_paths
 
 import asyncio
 import hashlib
@@ -14,7 +15,7 @@ import t4
 
 LIB_GUID = hashlib.md5(b"fnmedia-t4-browse").hexdigest()
 LIB_TITLE = "T4 选片"
-_STATE = Path(__file__).resolve().parent.parent / "state" / "t4_browse.json"
+_STATE = Path(state_paths.state_path("t4_browse.json"))
 _log = logging.getLogger("fnmedia.t4.browse")
 
 
@@ -45,7 +46,7 @@ class T4Browser:
             self._nodes.popitem(last=False)
 
     def sources(self):
-        if not self.config.get().get("t4_library_enabled", True):
+        if not self.config.peek().get("t4_library_enabled", True):
             return []
         return [s for s in self.config.enabled_sources() if s.get("kind") == "t4"]
 

@@ -259,14 +259,16 @@ class PosterStore:
         self._mem_put(key, ctype, data, etag)
         return (ctype, data, etag)
 
-    def put_memory(self, key: str, ctype: str, data: bytes) -> str:
-        tag = _etag(data)
+    def put_memory(self, key: str, ctype: str, data: bytes,
+                   etag: str = "") -> str:
+        tag = etag or _etag(data)
         self._mem_put(key, ctype, data, tag)
         return tag
 
-    def schedule_put(self, key: str, ctype: str, data: bytes) -> None:
-        """写内存后异步落盘；同 key 在途写去重。"""
-        self.put_memory(key, ctype, data)
+    def schedule_put(self, key: str, ctype: str, data: bytes,
+                     etag: str = "") -> None:
+        """写内存后异步落盘；同 key 在途写去重。etag 可由调用方复用。"""
+        self.put_memory(key, ctype, data, etag)
         if self._dir is None:
             return
         with self._disk_lock:

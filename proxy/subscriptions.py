@@ -6,6 +6,7 @@
 - 拉取/解析失败只记录错误，不删除旧源；手动成功一次清除失败计数。
 """
 from __future__ import annotations
+import state_paths
 
 import asyncio
 import json
@@ -13,7 +14,7 @@ import re
 import time
 from pathlib import Path
 
-_STATE = Path(__file__).resolve().parent.parent / "state" / "subscriptions.json"
+_STATE = Path(state_paths.state_path("subscriptions.json"))
 _REFRESH_TASK: asyncio.Task | None = None
 
 

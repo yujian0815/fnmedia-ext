@@ -189,7 +189,7 @@ def npm_bin() -> str:
 def _autostart_on() -> bool:
     try:
         import config
-        return bool((config.config.get() or {}).get("danmaku_autostart", True))
+        return bool((config.config.peek() or {}).get("danmaku_autostart", True))
     except Exception:
         return True
 
@@ -197,7 +197,7 @@ def _autostart_on() -> bool:
 def _port() -> int:
     try:
         import config
-        v = int((config.config.get() or {}).get("danmaku_port") or 19321)
+        v = int((config.config.peek() or {}).get("danmaku_port") or 19321)
     except Exception:
         v = 19321
     return v if 1024 <= v <= 65535 else 19321
@@ -207,7 +207,7 @@ def base_url() -> str:
     """外部实例优先（用户填了地址就完全不装本地服务）。"""
     try:
         import config
-        ext = str((config.config.get() or {}).get("danmaku_api_base") or "").strip()
+        ext = str((config.config.peek() or {}).get("danmaku_api_base") or "").strip()
     except Exception:
         ext = ""
     if ext:
@@ -219,7 +219,7 @@ def enabled() -> bool:
     """播放链路是否要注入弹幕（用户开关，默认关）。"""
     try:
         import config
-        return bool((config.config.get() or {}).get("danmaku_enabled", False))
+        return bool((config.config.peek() or {}).get("danmaku_enabled", False))
     except Exception:
         return False
 
@@ -227,7 +227,7 @@ def enabled() -> bool:
 def _external() -> bool:
     try:
         import config
-        return bool(str((config.config.get() or {}).get("danmaku_api_base") or "").strip())
+        return bool(str((config.config.peek() or {}).get("danmaku_api_base") or "").strip())
     except Exception:
         return False
 
@@ -529,7 +529,7 @@ def status() -> dict:
         except OSError:
             continue
     try:
-        _api_base = str((__import__("config").config.get() or {}).get("danmaku_api_base") or "")
+        _api_base = str((__import__("config").config.peek() or {}).get("danmaku_api_base") or "")
     except Exception:
         _api_base = ""
     return {
