@@ -2326,6 +2326,13 @@ def _schedule_folder_full_fallback(guid: str, title: str,
     # 普通 DONE 不再扇出；DONE-with-degraded 仍允许在退避窗口之后重试失败源。
     if guid in _FOLDER_FULL_DONE and guid not in _FOLDER_DONE_DEGRADED:
         return None
+    # 在途句柄已登记但 FB 集合暂时缺失（异步清理竞态/外部注入）时仍先 join：
+    # 否则会为同一片再起一条全源任务并覆盖句柄，前台等待随之错乱。
+    _tracked = _FOLDER_FULL_TASKS.get(guid)
+    if (guid not in _FOLDER_FULL_FB and _tracked is not None
+            and not _tracked.done()
+            and _FOLDER_FULL_TASK_SOURCES.get(guid) in (None, source_hash)):
+        return _tracked
     if guid in _FOLDER_FULL_FB:
         task = _FOLDER_FULL_TASKS.get(guid)
         if task is not None and _FOLDER_FULL_TASK_SOURCES.get(guid) == source_hash:
