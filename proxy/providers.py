@@ -30,6 +30,18 @@ import panauth
 
 _log = logging.getLogger("fnmedia")
 
+_LIVE_SOURCE_NAME_RE = re.compile(
+    r"(直播|电台|广播|iptv|卫视|央视|体育直播)", re.I)
+
+
+def is_live_source(source: dict) -> bool:
+    """直播源只有频道目录，不应进入电影/电视剧 VOD 搜索与线路墙。"""
+    if str((source or {}).get("media_kind") or "").strip().lower() == "live":
+        return True
+    return bool(_LIVE_SOURCE_NAME_RE.search(
+        str((source or {}).get("name") or "")))
+
+
 # 2026-10-17 国内直连实测（搜索+m3u8 直链可达性）。403/404 多为走 Clash 代理所致。
 DEFAULT_SOURCES: list[dict] = []
 # v1.4.54：不再预置下列苹果CMS采集站。资源站默认留空，由用户在管理页
@@ -1185,6 +1197,9 @@ async def search_all(keyword: str, sources=None,
     async with netutil.pooled_async_client() as client:
         # 按 T4 交错顺序（远程 T4 不排在所有内置慢 CMS 之后）构造每源搜索协程，
         # 私有专有源走各自搜索分支；PanSou 不进全局搜索（仅播放菜单手动线）。
+        async def _no_rows():
+            return []
+
         def _coro_for(s):
             # 心魔配置源：纯 Python 规则解析，不占高权重引擎并发
             if s.get("xinmo"):
