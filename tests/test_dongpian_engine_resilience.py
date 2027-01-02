@@ -11,6 +11,7 @@ sys.path.insert(0, str(ROOT / "proxy" / "assets" / "dongpian-engine"))
 sys.path.insert(0, str(ROOT / "proxy"))
 
 from hgengine.drivers.dongpian import DongpianSite  # noqa: E402
+from hgengine.errors import DriverError  # noqa: E402
 from hgengine import server as hgserver  # noqa: E402
 import app as appmod  # noqa: E402
 
@@ -65,6 +66,21 @@ class EngineResilienceTests(unittest.TestCase):
             status, _raw, _text = self.site._fetch("GET", "/v1/test")
         self.assertEqual(status, 429)
         self.assertEqual(len(calls), 3, "首试 + 2 次重试后应放弃")
+
+    def test_resolve_429_enters_cooldown(self):
+        calls = []
+
+        def fake_json(*_a, **_kw):
+            calls.append(1)
+            raise DriverError("懂片帝接口 HTTP 429: 请求过于频繁，请稍后再试。")
+
+        with patch.object(self.site, "_json", fake_json):
+            with self.assertRaises(DriverError):
+                self.site._resolve_ticket({"ticket": "ticket-1"})
+            with self.assertRaises(DriverError) as second:
+                self.site._resolve_ticket({"ticket": "ticket-2"})
+        self.assertEqual(len(calls), 1, "429 冷却期内不应重复打 resolve-line")
+        self.assertIn("冷却中", str(second.exception))
 
     def test_playback_lines_are_cached(self):
         raw = {"lines": [{

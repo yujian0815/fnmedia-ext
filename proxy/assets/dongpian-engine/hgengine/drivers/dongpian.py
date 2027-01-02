@@ -60,8 +60,9 @@ DEFAULT_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.3
 EPISODE_BATCH = 48
 EPISODE_CACHE_TTL = 300.0
 MAX_EPISODES = 2000
-LINE_CACHE_TTL = 45.0
+LINE_CACHE_TTL = 180.0
 TICKET_CACHE_TTL = 45.0
+RESOLVE_COOLDOWN_SEC = 60.0
 RATE_LIMIT_RETRIES = 2
 RATE_LIMIT_DELAY = 0.6
 
@@ -497,6 +498,7 @@ class DongpianSite:
         self._line_cache: dict[tuple[str, str], tuple[float, list[dict]]] = {}
         self._ticket_lock = threading.Lock()
         self._ticket_cache: dict[str, tuple[float, dict]] = {}
+        self._resolve_blocked_until = 0.0
         self._ai_lock = threading.Lock()
         self._ai_cache: dict[str, tuple[float, dict]] = {}
         self._qr_lock = threading.Lock()
@@ -1442,11 +1444,17 @@ class DongpianSite:
             hit = self._ticket_cache.get(ticket)
             if hit and now - hit[0] < TICKET_CACHE_TTL:
                 return dict(hit[1])
+        # 上游 resolve-line 429 后进入冷却：后续请求直接走直连线，避免连续重试
+        # 把限流窗口越拖越长，也让备用 HLS 线路尽快起播。
+        if now < self._resolve_blocked_until:
+            raise DriverError("懂片帝接口 HTTP 429: 请求过于频繁，请稍后再试（冷却中）")
         # 不把 ticket 写进异常信息（它是短时签名材料）。
         try:
             data = self._json("POST", "/v1/playback/resolve-line?view=compact",
                               {"ticket": ticket})
         except DriverError as exc:
+            if "429" in str(exc):
+                self._resolve_blocked_until = time.time() + RESOLVE_COOLDOWN_SEC
             raise DriverError("懂片帝线路解析失败：%s" % exc) from exc
         wire = data.get("line") if isinstance(data.get("line"), dict) else data
         resolved = self._line(wire)
@@ -1456,6 +1464,7 @@ class DongpianSite:
             if not resolved.get(key) and line.get(key):
                 resolved[key] = line[key]
         resolved["resolve_required"] = False
+        self._resolve_blocked_until = 0.0
         with self._ticket_lock:
             self._ticket_cache[ticket] = (now, dict(resolved))
             while len(self._ticket_cache) > 256:

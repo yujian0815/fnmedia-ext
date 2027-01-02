@@ -80,5 +80,5 @@
       }
     ]
   },
-  "manifest_timeout": 6.0
+  "manifest_timeout": 4.0
 }
