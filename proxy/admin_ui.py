@@ -1414,6 +1414,7 @@ html.ui-smooth{scroll-behavior:auto}
 [data-theme="dark"] .fx-chips label{background:rgba(255,255,255,.06);border-color:rgba(255,255,255,.16)}
 #v146PyText{width:100%;font-family:var(--mono,ui-monospace,monospace);font-size:12px;line-height:1.5;padding:10px 12px;border-radius:12px;border:1px solid var(--line,#e6e0d8);background:rgba(255,255,255,.55);resize:vertical}
 [data-theme="dark"] #v146PyText{background:rgba(255,255,255,.05);border-color:rgba(255,255,255,.16);color:inherit}
+@media (max-width:760px){#ltvGrid{grid-template-columns:1fr!important}}
 </style>
 </head>
 <body>
@@ -1428,6 +1429,7 @@ html.ui-smooth{scroll-behavior:auto}
       <button class="nav-item active" data-page="overview"><svg class="icon" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>概览</button>
       <div class="nav-group-label">内容</div>
       <button class="nav-item" data-page="library"><svg class="icon" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="1"/><path d="M8 5v14M16 5v14M4 9h4M4 15h4M16 9h4M16 15h4"/></svg>媒体库</button>
+      <button class="nav-item" data-page="livetv"><svg class="icon" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="13" rx="2"/><path d="m9 2 3 3 3-3M8 22h8"/><path d="m10 9 5 2.5-5 2.5z"/></svg>直播</button>
       <div class="nav-group-label">片源与解析</div>
       <button class="nav-item" data-page="sources"><svg class="icon" viewBox="0 0 24 24"><path d="M4 18a8 8 0 0 1 16 0M7 18a5 5 0 0 1 10 0M10 18a2 2 0 0 1 4 0M12 18v3"/></svg>CMS 源列表</button>
       <button class="nav-item" data-page="driver"><svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M4.2 7.2l2.1 2.1M17.7 14.7l2.1 2.1M3 12h3M18 12h3M4.2 16.8l2.1-2.1M17.7 9.3l2.1-2.1"/></svg>驱动</button>
@@ -1742,6 +1744,52 @@ html.ui-smooth{scroll-behavior:auto}
         </div>
       </div>
 
+    </section>
+
+    <!-- ============ 直播电视 ============ -->
+    <section class="page" id="page-livetv">
+      <h2 class="page-title">直播电视</h2>
+      <p class="page-desc">直播与电影点播分开：这里支持添加 M3U/IPTV 源、使用已登记的 Python 直播源（如央视大全）和 DRPY 直播源（如虎牙/斗鱼），并在页内直接选频道播放。播放流经本机短时令牌代理，浏览器拿不到真实上游地址；不影响影视搜索与播放链路。</p>
+      <div class="card">
+        <div class="card-title">直播源 <span class="pill off" id="ltvPill">读取中</span></div>
+        <p class="card-sub">IPTV/M3U 源保存到本机 state/live_tv.json；Python/DRPY 直播源从「CMS 源列表」里自动识别（名称含 直播/央视/卫视/IPTV 等，或 media_kind=live），只在本页提供频道，不再混入电影搜索。</p>
+        <div class="row" style="flex-wrap:wrap;margin-top:8px">
+          <input type="text" id="ltvName" maxlength="60" placeholder="源名称（如：我的 IPTV）" style="max-width:200px"/>
+          <input type="text" id="ltvUrl" maxlength="2048" placeholder="M3U/IPTV 地址 http(s)://…" style="flex:2;min-width:240px"/>
+          <button class="primary small" id="ltvAddBtn" onclick="liveTvAdd()">添加 / 更新 IPTV</button>
+          <button class="small" onclick="liveTvReload()">刷新</button>
+        </div>
+        <div class="hint" id="ltvMsg"></div>
+        <table>
+          <thead><tr><th style="width:110px">类型</th><th>名称</th><th style="width:100px">状态</th><th style="width:190px">操作</th></tr></thead>
+          <tbody id="ltvSources"><tr><td colspan="4" class="muted">读取中…</td></tr></tbody>
+        </table>
+      </div>
+      <div class="card" id="ltvBrowseCard">
+        <div class="card-title">频道与播放 <span class="pill off" id="ltvChPill">未选择直播源</span></div>
+        <div class="row" style="flex-wrap:wrap;align-items:center;margin-top:8px">
+          <select id="ltvGroup" onchange="liveTvGroup(this.value)" style="max-width:220px"><option value="">全部分组</option></select>
+          <input type="text" id="ltvFilter" placeholder="搜索频道名称 / 分组" oninput="liveTvRenderChannels()" style="max-width:240px"/>
+          <span class="hint" style="margin:0" id="ltvCount"></span>
+        </div>
+        <div id="ltvGrid" style="display:grid;grid-template-columns:minmax(0,1fr) minmax(300px,44%);gap:16px;align-items:start;margin-top:10px">
+          <div style="min-width:0">
+            <div id="ltvChannels" style="max-height:440px;overflow:auto;border:1px solid var(--line);border-radius:10px;padding:8px;display:flex;flex-wrap:wrap;gap:6px;align-content:flex-start">
+              <span class="muted" style="padding:8px">请先选择左侧的直播源</span>
+            </div>
+          </div>
+          <div style="min-width:0">
+            <video id="ltvVideo" controls playsinline autoplay muted style="width:100%;aspect-ratio:16/9;background:#000;border-radius:10px;display:block"></video>
+            <div class="hint" id="ltvNow" style="word-break:break-word">选择频道开始播放</div>
+            <div class="btn-row" style="margin-top:6px">
+              <button class="small" id="ltvRetryBtn" onclick="liveTvRetry()" disabled>重试上次频道</button>
+              <button class="small" onclick="liveTvStop()">停止播放</button>
+            </div>
+            <div class="hint" id="ltvPlayMsg"></div>
+            <div class="hint">提示：为兼容浏览器自动播放策略，频道默认静音起播，点播放器音量按钮即可开启声音。首次播放会先解析上游清单；如果提示清单不是 HLS 或超时，换一个频道或源再试。IPTV 地址可能含临时 token，请勿公开分享。</div>
+          </div>
+        </div>
+      </div>
     </section>
 
     <!-- ============ 资源站 ============ -->
@@ -2485,6 +2533,7 @@ html.ui-smooth{scroll-behavior:auto}
 </div>
 
 <div class="more-menu" id="moreNav">
+  <button class="nav-item" data-page="livetv"><svg class="icon" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="13" rx="2"/><path d="m9 2 3 3 3-3M8 22h8"/><path d="m10 9 5 2.5-5 2.5z"/></svg>直播</button>
   <button class="nav-item" data-page="driver"><svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M4.2 7.2l2.1 2.1M17.7 14.7l2.1 2.1M3 12h3M18 12h3M4.2 16.8l2.1-2.1M17.7 9.3l2.1-2.1"/></svg>驱动</button>
       <button class="nav-item" data-page="dongpian"><svg class="icon" viewBox="0 0 24 24"><path d="m12 3 1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><path d="m19 16 .8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z"/></svg>懂片帝</button>
   <button class="nav-item" data-page="search"><svg class="icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>搜索设置</button>
@@ -2727,6 +2776,278 @@ async function toggleTakeover(el){
   }
 }
 
+/* ---------- 直播电视（IPTV / Python 直播源） ---------- */
+let LTV_SOURCES=[],LTV_CUR=null,LTV_GROUPS=[],LTV_CHANNELS=[],LTV_GROUP="",
+  LTV_HLS=null,LTV_LAST=null,LTV_ACTIVE=null;
+async function liveCall(p,body){
+  const opt=body!==undefined
+    ?{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}
+    :{method:"GET"};
+  let r;
+  try{r=await fetch(p,opt);}catch(e){throw new Error("网络请求失败："+e.message);}
+  let j=null;
+  try{j=await _jsonBody(r,p);}catch(e){throw e;}
+  if(r.status===403&&String((j&&j.msg)||"").includes("管理员")){
+    return await new Promise((resolve,reject)=>{
+      adminNeedLogin(()=>liveCall(p,body).then(resolve,reject));
+    });
+  }
+  if(!r.ok||!j||j.code!==0)throw new Error((j&&j.msg)||("HTTP "+r.status));
+  return j.data;
+}
+function liveTvNote(msg,isErr){
+  const el=$("ltvMsg");if(!el)return;
+  el.textContent=msg||"";el.style.color=isErr?"var(--err)":"var(--muted)";
+}
+function liveTvPill(id,text,on){const el=$(id);if(!el)return;el.textContent=text;el.className="pill "+(on?"on":"off");}
+async function loadLiveTv(force){
+  liveTvPill("ltvPill","读取中",false);
+  try{
+    const d=await liveCall("/v/api/ext/live-tv/sources");
+    LTV_SOURCES=(d&&d.sources)||[];
+    liveTvPill("ltvPill",LTV_SOURCES.length+" 个源",LTV_SOURCES.length>0);
+    if(LTV_CUR&&!LTV_SOURCES.some(s=>s.id===LTV_CUR.id)){
+      LTV_CUR=null;LTV_GROUPS=[];LTV_CHANNELS=[];liveTvStop();
+    }
+    renderLiveSources();
+    if(LTV_CUR){
+      await liveTvLoadChannels(!!force);
+    }else{
+      liveTvPill("ltvChPill","未选择直播源",false);
+      liveTvNote(""+(LTV_SOURCES.length?"选择一个直播源后查看频道。":"还没有直播源：可添加 M3U/IPTV 地址，或在 CMS 源列表导入 Python 直播源。"));
+      if(!LTV_SOURCES.length)renderLiveChannelsEmpty("请先添加或导入直播源");
+    }
+  }catch(e){
+    liveTvPill("ltvPill","读取失败",false);
+    const tb=$("ltvSources");
+    if(tb)tb.innerHTML='<tr><td colspan="4" class="muted">读取直播源失败</td></tr>';
+    liveTvNote(e.message||"读取直播源失败",true);
+  }
+}
+function renderLiveSources(){
+  const tb=$("ltvSources");if(!tb)return;
+  if(!LTV_SOURCES.length){
+    tb.innerHTML='<tr><td colspan="4" class="muted">还没有直播源。可以添加 M3U/IPTV 地址，或在「CMS 源列表」导入 Python 直播源。</td></tr>';
+    return;
+  }
+  tb.innerHTML=LTV_SOURCES.map(s=>{
+    const isPy=s.kind==="python"||s.kind==="drpy";
+    const kind=s.kind==="python"?"Python 直播源":(s.kind==="drpy"?"DRPY 直播源":"IPTV / M3U");
+    let state,ops;
+    if(isPy){
+      state=s.enabled?'<span class="pill on">可用</span>':'<span class="pill off">点播已停用</span>';
+      ops='<button class="small" onclick="liveTvPickSource(\''+esc(s.id)+'\')">查看频道</button>';
+    }else{
+      state=s.enabled?'<span class="pill on">已启用</span>':'<span class="pill off">已停用</span>';
+      ops='<button class="small" onclick="liveTvPickSource(\''+esc(s.id)+'\')">查看频道</button>'
+        +'<button class="small" onclick="liveTvToggle(\''+esc(s.id)+'\','+(s.enabled?"false":"true")+')">'+(s.enabled?"停用":"启用")+'</button>'
+        +'<button class="small danger" onclick="liveTvDelete(\''+esc(s.id)+'\')">删除</button>';
+    }
+    const active=LTV_CUR&&LTV_CUR.id===s.id?' style="background:var(--raised)"':"";
+    return '<tr'+active+'><td><span class="tag">'+kind+'</span></td><td>'+esc(s.name)+'</td><td>'+state+'</td><td>'+ops+'</td></tr>';
+  }).join("");
+}
+function liveTvPickSource(id){
+  const src=LTV_SOURCES.find(s=>s.id===id);if(!src)return;
+  if(LTV_CUR&&LTV_CUR.id!==src.id)liveTvStop();
+  LTV_CUR=src;LTV_GROUP="";LTV_ACTIVE=null;
+  renderLiveSources();
+  liveTvLoadChannels(false).catch(()=>{});
+  const card=$("ltvBrowseCard");
+  if(card&&card.scrollIntoView)card.scrollIntoView({behavior:"smooth",block:"nearest"});
+}
+async function liveTvLoadChannels(force){
+  if(!LTV_CUR){return;}
+  liveTvPill("ltvChPill","读取频道中…",false);
+  const chBox=$("ltvChannels");
+  if(chBox)chBox.innerHTML='<span class="muted" style="padding:8px">读取频道中…</span>';
+  try{
+    const q="/v/api/ext/live-tv/channels?source="+encodeURIComponent(LTV_CUR.id)+(force?"&refresh=1":"");
+    const d=await liveCall(q);
+    LTV_GROUPS=(d&&d.groups)||[];
+    LTV_CHANNELS=[];
+    LTV_GROUPS.forEach(g=>{
+      (g.channels||[]).forEach(c=>{
+        LTV_CHANNELS.push({id:c.id,name:c.name,group:c.group||g.name,logo:c.logo||""});
+      });
+    });
+    if(LTV_GROUP&&!LTV_GROUPS.some(g=>g.name===LTV_GROUP))LTV_GROUP="";
+    const sel=$("ltvGroup");
+    if(sel){
+      sel.innerHTML='<option value="">全部分组 ('+LTV_CHANNELS.length+')</option>'
+        +LTV_GROUPS.map(g=>'<option value="'+esc(g.name)+'">'+esc(g.name)+' ('+((g.channels||[]).length)+')</option>').join("");
+      sel.value=LTV_GROUP;
+    }
+    liveTvPill("ltvChPill",LTV_CUR.name+" · "+LTV_CHANNELS.length+" 频道",LTV_CHANNELS.length>0);
+    liveTvRenderChannels();
+    if(force)toast("频道列表已刷新");
+  }catch(e){
+    LTV_GROUPS=[];LTV_CHANNELS=[];
+    liveTvPill("ltvChPill","频道读取失败",false);
+    renderLiveChannelsEmpty("频道读取失败："+(e.message||""));
+    liveTvNote(e.message||"读取频道失败",true);
+  }
+}
+function renderLiveChannelsEmpty(msg){
+  const box=$("ltvChannels");if(box)box.innerHTML='<span class="muted" style="padding:8px">'+esc(msg||"暂无频道")+'</span>';
+  const cnt=$("ltvCount");if(cnt)cnt.textContent="";
+}
+function liveTvGroup(v){LTV_GROUP=v||"";liveTvRenderChannels();}
+function liveTvRenderChannels(){
+  const box=$("ltvChannels");if(!box)return;
+  if(!LTV_CHANNELS.length){renderLiveChannelsEmpty(LTV_CUR?"该直播源没有可用频道":"请先选择直播源");return;}
+  const q=String(($("ltvFilter")&&$("ltvFilter").value)||"").trim().toLowerCase();
+  const rows=LTV_CHANNELS.filter(c=>{
+    if(LTV_GROUP&&c.group!==LTV_GROUP)return false;
+    if(q&&!((c.name+" "+c.group).toLowerCase().includes(q)))return false;
+    return true;
+  });
+  const cnt=$("ltvCount");if(cnt)cnt.textContent=rows.length+" / "+LTV_CHANNELS.length+" 个频道";
+  if(!rows.length){box.innerHTML='<span class="muted" style="padding:8px">没有匹配的频道</span>';return;}
+  box.innerHTML=rows.map(c=>{
+    const active=LTV_ACTIVE===c.id?" primary":"";
+    return '<button class="small'+active+'" title="'+esc(c.group)+'" onclick="liveTvPlay(\''+esc(c.id)+'\')" style="max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+esc(c.name)+'</button>';
+  }).join("");
+}
+async function liveTvAdd(){
+  const nameIn=$("ltvName"),urlIn=$("ltvUrl");
+  const name=String((nameIn&&nameIn.value)||"").trim();
+  const url=String((urlIn&&urlIn.value)||"").trim();
+  if(!url){toast("请输入 M3U/IPTV 地址","fail");return;}
+  const btn=$("ltvAddBtn");if(btn)btn.disabled=true;
+  liveTvNote("正在保存并读取频道…");
+  try{
+    const d=await liveCall("/v/api/ext/live-tv/sources",{name:name,url:url,enabled:true});
+    LTV_SOURCES=(d&&d.sources)||[];
+    liveTvPill("ltvPill",LTV_SOURCES.length+" 个源",LTV_SOURCES.length>0);
+    renderLiveSources();
+    if(urlIn)urlIn.value="";
+    if(nameIn)nameIn.value="";
+    const saved=d&&d.source;
+    liveTvNote("已保存："+((saved&&saved.name)||name)+"，正在读取频道列表…");
+    if(saved){LTV_CUR=saved;LTV_GROUP="";LTV_ACTIVE=null;renderLiveSources();await liveTvLoadChannels(true);}
+    toast("直播源已保存");
+  }catch(e){
+    liveTvNote("保存失败："+(e.message||""),true);
+    toast("保存失败","fail");
+  }finally{if(btn)btn.disabled=false;}
+}
+async function liveTvToggle(id,on){
+  const src=LTV_SOURCES.find(s=>s.id===id);if(!src)return;
+  try{
+    const d=await liveCall("/v/api/ext/live-tv/sources",{id:id,name:src.name,url:src.url,enabled:!!on});
+    LTV_SOURCES=(d&&d.sources)||[];
+    renderLiveSources();
+    if(LTV_CUR&&LTV_CUR.id===id){
+      LTV_CUR=LTV_SOURCES.find(s=>s.id===id)||LTV_CUR;
+      if(!on)liveTvStop();
+    }
+    toast(on?"已启用":"已停用");
+  }catch(e){toast(e.message||"操作失败","fail");}
+}
+async function liveTvDelete(id){
+  const src=LTV_SOURCES.find(s=>s.id===id);if(!src)return;
+  if(!await uiConfirm({title:"确认删除",body:"删除 IPTV 直播源「"+(src.name||id)+"」？\n\n只删除本机登记，不会改动上游 M3U 文件；当前播放会停止。",danger:true}))return;
+  try{
+    const d=await liveCall("/v/api/ext/live-tv/sources/delete",{id:id});
+    LTV_SOURCES=(d&&d.sources)||[];
+    if(LTV_CUR&&LTV_CUR.id===id){LTV_CUR=null;LTV_GROUPS=[];LTV_CHANNELS=[];LTV_ACTIVE=null;liveTvStop();}
+    renderLiveSources();
+    if(LTV_CUR){await liveTvLoadChannels(false);}
+    else{
+      liveTvPill("ltvChPill","未选择直播源",false);
+      renderLiveChannelsEmpty("请选择直播源");
+    }
+    toast("已删除");
+  }catch(e){toast(e.message||"删除失败","fail");}
+}
+async function liveTvReload(){
+  liveTvNote("正在刷新…");
+  try{
+    await loadLiveTv(true);
+    liveTvNote("");
+    toast("已刷新");
+  }catch(e){liveTvNote("刷新失败："+(e.message||""),true);}
+}
+function liveEnsureHls(){
+  return new Promise((resolve,reject)=>{
+    if(window.Hls)return resolve();
+    const old=document.getElementById("ltvHlsScript");
+    if(old){
+      old.addEventListener("load",()=>resolve(),{once:true});
+      old.addEventListener("error",()=>reject(new Error("hls.js 加载失败")),{once:true});
+      return;
+    }
+    const el=document.createElement("script");
+    el.id="ltvHlsScript";el.src="/v/danmaku/static/hls.min.js";
+    el.onload=()=>resolve();
+    el.onerror=()=>reject(new Error("hls.js 加载失败"));
+    document.head.appendChild(el);
+  });
+}
+function liveTvStop(){
+  if(LTV_HLS){try{LTV_HLS.destroy();}catch(_){}LTV_HLS=null;}
+  const v=$("ltvVideo");
+  if(v){
+    try{v.pause();}catch(_){}
+    try{v.removeAttribute("src");v.load();}catch(_){}
+  }
+  const now=$("ltvNow");if(now)now.textContent=LTV_CUR?("已选择："+LTV_CUR.name+" · 选择频道开始播放"):"选择频道开始播放";
+  const msg=$("ltvPlayMsg");if(msg)msg.textContent="";
+}
+async function liveTvPlay(id){
+  if(!LTV_CUR)return;
+  const ch=LTV_CHANNELS.find(c=>c.id===id);if(!ch)return;
+  LTV_LAST=id;LTV_ACTIVE=id;LTV_GROUP=LTV_GROUP||"";
+  liveTvRenderChannels();
+  if($("ltvRetryBtn"))$("ltvRetryBtn").disabled=false;
+  liveTvStop();
+  LTV_ACTIVE=id;liveTvRenderChannels();
+  if($("ltvNow"))$("ltvNow").textContent=LTV_CUR.name+" · "+ch.group+" · "+ch.name;
+  if($("ltvPlayMsg"))$("ltvPlayMsg").textContent="正在解析播放地址…";
+  try{
+    const d=await liveCall("/v/api/ext/live-tv/play",{source:LTV_CUR.id,channel:id});
+    const v=$("ltvVideo");if(!v)throw new Error("播放器元素缺失");
+    if(d.kind==="direct"){
+      v.src=d.url;
+      try{await v.play();}catch(_){}
+    }else{
+      await liveEnsureHls();
+      if(window.Hls&&Hls.isSupported()){
+        LTV_HLS=new Hls({
+          liveSyncDurationCount:3,liveMaxLatencyDurationCount:8,
+          manifestLoadingTimeOut:15000,levelLoadingTimeOut:15000,
+          fragLoadingTimeOut:25000
+        });
+        LTV_HLS.on(Hls.Events.ERROR,(evt,data)=>{
+          if(!data||!data.fatal)return;
+          const detail=String(data.details||data.type||"unknown");
+          let tip="播放出错："+detail;
+          if(detail==="manifestParsingError")tip="直播清单无效（源可能返回网页或错误页）";
+          else if(detail==="manifestLoadError")tip="直播清单加载失败（源站/CORS/超时）";
+          else if(detail==="fragLoadError")tip="直播分片加载失败（源站鉴权或超时）";
+          if($("ltvPlayMsg"))$("ltvPlayMsg").textContent=tip;
+          if(LTV_HLS){try{LTV_HLS.destroy();}catch(_){}LTV_HLS=null;}
+        });
+        LTV_HLS.loadSource(d.url);
+        LTV_HLS.attachMedia(v);
+      }else if(v.canPlayType("application/vnd.apple.mpegurl")){
+        v.src=d.url;
+        try{await v.play();}catch(_){}
+      }else{
+        throw new Error("当前浏览器不支持 HLS 播放");
+      }
+    }
+    if($("ltvPlayMsg"))$("ltvPlayMsg").textContent="已连接；若画面未出现，稍等清单刷新或点重试。";
+  }catch(e){
+    if($("ltvPlayMsg"))$("ltvPlayMsg").textContent="播放失败："+(e.message||"解析失败");
+    if(LTV_HLS){try{LTV_HLS.destroy();}catch(_){}LTV_HLS=null;}
+  }
+}
+function liveTvRetry(){
+  if(LTV_LAST){liveTvPlay(LTV_LAST);}
+}
+
 /* ---------- 页面切换 ---------- */
 async function switchPage(page){
   if(page==="importsub")page="engine"; // 订阅入口已并入引擎管理
@@ -2736,6 +3057,7 @@ async function switchPage(page){
   if(navItem&&$("currentPageName"))$("currentPageName").textContent=navItem.textContent.trim();
   window.scrollTo(0,0);
   if(page!=="overview"){stopLivePoll();stopFeedbackPoll();}
+  if(page!=="livetv"&&typeof liveTvStop==="function")liveTvStop();
   if(page!=="resource"){stopResourcePoll();}
   if(page==="overview"){renderOverview();startLivePoll();startFeedbackPoll();}
   if(page==="resource"){startResourcePoll();}
@@ -2749,6 +3071,7 @@ async function switchPage(page){
       }
     });
   }
+  if(page==="livetv"){try{await loadLiveTv();}catch(e){console.error(e);}}
   if(page==="access"){try{await loadAccounts();}catch(e){}}
   if(page==="sources"){try{await refreshSources();}catch(e){}try{loadHealth();}catch(e){}try{renderQuality();}catch(e){}}
   if(page==="driver"){try{await loadDriverPage();}catch(e){}}
@@ -2760,7 +3083,7 @@ async function switchPage(page){
   if(page==="about"){loadUpdate(false);}
   const more=$("moreNav"),moreBtn=$("moreNavBtn");
   if(more)more.classList.remove("show");
-  if(moreBtn){moreBtn.classList.toggle("active",["engine","hongguo","pan","search","resource","network","access","data","about","dongpian"].includes(page));moreBtn.setAttribute("aria-expanded","false");}
+  if(moreBtn){moreBtn.classList.toggle("active",["engine","hongguo","pan","search","resource","network","access","data","about","dongpian","livetv"].includes(page));moreBtn.setAttribute("aria-expanded","false");}
 }
 function toggleMoreNav(){const m=$("moreNav");if(!m)return;const show=m.classList.toggle("show");const b=$("moreNavBtn");if(b)b.setAttribute("aria-expanded",show?"true":"false");}
 $$("[data-page]").forEach(b=>b.addEventListener("click",()=>switchPage(b.dataset.page)));

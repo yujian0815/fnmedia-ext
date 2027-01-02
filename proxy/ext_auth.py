@@ -77,6 +77,7 @@ _ADMIN_GET_PREFIX = (
     "/v/api/ext/linepredict", "/v/api/ext/guard/status",
     "/v/api/ext/guard/jar", "/v/api/ext/guard/gnstate",
     "/v/api/ext/guard/browse", "/v/api/ext/spider/",
+    "/v/api/ext/live-tv/",
     "/v/api/ext/pansou/", "/v/api/ext/pan/status", "/v/api/ext/pan/page",
     "/v/api/ext/pan/list", "/v/api/ext/pan/uc/list",
     "/v/api/ext/pan/ali/list", "/v/api/ext/pan/baidu/list",

@@ -77,6 +77,7 @@ from t4_browser import T4Browser, LIB_GUID as T4_LIB_GUID, LIB_TITLE as T4_LIB_T
 import t4_wall  # T4 源接入二级线路墙（手动卡，探测在后台）
 import client as clientmod
 import live as livemod
+import live_tv
 import resmon
 import danmaku  # 弹幕可选组件（未安装时所有调用静默失败）
 import danmaku_ui
@@ -30615,6 +30616,86 @@ async def online_poster_sysimg_double(tok_path: str, request: Request):
     未命中路由 → 首页封面全空。这里补一条等价别名，语义与原路由一致。
     """
     return await _serve_online_poster(tok_path, request)
+
+
+# ---------------- 直播电视（IPTV / Python 直播源） ----------------
+async def _live_tv_body(request: Request) -> dict:
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    return body if isinstance(body, dict) else {}
+
+
+@app.get("/v/api/ext/live-tv/sources")
+async def ext_live_tv_sources():
+    return {"code": 0, "msg": "", "data": live_tv.sources_overview()}
+
+
+@app.post("/v/api/ext/live-tv/sources")
+async def ext_live_tv_save_source(request: Request):
+    body = await _live_tv_body(request)
+    try:
+        saved = live_tv.save_iptv_source(
+            str(body.get("name") or ""),
+            str(body.get("url") or ""),
+            enabled=bool(body.get("enabled", True)),
+            source_id=str(body.get("id") or ""))
+    except live_tv.LiveTvError as exc:
+        return JSONResponse({"code": 400, "msg": str(exc)}, status_code=400)
+    return {"code": 0, "msg": "", "data": {
+        "source": saved, "sources": live_tv.sources_overview()["sources"]}}
+
+
+@app.post("/v/api/ext/live-tv/sources/delete")
+async def ext_live_tv_delete_source(request: Request):
+    body = await _live_tv_body(request)
+    if not live_tv.delete_iptv_source(str(body.get("id") or "")):
+        return JSONResponse({"code": 404, "msg": "直播源不存在或不是自定义 IPTV 源"},
+                            status_code=404)
+    return {"code": 0, "msg": "", "data": {
+        "sources": live_tv.sources_overview()["sources"]}}
+
+
+@app.get("/v/api/ext/live-tv/channels")
+async def ext_live_tv_channels(source: str = "", refresh: str = ""):
+    try:
+        data = await live_tv.channels_view(
+            source, refresh=str(refresh).lower() in ("1", "true", "yes"))
+    except live_tv.LiveTvError as exc:
+        return JSONResponse({"code": 400, "msg": str(exc)}, status_code=400)
+    except Exception as exc:  # noqa: BLE001
+        _log.info("live tv channels failed source=%s err=%s",
+                  source, type(exc).__name__)
+        return JSONResponse({"code": 400, "msg": "读取直播频道失败"},
+                            status_code=400)
+    return {"code": 0, "msg": "", "data": data}
+
+
+@app.post("/v/api/ext/live-tv/play")
+async def ext_live_tv_play(request: Request):
+    body = await _live_tv_body(request)
+    try:
+        data = await live_tv.resolve_play(
+            str(body.get("source") or ""), str(body.get("channel") or ""),
+            refresh=bool(body.get("refresh")))
+    except live_tv.LiveTvError as exc:
+        return JSONResponse({"code": 400, "msg": str(exc)}, status_code=400)
+    except Exception as exc:  # noqa: BLE001
+        _log.info("live tv play failed source=%s err=%s",
+                  body.get("source"), type(exc).__name__)
+        return JSONResponse({"code": 400, "msg": "直播播放地址解析失败"},
+                            status_code=400)
+    return {"code": 0, "msg": "", "data": data}
+
+
+@app.api_route("/v/live-tv/stream", methods=["GET", "HEAD"])
+async def live_tv_stream(request: Request):
+    """直播流代理：只接受服务端签发的随机短时令牌，不是开放代理。"""
+    return await live_tv.stream_response(
+        request.query_params.get("t", ""),
+        range_header=request.headers.get("range", ""),
+        head=request.method == "HEAD")
 
 
 # 通配兜底路由 `/ {full_path:path}` 必须排在所有显式路由之后：FastAPI 按注册
