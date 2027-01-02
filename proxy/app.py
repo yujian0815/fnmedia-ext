@@ -479,9 +479,10 @@ def _client_of(request: Request) -> clientmod.Client:
         return cached
     ua = request.headers.get("user-agent", "")
     profile = clientmod.parse_user_agent(ua)
-    if profile.kind == clientmod.UNKNOWN:
-        # 个别 TV 固件/网关会丢失 User-Agent，但会带 fnOS 端标识头；
-        # 仅在 UA 未识别时用该头补判，避免覆盖正常 UA（Web/手机端）。
+    if profile.kind in (clientmod.UNKNOWN, clientmod.ANDROID):
+        # 个别 TV 固件/网关会丢失 User-Agent，或新版 FnTV 使用 Android/Flutter
+        # 通用 UA，但会带 fnOS 端标识头。只在 UA 未识别或 Android 通用栈时用
+        # 该头补判为 TV；不覆盖已识别的 Web/iOS 浏览器，避免误伤手机端网页。
         hints = " ".join((request.headers.get("x-trim-client", ""),
                           request.headers.get("x-access-source", ""))).lower()
         if "tv" in hints or "fntv" in hints or "tvos" in hints:

@@ -68,6 +68,18 @@ class TvClientDetectionTests(unittest.TestCase):
             self.assertTrue(profile.is_tv, name)
             self.assertTrue(profile.strict_card, name)
 
+    def test_android_flutter_ua_with_tv_hint_is_tv(self):
+        # 新版 FnTV/Android TV 可能沿用 com.trim.media 或 Dart Flutter UA，
+        # 仅靠 fnOS 网关的 X-Trim-Client/X-Access-Source 才能识别为 TV。
+        for ua in ("1.13.2 (com.trim.media; build:1132012; Android 17) okHttp/4.9.0",
+                   "Dart/3.11 (dart:io)"):
+            for name, value in (("x-trim-client", b"tv"),
+                                ("x-access-source", b"android_tv")):
+                profile = appmod._client_of(_request(
+                    ua, headers=[(name.encode(), value)]))
+                self.assertTrue(profile.is_tv, (ua, name))
+                self.assertTrue(profile.strict_card, (ua, name))
+
     def test_hint_does_not_override_known_web_ua(self):
         profile = appmod._client_of(_request(
             WEB_UA, headers=[(b"x-trim-client", b"tv")]))
