@@ -18228,9 +18228,25 @@ async def _direct_eligible(client: httpx.AsyncClient, url: str) -> bool:
     判定不可直连，调用方自动回退中转，绝不影响可播性。"""
     if not _direct_play_on() or not url:
         return False
-    host = urllib.parse.urlsplit(url).netloc.lower()
-    if not host:
+    parts = urllib.parse.urlsplit(url)
+    host = parts.netloc.lower()
+    hostname = (parts.hostname or "").strip().lower().rstrip(".")
+    if not host or not hostname:
         return False
+    # 播放端直连只可能对公网地址成立。内置解析引擎/本地服务（127.0.0.1、
+    # localhost、内网/保留 IP、单标签服务名）只在本机可达，一旦写进清单
+    # 播放器会访问自己机器的回环地址而直接失败；这些分片必须始终经本代理中转。
+    if hostname == "localhost" or hostname.endswith(
+            (".localhost", ".local", ".internal", ".lan")):
+        return False
+    try:
+        _ip = ipaddress.ip_address(hostname)
+        if (_ip.is_private or _ip.is_loopback or _ip.is_link_local
+                or _ip.is_multicast or _ip.is_reserved or _ip.is_unspecified):
+            return False
+    except ValueError:
+        if "." not in hostname:
+            return False
     try:
         ttl = float(config.peek().get("direct_play_probe_ttl", 1800) or 1800)
     except (TypeError, ValueError):

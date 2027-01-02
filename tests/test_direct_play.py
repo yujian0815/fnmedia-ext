@@ -64,6 +64,35 @@ class DirectPlayTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("/v/media/online/mg/seg?u=", body)
         self.assertNotIn("\nhttps://cdn.test/seg1.ts", body)
 
+    async def test_loopback_and_private_segments_never_go_direct(self):
+        cfg = {"direct_play_enabled": True, "direct_play_probe": False}
+        with patch.object(appmod.config, "peek", return_value=cfg):
+            self.assertFalse(await appmod._direct_eligible(
+                None, "http://127.0.0.1:18832/s/dongpian/seg/abc"))
+            self.assertFalse(await appmod._direct_eligible(
+                None, "http://localhost:18832/x.ts"))
+            self.assertFalse(await appmod._direct_eligible(
+                None, "http://192.168.31.198/x.ts"))
+            self.assertTrue(await appmod._direct_eligible(
+                None, "https://cdn.example.com/seg.ts"))
+
+    async def test_engine_playlist_is_rewritten_to_proxy_segments(self):
+        engine_m3u8 = ("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:5\n"
+                       "#EXTINF:5.0,\n"
+                       "http://127.0.0.1:18832/s/dongpian/seg/abc\n"
+                       "#EXT-X-ENDLIST\n")
+        picked = dict(PICKED, url="http://127.0.0.1:18832/s/dongpian/play/av_x/1.m3u8")
+        cfg = {"direct_play_enabled": True, "direct_play_probe": False}
+        with patch.object(appmod.config, "peek", return_value=cfg), \
+                patch.object(appmod, "_fetch_playlist",
+                             new=AsyncMock(return_value=(
+                                 engine_m3u8,
+                                 "http://127.0.0.1:18832/s/dongpian/play/av_x/1.m3u8"))), \
+                patch.object(appmod, "_resolve_if_needed", new=AsyncMock()):
+            body, _ = await appmod._build_playlist_body("mg", picked, _req())
+        self.assertIn("/v/media/online/mg/seg?u=", body)
+        self.assertNotIn("http://127.0.0.1:18832", body)
+
     async def test_encrypted_playlist_never_goes_direct(self):
         # AES 加密清单（能解析出密钥）必须始终中转，由 /seg 解密
         key_m3u8 = M3U8.replace(
