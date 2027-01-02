@@ -225,6 +225,18 @@ def _invalidate_channels(source_id: str) -> None:
         _CHANNEL_CACHE.pop(key, None)
 
 
+def _pyspider_recoverable(source: dict) -> bool:
+    """订阅脚本缺失时是否还有可尝试的恢复地址。"""
+    if _is_http_url(source.get("py_url")) \
+            or _is_http_url(source.get("py_subscription_url")):
+        return True
+    for field in ("py_ext", "api"):
+        value = str(source.get(field) or "").strip()
+        if _is_http_url(value) and urlsplit(value).path.lower().endswith(".py"):
+            return True
+    return False
+
+
 def _python_live_sources() -> list[dict]:
     """从已登记的 Python 蜘蛛源里挑出直播源（频道目录型）。"""
     if not features.PYSPIDER:
@@ -254,7 +266,7 @@ def _python_live_sources() -> list[dict]:
             "builtin": bool(src.get("builtin")),
             "available": (_py_worker_available(api) if is_user_py
                           else bool(providers._pyspider_ready(src)
-                                    or _is_http_url(src.get("py_url")))),
+                                    or _pyspider_recoverable(src))),
         })
     return rows
 

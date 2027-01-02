@@ -2852,8 +2852,20 @@ function renderLiveSources(){
     return '<tr'+active+'><td><span class="tag">'+kind+'</span></td><td>'+esc(s.name)+'</td><td>'+state+'</td><td>'+ops+'</td></tr>';
   }).join("");
 }
-function liveTvPickSource(id){
+async function liveTvRefreshSources(){
+  try{
+    const d=await liveCall("/v/api/ext/live-tv/sources");
+    LTV_SOURCES=(d&&d.sources)||[];
+    renderLiveSources();
+    liveTvPill("ltvPill",LTV_SOURCES.length+" 个源",LTV_SOURCES.length>0);
+  }catch(_){}
+}
+async function liveTvPickSource(id){
+  await liveTvRefreshSources();
   const src=LTV_SOURCES.find(s=>s.id===id);if(!src)return;
+  if((src.kind==="python"||src.kind==="py")&&src.available===false){
+    toast("脚本缺失：请重新导入该 Python 源或订阅后再试","fail");return;
+  }
   if(LTV_CUR&&LTV_CUR.id!==src.id)liveTvStop();
   LTV_CUR=src;LTV_GROUP="";LTV_ACTIVE=null;
   renderLiveSources();
@@ -2888,9 +2900,11 @@ async function liveTvLoadChannels(force){
     if(force)toast("频道列表已刷新");
   }catch(e){
     LTV_GROUPS=[];LTV_CHANNELS=[];
+    const sel=$("ltvGroup");if(sel)sel.innerHTML='<option value="">全部分组</option>';
     liveTvPill("ltvChPill","频道读取失败",false);
     renderLiveChannelsEmpty("频道读取失败："+(e.message||""));
     liveTvNote(e.message||"读取频道失败",true);
+    liveTvRefreshSources();
   }
 }
 function renderLiveChannelsEmpty(msg){
