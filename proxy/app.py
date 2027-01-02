@@ -30629,7 +30629,9 @@ async def _live_tv_body(request: Request) -> dict:
 
 @app.get("/v/api/ext/live-tv/sources")
 async def ext_live_tv_sources():
-    return {"code": 0, "msg": "", "data": live_tv.sources_overview()}
+    return JSONResponse({"code": 0, "msg": "",
+                         "data": live_tv.sources_overview()},
+                        headers={"Cache-Control": "no-store"})
 
 
 @app.post("/v/api/ext/live-tv/sources")
@@ -30669,7 +30671,8 @@ async def ext_live_tv_channels(source: str = "", refresh: str = ""):
                   source, type(exc).__name__)
         return JSONResponse({"code": 400, "msg": "读取直播频道失败"},
                             status_code=400)
-    return {"code": 0, "msg": "", "data": data}
+    return JSONResponse({"code": 0, "msg": "", "data": data},
+                        headers={"Cache-Control": "no-store"})
 
 
 @app.post("/v/api/ext/live-tv/play")

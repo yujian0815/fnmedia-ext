@@ -2780,13 +2780,16 @@ async function toggleTakeover(el){
 let LTV_SOURCES=[],LTV_CUR=null,LTV_GROUPS=[],LTV_CHANNELS=[],LTV_GROUP="",
   LTV_HLS=null,LTV_LAST=null,LTV_ACTIVE=null;
 async function liveCall(p,body){
+  const isGet=body===undefined;
+  const url=isGet?(p+(p.includes("?")?"&":"?")+"_="+Date.now()):p;
   const opt=body!==undefined
     ?{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}
     :{method:"GET"};
+  opt.cache="no-store";
   let r;
-  try{r=await fetch(p,opt);}catch(e){throw new Error("网络请求失败："+e.message);}
+  try{r=await fetch(url,opt);}catch(e){throw new Error("网络请求失败："+e.message);}
   let j=null;
-  try{j=await _jsonBody(r,p);}catch(e){throw e;}
+  try{j=await _jsonBody(r,url);}catch(e){throw e;}
   if(r.status===403&&String((j&&j.msg)||"").includes("管理员")){
     return await new Promise((resolve,reject)=>{
       adminNeedLogin(()=>liveCall(p,body).then(resolve,reject));

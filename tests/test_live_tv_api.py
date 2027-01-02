@@ -96,6 +96,7 @@ class LiveTvApiTests(unittest.TestCase):
         self.assertEqual(r.status_code, 403)
         r = self.request("GET", "/v/api/ext/live-tv/sources")
         self.assertEqual(r.status_code, 200)
+        self.assertIn("no-store", r.headers.get("cache-control", ""))
         self.assertEqual(r.json()["data"]["sources"], [])
 
         r = self.request("POST", "/v/api/ext/live-tv/sources",
@@ -114,6 +115,7 @@ class LiveTvApiTests(unittest.TestCase):
             r = self.request("GET", "/v/api/ext/live-tv/channels?source="
                              + source["id"])
             self.assertEqual(r.status_code, 200, r.text)
+            self.assertIn("no-store", r.headers.get("cache-control", ""))
             chdata = r.json()["data"]
             self.assertEqual(chdata["total"], 2)
             channel = chdata["groups"][0]["channels"][0]
@@ -158,7 +160,8 @@ class LiveTvApiTests(unittest.TestCase):
         html = r.text
         for needle in ('id="page-livetv"', 'id="ltvVideo"',
                        'data-page="livetv"', "loadLiveTv",
-                       "liveTvPlay", "Hls.isSupported"):
+                       "liveTvPlay", "Hls.isSupported",
+                       'opt.cache="no-store"', '+Date.now()'):
             self.assertIn(needle, html)
 
 
