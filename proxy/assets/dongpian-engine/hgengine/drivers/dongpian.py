@@ -485,6 +485,8 @@ class DongpianSite:
         self.home_sort = str(conf.get("home_sort") or "trending")
         self.home_window = str(conf.get("home_window") or "week")
         self.max_ticket_tries = _int(conf.get("max_ticket_tries"), 3) or 3
+        self.resolve_timeout = max(1.5, min(12.0, float(
+            conf.get("resolve_timeout", 4.0) or 4.0)))
         self.rate_limit_retries = max(0, min(4, _int(
             conf.get("rate_limit_retries"), RATE_LIMIT_RETRIES)))
         self.rate_limit_delay = max(0.0, min(5.0, float(
@@ -1451,7 +1453,7 @@ class DongpianSite:
         # 不把 ticket 写进异常信息（它是短时签名材料）。
         try:
             data = self._json("POST", "/v1/playback/resolve-line?view=compact",
-                              {"ticket": ticket})
+                              {"ticket": ticket}, timeout=self.resolve_timeout)
         except DriverError as exc:
             if "429" in str(exc):
                 self._resolve_blocked_until = time.time() + RESOLVE_COOLDOWN_SEC
@@ -1479,8 +1481,13 @@ class DongpianSite:
         return any(marker in message for marker in markers)
 
     def _select_line(self, lines: list[dict]) -> dict:
+        _prefer_rank = {name: i for i, name in enumerate(self.prefer_providers)}
         preferred = [line for line in lines
-                     if (line.get("provider_id") or "").lower() in self.prefer_providers]
+                     if (line.get("provider_id") or "").lower() in _prefer_rank]
+        # 配置里的 prefer_providers 是优先级顺序；不能按 playback 返回顺序挑，
+        # 否则排在前面的慢 provider 会挡住后面仍健康的官方/直连线。
+        preferred.sort(key=lambda line: _prefer_rank.get(
+            (line.get("provider_id") or "").lower(), 999))
         preferred_ids = {(line.get("provider_id") or "").lower() for line in preferred}
         tickets = sorted((line for line in lines if line.get("resolve_required")
                           and line not in preferred),

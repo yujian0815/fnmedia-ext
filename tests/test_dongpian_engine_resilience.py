@@ -67,6 +67,31 @@ class EngineResilienceTests(unittest.TestCase):
         self.assertEqual(status, 429)
         self.assertEqual(len(calls), 3, "首试 + 2 次重试后应放弃")
 
+    def test_preferred_provider_order_is_honored(self):
+        site = DongpianSite("dongpian", {
+            "base": "https://example.invalid",
+            "prefer_providers": ["cloudflare", "yun"],
+        })
+        lines = [
+            {"son": 1, "url": "https://yun.test/a.m3u8", "url_kind": "m3u8",
+             "provider_id": "yun", "label": "yun", "resolve_required": True,
+             "ticket": "t-yun", "preference_weight": 1},
+            {"son": 2, "url": "https://cf.test/a.m3u8", "url_kind": "m3u8",
+             "provider_id": "cloudflare", "label": "cf", "resolve_required": True,
+             "ticket": "t-cf", "preference_weight": 2},
+        ]
+        calls = []
+
+        def fake_resolve(line):
+            calls.append(line["provider_id"])
+            return {"url": line["url"], "url_kind": "m3u8",
+                    "provider_id": line["provider_id"], "resolve_required": False}
+
+        with patch.object(site, "_resolve_ticket", fake_resolve):
+            chosen = site._select_line(lines)
+        self.assertEqual(chosen["provider_id"], "cloudflare")
+        self.assertEqual(calls, ["cloudflare"])
+
     def test_resolve_429_enters_cooldown(self):
         calls = []
 

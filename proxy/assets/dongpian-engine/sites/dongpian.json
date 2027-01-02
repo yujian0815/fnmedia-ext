@@ -11,8 +11,8 @@
   "max_ticket_tries": 3,
   "avoid_4k": true,
   "prefer_providers": [
-    "bytevod-yun-1080",
     "bytevod-cloudflare",
+    "bytevod-yun-1080",
     "official-r"
   ],
   "home_sort": "trending",
@@ -80,5 +80,6 @@
       }
     ]
   },
-  "manifest_timeout": 4.0
+  "manifest_timeout": 4.0,
+  "resolve_timeout": 4.0
 }
