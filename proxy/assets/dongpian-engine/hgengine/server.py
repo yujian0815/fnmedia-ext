@@ -600,26 +600,54 @@ class Handler(BaseHTTPRequestHandler):
 
     def _serve_manifest(self, site, media_id: str, play_ref: str, qs=None):
         line_id = str(((qs or {}).get("dp_line") or [""])[0] or "")
-        if line_id:
-            state = site.resolve_stream(media_id, play_ref, line_id=line_id)
-        else:
-            state = site.resolve_stream(media_id, play_ref)
-        manifest = state["manifest"]
-        headers = state.get("headers") or {}
-        if state.get("kind") != "hls":
-            # MP4 等直链：仍走统一 .m3u8 分发入口，再 302 回退真实地址。
-            self.send_response(302)
-            self.send_header("Location", ascii_location(manifest))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            return
-        response = media_fetch(site, manifest, headers=headers)
-        validate_response(response, KIND_PLAYLIST)
-        body = self.app.proxy.rewrite(response["body"], response["url"],
-                                      base_url(self), site.site_id,
-                                      request_headers=headers,
-                                      policy=site_policy(site))
-        return self._send_upstream(response, body, "application/vnd.apple.mpegurl")
+        states = []
+        first_error = None
+        try:
+            if line_id:
+                states.append(site.resolve_stream(media_id, play_ref, line_id=line_id))
+            else:
+                states.append(site.resolve_stream(media_id, play_ref))
+        except Exception as exc:  # noqa: BLE001
+            first_error = exc
+        # 聚合线（未显式 dp_line）默认线路解析/清单拉取失败时，回退到直连 HLS
+        # 备选（如 hongniu/xinlang），避免单个上游 CDN 慢或 429 拖死整次起播。
+        if not line_id and (not states or states[0].get("kind") == "hls"):
+            try:
+                states.extend(site.fallback_streams(media_id, play_ref))
+            except Exception:  # noqa: BLE001
+                pass
+        manifest_timeout = float(((getattr(site, "conf", None) or {}).get(
+            "manifest_timeout", 6.0) or 6.0))
+        manifest_timeout = max(2.0, min(15.0, manifest_timeout))
+        last_error = first_error
+        for state in states:
+            manifest = state.get("manifest") or ""
+            headers = state.get("headers") or {}
+            if state.get("kind") != "hls":
+                # MP4 等直链：仍走统一 .m3u8 分发入口，再 302 回退真实地址。
+                self.send_response(302)
+                self.send_header("Location", ascii_location(manifest))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
+            try:
+                response = media_fetch(site, manifest, headers=headers,
+                                       timeout=manifest_timeout)
+                validate_response(response, KIND_PLAYLIST)
+                body = self.app.proxy.rewrite(
+                    response["body"], response["url"], base_url(self),
+                    site.site_id, request_headers=headers,
+                    policy=site_policy(site))
+                return self._send_upstream(response, body,
+                                           "application/vnd.apple.mpegurl")
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+                continue
+        if first_error is not None:
+            raise first_error
+        if last_error is not None:
+            raise last_error
+        raise DriverError("懂片帝没有可用播放线路")
 
     def _serve_proxy(self, site_id: str, token: str):
         item = self.app.proxy.lookup(token)

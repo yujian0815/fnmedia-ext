@@ -1644,6 +1644,42 @@ class DongpianSite:
                 "ordinary": sum(1 for x in out if x["group"] == "ordinary"),
                 "default": self._default_provider(lines)}
 
+    def fallback_streams(self, media_id: str, play_ref: str, *,
+                         exclude: tuple[str, ...] = ()) -> list[dict]:
+        """默认线路解析/清单失败时的直连 HLS 备选（不额外打 resolve-line）。
+
+        直连线 URL 已随 playback/resolve 返回；按 preference_weight 排序，只取
+        当前站点白名单内、可判为 HLS 的前 3 个不同 provider，避免 429 放大。
+        """
+        try:
+            lines = self._playback_lines(media_id, play_ref)
+        except Exception:  # noqa: BLE001
+            return []
+        skip = {str(x) for x in exclude if x}
+        direct = [line for line in lines
+                  if not line.get("resolve_required")
+                  and str(line.get("provider_id") or "") not in skip
+                  and self._is_hls(line)]
+        direct.sort(key=lambda line: int(line.get("preference_weight") or 0),
+                    reverse=True)
+        out: list[dict] = []
+        seen: set[str] = set()
+        for line in direct:
+            provider = str(line.get("provider_id") or "")
+            url = str(line.get("url") or "")
+            if not provider or provider in seen or not url.startswith(("http://", "https://")):
+                continue
+            seen.add(provider)
+            out.append({
+                "manifest": url,
+                "kind": "hls",
+                "headers": {"User-Agent": self.user_agent},
+                "provider_id": provider,
+            })
+            if len(out) >= 3:
+                break
+        return out
+
     def resolve_stream(self, media_id: str, play_ref: str, *,
                        line_id: str = "") -> dict:
         lines = self._playback_lines(media_id, play_ref)

@@ -11,6 +11,7 @@ sys.path.insert(0, str(ROOT / "proxy" / "assets" / "dongpian-engine"))
 sys.path.insert(0, str(ROOT / "proxy"))
 
 from hgengine.drivers.dongpian import DongpianSite  # noqa: E402
+from hgengine import server as hgserver  # noqa: E402
 import app as appmod  # noqa: E402
 
 
@@ -100,6 +101,105 @@ class SlowLineClassificationTests(unittest.TestCase):
             "line": "custom_x::线路", "url": "http://127.0.0.1:18832/s/dongpian/play/av_x/1.m3u8"}))
         self.assertFalse(appmod._is_slow_line({
             "line": "custom_x::普通线", "url": "https://cdn.test/a.m3u8"}))
+
+
+class EngineFallbackTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.env = patch.dict(os.environ, {"HGE_SESSION_DIR": self.tmp.name})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.site = DongpianSite("dongpian", {"base": "https://example.invalid"})
+
+    def test_fallback_streams_orders_direct_hls_by_weight(self):
+        lines = [
+            {"provider_id": "resolve-high", "url": "https://r.test/a.m3u8",
+             "url_kind": "m3u8", "resolve_required": True,
+             "preference_weight": 999},
+            {"provider_id": "low", "url": "https://low.test/a.m3u8",
+             "url_kind": "m3u8", "resolve_required": False,
+             "preference_weight": 100},
+            {"provider_id": "hongniu", "url": "https://hn.test/a.m3u8",
+             "url_kind": "m3u8", "resolve_required": False,
+             "preference_weight": 920},
+            {"provider_id": "not-hls", "url": "https://mp4.test/a.mp4",
+             "url_kind": "unknown", "resolve_required": False,
+             "preference_weight": 950},
+            {"provider_id": "xinlang", "url": "https://xl.test/a.m3u8",
+             "url_kind": "m3u8", "resolve_required": False,
+             "preference_weight": 900},
+            {"provider_id": "third", "url": "https://third.test/a.m3u8",
+             "url_kind": "m3u8", "resolve_required": False,
+             "preference_weight": 890},
+            {"provider_id": "fourth", "url": "https://fourth.test/a.m3u8",
+             "url_kind": "m3u8", "resolve_required": False,
+             "preference_weight": 880},
+        ]
+        self.site._playback_lines = lambda m, r: [dict(x) for x in lines]
+        out = self.site.fallback_streams("m", "1")
+        self.assertEqual([x["provider_id"] for x in out],
+                         ["hongniu", "xinlang", "third"])
+        self.assertTrue(all(x["kind"] == "hls" for x in out))
+
+    def test_server_manifest_falls_back_after_primary_failure(self):
+        class Proxy:
+            def rewrite(self, body, url, base, site_id, request_headers=None,
+                        policy=None):
+                return body
+
+        class Handler:
+            app = type("A", (), {"proxy": Proxy()})()
+            headers = {}
+
+            def __init__(self):
+                self.sent = None
+                self._headers = {}
+
+            def send_response(self, code):
+                self.status = code
+
+            def send_header(self, key, value):
+                self._headers[key] = value
+
+            def end_headers(self):
+                pass
+
+            def _write(self, body):
+                self.body = body
+
+            def _send_upstream(self, response, body=None, content_type=None):
+                self.sent = (response, body, content_type)
+
+        site = type("Site", (), {
+            "conf": {"manifest_timeout": 2.0},
+            "site_id": "dongpian",
+            "resolve_stream": lambda self, m, r, line_id="": {
+                "manifest": "https://bad.test/primary.m3u8",
+                "kind": "hls", "headers": {}},
+            "fallback_streams": lambda self, m, r: [{
+                "manifest": "https://good.test/fallback.m3u8",
+                "kind": "hls", "headers": {}}],
+        })()
+        calls = []
+        good = {"status": 200, "body": b"#EXTM3U\n#EXTINF:5,\nseg.ts\n",
+                "headers": {"Content-Type": "application/vnd.apple.mpegurl"},
+                "url": "https://good.test/fallback.m3u8"}
+
+        def fake_fetch(_site, url, headers=None, timeout=30.0):
+            calls.append(url)
+            if "bad.test" in url:
+                return {"status": 0, "body": b"", "headers": {}, "url": url}
+            return dict(good)
+
+        handler = Handler()
+        with patch.object(hgserver, "media_fetch", fake_fetch):
+            hgserver.Handler._serve_manifest(handler, site, "m", "1", qs={})
+        self.assertEqual(calls, ["https://bad.test/primary.m3u8",
+                                 "https://good.test/fallback.m3u8"])
+        self.assertIsNotNone(handler.sent)
+        self.assertEqual(handler.sent[0]["status"], 200)
+        self.assertIn(b"#EXTM3U", handler.sent[1])
 
 
 class LocalEnginePlaylistRetryTests(unittest.IsolatedAsyncioTestCase):
