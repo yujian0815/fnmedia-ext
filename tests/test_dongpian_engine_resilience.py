@@ -90,6 +90,18 @@ class EngineResilienceTests(unittest.TestCase):
         self.assertEqual(first["url"], second["url"])
 
 
+class SlowLineClassificationTests(unittest.TestCase):
+    def test_dongpian_resolver_is_treated_as_slow_source(self):
+        self.assertTrue(appmod._is_slow_line({
+            "line": "custom_edf963fb60::懂片帝｜第4季",
+            "url": "http://127.0.0.1:18832/s/dongpian/play/av_x/1.m3u8",
+        }))
+        self.assertTrue(appmod._is_slow_line({
+            "line": "custom_x::线路", "url": "http://127.0.0.1:18832/s/dongpian/play/av_x/1.m3u8"}))
+        self.assertFalse(appmod._is_slow_line({
+            "line": "custom_x::普通线", "url": "https://cdn.test/a.m3u8"}))
+
+
 class LocalEnginePlaylistRetryTests(unittest.IsolatedAsyncioTestCase):
     async def test_local_engine_playlist_is_not_retried(self):
         r = _Resp(502, b'{"error":"HLS fail"}')

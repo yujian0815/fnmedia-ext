@@ -20828,6 +20828,10 @@ def _is_slow_line(p: dict) -> bool:
     if p.get("xsrc"):
         return True
     ln = str(p.get("line") or "")
+    if "dongpian" in str(p.get("url") or "").lower() or "懂片帝" in ln:
+        # 懂片帝是本地解析引擎代抓源站线路，冷解析可能 3–13s；按慢源自愈
+        # 语义先回占位让 Web 重拉，后台任务完成后再转正，避免播放器超时判失败。
+        return True
     return ln.startswith(("guard-", "spider-", "drpy-", "pyspider-", "xinmo-"))
 
 def _is_pyspider_line(p: dict) -> bool:
