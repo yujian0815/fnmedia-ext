@@ -54,7 +54,8 @@
     lastT: -1, raf: 0, ready: false, fetching: false, on: true,
     guid: "", title: "", season: 1, episode: 1, mediaGuid: "", bound: false,
     settings: loadSettings(), validRegex: null, regexError: "", panelOpen: false,
-    layoutKey: "", rebuildCount: 0, lastRebuildMs: 0
+    layoutKey: "", rebuildCount: 0, lastRebuildMs: 0,
+    dpr: 1, fitKey: "", lastFitCheck: 0, fitRaf: 0, sprites: new Map(), hadDrawn: false
   };
   try { if (ST.settings.regex) ST.validRegex = new RegExp(ST.settings.regex, "i"); }
   catch (e) { ST.settings.regex = ""; }
@@ -425,21 +426,43 @@
     if (ST.panel.parentNode !== host) host.appendChild(ST.panel);
     setDanmakuEnabled(ST.on);
     syncPanel();
-    fit();
+    scheduleFit();
+  }
+
+  function scheduleFit() {
+    if (ST.fitRaf) return;
+    ST.fitRaf = requestAnimationFrame(function () {
+      ST.fitRaf = 0;
+      fit();
+    });
   }
 
   function fit() {
     if (!ST.video || !ST.layer || !ST.ctx) return;
     var r = ST.video.getBoundingClientRect();
     if (r.width < 2 || r.height < 2) {
-      ST.layer.style.display = "none";
-      if (ST.settingsControl) ST.settingsControl.style.display = "none";
-      if (ST.panel) ST.panel.style.display = "none";
+      ST.usableH = 0;
+      if (ST.fitKey !== "hidden") {
+        ST.fitKey = "hidden";
+        ST.layer.style.display = "none";
+        if (ST.settingsControl) ST.settingsControl.style.display = "none";
+        if (ST.panel) ST.panel.style.display = "none";
+      }
       return;
     }
     var pad = ST.settings.subtitleAvoid ? Math.max(r.height * 0.08, 32) : 0;
-    ST.usableH = Math.max(0, r.height * ST.settings.area - pad);
-    ST.layer.style.display = ST.usableH < 48 ? "none" : "block";
+    var usableH = Math.max(0, r.height * ST.settings.area - pad);
+    var dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    var panelWidth = Math.min(300, r.width - 24);
+    var key = [r.left, r.top, r.width, r.height, usableH, dpr,
+               ST.settings.fs, ST.settings.area, ST.settings.subtitleAvoid ? 1 : 0,
+               ST.settingsControl ? 1 : 0, ST.panel ? 1 : 0,
+               window.innerHeight, ST.panelOpen ? 1 : 0].join("|");
+    if (key === ST.fitKey) return;
+    ST.fitKey = key;
+    ST.usableH = usableH;
+    ST.dpr = dpr;
+    ST.layer.style.display = usableH < 48 ? "none" : "block";
     ST.layer.style.left = r.left + "px";
     ST.layer.style.top = r.top + "px";
     ST.layer.style.width = r.width + "px";
@@ -450,7 +473,6 @@
       ST.settingsControl.style.top = Math.max(r.top + 12, r.bottom - 116) + "px";
     }
     if (ST.panel) {
-      var panelWidth = Math.min(300, r.width - 24);
       ST.panel.style.width = Math.max(100, panelWidth) + "px";
       ST.panel.style.left = Math.max(r.left + 12, r.right - panelWidth - 12) + "px";
       ST.panel.style.top = "auto";
@@ -458,23 +480,23 @@
       ST.panel.style.maxHeight = Math.max(120, r.height - 152) + "px";
       ST.panel.style.display = ST.panelOpen ? "block" : "none";
     }
-    var dpr = Math.min(window.devicePixelRatio || 1, 2);
     var w = Math.max(1, Math.round(r.width * dpr)), h = Math.max(1, Math.round(r.height * dpr));
     if (ST.canvas.width !== w || ST.canvas.height !== h) {
       ST.canvas.width = w; ST.canvas.height = h;
-      ST.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     }
+    ST.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ST.W = r.width; ST.H = r.height;
     var layoutKey = [r.width, r.height, ST.settings.fs, ST.settings.area, ST.settings.subtitleAvoid].join("|");
     if (layoutKey !== ST.layoutKey) {
       ST.layoutKey = layoutKey;
-      var count = Math.max(0, Math.floor(ST.usableH / (ST.settings.fs + 12)));
+      var count = Math.max(0, Math.floor(usableH / (ST.settings.fs + 12)));
       ST.lanes = []; ST.topLanes = []; ST.bottomLanes = [];
       for (var i = 0; i < count; i++) {
         ST.lanes.push({ freeAt: 0 });
         if (i < 3) { ST.topLanes.push({ freeAt: 0 }); ST.bottomLanes.push({ freeAt: 0 }); }
       }
       ST.active = [];
+      ST.hadDrawn = false;
     }
   }
 
@@ -483,6 +505,7 @@
     ST.lanes.forEach(function (l) { l.freeAt = 0; });
     ST.topLanes.forEach(function (l) { l.freeAt = 0; });
     ST.bottomLanes.forEach(function (l) { l.freeAt = 0; });
+    ST.hadDrawn = false;
     if (ST.ctx) ST.ctx.clearRect(0, 0, ST.W, ST.H);
   }
 
@@ -503,19 +526,62 @@
     ST.lanes.forEach(function (l) { l.freeAt = 0; });
     ST.topLanes.forEach(function (l) { l.freeAt = 0; });
     ST.bottomLanes.forEach(function (l) { l.freeAt = 0; });
+    ST.hadDrawn = false;
     if (ST.ctx) ST.ctx.clearRect(0, 0, ST.W, ST.H);
   }
 
   function setDanmakuEnabled(on) {
     ST.on = !!on;
-    if (!ST.on && ST.ctx) ST.ctx.clearRect(0, 0, ST.W, ST.H);
+    if (!ST.on && ST.ctx) { ST.ctx.clearRect(0, 0, ST.W, ST.H); ST.hadDrawn = false; }
+    if (ST.on && ST.ready) seekToCurrentTime();
     syncPanel();
+  }
+
+  function fontSpec() {
+    return "600 " + ST.settings.fs + "px -apple-system,'PingFang SC','Microsoft YaHei',sans-serif";
   }
 
   function measure(text) {
     if (!ST.ctx) return 0;
-    ST.ctx.font = "600 " + ST.settings.fs + "px -apple-system,'PingFang SC','Microsoft YaHei',sans-serif";
+    ST.ctx.font = fontSpec();
     return ST.ctx.measureText(text).width;
+  }
+
+  function spriteFor(text, color) {
+    var fs = ST.settings.fs, dpr = ST.dpr || 1, stroke = !!ST.settings.stroke;
+    var key = fs + "|" + dpr + "|" + (stroke ? 1 : 0) + "|" + color + "|" + text;
+    var hit = ST.sprites.get(key);
+    if (hit) {
+      ST.sprites.delete(key); ST.sprites.set(key, hit);
+      return hit;
+    }
+    ST.ctx.font = fontSpec();
+    var tw = Math.ceil(ST.ctx.measureText(text).width);
+    var pad = Math.ceil(fs * 0.3) + 2;
+    var baseline = Math.ceil(fs * 1.15) + pad;
+    var w = tw + pad * 2, h = Math.ceil(fs * 1.35) + pad * 2;
+    var c = document.createElement("canvas");
+    c.width = Math.max(1, Math.ceil(w * dpr));
+    c.height = Math.max(1, Math.ceil(h * dpr));
+    var x = c.getContext("2d");
+    x.scale(dpr, dpr);
+    x.font = fontSpec();
+    x.textBaseline = "alphabetic";
+    x.lineJoin = "round";
+    x.lineWidth = Math.max(2, fs / 9);
+    if (stroke) {
+      x.strokeStyle = "rgba(0,0,0,0.58)";
+      x.strokeText(text, pad, baseline);
+    }
+    x.fillStyle = color;
+    x.fillText(text, pad, baseline);
+    var sp = { canvas: c, w: w, h: h, tw: tw, pad: pad, baseline: baseline };
+    ST.sprites.set(key, sp);
+    while (ST.sprites.size > 800) {
+      var first = ST.sprites.keys().next().value;
+      ST.sprites.delete(first);
+    }
+    return sp;
   }
 
   function pickLane(now) {
@@ -536,14 +602,15 @@
 
   function push(c, now) {
     if (ST.settings.limit && ST.active.length >= ST.settings.limit) return;
-    var w = measure(c.s), color = cssColor(ST.settings.color ? c.c : 16777215);
+    var color = cssColor(ST.settings.color ? c.c : 16777215);
+    var sp = spriteFor(c.s, color), w = sp.tw;
     if (c.m === 1) {
       if (!ST.lanes.length) return;
       var lane = pickLane(now), l = ST.lanes[lane];
       var t0 = Math.max(now, l.freeAt), dur = 7000 / ST.settings.speed;
       var vx = (ST.W + w) / dur;
       l.freeAt = t0 + (w / vx) + 160;
-      ST.active.push({ k: 1, s: c.s, col: color, w: w, lane: lane, t0: t0, dur: dur });
+      ST.active.push({ k: 1, sp: sp, col: color, w: w, lane: lane, t0: t0, dur: dur });
     } else {
       var lanes = c.m === 5 ? ST.topLanes : ST.bottomLanes;
       if (!lanes.length) return;
@@ -551,7 +618,8 @@
       if (fixedLane < 0) return;
       var fixedDuration = 4200 / ST.settings.speed;
       lanes[fixedLane].freeAt = now + fixedDuration;
-      ST.active.push({ k: c.m, s: c.s, col: color, w: w, lane: fixedLane, t0: now, dur: fixedDuration });
+      ST.active.push({ k: c.m, sp: sp, col: color, w: w, lane: fixedLane,
+                       t0: now, dur: fixedDuration });
     }
   }
 
@@ -559,17 +627,33 @@
     if (!ST.ctx || ST.usableH < 48) return;
     var t = videoTime();
     if (Math.abs(t - ST.lastT) > 1500) seekToCurrentTime();
-    ST.ctx.clearRect(0, 0, ST.W, ST.H);
-    while (ST.idx < ST.comments.length && ST.comments[ST.idx].t <= t) push(ST.comments[ST.idx++], now);
-    ST.active = ST.active.filter(function (a) { return now - a.t0 <= a.dur; });
-    if (!ST.on) { ST.lastT = t; return; }
-    var lineH = ST.settings.fs + 12;
-    ST.ctx.font = "600 " + ST.settings.fs + "px -apple-system,'PingFang SC','Microsoft YaHei',sans-serif";
-    ST.ctx.lineWidth = Math.max(2, ST.settings.fs / 9);
-    ST.ctx.strokeStyle = "rgba(0,0,0," + (0.58 * ST.settings.op) + ")";
-    ST.ctx.globalAlpha = ST.settings.op;
+    // 同一帧到期的弹幕分批入队：避免集中创建大量文本精灵造成一次性长卡顿
+    var pushed = 0;
+    while (ST.idx < ST.comments.length && ST.comments[ST.idx].t <= t && pushed < 8) {
+      push(ST.comments[ST.idx++], now);
+      pushed++;
+    }
+    // 原地压缩，避免每帧 filter 分配新数组
+    var keep = 0;
     for (var i = 0; i < ST.active.length; i++) {
-      var a = ST.active[i], age = now - a.t0;
+      var a0 = ST.active[i];
+      if (now - a0.t0 <= a0.dur) ST.active[keep++] = a0;
+    }
+    ST.active.length = keep;
+    if (!ST.active.length) {
+      if (ST.hadDrawn) {
+        ST.ctx.clearRect(0, 0, ST.W, ST.H);
+        ST.hadDrawn = false;
+      }
+      ST.lastT = t;
+      return;
+    }
+    ST.ctx.clearRect(0, 0, ST.W, ST.H);
+    ST.hadDrawn = true;
+    ST.ctx.globalAlpha = ST.settings.op;
+    var lineH = ST.settings.fs + 12;
+    for (var j = 0; j < ST.active.length; j++) {
+      var a = ST.active[j], age = now - a.t0;
       if (age < 0) continue;
       var x, y;
       if (a.k === 1) {
@@ -579,9 +663,7 @@
         x = (ST.W - a.w) / 2;
         y = a.k === 5 ? lineH * (a.lane + 1) - 4 : ST.usableH - lineH * (a.lane + 1);
       }
-      if (ST.settings.stroke) ST.ctx.strokeText(a.s, x, y);
-      ST.ctx.fillStyle = a.col;
-      ST.ctx.fillText(a.s, x, y);
+      ST.ctx.drawImage(a.sp.canvas, x - a.sp.pad, y - a.sp.baseline, a.sp.w, a.sp.h);
     }
     ST.ctx.globalAlpha = 1;
     ST.lastT = t;
@@ -589,8 +671,12 @@
 
   function tick(now) {
     ST.raf = requestAnimationFrame(tick);
-    fit();
-    if (!ST.ready || !ST.video || ST.video.paused) return;
+    // 布局只在 resize/全屏/滚动事件及低频兜底时检查；绝不再每帧 getBoundingClientRect
+    if (now - ST.lastFitCheck > 500) {
+      ST.lastFitCheck = now;
+      fit();
+    }
+    if (!ST.ready || !ST.video || ST.video.paused || !ST.on) return;
     draw(now);
   }
 
@@ -618,6 +704,12 @@
     ST.rawComments = [];
     ST.comments = [];
     ST.title = "";
+    ST.hadDrawn = false;
+    if (ST.ro) { try { ST.ro.disconnect(); } catch (e) {} ST.ro = null; }
+    if (window.ResizeObserver) {
+      ST.ro = new ResizeObserver(function () { scheduleFit(); });
+      try { ST.ro.observe(v); } catch (e) {}
+    }
     reset();
     ensureLayer();
     var guid = guidFromLocation();
@@ -660,7 +752,8 @@
       setInterval(scan, 1200);
       document.addEventListener("fullscreenchange", function () { setTimeout(ensureLayer, 60); });
       document.addEventListener("webkitfullscreenchange", function () { setTimeout(ensureLayer, 60); });
-      window.addEventListener("resize", fit, { passive: true });
+      window.addEventListener("resize", scheduleFit, { passive: true });
+      window.addEventListener("scroll", scheduleFit, { passive: true, capture: true });
       document.addEventListener("mousedown", function (e) {
         if (!ST.panelOpen || !ST.panel) return;
         if (!ST.panel.contains(e.target) && !(ST.settingsControl && ST.settingsControl.contains(e.target))) togglePanel(false);
@@ -697,7 +790,8 @@
               filteredCount: ST.comments.length,
               laneCount: ST.lanes.length,
               rebuildCount: ST.rebuildCount,
-              lastRebuildMs: ST.lastRebuildMs
+              lastRebuildMs: ST.lastRebuildMs,
+              spriteCache: ST.sprites ? ST.sprites.size : 0
             };
           },
           canvasPixels: function () {

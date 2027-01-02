@@ -105,8 +105,19 @@ class InjectRouteTests(unittest.IsolatedAsyncioTestCase):
             "subtitleAvoid",
             "fullscreenchange",
             "window.__fnmediaDanmakuTest",
+            # 渲染性能回归：布局检查不能每帧执行；文本用离屏精灵缓存，
+            # 无活跃弹幕时不再每帧清空整张画布。
+            "scheduleFit",
+            "lastFitCheck",
+            "spriteFor",
+            "drawImage",
+            "hadDrawn",
         ):
             self.assertIn(token, r.text)
+        # tick 中不得无条件调用 fit()（曾导致每帧强制回流 + 样式重写）
+        tick_src = r.text[r.text.index("function tick(now)"):r.text.index("function loadDanmaku()")]
+        self.assertEqual(tick_src.count("fit();"), 1)
+        self.assertIn("lastFitCheck > 500", tick_src)
 
     async def test_inject_js_is_not_cacheable(self):
         r = await self.client.get("/v/danmaku/inject.js")

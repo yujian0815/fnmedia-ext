@@ -34,6 +34,9 @@ class DanmakuPlayerPageTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("/v/api/v1/play/info", html)
         self.assertIn("/v/api/ext/danmaku/comments", html)
         self.assertIn("no-store", (r.headers.get("cache-control") or ""))
+        # 渲染性能回归：离屏文本精灵 + 无活跃弹幕时跳过整屏清除。
+        for token in ("spriteFor", "S.sprites", "drawImage", "hadDrawn"):
+            self.assertIn(token, html)
 
     async def test_hls_js_is_served_from_assets(self):
         r = await self.client.get("/v/danmaku/static/hls.min.js")

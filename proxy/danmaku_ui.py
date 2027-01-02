@@ -159,7 +159,8 @@ video{width:100%;height:100%;object-fit:contain;background:#000}
     comments: [], idx: 0, dur: [4000, 8000, 4000],   // top/scroll/bottom 毫秒
     lanes: [], scrollLaneCount: 0, lastT: 0, raf: 0,
     on: true, op: 0.88, fs: 22, speed: 1, offset: 0, ready: false,
-    active: [], topLane: 0, W: 0, H: 0
+    active: [], topLane: 0, W: 0, H: 0,
+    dpr: 1, sprites: new Map(), hadDrawn: false
   };
   var info = null, mediaGuid = "", epIndex = 0, dmTotal = 0;
   var dpLines = [], dpLine = (qs.get("dp_line") || ""), hlsInst = null;
@@ -200,11 +201,12 @@ video{width:100%;height:100%;object-fit:contain;background:#000}
 
   /* ---------- 画布尺寸 ---------- */
   function fitCanvas(){
-    var dpr = Math.min(window.devicePixelRatio || 1, 2);
+    var dpr = Math.min(window.devicePixelRatio || 1, 1.5);
     var r = stage.getBoundingClientRect();
     cv.width = Math.max(1, Math.round(r.width * dpr));
     cv.height = Math.max(1, Math.round(r.height * dpr));
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    S.dpr = dpr;
     S.W = r.width; S.H = r.height;
     S.scrollLaneCount = Math.max(1, Math.floor((r.height * 0.72) / (S.fs + 12)));
     S.lanes = [];
@@ -237,20 +239,46 @@ video{width:100%;height:100%;object-fit:contain;background:#000}
     return "rgb(" + r + "," + g + "," + b + ")";
   }
 
+  function fontSpec(){
+    return "600 " + S.fs + "px -apple-system,'PingFang SC','Microsoft YaHei',sans-serif";
+  }
+
   function measure(text){
-    ctx.font = "600 " + S.fs + "px -apple-system,'PingFang SC','Microsoft YaHei',sans-serif";
+    ctx.font = fontSpec();
     return ctx.measureText(text).width;
   }
 
-  /* ---------- 主循环 ---------- */
-  function reset(){
-    S.idx = 0; S.lastT = 0; S.topLane = 0; S.active = [];
-    S.lanes.forEach(function(l){ l.freeAt = 0; l.lastRight = 0; });
-    ctx.clearRect(0, 0, S.W, S.H);
+  function spriteFor(text, color){
+    var dpr = S.dpr || 1;
+    var key = S.fs + "|" + dpr + "|" + color + "|" + text;
+    var hit = S.sprites.get(key);
+    if(hit){ S.sprites.delete(key); S.sprites.set(key, hit); return hit; }
+    ctx.font = fontSpec();
+    var tw = Math.ceil(ctx.measureText(text).width);
+    var pad = Math.ceil(S.fs * 0.3) + 2;
+    var baseline = Math.ceil(S.fs * 1.15) + pad;
+    var w = tw + pad * 2, h = Math.ceil(S.fs * 1.35) + pad * 2;
+    var c = document.createElement("canvas");
+    c.width = Math.max(1, Math.ceil(w * dpr));
+    c.height = Math.max(1, Math.ceil(h * dpr));
+    var x = c.getContext("2d");
+    x.scale(dpr, dpr);
+    x.font = fontSpec();
+    x.textBaseline = "alphabetic";
+    x.lineJoin = "round";
+    x.lineWidth = Math.max(2, S.fs / 9);
+    x.strokeStyle = "rgba(0,0,0,0.58)";
+    x.strokeText(text, pad, baseline);
+    x.fillStyle = color;
+    x.fillText(text, pad, baseline);
+    var sp = {canvas: c, w: w, h: h, pad: pad, baseline: baseline, tw: tw};
+    S.sprites.set(key, sp);
+    while(S.sprites.size > 800){ S.sprites.delete(S.sprites.keys().next().value); }
+    return sp;
   }
 
+  /* ---------- 主循环 ---------- */
   function pickLane(w, now){
-    // 空闲车道优先；全忙则排到最早空出来的那条，保证字不叠
     var best = 0, bestFree = Infinity;
     for(var i=0;i<S.lanes.length;i++){
       var l = S.lanes[i];
@@ -261,42 +289,47 @@ video{width:100%;height:100%;object-fit:contain;background:#000}
   }
 
   function pushComment(c, now){
-    var w = measure(c.s);
-    var lineH = S.fs + 12;
+    var color = cssColor(c.c);
+    var sp = spriteFor(c.s, color), w = sp.tw;
     if(c.m === 1){
       var lane = pickLane(w, now);
       var l = S.lanes[lane];
       var t0 = Math.max(now, l.freeAt);
-      // 走完一屏约 7 秒（可调速），车道占用按尾速估算，避免追尾
       var dur = 7000 / S.speed;
-      var vx = (S.W + w) / dur;                     // px/ms
-      l.freeAt = t0 + (w / vx) + 160;               // 尾巴离开右沿后再放下一句
-      S.active.push({k:1, s:c.s, col:cssColor(c.c), w:w, lane:lane, t0:t0, dur:dur});
+      var vx = (S.W + w) / dur;
+      l.freeAt = t0 + (w / vx) + 160;
+      S.active.push({k:1, sp: sp, col: color, w: w, lane: lane, t0: t0, dur: dur});
     }else{
-      S.active.push({k:c.m, s:c.s, col:cssColor(c.c), w:w, lane:S.topLane++ % 3,
+      S.active.push({k:c.m, sp: sp, col: color, w: w, lane:S.topLane++ % 3,
                      t0:now, dur:(c.m === 5 ? 4200 : 4200) / S.speed});
     }
   }
 
   function draw(now){
-    ctx.clearRect(0, 0, S.W, S.H);
     var t = v.currentTime * 1000 - S.offset * 1000;
-    if(Math.abs(t - S.lastT) > 1500){ reset(); }     // 跳转/回退 → 重来
-    // 取出到时间的弹幕
-    while(S.idx < S.comments.length && S.comments[S.idx].t <= t){
+    if(Math.abs(t - S.lastT) > 1500){ reset(); }
+    var pushed = 0;
+    while(S.idx < S.comments.length && S.comments[S.idx].t <= t && pushed < 8){
       pushComment(S.comments[S.idx++], now);
+      pushed++;
     }
-    S.active = S.active.filter(function(a){ return now - a.t0 <= a.dur; });
-    if(!S.on){ S.lastT = t; return; }
-
-    var lineH = S.fs + 12;
-    ctx.font = "600 " + S.fs + "px -apple-system,'PingFang SC','Microsoft YaHei',sans-serif";
-    ctx.lineWidth = Math.max(2, S.fs / 9);
-    ctx.strokeStyle = "rgba(0,0,0," + (0.58 * S.op) + ")";
-    ctx.fillStyle = "#fff";
-    ctx.globalAlpha = S.op;
+    var keep = 0;
     for(var i=0;i<S.active.length;i++){
-      var a = S.active[i];
+      var a0 = S.active[i];
+      if(now - a0.t0 <= a0.dur) S.active[keep++] = a0;
+    }
+    S.active.length = keep;
+    if(!S.active.length){
+      if(S.hadDrawn){ ctx.clearRect(0, 0, S.W, S.H); S.hadDrawn = false; }
+      S.lastT = t;
+      return;
+    }
+    ctx.clearRect(0, 0, S.W, S.H);
+    S.hadDrawn = true;
+    ctx.globalAlpha = S.op;
+    var lineH = S.fs + 12;
+    for(var j=0;j<S.active.length;j++){
+      var a = S.active[j];
       var age = now - a.t0;
       if(age < 0) continue;
       var x, y;
@@ -307,9 +340,7 @@ video{width:100%;height:100%;object-fit:contain;background:#000}
         x = (S.W - a.w) / 2;
         y = a.k === 5 ? lineH * (a.lane + 1) - 4 : S.H - lineH * (a.lane + 1);
       }
-      ctx.strokeText(a.s, x, y);
-      ctx.fillStyle = a.col;
-      ctx.fillText(a.s, x, y);
+      ctx.drawImage(a.sp.canvas, x - a.sp.pad, y - a.sp.baseline, a.sp.w, a.sp.h);
     }
     ctx.globalAlpha = 1;
     S.lastT = t;
@@ -317,7 +348,7 @@ video{width:100%;height:100%;object-fit:contain;background:#000}
 
   function tick(now){
     S.raf = requestAnimationFrame(tick);
-    if(!S.ready || v.paused || v.ended) return;
+    if(!S.ready || v.paused || v.ended || !S.on) return;
     draw(now);
   }
 
@@ -483,7 +514,8 @@ video{width:100%;height:100%;object-fit:contain;background:#000}
   $("#srcBtn").addEventListener("click", function(){ $("#srcPanel").classList.toggle("on"); });
   $("#swOn").addEventListener("click", function(){
     S.on = !S.on; syncUI(); savePrefs();
-    if(!S.on) ctx.clearRect(0, 0, S.W, S.H);
+    if(!S.on){ ctx.clearRect(0, 0, S.W, S.H); S.hadDrawn = false; }
+    else { reset(); }
   });
   $("#op").addEventListener("input", function(){ S.op = this.value / 100; syncUI(); savePrefs(); });
   $("#fs").addEventListener("input", function(){ S.fs = +this.value; fitCanvas(); syncUI(); savePrefs(); });
