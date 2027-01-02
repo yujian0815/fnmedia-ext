@@ -60,6 +60,10 @@ DEFAULT_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.3
 EPISODE_BATCH = 48
 EPISODE_CACHE_TTL = 300.0
 MAX_EPISODES = 2000
+LINE_CACHE_TTL = 45.0
+TICKET_CACHE_TTL = 45.0
+RATE_LIMIT_RETRIES = 2
+RATE_LIMIT_DELAY = 0.6
 
 KIND_LABELS = {
     "movie": "电影",
@@ -479,12 +483,20 @@ class DongpianSite:
         ]
         self.home_sort = str(conf.get("home_sort") or "trending")
         self.home_window = str(conf.get("home_window") or "week")
-        self.max_ticket_tries = _int(conf.get("max_ticket_tries"), 8) or 8
+        self.max_ticket_tries = _int(conf.get("max_ticket_tries"), 3) or 3
+        self.rate_limit_retries = max(0, min(4, _int(
+            conf.get("rate_limit_retries"), RATE_LIMIT_RETRIES)))
+        self.rate_limit_delay = max(0.0, min(5.0, float(
+            conf.get("rate_limit_delay", RATE_LIMIT_DELAY) or RATE_LIMIT_DELAY)))
         self.ai_timeout = float(conf.get("ai_timeout", 30))
 
         self._secret_lock = threading.Lock()
         self._ep_lock = threading.Lock()
         self._ep_cache: dict[str, tuple[float, list[Episode]]] = {}
+        self._line_lock = threading.Lock()
+        self._line_cache: dict[tuple[str, str], tuple[float, list[dict]]] = {}
+        self._ticket_lock = threading.Lock()
+        self._ticket_cache: dict[str, tuple[float, dict]] = {}
         self._ai_lock = threading.Lock()
         self._ai_cache: dict[str, tuple[float, dict]] = {}
         self._qr_lock = threading.Lock()
@@ -963,6 +975,7 @@ class DongpianSite:
         used_secret = ""
         refreshed = False
         gateway_retried = False
+        rate_retries = 0
         while True:
             request_headers = dict(headers)
             if signed:
@@ -992,6 +1005,12 @@ class DongpianSite:
             if status in (502, 503, 504) and not gateway_retried:
                 gateway_retried = True
                 time.sleep(0.25)
+                continue
+            # 懂片帝上游对 resolve-line 等接口有短时限流（429）；连续多线路解析
+            # 会快速触发。这里做有界退避重试，避免一次 429 直接让整次起播失败。
+            if status == 429 and rate_retries < self.rate_limit_retries:
+                rate_retries += 1
+                time.sleep(self.rate_limit_delay * rate_retries)
                 continue
             return status, raw, text
 
@@ -1418,6 +1437,11 @@ class DongpianSite:
             ticket = ticket[len("resolve://"):]
         if not ticket:
             raise DriverError("懂片帝线路缺少 ticket")
+        now = time.time()
+        with self._ticket_lock:
+            hit = self._ticket_cache.get(ticket)
+            if hit and now - hit[0] < TICKET_CACHE_TTL:
+                return dict(hit[1])
         # 不把 ticket 写进异常信息（它是短时签名材料）。
         try:
             data = self._json("POST", "/v1/playback/resolve-line?view=compact",
@@ -1432,6 +1456,10 @@ class DongpianSite:
             if not resolved.get(key) and line.get(key):
                 resolved[key] = line[key]
         resolved["resolve_required"] = False
+        with self._ticket_lock:
+            self._ticket_cache[ticket] = (now, dict(resolved))
+            while len(self._ticket_cache) > 256:
+                self._ticket_cache.pop(next(iter(self._ticket_cache)))
         return resolved
 
     @staticmethod
@@ -1510,13 +1538,25 @@ class DongpianSite:
         return ref
 
     def _playback_lines(self, media_id: str, play_ref: str):
+        key = (str(media_id or ""), str(play_ref or ""))
+        now = time.time()
+        with self._line_lock:
+            hit = self._line_cache.get(key)
+            if hit and now - hit[0] < LINE_CACHE_TTL:
+                return [dict(x) for x in hit[1]]
         token = self._play_token(media_id, play_ref)
         raw = self._json("GET", "/v1/playback/resolve/%s?view=compact"
                          % urllib.parse.quote(token, safe=""))
         raw_lines = raw.get("line_options") if isinstance(raw.get("line_options"), list) else []
         if not raw_lines:
             raw_lines = raw.get("lines") if isinstance(raw.get("lines"), list) else []
-        return [line for line in (self._line(x) for x in raw_lines) if line]
+        lines = [line for line in (self._line(x) for x in raw_lines) if line]
+        if lines:
+            with self._line_lock:
+                self._line_cache[key] = (now, [dict(x) for x in lines])
+                while len(self._line_cache) > 256:
+                    self._line_cache.pop(next(iter(self._line_cache)))
+        return lines
 
     @staticmethod
     def _line_group(line: dict) -> str:

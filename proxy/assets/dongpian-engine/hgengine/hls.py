@@ -135,7 +135,7 @@ def resolve_target(uri: str, base_url: str, origin: tuple[str, str, int],
     cross, suffixes = policy or (False, ())
     if cross and host_in_suffixes(target_origin[1], suffixes):
         return target
-    raise DriverError("HLS 资源不在允许的媒体源内，已拒绝代理")
+    raise DriverError("HLS 资源不在允许的媒体源内，已拒绝代理（%s）" % target_origin[1])
 
 
 def target_allowed(target: tuple[str, str, int], origin: tuple[str, str, int],

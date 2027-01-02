@@ -8,6 +8,7 @@
   "page_size": 8,
   "timeout": 20,
   "prefer": "hls",
+  "max_ticket_tries": 3,
   "avoid_4k": true,
   "prefer_providers": [
     "bytevod-yun-1080",
@@ -31,7 +32,22 @@
     "xluuss.com",
     "bfvvs.com",
     "jisuzyv.com",
-    "zshtys888.com"
+    "zshtys888.com",
+    "cdn.vvvip-plays33.cc",
+    "v15.rstu6.com",
+    "play.hhuus.com",
+    "fengbao12.com",
+    "v.fengbao14.com",
+    "bfikuncdn.com",
+    "play.ly166.com",
+    "v15.zuidazym3u8.com",
+    "hd.kuktxu.com",
+    "v10.ppqrrs.com",
+    "play.maoyanplay.top",
+    "svip.dyttplay1.com",
+    "vod1.maowushi.com",
+    "v.lzcdn28.com",
+    "v15.gghijk.com"
   ],
   "verified_at": "2026-12-29T11:19:01+0800",
   "last_verify": {

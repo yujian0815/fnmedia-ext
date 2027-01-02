@@ -22589,7 +22589,14 @@ async def _fetch_playlist(request: Request, url: str, headers: dict,
     cur, text = url, None
     for _ in range(4):
         try:
-            r = await ext_get_retry(request, cur, headers, tries=tries, timeout=15.0)
+            # 本地解析引擎（懂片帝内置引擎等）返回的 429/502 是确定性结果，
+            # 再在外层重试只会放大上游限流并把 main.m3u8 拖到 10–20s；
+            # 本地请求只尝试一次，由播放器自身按需重拉。外部 CDN 保持原重试。
+            _u = urllib.parse.urlsplit(cur)
+            _local = (_u.hostname or "").lower() in ("127.0.0.1", "localhost", "::1")
+            r = await ext_get_retry(request, cur, headers,
+                                    tries=1 if _local else tries,
+                                    timeout=15.0)
         except Exception:
             return None, cur
         if r.status_code != 200:
