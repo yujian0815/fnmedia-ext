@@ -200,7 +200,7 @@
 管理台「内容 → 直播」是独立于电影点播的直播入口，支持三类直播源：
 
 - **自定义 M3U / IPTV**：填写 `http(s)://` 地址后保存到本机 `state/live_tv.json`，解析 `#EXTINF` 的频道名、分组、台标及 `#EXTVLCOPT` 的 UA/Referer/Cookie；可启用/停用、删除、刷新。
-- **Python 直播源**：自动识别已登记的 Python 蜘蛛中 `media_kind=live` 或名称含直播/央视/卫视/IPTV 等标识的源，按 `home` / `category` / `search` 取频道目录，播放时调用 `playerContent`。
+- **Python 直播源**：自动识别已登记的 Python 蜘蛛中 `media_kind=live` 或名称含直播/央视/卫视/IPTV 等标识的源，包括用户 Python 站源（`api=py://`，脚本在 `state/pyspider/scripts`）和订阅型 Python 蜘蛛，按 `home` / `category` / `search` 取频道目录，播放时调用 `play`/`playerContent`。订阅型脚本路径失效时按 `py_url` 校验指纹自动恢复，无法恢复的源会标记「脚本缺失」。
 - **DRPY 直播源**：自动识别虎牙、斗鱼等直播规则源，按 `home` / `category` / `search` 取房间，播放时调用 `play`。
 
 频道按来源分组，支持按分组和名称筛选。点击频道后在页内用 HLS.js（Safari 用原生 HLS）播放；上游清单在服务端改写为同一代理入口，子清单、分片与密钥都由本机转发，解决浏览器直连 IPTV 的 CORS 与 UA/Referer 防盗链问题。浏览器只拿到随机短时令牌，真实上游地址保存在服务端内存中。

@@ -52,6 +52,7 @@ _SOURCE_LOCK = threading.RLock()
 _CHANNEL_CACHE: dict[str, tuple[float, list[dict]]] = {}
 _TOKENS: dict[str, dict] = {}
 _TOKENS_LOCK = threading.Lock()
+_RECOVERED_SCRIPTS: dict[str, str] = {}
 
 _ATTR_RE = re.compile(r'([A-Za-z0-9_-]+)\s*=\s*"([^"]*)"')
 _URI_ATTR_RE = re.compile(r'URI="([^"]*)"')
@@ -237,20 +238,37 @@ def _python_live_sources() -> list[dict]:
     for src in cfgmod.config.all_sources():
         if not src.get("pyspider"):
             continue
+        api = str(src.get("api") or "")
         try:
             live = providers.is_live_source(src)
         except Exception:  # noqa: BLE001
             live = str(src.get("media_kind") or "").lower() == "live"
         if not live:
             continue
+        is_user_py = api.startswith("py://")
         rows.append({
             "id": str(src.get("id") or ""),
-            "kind": "python",
+            "kind": "py" if is_user_py else "python",
             "name": _clean_text(src.get("name") or src.get("id"), 80),
             "enabled": bool(src.get("enabled", True)),
             "builtin": bool(src.get("builtin")),
+            "available": (_py_worker_available(api) if is_user_py
+                          else bool(providers._pyspider_ready(src)
+                                    or _is_http_url(src.get("py_url")))),
         })
     return rows
+
+
+def _py_worker_available(api: str) -> bool:
+    """用户 Python 源脚本是否还在 state/pyspider/scripts 下。"""
+    key = str(api or "")[len("py://"):]
+    if not key:
+        return False
+    try:
+        import pyspiders
+        return os.path.isfile(pyspiders.script_path(key))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _drpy_live_sources() -> list[dict]:
@@ -265,6 +283,11 @@ def _drpy_live_sources() -> list[dict]:
     rows = []
     for src in cfgmod.config.all_sources():
         if not src.get("drpy"):
+            continue
+        api = str(src.get("api") or "")
+        # 用户 Python 站源（py://）由 pyspiders worker 执行，归入直播页的
+        # Python 源，不在这里重复列出。
+        if api.startswith("py://"):
             continue
         try:
             live = providers.is_live_source(src)
@@ -297,6 +320,8 @@ def _source_public(src: dict) -> dict:
         "name": src["name"],
         "enabled": bool(src.get("enabled")),
         "builtin": bool(src.get("builtin")),
+        **({"available": bool(src.get("available", True))}
+           if src.get("kind") in ("python", "py") else {}),
     }
 
 
@@ -453,6 +478,34 @@ async def _fetch_text(url: str, headers: dict | None = None,
         raise LiveTvError(f"读取直播源失败：{type(exc).__name__}") from exc
 
 
+async def _fetch_bytes(url: str, *, timeout: float = 20.0,
+                       limit: int = MAX_M3U_BYTES) -> bytes:
+    """读取远程脚本/小文件（有大小上限，复用直播取源代理配置）。"""
+    try:
+        async with netutil.async_client(
+                timeout=timeout, follow_redirects=True,
+                verify=netutil.tls_verify()) as client:
+            async with client.stream("GET", url, headers={
+                    "User-Agent": DEFAULT_UA}) as resp:
+                if resp.status_code >= 400:
+                    raise LiveTvError(f"重新下载脚本失败：HTTP {resp.status_code}")
+                chunks = []
+                size = 0
+                async for chunk in resp.aiter_bytes():
+                    size += len(chunk)
+                    if size > limit:
+                        raise LiveTvError("远程脚本过大")
+                    chunks.append(chunk)
+                return b"".join(chunks)
+    except LiveTvError:
+        raise
+    except httpx.TimeoutException as exc:
+        raise LiveTvError("重新下载 Python 直播源脚本超时") from exc
+    except httpx.HTTPError as exc:
+        raise LiveTvError(
+            f"重新下载 Python 直播源脚本失败：{type(exc).__name__}") from exc
+
+
 async def _m3u_channels(source: dict, *, refresh: bool = False) -> list[dict]:
     sid = str(source.get("id") or "")
     url = str(source.get("url") or "")
@@ -565,6 +618,162 @@ if not features.PYSPIDER:
         raise LiveTvError("当前构建不包含 Python 直播源支持")
 
 
+# 用户 Python 站源（api=py://<key>，脚本在 state/pyspider/scripts）走
+# pyspiders worker；它们没有 py_script，不能按订阅型 pyspider 读取。
+async def _py_source_channels(source: dict) -> list[dict]:
+    import pyspiders
+    api = str(source.get("api") or "")
+    key = api[len("py://"):] if api.startswith("py://") else ""
+    script = pyspiders.script_path(key) if key else ""
+    if not script or not os.path.isfile(script):
+        raise LiveTvError("Python 直播源脚本不存在或不可读")
+    source_name = str(source.get("name") or "直播")
+
+    async def call(fn, *args, timeout: float = 12.0):
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(fn, script, *args, timeout=timeout),
+                timeout=timeout + 1.0)
+        except asyncio.TimeoutError as exc:
+            raise LiveTvError("Python 直播源响应超时") from exc
+
+    rows: list[dict] = []
+    groups: list[tuple[str, str]] = []
+    try:
+        home = await call(pyspiders.home)
+    except Exception as exc:  # noqa: BLE001
+        _log.info("live pysource home failed source=%s: %s",
+                  source.get("id"), str(exc)[:160])
+        home = {}
+
+    def add_rows(data: Any, fallback_group: str) -> None:
+        for value in _rows_of(data):
+            row = _python_channel_row(value, fallback_group)
+            if row:
+                rows.append(row)
+
+    add_rows(home, source_name)
+    for cls in _classes_of(home):
+        if len(groups) >= 12:
+            break
+        tid = str(cls.get("type_id") or cls.get("tid") or cls.get("id") or "")
+        cname = _clean_text(cls.get("type_name") or cls.get("name") or
+                            cls.get("title") or "", 80)
+        if tid:
+            groups.append((tid, cname or source_name))
+
+    if not rows and groups:
+        sem = asyncio.Semaphore(4)
+
+        async def load_group(tid: str, cname: str):
+            async with sem:
+                try:
+                    data = await call(pyspiders.category, tid, 1, {})
+                except Exception as exc:  # noqa: BLE001
+                    _log.info("live pysource category failed source=%s tid=%s: %s",
+                              source.get("id"), tid, str(exc)[:120])
+                    return []
+                out = []
+                for value in _rows_of(data):
+                    row = _python_channel_row(value, cname)
+                    if row:
+                        out.append(row)
+                return out
+
+        collected = await asyncio.gather(
+            *(load_group(tid, cname) for tid, cname in groups),
+            return_exceptions=True)
+        for item in collected:
+            if isinstance(item, list):
+                rows.extend(item)
+
+    if not rows:
+        for key_word in ("直播", "央视"):
+            try:
+                data = await call(pyspiders.search, key_word, False, 1)
+            except Exception:  # noqa: BLE001
+                continue
+            add_rows(data, source_name)
+            if rows:
+                break
+
+    rows = _dedupe_channels(rows)
+    if not rows:
+        raise LiveTvError("该直播源没有返回频道（home/category/search 均为空）")
+    return rows
+
+
+async def _py_play(source: dict, channel: dict) -> tuple[str, dict]:
+    import pyspiders
+    api = str(source.get("api") or "")
+    key = api[len("py://"):] if api.startswith("py://") else ""
+    script = pyspiders.script_path(key) if key else ""
+    if not script or not os.path.isfile(script):
+        raise LiveTvError("Python 直播源脚本不存在或不可读")
+    vid = str(channel.get("_vod_id") or "")
+    if not vid:
+        raise LiveTvError("频道缺少播放标识")
+
+    async def call(fn, *args, timeout: float = 20.0):
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(fn, script, *args, timeout=timeout),
+                timeout=timeout + 1.0)
+        except asyncio.TimeoutError as exc:
+            raise LiveTvError("Python 直播源解析超时") from exc
+
+    flags = []
+    for value in (channel.get("_flag"), channel.get("group"), "live",
+                  source.get("name"), "default"):
+        text = str(value or "").strip()
+        if text and text not in flags:
+            flags.append(text)
+    last_error = ""
+    for flag in flags[:4]:
+        try:
+            result = await call(pyspiders.play, flag, vid)
+        except Exception as exc:  # noqa: BLE001
+            last_error = str(exc)[:160]
+            continue
+        if not isinstance(result, dict):
+            continue
+        url = str(result.get("url") or "").strip()
+        if _is_http_url(url):
+            return url, clean_headers(
+                result.get("header") or result.get("headers"))
+        parse = str(result.get("parse", "0") or "0")
+        jx = str(result.get("jx", "0") or "0")
+        if parse not in ("0", "false", "") or jx not in ("0", "false", ""):
+            last_error = (f"规则要求网页解析（parse={parse}, jx={jx}），"
+                          "但没有返回直链")
+        else:
+            last_error = "播放函数没有返回 http(s) 地址"
+    try:
+        detail = await call(pyspiders.detail, vid)
+        row = detail if isinstance(detail, dict) else {}
+        froms = str(row.get("vod_play_from") or "").split("$$$")
+        urls = str(row.get("vod_play_url") or "").split("$$$")
+        for idx, flag in enumerate(froms):
+            if not flag:
+                continue
+            line = urls[idx] if idx < len(urls) else ""
+            first = line.split("#")[0]
+            episode_id = first.split("$", 1)[1] if "$" in first else first
+            if not episode_id:
+                continue
+            result = await call(pyspiders.play, flag, episode_id)
+            if not isinstance(result, dict):
+                continue
+            url = str(result.get("url") or "").strip()
+            if _is_http_url(url):
+                return url, clean_headers(
+                    result.get("header") or result.get("headers"))
+    except Exception as exc:  # noqa: BLE001
+        last_error = str(exc)[:160]
+    raise LiveTvError("直播源解析播放地址失败" +
+                      (f"：{last_error}" if last_error else ""))
+
+
 
 if not features.DRPY:
     async def _drpy_source_channels(source: dict) -> list[dict]:
@@ -581,16 +790,18 @@ async def channels_for(source: dict, *, refresh: bool = False) -> list[dict]:
     sid = str(source.get("id") or "")
     if source.get("kind") == "m3u":
         return await _m3u_channels(source, refresh=refresh)
-    if source.get("kind") == "python":
-        if not features.PYSPIDER:
+    if source.get("kind") in ("python", "py"):
+        is_user_py = source.get("kind") == "py"
+        if not is_user_py and not features.PYSPIDER:
             raise LiveTvError("当前构建不包含 Python 直播源支持")
-        key = f"{sid}::python"
+        key = f"{sid}::{source.get('kind')}"
         now = time.monotonic()
         if not refresh:
             cached = _CHANNEL_CACHE.get(key)
             if cached and now - cached[0] < CHANNEL_CACHE_TTL:
                 return [dict(r) for r in cached[1]]
-        rows = await _python_channels(source)
+        rows = (await _py_source_channels(source) if is_user_py
+                else await _python_channels(source))
         _CHANNEL_CACHE[key] = (time.monotonic(), [dict(r) for r in rows])
         return rows
     if source.get("kind") == "drpy":
@@ -651,6 +862,8 @@ async def resolve_play(source_id: str, channel_id: str, *,
     if source.get("kind") == "m3u":
         url = str(channel.get("_url") or "")
         headers = clean_headers(channel.get("_headers"))
+    elif source.get("kind") == "py" and not channel.get("_url"):
+        url, headers = await _py_play(source, channel)
     elif source.get("kind") == "drpy" and not channel.get("_url"):
         url, headers = await _drpy_play(source, channel)
     elif channel.get("_url"):

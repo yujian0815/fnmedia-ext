@@ -2831,12 +2831,17 @@ function renderLiveSources(){
     return;
   }
   tb.innerHTML=LTV_SOURCES.map(s=>{
-    const isPy=s.kind==="python"||s.kind==="drpy";
-    const kind=s.kind==="python"?"Python 直播源":(s.kind==="drpy"?"DRPY 直播源":"IPTV / M3U");
+    const isPy=s.kind==="python"||s.kind==="py"||s.kind==="drpy";
+    const kind=(s.kind==="python"||s.kind==="py")?"Python 直播源":(s.kind==="drpy"?"DRPY 直播源":"IPTV / M3U");
     let state,ops;
     if(isPy){
-      state=s.enabled?'<span class="pill on">可用</span>':'<span class="pill off">点播已停用</span>';
-      ops='<button class="small" onclick="liveTvPickSource(\''+esc(s.id)+'\')">查看频道</button>';
+      if((s.kind==="python"||s.kind==="py")&&s.available===false){
+        state='<span class="pill warn">脚本缺失</span>';
+        ops='<button class="small" disabled title="脚本文件不存在或不可读，请重新导入该 Python 源">查看频道</button>';
+      }else{
+        state=s.enabled?'<span class="pill on">可用</span>':'<span class="pill off">点播已停用</span>';
+        ops='<button class="small" onclick="liveTvPickSource(\''+esc(s.id)+'\')">查看频道</button>';
+      }
     }else{
       state=s.enabled?'<span class="pill on">已启用</span>':'<span class="pill off">已停用</span>';
       ops='<button class="small" onclick="liveTvPickSource(\''+esc(s.id)+'\')">查看频道</button>'

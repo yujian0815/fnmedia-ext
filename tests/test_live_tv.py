@@ -292,6 +292,56 @@ class LiveTvAuthTests(unittest.TestCase):
         self.assertIsNone(ext_auth.classify("GET", "/v/live-tv/stream"))
 
 
+class LiveTvUserPySourceTests(unittest.TestCase):
+    """用户 Python 站源（api=py://）使用 pyspiders worker 的真实契约。"""
+
+    def setUp(self):
+        import pyspiders
+
+        self._tmp = tempfile.TemporaryDirectory(
+            prefix="live-tv-pysrc-", dir=str((ROOT / ".work" / "tmp").mkdir(
+                parents=True, exist_ok=True) or (ROOT / ".work" / "tmp")))
+        self.scripts = Path(self._tmp.name) / "scripts"
+        self.scripts.mkdir(parents=True, exist_ok=True)
+        (self.scripts / "cctvprobe.py").write_text('''
+def home(ctx):
+    return {"class": [{"type_id": "cctv", "type_name": "央视"}], "list": []}
+
+def category(ctx, tid, pg, quick, extend):
+    return {"list": [
+        {"vod_id": "cctv1", "vod_name": "CCTV-1 综合", "type_name": "央视"},
+    ]}
+
+def play(ctx, flag, id):
+    return {"url": "http://live.example/%s.m3u8" % id,
+            "header": {"Referer": "https://ref.example/"}}
+''', encoding="utf-8")
+        self._patch = mock.patch.object(
+            pyspiders, "_SCRIPTS", str(self.scripts))
+        self._patch.start()
+        self.addCleanup(self._patch.stop)
+        self.addCleanup(self._tmp.cleanup)
+        live_tv._CHANNEL_CACHE.clear()
+        self.source = {
+            "id": "py-cctvprobe", "kind": "py", "name": "央视大全",
+            "api": "py://cctvprobe", "pyspider": True, "drpy": True,
+        }
+
+    def test_real_worker_channels_and_play(self):
+        rows = asyncio.run(live_tv._py_source_channels(self.source))
+        self.assertEqual(rows[0]["name"], "CCTV-1 综合")
+        self.assertEqual(rows[0]["group"], "央视")
+        self.assertEqual(rows[0]["_vod_id"], "cctv1")
+        url, headers = asyncio.run(
+            live_tv._py_play(self.source, rows[0]))
+        self.assertEqual(url, "http://live.example/cctv1.m3u8")
+        self.assertEqual(headers["Referer"], "https://ref.example/")
+
+    def test_available_flag_reflects_script_file(self):
+        self.assertTrue(live_tv._py_worker_available("py://cctvprobe"))
+        self.assertFalse(live_tv._py_worker_available("py://missing"))
+
+
 
 
 
